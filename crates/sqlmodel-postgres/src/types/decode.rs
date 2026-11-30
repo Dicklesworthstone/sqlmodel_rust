@@ -410,6 +410,12 @@ pub fn decode_value(type_oid: u32, data: Option<&[u8]>, format: Format) -> Resul
         return Ok(Value::Null);
     };
 
+    if format == Format::Text
+        && let Some(element) = oid::element_oid(type_oid)
+    {
+        return super::array::decode(element, data);
+    }
+
     match (type_oid, format) {
         // Boolean
         (oid::BOOL, Format::Binary) => Ok(Value::Bool(bool::decode_binary(data)?)),

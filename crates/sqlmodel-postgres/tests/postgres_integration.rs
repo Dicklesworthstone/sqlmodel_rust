@@ -70,6 +70,35 @@ fn postgres_connect_select_1() {
 
 #[test]
 #[ignore = "requires SQLMODEL_TEST_POSTGRES_URL (run with -- --ignored)"]
+fn postgres_array_bindings_round_trip_through_queries_and_prepared_statements() {
+    let cfg = common::require_postgres_integration_config();
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = rt.request_cx_with_budget(Budget::INFINITE);
+    rt.block_on(async {
+        let conn = unwrap_outcome(SharedPgConnection::connect(&cx, cfg).await);
+        let params = [
+            Value::Array(vec!["NULL".into(), Value::Null, "a,{b}\\\"".into()]),
+            Value::Array(vec![vec![1_i32, 2].into(), vec![3_i32, 4].into()]),
+            Value::Array(vec![]),
+            Value::Array(vec![Value::Null]),
+        ];
+        let sql = "SELECT $1::text[], $2::int4[], $3::int8[], $4::uuid[], 3 = ANY($2)";
+        let statement = unwrap_outcome(conn.prepare(&cx, sql).await);
+        for rows in [
+            unwrap_outcome(conn.query(&cx, sql, &params).await),
+            unwrap_outcome(conn.query_prepared(&cx, &statement, &params).await),
+        ] {
+            assert_eq!(rows.len(), 1);
+            for (index, expected) in params.iter().enumerate() {
+                assert_eq!(rows[0].get(index), Some(expected));
+            }
+            assert_eq!(rows[0].get(4), Some(&Value::Bool(true)));
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires SQLMODEL_TEST_POSTGRES_URL (run with -- --ignored)"]
 fn postgres_dropped_query_future_invalidates_unfinished_exchange() {
     let cfg = common::require_postgres_integration_config();
     let rt = RuntimeBuilder::current_thread()

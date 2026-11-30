@@ -15,6 +15,7 @@
 //! assert_eq!(value, Value::Int(42));
 //! ```
 
+mod array;
 pub mod decode;
 pub mod encode;
 pub mod oid;

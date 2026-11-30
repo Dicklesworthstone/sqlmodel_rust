@@ -536,9 +536,10 @@ pub fn encode_value(value: &Value, format: Format) -> Result<(Vec<u8>, u32), Err
             buf.extend(json.to_string().as_bytes());
             oid::JSON
         }
+        Value::Array(values) if format == Format::Text => return super::array::encode(values),
         Value::Array(values) => {
             return Err(Error::Type(TypeError {
-                expected: "scalar value",
+                expected: "text format for PostgreSQL array bindings",
                 actual: format!("array with {} elements", values.len()),
                 column: None,
                 rust_type: None,
