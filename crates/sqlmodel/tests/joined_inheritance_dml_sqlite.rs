@@ -580,3 +580,89 @@ fn sqlite_joined_inheritance_dml_inserts_updates_deletes_base_and_child() {
         assert_eq!(deleted_student_rows.len(), 0);
     });
 }
+
+#[test]
+fn joined_dml_spans_sqlite_bind_limit_without_partially_writing_or_returning() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in SchemaBuilder::new()
+            .create_table::<Person>()
+            .create_table::<Student>()
+            .build()
+        {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        let people = sqlmodel_core::quote_ident(Person::TABLE_NAME);
+        let students = sqlmodel_core::quote_ident(Student::TABLE_NAME);
+        let rows = 32_768;
+        let seed = format!(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<{rows})
+             INSERT INTO {people}(id,name) SELECT n, 'person-' || n FROM ids"
+        );
+        unwrap_outcome(conn.execute(&cx, &seed, &[]).await);
+        unwrap_outcome(
+            conn.execute(
+                &cx,
+                &format!("INSERT INTO {students}(id,grade) SELECT id, 'A' FROM {people}"),
+                &[],
+            )
+            .await,
+        );
+
+        // Fail once the update reaches a later batch, regardless of the order
+        // of the target-key scan. A failure must roll back earlier batches.
+        for sql in [
+            "CREATE TABLE attempts (n INTEGER NOT NULL)".to_string(),
+            "INSERT INTO attempts VALUES (0)".to_string(),
+            format!(
+                "CREATE TRIGGER reject_last BEFORE UPDATE ON {students} BEGIN
+                         UPDATE attempts SET n = n+1;
+                         SELECT RAISE(ABORT, 'last row') FROM attempts WHERE n = {rows};
+                     END"
+            ),
+        ] {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        let update = || UpdateBuilder::<Student>::empty().set("grade", "B");
+        assert!(matches!(
+            update().execute(&cx, &conn).await,
+            Outcome::Err(_)
+        ));
+        let unchanged = unwrap_outcome(
+            conn.query(
+                &cx,
+                &format!("SELECT COUNT(*) FROM {students} WHERE grade='A'"),
+                &[],
+            )
+            .await,
+        );
+        assert_eq!(unchanged[0].get_as::<i64>(0).unwrap(), rows);
+
+        unwrap_outcome(conn.execute(&cx, "DROP TRIGGER reject_last", &[]).await);
+        let updated = unwrap_outcome(update().execute_returning(&cx, &conn).await);
+        assert_eq!(updated.len(), rows as usize);
+        let grade = format!("{}__grade", Student::TABLE_NAME);
+        assert!(
+            updated
+                .iter()
+                .all(|r| r.get_named::<String>(&grade).unwrap() == "B")
+        );
+        drop(updated);
+
+        let deleted = unwrap_outcome(
+            DeleteBuilder::<Student>::new()
+                .execute_returning(&cx, &conn)
+                .await,
+        );
+        assert_eq!(deleted.len(), rows as usize);
+        for table in [&students, &people] {
+            let remaining = unwrap_outcome(
+                conn.query(&cx, &format!("SELECT COUNT(*) FROM {table}"), &[])
+                    .await,
+            );
+            assert_eq!(remaining[0].get_as::<i64>(0).unwrap(), 0);
+        }
+    });
+}

@@ -365,6 +365,31 @@ fn dml_where_fragment<M: Model>(
     })
 }
 
+fn bind_limit(dialect: Dialect) -> usize {
+    match dialect {
+        Dialect::Sqlite => 32_766,
+        Dialect::Postgres | Dialect::Mysql => usize::from(u16::MAX),
+    }
+}
+
+/// Each key tuple is indivisible. UPDATE assignments occupy the first bind slots.
+#[allow(clippy::result_large_err)]
+fn keys_per_statement(
+    dialect: Dialect,
+    key_width: usize,
+    reserved: usize,
+) -> Result<usize, sqlmodel_core::Error> {
+    bind_limit(dialect)
+        .saturating_sub(reserved)
+        .checked_div(key_width)
+        .filter(|&count| count > 0)
+        .ok_or_else(|| {
+            sqlmodel_core::Error::Custom(
+                "no complete primary key fits in the statement's bind parameter budget".into(),
+            )
+        })
+}
+
 fn build_pk_in_where(
     dialect: Dialect,
     pk_cols: &[&'static str],
@@ -573,6 +598,86 @@ fn build_joined_child_select_sql_by_pk_in<M: Model>(
     sql.push_str(&pk_where);
 
     Ok((sql, pk_params))
+}
+
+async fn read_joined_rows<Tx: TransactionOps, M: Model>(
+    tx: &Tx,
+    cx: &Cx,
+    dialect: Dialect,
+    keys: &[Vec<Value>],
+) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+    let size = match keys_per_statement(dialect, M::PRIMARY_KEY.len(), 0) {
+        Ok(size) => size,
+        Err(error) => return Outcome::Err(error),
+    };
+    let mut rows = Vec::with_capacity(keys.len());
+    for batch in keys.chunks(size) {
+        let (sql, params) =
+            match build_joined_child_select_sql_by_pk_in::<M>(dialect, M::PRIMARY_KEY, batch) {
+                Ok(statement) => statement,
+                Err(error) => return Outcome::Err(error),
+            };
+        match tx.query(cx, &sql, &params).await {
+            Outcome::Ok(mut found) => rows.append(&mut found),
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
+    }
+    Outcome::Ok(rows)
+}
+
+enum JoinedWrite<'a> {
+    Update(&'a [(&'static str, Value)]),
+    Delete,
+}
+
+/// Execute all batches for one physical table before starting the other.
+/// Callers pass parents first for UPDATE and children first for DELETE.
+async fn write_joined_rows<Tx: TransactionOps, M: Model>(
+    tx: &Tx,
+    cx: &Cx,
+    dialect: Dialect,
+    keys: &[Vec<Value>],
+    writes: [(&str, JoinedWrite<'_>); 2],
+) -> Outcome<u64, sqlmodel_core::Error> {
+    if keys.is_empty() {
+        return Outcome::Ok(0);
+    }
+    let mut total = 0_u64;
+    for (table, write) in writes {
+        let (reserved, operation) = match write {
+            JoinedWrite::Update(sets) if sets.is_empty() => continue,
+            JoinedWrite::Update(sets) => (sets.len(), "update"),
+            JoinedWrite::Delete => (0, "delete"),
+        };
+        let size = match keys_per_statement(dialect, M::PRIMARY_KEY.len(), reserved) {
+            Ok(size) => size,
+            Err(error) => return Outcome::Err(error),
+        };
+        for batch in keys.chunks(size) {
+            let (sql, params) = match write {
+                JoinedWrite::Update(sets) => {
+                    build_update_sql_for_table_pk_in(dialect, table, M::PRIMARY_KEY, batch, sets)
+                }
+                JoinedWrite::Delete => {
+                    build_delete_sql_for_table_pk_in(dialect, table, M::PRIMARY_KEY, batch)
+                }
+            };
+            tracing::debug!(
+                target: "sqlmodel_query::inheritance",
+                table, op = operation, pk_values = ?batch,
+                "joined DML statement"
+            );
+            match tx.execute(cx, &sql, &params).await {
+                Outcome::Ok(count) => total = total.saturating_add(count),
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            }
+        }
+    }
+    Outcome::Ok(total)
 }
 
 fn rewrite_insert_as_ignore(sql: &mut String) {
@@ -2381,13 +2486,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     /// ends when the writable columns change or its next row would exceed
     /// the database's parameter limit. DEFAULT does not consume a bind slot.
     pub fn build_batches_with_dialect(&self, dialect: Dialect) -> Vec<(String, Vec<Value>)> {
-        let max_bindings = match dialect {
-            // Default SQLITE_MAX_VARIABLE_NUMBER in the bundled SQLite.
-            Dialect::Sqlite => 32_766,
-            // PostgreSQL Bind and MySQL prepared statements use 16-bit counts.
-            Dialect::Postgres | Dialect::Mysql => usize::from(u16::MAX),
-        };
-        self.build_batches(dialect, max_bindings)
+        self.build_batches(dialect, bind_limit(dialect))
     }
 
     fn build_batches(&self, dialect: Dialect, max_bindings: usize) -> Vec<(String, Vec<Value>)> {
@@ -2755,52 +2854,8 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 }
             }
 
-            if inserted_pk_values.is_empty() {
-                return match tx.commit(cx).await {
-                    Outcome::Ok(()) => Outcome::Ok(Vec::new()),
-                    Outcome::Err(e) => Outcome::Err(e),
-                    Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => Outcome::Panicked(p),
-                };
-            }
-
-            let (select_sql, select_params) = match build_joined_child_select_sql_by_pk_in::<M>(
-                dialect,
-                pk_cols,
-                &inserted_pk_values,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
-                }
-            };
-            if select_sql.is_empty() {
-                tx_rollback_best_effort(tx, cx).await;
-                return Outcome::Ok(Vec::new());
-            }
-            let rows = match tx.query(cx, &select_sql, &select_params).await {
-                Outcome::Ok(rows) => rows,
-                Outcome::Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
-                }
-                Outcome::Cancelled(r) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Cancelled(r);
-                }
-                Outcome::Panicked(p) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Panicked(p);
-                }
-            };
-
-            return match tx.commit(cx).await {
-                Outcome::Ok(()) => Outcome::Ok(rows),
-                Outcome::Err(e) => Outcome::Err(e),
-                Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                Outcome::Panicked(p) => Outcome::Panicked(p),
-            };
+            let result = read_joined_rows::<_, M>(&tx, cx, dialect, &inserted_pk_values).await;
+            return finish_dml_transaction(tx, cx, result).await;
         }
 
         let batches = self.build_batches_with_dialect(conn.dialect());
@@ -3205,7 +3260,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
     /// Joined-table inheritance semantics:
     /// - `UpdateBuilder::empty().set(...).filter(...)` routes each `SET` column to parent or child table.
     /// - Unqualified ambiguous columns (e.g. shared PK names) are rejected with a clear error.
-    /// - A single update operation may execute one UPDATE per table inside one transaction.
+    /// - All batches for both tables run in one transaction.
     pub async fn execute<C: Connection>(
         self,
         cx: &Cx,
@@ -3265,91 +3320,18 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                     }
                 };
 
-                if pk_values.is_empty() {
-                    return match tx.commit(cx).await {
-                        Outcome::Ok(()) => Outcome::Ok(0),
-                        Outcome::Err(e) => Outcome::Err(e),
-                        Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                        Outcome::Panicked(p) => Outcome::Panicked(p),
-                    };
-                }
-
-                let mut total = 0_u64;
-
-                if !parent_sets.is_empty() {
-                    let (parent_sql, parent_params) = build_update_sql_for_table_pk_in(
-                        dialect,
-                        parent_table,
-                        M::PRIMARY_KEY,
-                        &pk_values,
-                        &parent_sets,
-                    );
-                    if !parent_sql.is_empty() {
-                        tracing::debug!(
-                            target: "sqlmodel_query::inheritance",
-                            table = parent_table,
-                            op = "update",
-                            pk_values = ?pk_values,
-                            "joined DML statement"
-                        );
-                        match tx.execute(cx, &parent_sql, &parent_params).await {
-                            Outcome::Ok(n) => total = total.saturating_add(n),
-                            Outcome::Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                            Outcome::Cancelled(r) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Cancelled(r);
-                            }
-                            Outcome::Panicked(p) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Panicked(p);
-                            }
-                        }
-                    }
-                }
-
-                if !child_sets.is_empty() {
-                    let (child_sql, child_params) = build_update_sql_for_table_pk_in(
-                        dialect,
-                        M::TABLE_NAME,
-                        M::PRIMARY_KEY,
-                        &pk_values,
-                        &child_sets,
-                    );
-                    if !child_sql.is_empty() {
-                        tracing::debug!(
-                            target: "sqlmodel_query::inheritance",
-                            table = M::TABLE_NAME,
-                            op = "update",
-                            pk_values = ?pk_values,
-                            "joined DML statement"
-                        );
-                        match tx.execute(cx, &child_sql, &child_params).await {
-                            Outcome::Ok(n) => total = total.saturating_add(n),
-                            Outcome::Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                            Outcome::Cancelled(r) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Cancelled(r);
-                            }
-                            Outcome::Panicked(p) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Panicked(p);
-                            }
-                        }
-                    }
-                }
-
-                return match tx.commit(cx).await {
-                    Outcome::Ok(()) => Outcome::Ok(total),
-                    Outcome::Err(e) => Outcome::Err(e),
-                    Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => Outcome::Panicked(p),
-                };
+                let result = write_joined_rows::<_, M>(
+                    &tx,
+                    cx,
+                    dialect,
+                    &pk_values,
+                    [
+                        (parent_table, JoinedWrite::Update(&parent_sets)),
+                        (M::TABLE_NAME, JoinedWrite::Update(&child_sets)),
+                    ],
+                )
+                .await;
+                return finish_dml_transaction(tx, cx, result).await;
             }
 
             let dialect = conn.dialect();
@@ -3438,120 +3420,24 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                     }
                 };
 
-                if pk_values.is_empty() {
-                    return match tx.commit(cx).await {
-                        Outcome::Ok(()) => Outcome::Ok(Vec::new()),
-                        Outcome::Err(e) => Outcome::Err(e),
-                        Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                        Outcome::Panicked(p) => Outcome::Panicked(p),
-                    };
-                }
-
-                if !parent_sets.is_empty() {
-                    let (parent_sql, parent_params) = build_update_sql_for_table_pk_in(
-                        dialect,
-                        parent_table,
-                        M::PRIMARY_KEY,
-                        &pk_values,
-                        &parent_sets,
-                    );
-                    if !parent_sql.is_empty() {
-                        tracing::debug!(
-                            target: "sqlmodel_query::inheritance",
-                            table = parent_table,
-                            op = "update",
-                            pk_values = ?pk_values,
-                            "joined DML statement"
-                        );
-                        match tx.execute(cx, &parent_sql, &parent_params).await {
-                            Outcome::Ok(_) => {}
-                            Outcome::Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                            Outcome::Cancelled(r) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Cancelled(r);
-                            }
-                            Outcome::Panicked(p) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Panicked(p);
-                            }
-                        }
-                    }
-                }
-
-                if !child_sets.is_empty() {
-                    let (child_sql, child_params) = build_update_sql_for_table_pk_in(
-                        dialect,
-                        M::TABLE_NAME,
-                        M::PRIMARY_KEY,
-                        &pk_values,
-                        &child_sets,
-                    );
-                    if !child_sql.is_empty() {
-                        tracing::debug!(
-                            target: "sqlmodel_query::inheritance",
-                            table = M::TABLE_NAME,
-                            op = "update",
-                            pk_values = ?pk_values,
-                            "joined DML statement"
-                        );
-                        match tx.execute(cx, &child_sql, &child_params).await {
-                            Outcome::Ok(_) => {}
-                            Outcome::Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                            Outcome::Cancelled(r) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Cancelled(r);
-                            }
-                            Outcome::Panicked(p) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Panicked(p);
-                            }
-                        }
-                    }
-                }
-
-                let (select_sql, select_params) = match build_joined_child_select_sql_by_pk_in::<M>(
+                let result = match write_joined_rows::<_, M>(
+                    &tx,
+                    cx,
                     dialect,
-                    M::PRIMARY_KEY,
                     &pk_values,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
+                    [
+                        (parent_table, JoinedWrite::Update(&parent_sets)),
+                        (M::TABLE_NAME, JoinedWrite::Update(&child_sets)),
+                    ],
+                )
+                .await
+                {
+                    Outcome::Ok(_) => read_joined_rows::<_, M>(&tx, cx, dialect, &pk_values).await,
+                    Outcome::Err(error) => Outcome::Err(error),
+                    Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+                    Outcome::Panicked(info) => Outcome::Panicked(info),
                 };
-                let rows = if select_sql.is_empty() {
-                    Vec::new()
-                } else {
-                    match tx.query(cx, &select_sql, &select_params).await {
-                        Outcome::Ok(rows) => rows,
-                        Outcome::Err(e) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Err(e);
-                        }
-                        Outcome::Cancelled(r) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Cancelled(r);
-                        }
-                        Outcome::Panicked(p) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Panicked(p);
-                        }
-                    }
-                };
-
-                return match tx.commit(cx).await {
-                    Outcome::Ok(()) => Outcome::Ok(rows),
-                    Outcome::Err(e) => Outcome::Err(e),
-                    Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => Outcome::Panicked(p),
-                };
+                return finish_dml_transaction(tx, cx, result).await;
             }
 
             let dialect = conn.dialect();
@@ -3869,82 +3755,18 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 }
             };
 
-            if pk_values.is_empty() {
-                return match tx.commit(cx).await {
-                    Outcome::Ok(()) => Outcome::Ok(0),
-                    Outcome::Err(e) => Outcome::Err(e),
-                    Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => Outcome::Panicked(p),
-                };
-            }
-
-            let (child_sql, child_params) = build_delete_sql_for_table_pk_in(
+            let result = write_joined_rows::<_, M>(
+                &tx,
+                cx,
                 dialect,
-                M::TABLE_NAME,
-                M::PRIMARY_KEY,
                 &pk_values,
-            );
-            let (parent_sql, parent_params) =
-                build_delete_sql_for_table_pk_in(dialect, parent_table, M::PRIMARY_KEY, &pk_values);
-
-            let mut total = 0_u64;
-
-            if !child_sql.is_empty() {
-                tracing::debug!(
-                    target: "sqlmodel_query::inheritance",
-                    table = M::TABLE_NAME,
-                    op = "delete",
-                    pk_values = ?pk_values,
-                    "joined DML statement"
-                );
-                match tx.execute(cx, &child_sql, &child_params).await {
-                    Outcome::Ok(n) => total = total.saturating_add(n),
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-            }
-
-            if !parent_sql.is_empty() {
-                tracing::debug!(
-                    target: "sqlmodel_query::inheritance",
-                    table = parent_table,
-                    op = "delete",
-                    pk_values = ?pk_values,
-                    "joined DML statement"
-                );
-                match tx.execute(cx, &parent_sql, &parent_params).await {
-                    Outcome::Ok(n) => total = total.saturating_add(n),
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-            }
-
-            match tx.commit(cx).await {
-                Outcome::Ok(()) => Outcome::Ok(total),
-                Outcome::Err(e) => Outcome::Err(e),
-                Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                Outcome::Panicked(p) => Outcome::Panicked(p),
-            }
+                [
+                    (M::TABLE_NAME, JoinedWrite::Delete),
+                    (parent_table, JoinedWrite::Delete),
+                ],
+            )
+            .await;
+            finish_dml_transaction(tx, cx, result).await
         } else {
             let (sql, params) = self.build_with_dialect(conn.dialect());
             conn.execute(cx, &sql, &params).await
@@ -3992,111 +3814,22 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 }
             };
 
-            if pk_values.is_empty() {
-                return match tx.commit(cx).await {
-                    Outcome::Ok(()) => Outcome::Ok(Vec::new()),
-                    Outcome::Err(e) => Outcome::Err(e),
-                    Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => Outcome::Panicked(p),
-                };
-            }
-
-            let (select_sql, select_params) = match build_joined_child_select_sql_by_pk_in::<M>(
-                dialect,
-                M::PRIMARY_KEY,
-                &pk_values,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
-                }
+            let result = match read_joined_rows::<_, M>(&tx, cx, dialect, &pk_values).await {
+                Outcome::Ok(rows) => write_joined_rows::<_, M>(
+                    &tx,
+                    cx,
+                    dialect,
+                    &pk_values,
+                    [
+                        (M::TABLE_NAME, JoinedWrite::Delete),
+                        (parent_table, JoinedWrite::Delete),
+                    ],
+                )
+                .await
+                .map(|_| rows),
+                failure => failure,
             };
-            let rows = if select_sql.is_empty() {
-                Vec::new()
-            } else {
-                match tx.query(cx, &select_sql, &select_params).await {
-                    Outcome::Ok(rows) => rows,
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-            };
-
-            let (child_sql, child_params) = build_delete_sql_for_table_pk_in(
-                dialect,
-                M::TABLE_NAME,
-                M::PRIMARY_KEY,
-                &pk_values,
-            );
-            let (parent_sql, parent_params) =
-                build_delete_sql_for_table_pk_in(dialect, parent_table, M::PRIMARY_KEY, &pk_values);
-
-            if !child_sql.is_empty() {
-                tracing::debug!(
-                    target: "sqlmodel_query::inheritance",
-                    table = M::TABLE_NAME,
-                    op = "delete",
-                    pk_values = ?pk_values,
-                    "joined DML statement"
-                );
-                match tx.execute(cx, &child_sql, &child_params).await {
-                    Outcome::Ok(_) => {}
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-            }
-
-            if !parent_sql.is_empty() {
-                tracing::debug!(
-                    target: "sqlmodel_query::inheritance",
-                    table = parent_table,
-                    op = "delete",
-                    pk_values = ?pk_values,
-                    "joined DML statement"
-                );
-                match tx.execute(cx, &parent_sql, &parent_params).await {
-                    Outcome::Ok(_) => {}
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-            }
-
-            return match tx.commit(cx).await {
-                Outcome::Ok(()) => Outcome::Ok(rows),
-                Outcome::Err(e) => Outcome::Err(e),
-                Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                Outcome::Panicked(p) => Outcome::Panicked(p),
-            };
+            return finish_dml_transaction(tx, cx, result).await;
         }
         let dialect = conn.dialect();
         if dialect == Dialect::Mysql {
@@ -4805,6 +4538,16 @@ mod tests {
                 assert_eq!(sql, &single.0);
                 assert_eq!(params, &single.1);
             }
+        }
+    }
+
+    #[test]
+    fn joined_key_batches_reserve_set_bindings_and_keep_composite_keys_whole() {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let limit = bind_limit(dialect);
+            assert_eq!(keys_per_statement(dialect, 2, 3).unwrap(), (limit - 3) / 2);
+            assert!(keys_per_statement(dialect, 2, limit - 1).is_err());
+            assert!(keys_per_statement(dialect, 0, 0).is_err());
         }
     }
 
