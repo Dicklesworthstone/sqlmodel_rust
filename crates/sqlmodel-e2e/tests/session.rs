@@ -1690,6 +1690,40 @@ impl OwnedScenario for Relations {
         );
         assert_eq!(resolved, 0, "{d}: both collections are cached");
 
+        // Bob already has the link. Executing the INSERT before the DELETE would
+        // violate its unique key or remove the relationship at the end of the batch.
+        fresh[1].tags.unlink(&rust);
+        fresh[1].tags.link(&rust);
+        let changed = expect_outcome(
+            s.flush_related_many(
+                cx,
+                &mut fresh,
+                |a| &mut a.tags,
+                |a| Value::from(a.id),
+                &AUTHOR_TAGS,
+            )
+            .await,
+            &format!("{d}: unlink then relink"),
+        );
+        assert_eq!(changed, 2);
+        assert_eq!(
+            count(cx, s.connection(), &links, "links after relink").await,
+            2
+        );
+        let loaded = expect_outcome(
+            s.load_many_to_many(
+                cx,
+                &mut fresh,
+                |a| &mut a.tags,
+                |a| Value::from(a.id),
+                &AUTHOR_TAGS,
+            )
+            .await,
+            &format!("{d}: verify relink"),
+        );
+        assert_eq!(loaded, 1);
+        assert_eq!(labels(&fresh[1]), ["rust"]);
+
         // merge: a detached instance's state reaches the database on commit.
         let merged: Tag = expect_outcome(
             s.merge(cx, Tag::new(3, "object mapping"), true).await,

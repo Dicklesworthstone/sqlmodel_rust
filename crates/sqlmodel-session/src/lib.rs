@@ -4443,9 +4443,8 @@ impl<C: Connection> Session<C> {
         for obj in objects.iter_mut() {
             let parent_pk_values = parent_pk(obj);
             let related = accessor(obj);
-            let pending_links = related.pending_links();
-            let pending_unlinks = related.pending_unlinks();
-            if pending_links.is_empty() && pending_unlinks.is_empty() {
+            let pending = related.pending_changes();
+            if pending.is_empty() {
                 continue;
             }
             if parent_pk_values.len() != local_cols.len() {
@@ -4463,8 +4462,7 @@ impl<C: Connection> Session<C> {
                     "relationship flush requires a complete parent primary key".to_string(),
                 ));
             }
-            // Collect pending links
-            for child_pk_values in pending_links {
+            for (action, child_pk_values) in pending {
                 if child_pk_values.len() != remote_cols.len() {
                     return Outcome::Err(Error::Custom(format!(
                         "child pk len ({}) must match link_table remote cols len ({})",
@@ -4480,34 +4478,12 @@ impl<C: Connection> Session<C> {
                         "relationship flush requires a complete child primary key".to_string(),
                     ));
                 }
-                ops.push(LinkTableOp::link_multi(
-                    link_table.table_name.to_string(),
-                    local_cols.iter().map(|c| (*c).to_string()).collect(),
-                    parent_pk_values.clone(),
-                    remote_cols.iter().map(|c| (*c).to_string()).collect(),
-                    child_pk_values,
-                ));
-            }
-
-            // Collect pending unlinks
-            for child_pk_values in pending_unlinks {
-                if child_pk_values.len() != remote_cols.len() {
-                    return Outcome::Err(Error::Custom(format!(
-                        "child pk len ({}) must match link_table remote cols len ({})",
-                        child_pk_values.len(),
-                        remote_cols.len()
-                    )));
-                }
-                if child_pk_values
-                    .iter()
-                    .any(|value| matches!(value, Value::Null | Value::Default))
-                {
-                    return Outcome::Err(Error::Custom(
-                        "relationship flush requires a complete child primary key".to_string(),
-                    ));
-                }
-                ops.push(LinkTableOp::unlink_multi(
-                    link_table.table_name.to_string(),
+                let build_op = match action {
+                    sqlmodel_core::relationship::LinkAction::Link => LinkTableOp::link_multi,
+                    sqlmodel_core::relationship::LinkAction::Unlink => LinkTableOp::unlink_multi,
+                };
+                ops.push(build_op(
+                    link_table.table_name,
                     local_cols.iter().map(|c| (*c).to_string()).collect(),
                     parent_pk_values.clone(),
                     remote_cols.iter().map(|c| (*c).to_string()).collect(),
@@ -4561,8 +4537,7 @@ impl<C: Connection> Session<C> {
             }
         }
         for related in collections {
-            related.take_pending_links();
-            related.take_pending_unlinks();
+            related.clear_pending_changes();
             related.reset();
         }
         self.rollback_required = false;

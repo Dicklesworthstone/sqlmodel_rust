@@ -850,6 +850,15 @@ where
     }
 }
 
+/// A requested change to a many-to-many link table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkAction {
+    /// Insert a link row.
+    Link,
+    /// Remove a link row.
+    Unlink,
+}
+
 /// A collection of related objects (one-to-many or many-to-many).
 ///
 /// This wrapper can be in one of two states:
@@ -869,10 +878,8 @@ pub struct RelatedMany<T: Model> {
     parent_pk: Option<Value>,
     /// Link table info for many-to-many relationships.
     link_table: Option<LinkTableInfo>,
-    /// Pending link operations (PK values to INSERT into link table).
-    pending_links: std::sync::Mutex<Vec<Vec<Value>>>,
-    /// Pending unlink operations (PK values to DELETE from link table).
-    pending_unlinks: std::sync::Mutex<Vec<Vec<Value>>>,
+    /// A single queue retains the order of reversals, including on composite keys.
+    pending: std::sync::Mutex<Vec<(LinkAction, Vec<Value>)>>,
 }
 
 impl<T: Model> RelatedMany<T> {
@@ -889,8 +896,7 @@ impl<T: Model> RelatedMany<T> {
             local_columns: &[],
             parent_pk: None,
             link_table: None,
-            pending_links: std::sync::Mutex::new(Vec::new()),
-            pending_unlinks: std::sync::Mutex::new(Vec::new()),
+            pending: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -925,8 +931,7 @@ impl<T: Model> RelatedMany<T> {
             local_columns: &[],
             parent_pk: None,
             link_table: Some(link_table),
-            pending_links: std::sync::Mutex::new(Vec::new()),
-            pending_unlinks: std::sync::Mutex::new(Vec::new()),
+            pending: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -940,8 +945,7 @@ impl<T: Model> RelatedMany<T> {
             local_columns: &[],
             parent_pk: Some(pk.into()),
             link_table: None,
-            pending_links: std::sync::Mutex::new(Vec::new()),
-            pending_unlinks: std::sync::Mutex::new(Vec::new()),
+            pending: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1035,7 +1039,7 @@ impl<T: Model> RelatedMany<T> {
     /// The object should already exist in the database. This method
     /// records the relationship to be persisted when flush() is called.
     ///
-    /// Duplicate links to the same object are ignored (only one INSERT will occur).
+    /// Repeated links to the same object are ignored until an intervening unlink.
     ///
     /// # Example
     ///
@@ -1044,23 +1048,7 @@ impl<T: Model> RelatedMany<T> {
     /// session.flush().await?; // Inserts into hero_powers table
     /// ```
     pub fn link(&self, obj: &T) {
-        let pk = obj.primary_key_value();
-        match self.pending_links.lock() {
-            Ok(mut pending) => {
-                // Prevent duplicates - only add if not already pending
-                if !pending.contains(&pk) {
-                    pending.push(pk);
-                }
-            }
-            Err(poisoned) => {
-                // Mutex was poisoned - recover by taking the lock anyway
-                // This is safe because we're just adding to a Vec
-                let mut pending = poisoned.into_inner();
-                if !pending.contains(&pk) {
-                    pending.push(pk);
-                }
-            }
-        }
+        self.record_change(LinkAction::Link, obj.primary_key_value());
     }
 
     /// Track an unlink operation (will DELETE from link table on flush).
@@ -1068,7 +1056,7 @@ impl<T: Model> RelatedMany<T> {
     /// This method records the relationship removal to be persisted
     /// when flush() is called.
     ///
-    /// Duplicate unlinks to the same object are ignored (only one DELETE will occur).
+    /// Repeated unlinks to the same object are ignored until an intervening link.
     ///
     /// # Example
     ///
@@ -1077,110 +1065,93 @@ impl<T: Model> RelatedMany<T> {
     /// session.flush().await?; // Deletes from hero_powers table
     /// ```
     pub fn unlink(&self, obj: &T) {
-        let pk = obj.primary_key_value();
-        match self.pending_unlinks.lock() {
-            Ok(mut pending) => {
-                // Prevent duplicates - only add if not already pending
-                if !pending.contains(&pk) {
-                    pending.push(pk);
-                }
-            }
-            Err(poisoned) => {
-                // Mutex was poisoned - recover by taking the lock anyway
-                // This is safe because we're just adding to a Vec
-                let mut pending = poisoned.into_inner();
-                if !pending.contains(&pk) {
-                    pending.push(pk);
-                }
-            }
+        self.record_change(LinkAction::Unlink, obj.primary_key_value());
+    }
+
+    fn record_change(&self, action: LinkAction, key: Vec<Value>) {
+        let mut changes = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if changes
+            .iter()
+            .rev()
+            .find(|(_, pk)| *pk == key)
+            .is_some_and(|(last, _)| *last == action)
+        {
+            return;
         }
+        changes.push((action, key));
+    }
+
+    /// Snapshot all pending changes in the order they were requested.
+    #[must_use]
+    pub fn pending_changes(&self) -> Vec<(LinkAction, Vec<Value>)> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn pending_for(&self, action: LinkAction) -> Vec<Vec<Value>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(kind, _)| *kind == action)
+            .map(|(_, pk)| pk.clone())
+            .collect()
+    }
+
+    fn take_pending_for(&self, action: LinkAction) -> Vec<Vec<Value>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extract_if(.., |(kind, _)| *kind == action)
+            .map(|(_, pk)| pk)
+            .collect()
     }
 
     /// Snapshot pending link operations without consuming them.
-    ///
-    /// Flushers can validate and execute the complete batch before acknowledging
-    /// its changes with [`Self::take_pending_links`]. A failed or interrupted
-    /// flush must leave these intents available for recovery.
     #[must_use]
     pub fn pending_links(&self) -> Vec<Vec<Value>> {
-        match self.pending_links.lock() {
-            Ok(pending) => pending.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.pending_for(LinkAction::Link)
     }
 
     /// Snapshot pending unlink operations without consuming them.
     #[must_use]
     pub fn pending_unlinks(&self) -> Vec<Vec<Value>> {
-        match self.pending_unlinks.lock() {
-            Ok(pending) => pending.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.pending_for(LinkAction::Unlink)
     }
 
-    /// Get and clear pending link operations.
-    ///
-    /// Returns the PK values that should be INSERTed into the link table.
-    /// This is used by the flush system.
+    /// Get and clear pending links, leaving unlinks in their original order.
     pub fn take_pending_links(&self) -> Vec<Vec<Value>> {
-        match self.pending_links.lock() {
-            Ok(mut v) => std::mem::take(&mut *v),
-            Err(poisoned) => {
-                // Recover data from poisoned mutex - consistent with link()/unlink()
-                std::mem::take(&mut *poisoned.into_inner())
-            }
-        }
+        self.take_pending_for(LinkAction::Link)
     }
 
-    /// Get and clear pending unlink operations.
-    ///
-    /// Returns the PK values that should be DELETEd from the link table.
-    /// This is used by the flush system.
+    /// Get and clear pending unlinks, leaving links in their original order.
     pub fn take_pending_unlinks(&self) -> Vec<Vec<Value>> {
-        match self.pending_unlinks.lock() {
-            Ok(mut v) => std::mem::take(&mut *v),
-            Err(poisoned) => {
-                // Recover data from poisoned mutex - consistent with link()/unlink()
-                std::mem::take(&mut *poisoned.into_inner())
-            }
-        }
+        self.take_pending_for(LinkAction::Unlink)
+    }
+
+    /// Acknowledge all changes after the complete batch has succeeded.
+    pub fn clear_pending_changes(&mut self) {
+        self.pending
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Check if there are pending link/unlink operations.
     #[must_use]
     pub fn has_pending_ops(&self) -> bool {
-        let has_links = match self.pending_links.lock() {
-            Ok(v) => !v.is_empty(),
-            Err(poisoned) => !poisoned.into_inner().is_empty(),
-        };
-        let has_unlinks = match self.pending_unlinks.lock() {
-            Ok(v) => !v.is_empty(),
-            Err(poisoned) => !poisoned.into_inner().is_empty(),
-        };
-        has_links || has_unlinks
-    }
-}
-
-impl<T: Model> Default for RelatedMany<T> {
-    fn default() -> Self {
-        Self::new("")
+        !self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 }
 
 impl<T: Model + Clone> Clone for RelatedMany<T> {
     fn clone(&self) -> Self {
-        // Clone pending_links, recovering from poisoned mutex
-        let cloned_links = match self.pending_links.lock() {
-            Ok(v) => v.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
-
-        // Clone pending_unlinks, recovering from poisoned mutex
-        let cloned_unlinks = match self.pending_unlinks.lock() {
-            Ok(v) => v.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
-
         let cloned = Self {
             loaded: OnceLock::new(),
             fk_column: self.fk_column,
@@ -1188,8 +1159,7 @@ impl<T: Model + Clone> Clone for RelatedMany<T> {
             local_columns: self.local_columns,
             parent_pk: self.parent_pk.clone(),
             link_table: self.link_table,
-            pending_links: std::sync::Mutex::new(cloned_links),
-            pending_unlinks: std::sync::Mutex::new(cloned_unlinks),
+            pending: std::sync::Mutex::new(self.pending_changes()),
         };
 
         if let Some(vec) = self.loaded.get() {
@@ -1202,8 +1172,13 @@ impl<T: Model + Clone> Clone for RelatedMany<T> {
 
 impl<T: Model + fmt::Debug> fmt::Debug for RelatedMany<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let pending_links_count = self.pending_links.lock().map_or(0, |v| v.len());
-        let pending_unlinks_count = self.pending_unlinks.lock().map_or(0, |v| v.len());
+        let changes = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let pending_links_count = changes
+            .iter()
+            .filter(|(action, _)| *action == LinkAction::Link)
+            .count();
+        let pending_unlinks_count = changes.len() - pending_links_count;
+        drop(changes);
 
         f.debug_struct("RelatedMany")
             .field("loaded", &self.loaded.get())
@@ -2122,6 +2097,38 @@ mod tests {
 
         assert_eq!(links.len(), 1);
         assert_eq!(unlinks.len(), 1);
+        assert!(!rel.has_pending_ops());
+    }
+
+    #[test]
+    fn repeated_and_reversed_link_requests_keep_per_collection_order() {
+        let rel = RelatedMany::with_link_table(LinkTableInfo::new("links", "owner", "team"));
+        let a = Team {
+            id: Some(1),
+            name: "a".into(),
+        };
+        let b = Team {
+            id: Some(2),
+            name: "b".into(),
+        };
+        rel.unlink(&a);
+        rel.link(&b);
+        rel.unlink(&a);
+        rel.link(&a);
+        rel.unlink(&a);
+        rel.link(&a);
+        let pa = a.primary_key_value();
+        let pb = b.primary_key_value();
+        let expected = vec![
+            (LinkAction::Unlink, pa.clone()),
+            (LinkAction::Link, pb.clone()),
+            (LinkAction::Link, pa.clone()),
+            (LinkAction::Unlink, pa.clone()),
+            (LinkAction::Link, pa.clone()),
+        ];
+        assert_eq!(rel.clone().pending_changes(), expected);
+        assert_eq!(rel.take_pending_links(), [pb, pa.clone(), pa.clone()]);
+        assert_eq!(rel.take_pending_unlinks(), [pa.clone(), pa]);
         assert!(!rel.has_pending_ops());
     }
 
