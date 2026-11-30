@@ -163,6 +163,8 @@ pub(crate) struct EagerJoinAliases<'a> {
     pub parent: Option<&'a str>,
     pub related: Option<&'a str>,
     pub link: Option<&'a str>,
+    /// Physical base table and its independent SQL alias for a joined child.
+    pub joined_base: Option<(&'a str, &'a str)>,
 }
 
 /// Build the same tuple predicates for physical tables or per-path aliases.
@@ -249,6 +251,22 @@ pub(crate) fn build_aliased_join_clause(
     let parent_ref = qualifier(parent_table, aliases.parent);
     let related_ref = qualifier(rel.related_table, aliases.related);
     let related = source(rel.related_table, aliases.related);
+    // Only a complete base/child pair is a related object. Group the inner
+    // join on the right of the LEFT JOIN so a missing target keeps its owner.
+    let related = if let Some((base, alias)) = aliases.joined_base {
+        let on = predicate(
+            &related_ref,
+            &related_primary_key,
+            &dialect.quote_identifier(alias),
+            &related_primary_key,
+        )?;
+        format!(
+            "({related} INNER JOIN {} ON {on})",
+            source(base, Some(alias))
+        )
+    } else {
+        related
+    };
     let sql = match rel.kind {
         RelationshipKind::ManyToOne | RelationshipKind::OneToOne => {
             let on = predicate(&parent_ref, local_keys, &related_ref, remote_keys)?;
@@ -300,6 +318,15 @@ pub fn build_aliased_column_parts(
     table_name: &str,
     columns: &[&str],
 ) -> Vec<String> {
+    build_prefixed_column_parts(dialect, table_name, table_name, columns)
+}
+
+pub(crate) fn build_prefixed_column_parts(
+    dialect: Dialect,
+    table_name: &str,
+    prefix: &str,
+    columns: &[&str],
+) -> Vec<String> {
     let table = dialect.quote_table(table_name);
     columns
         .iter()
@@ -307,7 +334,7 @@ pub fn build_aliased_column_parts(
             format!(
                 "{table}.{} AS {}",
                 dialect.quote_identifier(col),
-                dialect.quote_identifier(&format!("{table_name}__{col}"))
+                dialect.quote_identifier(&format!("{prefix}__{col}"))
             )
         })
         .collect()
@@ -571,6 +598,7 @@ mod tests {
                     parent: Some("parent_path"),
                     related: Some("target_path"),
                     link: None,
+                    joined_base: None,
                 },
             )
             .unwrap();

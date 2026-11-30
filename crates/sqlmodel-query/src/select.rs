@@ -3,7 +3,7 @@
 use crate::clause::{Limit, Offset, OrderBy, Where, append_pagination};
 use crate::eager::{
     EagerJoinAliases, EagerLoader, IncludePath, build_aliased_column_parts,
-    build_aliased_join_clause, related_primary_key,
+    build_aliased_join_clause, build_prefixed_column_parts, related_primary_key,
 };
 use crate::expr::{Dialect, Expr};
 use crate::join::Join;
@@ -107,6 +107,14 @@ struct EagerJoinInfo {
     related_pk: Vec<&'static str>,
     alias: Option<String>,
     link_alias: Option<String>,
+    joined_base: Option<JoinedEagerBase>,
+}
+
+#[derive(Debug, Clone)]
+struct JoinedEagerBase {
+    table: &'static str,
+    fields: &'static [sqlmodel_core::FieldInfo],
+    alias: String,
 }
 
 impl EagerJoinInfo {
@@ -412,10 +420,29 @@ impl<M: Model> Select<M> {
     /// Returns an error if the path is not included or its metadata is invalid.
     #[allow(clippy::result_large_err)]
     pub fn eager_alias(&self, path: &str) -> sqlmodel_core::Result<String> {
+        Ok(self.eager_path(path)?.qualifier().to_string())
+    }
+
+    /// Return the qualifier for the embedded base table of an included
+    /// joined-inheritance child. Use this for filters and ordering on fields
+    /// stored in the base, including when two paths load the same child type.
+    #[allow(clippy::result_large_err)]
+    pub fn eager_base_alias(&self, path: &str) -> sqlmodel_core::Result<String> {
+        self.eager_path(path)?
+            .joined_base
+            .map(|base| base.alias)
+            .ok_or_else(|| {
+                sqlmodel_core::Error::Custom(format!(
+                    "eager relationship path `{path}` has no joined base"
+                ))
+            })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn eager_path(&self, path: &str) -> sqlmodel_core::Result<EagerJoinInfo> {
         self.plan_eager_joins()?
             .into_iter()
             .find(|node| node.path == path)
-            .map(|node| node.qualifier().to_string())
             .ok_or_else(|| {
                 sqlmodel_core::Error::Custom(format!(
                     "eager relationship path `{path}` is not included"
@@ -454,13 +481,46 @@ impl<M: Model> Select<M> {
                 return Err(invalid("related model has no field metadata"));
             }
             let inheritance = (relationship.related_inheritance_fn)();
-            if inheritance.strategy == sqlmodel_core::InheritanceStrategy::Joined
-                && inheritance.parent.is_some()
+            let related_pk = related_primary_key(relationship);
+            let joined_base = if let Some(table) = inheritance
+                .parent
+                .filter(|_| inheritance.strategy.requires_join())
             {
-                return Err(invalid(
-                    "eager loading a joined-inheritance child is not supported",
-                ));
-            }
+                let fields = inheritance
+                    .parent_fields_fn
+                    .map(|fields| fields())
+                    .unwrap_or_default();
+                let child_fields = (relationship.related_fields_fn)();
+                if table.is_empty()
+                    || eager_prefixes_overlap(table, relationship.related_table)
+                    || fields.is_empty()
+                    || related_pk.is_empty()
+                    || fields.iter().filter(|field| field.primary_key).count() != related_pk.len()
+                    || related_pk.iter().any(|key| {
+                        !fields.iter().any(|f| f.primary_key && f.column_name == *key)
+                            || !child_fields.iter().any(|f| f.column_name == *key)
+                    })
+                {
+                    return Err(invalid(
+                        "joined base and child require distinct projection prefixes and matching primary key columns",
+                    ));
+                }
+                // The embedded parent decoder reserves table__* within the child's row.
+                let prefix = format!("{table}__");
+                if (relationship.related_fields_fn)()
+                    .iter()
+                    .any(|f| f.column_name.starts_with(&prefix))
+                {
+                    return Err(invalid("child column collides with joined base projection"));
+                }
+                Some(JoinedEagerBase {
+                    table,
+                    fields,
+                    alias: String::new(),
+                })
+            } else {
+                None
+            };
             if inheritance.discriminator_value.is_some()
                 && inheritance.discriminator_column.is_none_or(str::is_empty)
             {
@@ -471,9 +531,10 @@ impl<M: Model> Select<M> {
                 path,
                 relationship: *relationship,
                 parent,
-                related_pk: related_primary_key(relationship),
+                related_pk,
                 alias: None,
                 link_alias: None,
+                joined_base,
             });
             Self::append_eager_paths(
                 &include.nested,
@@ -555,6 +616,9 @@ impl<M: Model> Select<M> {
                     &mut used,
                     &mut prefixes,
                 ));
+            }
+            if let Some(base) = &mut node.joined_base {
+                base.alias = allocate_eager_alias(&mut next_alias, &mut used, &mut prefixes);
             }
         }
         Ok(plan)
@@ -688,6 +752,10 @@ impl<M: Model> Select<M> {
                     parent: parent_alias,
                     related: node.alias.as_deref(),
                     link: node.link_alias.as_deref(),
+                    joined_base: node
+                        .joined_base
+                        .as_ref()
+                        .map(|base| (base.table, base.alias.as_str())),
                 },
             )?;
             sql.push_str(&join_sql);
@@ -821,6 +889,9 @@ impl<M: Model> Select<M> {
             if let Some(link) = &node.relationship.link_table {
                 tables.push(node.link_alias.as_deref().unwrap_or(link.table_name));
             }
+            if let Some(base) = &node.joined_base {
+                tables.push(&base.alias);
+            }
         }
         for join in &self.joins {
             tables.push(join.alias.as_deref().unwrap_or(&join.table));
@@ -898,6 +969,15 @@ impl<M: Model> Select<M> {
                 node.qualifier(),
                 &related_cols,
             ));
+            if let Some(base) = &node.joined_base {
+                let columns: Vec<_> = base.fields.iter().map(|field| field.column_name).collect();
+                col_parts.extend(build_prefixed_column_parts(
+                    dialect,
+                    &base.alias,
+                    &format!("{}__{}", node.qualifier(), base.table),
+                    &columns,
+                ));
+            }
         }
 
         sql.push_str(&col_parts.join(", "));
@@ -3312,14 +3392,58 @@ mod tests {
     }
 
     #[test]
-    fn eager_paths_reject_unknown_malformed_and_unsupported_targets() {
+    fn nested_joined_children_scope_base_columns_to_the_relationship() {
+        let query = Select::<EagerEmployee>::new().eager(
+            EagerLoader::new()
+                .include("joined_child")
+                .include_nested("manager.joined_child"),
+        );
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+            let (sql, params, plan) = query.build_eager_with_dialect(dialect).unwrap();
+            assert!(params.is_empty());
+            let mut base_aliases = HashSet::new();
+            for node in plan
+                .iter()
+                .filter(|n| n.relationship.name == "joined_child")
+            {
+                let base = node.joined_base.as_ref().unwrap();
+                assert_eq!(query.eager_base_alias(&node.path).unwrap(), base.alias);
+                let field = |name: &str| dialect.quote_identifier(name);
+                let projection = field(&format!("{}__persons__name", node.qualifier()));
+                assert!(
+                    sql.contains(&format!(
+                        "{}.{} AS {projection}",
+                        field(&base.alias),
+                        field("name")
+                    )),
+                    "{sql}"
+                );
+                assert!(
+                    sql.contains(&format!(
+                        "INNER JOIN {} AS {} ON {}.{} = {}.{}",
+                        field("persons"),
+                        field(&base.alias),
+                        field(node.qualifier()),
+                        field("id"),
+                        field(&base.alias),
+                        field("id")
+                    )),
+                    "{sql}"
+                );
+                base_aliases.insert(&base.alias);
+            }
+            assert_eq!(base_aliases.len(), 2);
+        }
+    }
+
+    #[test]
+    fn eager_paths_reject_unknown_and_malformed_targets() {
         for path in [
             "missing",
             "manager.missing",
             "manager..reports",
             ".manager",
             "manager.",
-            "joined_child",
         ] {
             let query =
                 Select::<EagerEmployee>::new().eager(EagerLoader::new().include_nested(path));

@@ -223,8 +223,11 @@ require a primary key and database window-function support.
 Unknown paths and invalid key mappings return an error before SQL runs.
 Missing LEFT JOIN targets become loaded `None` or loaded empty collections.
 Single-table subtype predicates remain in JOIN conditions, so a missing subtype
-does not remove its parent. Eager targets that are joined-inheritance children
-are currently rejected explicitly.
+does not remove its parent. For joined-table inheritance, each relationship
+loads the child and its embedded base together. Two relationships to the same
+child type each receive the base row for their own target. Use
+`query.eager_base_alias("relationship")` with `Expr::qualified` to filter
+or sort by a field stored in that target's base table.
 
 Hand-written models can use `RelationshipInfo::related_model::<Target>()` for
 deferred target metadata and implement `Model::hydrate_eager_relationship` with

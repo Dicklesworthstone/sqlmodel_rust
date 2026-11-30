@@ -49,6 +49,101 @@ struct Student {
 // scoped `tracing::subscriber::with_default` subscriber.
 static TRACING_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "study_pairs")]
+struct StudyPair {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    first_id: i64,
+    second_id: Option<i64>,
+    #[sqlmodel(relationship(model = "Student", foreign_key = "first_id"))]
+    first: Lazy<Student>,
+    #[sqlmodel(relationship(model = "Student", foreign_key = "second_id"))]
+    second: Lazy<Student>,
+}
+
+#[test]
+fn eager_joined_children_keep_separate_parent_rows_and_optional_targets() {
+    let _guard = TRACING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        let schema = SchemaBuilder::new()
+            .create_table::<Person>()
+            .create_table::<Student>()
+            .create_table::<StudyPair>()
+            .build();
+        for stmt in schema {
+            unwrap_outcome(conn.execute(&cx, &stmt, &[]).await);
+        }
+        for stmt in [
+            // External writers can leave orphan child rows with FK checks disabled.
+            "PRAGMA foreign_keys = OFF".to_string(),
+            format!(
+                "INSERT INTO {} (id, name) VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Carol')",
+                Person::TABLE_NAME
+            ),
+            format!(
+                "INSERT INTO {} (id, grade) VALUES (1, 'A'), (2, 'B'), (4, 'orphan')",
+                Student::TABLE_NAME
+            ),
+            "PRAGMA foreign_keys = ON".to_string(),
+            "INSERT INTO study_pairs (id, first_id, second_id) VALUES (1, 1, 2), (2, 3, NULL), (3, 4, NULL)"
+                .to_string(),
+        ] {
+            unwrap_outcome(conn.execute(&cx, &stmt, &[]).await);
+        }
+        for paginated in [false, true] {
+            let mut query = sqlmodel::select!(StudyPair)
+                .eager(EagerLoader::new().include("first").include("second"))
+                .order_by(OrderBy::asc(Expr::qualified(StudyPair::TABLE_NAME, "id")));
+            if paginated {
+                query = query.limit(3);
+            }
+            let rows = unwrap_outcome(query.all_eager(&cx, &conn).await);
+            assert_eq!(rows.len(), 3);
+            let first = rows[0].first.get().unwrap();
+            let second = rows[0].second.get().unwrap();
+            assert_eq!(
+                (
+                    first.id,
+                    first.person.id,
+                    first.person.name.as_str(),
+                    first.grade.as_str()
+                ),
+                (1, 1, "Alice", "A")
+            );
+            assert_eq!(
+                (
+                    second.id,
+                    second.person.id,
+                    second.person.name.as_str(),
+                    second.grade.as_str()
+                ),
+                (2, 2, "Bob", "B")
+            );
+            assert!(rows[1].first.is_loaded() && rows[1].first.get().is_none());
+            assert!(rows[1].second.is_loaded() && rows[1].second.get().is_none());
+            assert!(rows[2].first.is_loaded() && rows[2].first.get().is_none());
+        }
+        let query = sqlmodel::select!(StudyPair)
+            .eager(EagerLoader::new().include("first").include("second"));
+        let second_base = query.eager_base_alias("second").unwrap();
+        let matches = unwrap_outcome(
+            query
+                .filter(Expr::qualified(second_base, "name").eq("Bob"))
+                .limit(1)
+                .all_eager(&cx, &conn)
+                .await,
+        );
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, 1);
+    });
+}
+
 #[test]
 fn sqlite_joined_inheritance_select_hydrates_parent_and_polymorphic_base() {
     let _guard = TRACING_TEST_LOCK
