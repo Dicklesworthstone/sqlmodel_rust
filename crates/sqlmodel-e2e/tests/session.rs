@@ -411,8 +411,59 @@ impl OwnedScenario for SessionScenario {
             "{d}: untouched column kept"
         );
 
-        // delete -> commit.
+        // Reading a row queued for deletion must not silently cancel the
+        // DELETE. Rollback restores lookup, then every read path preserves a
+        // second deletion until commit.
         s.delete(&ann);
+        assert!(
+            expect_outcome(
+                s.get::<Author>(cx, ann.id).await,
+                &format!("{d}: deleted get")
+            )
+            .is_none(),
+            "{d}: pending deletion is hidden from session reads"
+        );
+        expect_outcome(
+            s.rollback(cx).await,
+            &format!("{d}: rollback pending delete"),
+        );
+        assert!(
+            expect_outcome(
+                s.get::<Author>(cx, ann.id).await,
+                &format!("{d}: restored get")
+            )
+            .is_some(),
+            "{d}: rollback restores lookup"
+        );
+        s.delete(&ann);
+        s.connection().clear();
+        assert!(expect_outcome(s.get::<Author>(cx, ann.id).await, "deleted get").is_none());
+        assert!(
+            expect_outcome(
+                s.get_by_pk::<Author>(cx, &[Value::BigInt(ann.id)]).await,
+                "deleted get_by_pk",
+            )
+            .is_none()
+        );
+        assert!(
+            expect_outcome(
+                s.get_with_options::<Author>(
+                    cx,
+                    &[Value::BigInt(ann.id)],
+                    &sqlmodel_session::GetOptions::new().with_for_update(true),
+                )
+                .await,
+                "deleted locking get",
+            )
+            .is_none()
+        );
+        assert!(matches!(s.refresh(cx, &ann).await, Outcome::Err(_)), "{d}");
+        assert_eq!(s.object_state(&ann), Some(ObjectState::Deleted), "{d}");
+        assert_eq!(s.pending_delete_count(), 1, "{d}");
+        assert!(
+            s.connection().statements().is_empty(),
+            "{d}: pending-deletion reads do not fetch or reattach the database row"
+        );
         expect_outcome(s.commit(cx).await, &format!("{d}: commit delete"));
         assert_eq!(
             count(cx, s.connection(), &authors, "count after delete").await,

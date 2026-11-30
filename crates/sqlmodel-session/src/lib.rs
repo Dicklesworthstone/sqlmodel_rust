@@ -969,6 +969,8 @@ impl<C: Connection> Session<C> {
     /// Get an object by primary key.
     ///
     /// First checks the identity map, then queries the database if not found.
+    /// An object scheduled for deletion returns `None` until rollback or an
+    /// explicit [`Self::add`] restores it, even before the DELETE is flushed.
     pub async fn get<
         M: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
     >(
@@ -983,8 +985,11 @@ impl<C: Connection> Session<C> {
         // Check identity map first (skip if expired - will reload below)
         if let Some(tracked) = self.identity_map.get(&key) {
             match tracked.state {
-                ObjectState::Deleted | ObjectState::Detached => {
-                    // Return None for deleted/detached objects
+                ObjectState::Deleted => {
+                    return Outcome::Ok(None);
+                }
+                ObjectState::Detached => {
+                    // Detached rows can be loaded and attached again.
                 }
                 ObjectState::Expired => {
                     // Skip cache, will reload from DB below
@@ -1087,6 +1092,8 @@ impl<C: Connection> Session<C> {
     /// - Composite primary keys via `&[Value]`
     /// - `with_for_update` for row locking
     ///
+    /// Pending deletions return `None`, including when row locking is requested.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -1116,14 +1123,35 @@ impl<C: Connection> Session<C> {
     ) -> Outcome<Option<M>, Error> {
         let key = ObjectKey::from_pk::<M>(pk_values);
 
+        // A read must never turn a queued DELETE back into a persistent row.
+        // Check before both cache bypasses: FOR UPDATE and refresh also read
+        // the still-existing database row before the DELETE has been flushed.
+        if self
+            .identity_map
+            .get(&key)
+            .is_some_and(|tracked| tracked.state == ObjectState::Deleted)
+        {
+            return if refresh {
+                Outcome::Err(Error::Custom(
+                    "cannot refresh an object pending deletion; rollback or re-add it first"
+                        .to_string(),
+                ))
+            } else {
+                Outcome::Ok(None)
+            };
+        }
+
         // Check identity map first (unless with_for_update which needs fresh DB state)
         if !refresh
             && !options.with_for_update
             && let Some(tracked) = self.identity_map.get(&key)
         {
             match tracked.state {
-                ObjectState::Deleted | ObjectState::Detached => {
-                    // Return None for deleted/detached objects
+                ObjectState::Deleted => {
+                    return Outcome::Ok(None);
+                }
+                ObjectState::Detached => {
+                    // Detached rows can be loaded and attached again.
                 }
                 ObjectState::Expired => {
                     // Skip cache, will reload from DB below
@@ -1558,6 +1586,7 @@ impl<C: Connection> Session<C> {
     ///
     /// - This discards any changes in the session's cached copy.
     /// - If the object has pending changes, they will be lost.
+    /// - An object pending deletion cannot be refreshed; rollback or re-add it first.
     /// - If the object no longer exists in the database, it is removed from the session.
     #[tracing::instrument(level = "debug", skip(self, cx, obj), fields(table = M::TABLE_NAME))]
     pub async fn refresh<
@@ -7679,6 +7708,84 @@ mod tests {
 
             // Should be modified (pending delete)
             assert!(session.is_modified(&team));
+        });
+    }
+
+    #[test]
+    fn reads_preserve_pending_deletions_until_commit() {
+        let rt = RuntimeBuilder::current_thread()
+            .build()
+            .expect("create asupersync runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let conn = MockConnection::new(Arc::clone(&state));
+        let mut session = Session::new(conn);
+
+        rt.block_on(async {
+            let team = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+            session.delete(&team);
+
+            assert!(unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).is_none());
+            assert!(
+                unwrap_outcome(session.get_by_pk::<Team>(&cx, &[Value::Int(1)]).await).is_none()
+            );
+            assert!(
+                unwrap_outcome(
+                    session
+                        .get_with_options::<Team>(
+                            &cx,
+                            &[Value::BigInt(1)],
+                            &GetOptions::new().with_for_update(true),
+                        )
+                        .await,
+                )
+                .is_none()
+            );
+            assert!(matches!(session.refresh(&cx, &team).await, Outcome::Err(_)));
+            assert_eq!(session.object_state(&team), Some(ObjectState::Deleted));
+            assert_eq!(session.pending_delete_count(), 1);
+            assert_eq!(state.lock().expect("lock poisoned").query_calls, 1);
+
+            unwrap_outcome(session.commit(&cx).await);
+            assert_eq!(session.pending_delete_count(), 0);
+            let state = state.lock().expect("lock poisoned");
+            let deletes: Vec<_> = state
+                .executed
+                .iter()
+                .filter(|(sql, _)| sql.starts_with("DELETE FROM"))
+                .collect();
+            assert_eq!(deletes.len(), 1);
+            assert_eq!(deletes[0].1, vec![Value::BigInt(1)]);
+            assert!(state.executed.iter().any(|(sql, _)| sql == "COMMIT"));
+        });
+    }
+
+    #[test]
+    fn rolled_back_deletions_and_detached_objects_can_be_loaded_again() {
+        let rt = RuntimeBuilder::current_thread()
+            .build()
+            .expect("create asupersync runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let conn = MockConnection::new(Arc::clone(&state));
+        let mut session = Session::new(conn);
+
+        rt.block_on(async {
+            let team = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+            session.delete(&team);
+            assert!(unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).is_none());
+            unwrap_outcome(session.rollback(&cx).await);
+            assert_eq!(session.pending_delete_count(), 0);
+            let reloaded = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+            assert_eq!(reloaded, team);
+            assert_eq!(state.lock().expect("lock poisoned").query_calls, 2);
+
+            session.expunge(&team);
+            let reattached =
+                unwrap_outcome(session.get_by_pk::<Team>(&cx, &[Value::BigInt(1)]).await).unwrap();
+            assert_eq!(reattached, team);
+            assert_eq!(session.object_state(&team), Some(ObjectState::Persistent));
+            assert_eq!(state.lock().expect("lock poisoned").query_calls, 3);
         });
     }
 
