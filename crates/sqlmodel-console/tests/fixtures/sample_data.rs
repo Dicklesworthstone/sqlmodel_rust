@@ -21,6 +21,7 @@ fn col(
         sql_type: sql_type.to_string(),
         parsed_type: ParsedSqlType::parse(sql_type),
         sqlite_collation: None,
+        sqlite_generated: None,
         nullable,
         default: default.map(String::from),
         primary_key: pk,

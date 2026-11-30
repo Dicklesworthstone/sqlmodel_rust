@@ -219,9 +219,7 @@ impl DdlGenerator for SqliteDdlGenerator {
                 if let Some(snapshot) = table_info {
                     let mut restored = snapshot.clone();
                     restored.unique_constraints.push(constraint.clone());
-                    let cols: Vec<_> = restored
-                        .columns
-                        .iter()
+                    let cols: Vec<_> = writable_columns(&restored)
                         .map(|col| quote_identifier(&col.name, Dialect::Sqlite))
                         .collect();
                     let replacement =
@@ -447,6 +445,12 @@ fn sqlite_hidden_rowid(table: &TableInfo) -> Option<&'static str> {
     })
 }
 
+// Generated columns retain their position in CREATE TABLE but SQLite
+// computes them itself. Supplying even a NULL value on INSERT is invalid.
+fn writable_columns(table: &TableInfo) -> impl Iterator<Item = &crate::introspect::ColumnInfo> {
+    table.columns.iter().filter(|column| column.sqlite_generated.is_none())
+}
+
 fn sqlite_fk_effective_name(table: &str, fk: &ForeignKeyInfo) -> String {
     fk.name
         .clone()
@@ -469,9 +473,7 @@ fn sqlite_add_primary_key_recreate(table: &TableInfo, pk_columns: &[String]) -> 
         col.primary_key = pk_columns.iter().any(|c| c == &col.name);
     }
 
-    let cols: Vec<String> = new_table
-        .columns
-        .iter()
+    let cols: Vec<String> = writable_columns(&new_table)
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
@@ -488,9 +490,7 @@ fn sqlite_drop_primary_key_recreate(table: &TableInfo) -> Vec<String> {
         col.primary_key = false;
     }
 
-    let cols: Vec<String> = new_table
-        .columns
-        .iter()
+    let cols: Vec<String> = writable_columns(&new_table)
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
@@ -520,9 +520,7 @@ fn sqlite_add_foreign_key_recreate(table: &TableInfo, fk: &ForeignKeyInfo) -> Ve
     new_table.foreign_keys.retain(|x| x.column != fk.column);
     new_table.foreign_keys.push(fk.clone());
 
-    let cols: Vec<String> = new_table
-        .columns
-        .iter()
+    let cols: Vec<String> = writable_columns(&new_table)
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
@@ -542,9 +540,7 @@ fn sqlite_drop_foreign_key_recreate(table: &TableInfo, name: &str) -> Vec<String
         .foreign_keys
         .retain(|fk| sqlite_fk_effective_name(table_name, fk) != name);
 
-    let cols: Vec<String> = new_table
-        .columns
-        .iter()
+    let cols: Vec<String> = writable_columns(&new_table)
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
@@ -564,9 +560,7 @@ fn sqlite_drop_unique_recreate(table: &TableInfo, name: &str) -> Vec<String> {
         .unique_constraints
         .retain(|uk| sqlite_unique_effective_name(table_name, uk) != name);
 
-    let cols: Vec<String> = new_table
-        .columns
-        .iter()
+    let cols: Vec<String> = writable_columns(&new_table)
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
@@ -612,9 +606,7 @@ fn sqlite_drop_column_recreate(table: &TableInfo, drop_column: &str) -> Vec<Stri
         sanitize_temp_ident(&drop_column)
     );
 
-    let cols: Vec<String> = new_table
-        .columns
-        .iter()
+    let cols: Vec<String> = writable_columns(&new_table)
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
     sqlite_recreate_table(table, &new_table, &replacement_name, &cols, &cols)
@@ -640,15 +632,11 @@ fn sqlite_alter_column_type_recreate(
         }
     }
 
-    let insert_cols: Vec<String> = new_table
-        .columns
-        .iter()
+    let insert_cols: Vec<String> = writable_columns(&new_table)
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    let select_exprs: Vec<String> = new_table
-        .columns
-        .iter()
+    let select_exprs: Vec<String> = writable_columns(&new_table)
         .map(|c| {
             let q = quote_identifier(&c.name, Dialect::Sqlite);
             if c.name == column {
@@ -687,9 +675,7 @@ fn sqlite_alter_column_nullable_recreate(
         }
     }
 
-    let cols: Vec<String> = new_table
-        .columns
-        .iter()
+    let cols: Vec<String> = writable_columns(&new_table)
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
@@ -715,9 +701,7 @@ fn sqlite_alter_column_default_recreate(
         }
     }
 
-    let cols: Vec<String> = new_table
-        .columns
-        .iter()
+    let cols: Vec<String> = writable_columns(&new_table)
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
@@ -742,6 +726,7 @@ mod tests {
             sql_type: sql_type.to_string(),
             parsed_type: ParsedSqlType::parse(sql_type),
             sqlite_collation: None,
+            sqlite_generated: None,
             nullable,
             default: None,
             primary_key: false,

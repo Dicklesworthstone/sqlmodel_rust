@@ -1210,6 +1210,66 @@ fn sqlite_rebuild_retains_physical_row_keys() {
     );
 }
 
+struct GeneratedColumnRebuild;
+
+impl Scenario for GeneratedColumnRebuild {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let table = unique_table("e2e_generated");
+        let history = unique_table("e2e_generated_history");
+        let index = unique_table("e2e_generated_idx");
+        let expression = "printf('),%d', (qty + 1)) /* commas, parentheses ) */";
+        for sql in [
+            format!(
+                "CREATE TABLE {table} (qty INTEGER NOT NULL, rowid TEXT AS ({expression}) STORED, v TEXT NOT NULL, doubled INTEGER GENERATED ALWAYS AS (qty * 2) VIRTUAL)"
+            ),
+            format!("CREATE INDEX {index} ON {table} (rowid)"),
+            format!("INSERT INTO {table} (_rowid_, qty, v) VALUES (52, 3, 'saved')"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let introspector = Introspector::new(Dialect::Sqlite);
+        let before = expect_outcome(introspector.table_info(cx, conn, &table).await, d);
+        let mut expected = before.clone();
+        expected.columns.retain(|column| column.sqlite_generated.is_none());
+        expected.columns.iter_mut().find(|column| column.name == "v").unwrap().nullable = true;
+        let mut current_schema = DatabaseSchema::new(Dialect::Sqlite);
+        current_schema.tables.insert(table.clone(), before);
+        let mut expected_schema = DatabaseSchema::new(Dialect::Sqlite);
+        expected_schema.tables.insert(table.clone(), expected);
+        let diff = schema_diff(&current_schema, &expected_schema);
+        assert_eq!(diff.operations.len(), 1, "{d}: {:?}", diff.operations);
+        let ddl = generator_for_dialect(Dialect::Sqlite);
+        let migration = Migration::from_operations(&diff.operations, &*ddl, "keep generated columns");
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        let mut qty = 3i64;
+        for apply in [true, false] {
+            if apply {
+                expect_outcome(runner.migrate(cx, conn).await, d);
+            } else {
+                expect_outcome(runner.rollback(cx, conn).await, d);
+            }
+            let info = expect_outcome(introspector.table_info(cx, conn, &table).await, d);
+            assert_eq!(info.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["qty", "rowid", "v", "doubled"]);
+            assert_eq!(info.column("rowid").unwrap().sqlite_generated, Some(format!("GENERATED ALWAYS AS ({expression}) STORED")));
+            assert_eq!(info.column("doubled").unwrap().sqlite_generated.as_deref(), Some("GENERATED ALWAYS AS (qty * 2) VIRTUAL"));
+            assert_eq!(info.column("v").unwrap().nullable, apply);
+            qty += 1;
+            expect_outcome(conn.execute(cx, &format!("UPDATE {table} SET qty = qty + 1"), &[]).await, d);
+            let rows = expect_outcome(conn.query(cx, &format!("SELECT _rowid_, rowid, doubled FROM {table} INDEXED BY {index}"), &[]).await, d);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 52);
+            assert_eq!(rows[0].get_as::<String>(1).unwrap(), format!("),{}", qty + 1));
+            assert_eq!(rows[0].get_as::<i64>(2).unwrap(), qty * 2);
+        }
+    }
+}
+
+#[test]
+fn sqlite_rebuild_recomputes_generated_columns_and_retains_their_ordinal() {
+    run_on_drivers(&Cx::for_testing(), &[DriverUnderTest::CSqliteMemory], &GeneratedColumnRebuild);
+}
+
 struct PartialExpressionIndex;
 
 impl Scenario for PartialExpressionIndex {

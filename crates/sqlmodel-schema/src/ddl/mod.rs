@@ -136,6 +136,10 @@ fn format_column_def(col: &ColumnInfo, dialect: Dialect) -> String {
         parts.push(format!("DEFAULT {}", default));
     }
 
+    if dialect == Dialect::Sqlite && let Some(generated) = &col.sqlite_generated {
+        parts.push(generated.clone());
+    }
+
     // Auto-increment handling varies by dialect
     match dialect {
         Dialect::Sqlite => {
@@ -532,6 +536,7 @@ mod tests {
             sql_type: sql_type.to_string(),
             parsed_type: ParsedSqlType::parse(sql_type),
             sqlite_collation: None,
+            sqlite_generated: None,
             nullable,
             default: None,
             primary_key: false,

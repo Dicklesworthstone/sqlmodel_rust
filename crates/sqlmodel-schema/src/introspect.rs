@@ -280,6 +280,10 @@ pub struct ColumnInfo {
     pub parsed_type: ParsedSqlType,
     /// Collation explicitly declared on this SQLite column, if any.
     pub sqlite_collation: Option<String>,
+    /// SQLite's generated-column clause, including its original expression
+    /// and storage mode. Generated columns are readable but cannot be copied
+    /// into a new table by INSERT.
+    pub sqlite_generated: Option<String>,
     /// Whether the column is nullable
     pub nullable: bool,
     /// Default value expression
@@ -413,13 +417,6 @@ impl Introspector {
         conn: &C,
         table_name: &str,
     ) -> Outcome<TableInfo, Error> {
-        let mut columns = match self.columns(cx, conn, table_name).await {
-            Outcome::Ok(cols) => cols,
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
-        };
-
         let foreign_keys = match self.foreign_keys(cx, conn, table_name).await {
             Outcome::Ok(fks) => fks,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -440,6 +437,17 @@ impl Introspector {
         let sqlite_sql = sqlite_catalog
             .as_ref()
             .map_or("", |catalog| catalog.table_sql.as_str());
+        let columns = match self.dialect {
+            Dialect::Sqlite => self.sqlite_columns(cx, conn, table_name, sqlite_sql).await,
+            Dialect::Postgres => self.postgres_columns(cx, conn, table_name).await,
+            Dialect::Mysql => self.mysql_columns(cx, conn, table_name).await,
+        };
+        let mut columns = match columns {
+            Outcome::Ok(cols) => cols,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
         let (sqlite_strict, sqlite_without_rowid) = sqlite_table_options(sqlite_sql);
         let sqlite_inline_desc_pk = sqlite_inline_desc_primary_key(sqlite_sql);
         if self.dialect == Dialect::Sqlite {
@@ -658,27 +666,21 @@ impl Introspector {
         Outcome::Ok(schema)
     }
 
-    /// Get column information for a table.
-    async fn columns<C: Connection>(
-        &self,
-        cx: &Cx,
-        conn: &C,
-        table_name: &str,
-    ) -> Outcome<Vec<ColumnInfo>, Error> {
-        match self.dialect {
-            Dialect::Sqlite => self.sqlite_columns(cx, conn, table_name).await,
-            Dialect::Postgres => self.postgres_columns(cx, conn, table_name).await,
-            Dialect::Mysql => self.mysql_columns(cx, conn, table_name).await,
-        }
-    }
-
     async fn sqlite_columns<C: Connection>(
         &self,
         cx: &Cx,
         conn: &C,
         table_name: &str,
+        table_sql: &str,
     ) -> Outcome<Vec<ColumnInfo>, Error> {
-        let sql = format!("PRAGMA table_info({})", quote_sqlite_identifier(table_name));
+        let mut expressions = sqlite_generated_expressions(table_sql);
+        // Legacy engines implement table_info for ordinary tables. Generated
+        // declarations need table_xinfo to distinguish stored from virtual.
+        // An unknown definition also needs the extended metadata to avoid
+        // silently overlooking a generated field.
+        let extended = table_sql.is_empty() || !expressions.is_empty();
+        let pragma = if extended { "table_xinfo" } else { "table_info" };
+        let sql = format!("PRAGMA {pragma}({})", quote_sqlite_identifier(table_name));
         let rows = match conn.query(cx, &sql, &[]).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -686,21 +688,44 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let columns: Vec<ColumnInfo> = rows
-            .iter()
-            .filter_map(|row| {
-                let name = row.get_named::<String>("name").ok()?;
-                let sql_type = row.get_named::<String>("type").ok()?;
-                let notnull = row.get_named::<i64>("notnull").ok().unwrap_or(0);
-                let dflt_value = row.get_named::<String>("dflt_value").ok();
-                let pk = row.get_named::<i64>("pk").ok().unwrap_or(0);
+        if rows.is_empty() && !table_sql.is_empty() {
+            return Outcome::Err(Error::Custom(format!(
+                "SQLite {pragma} returned no columns for {table_name}"
+            )));
+        }
+        let mut columns = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let column = (|| -> Result<Option<ColumnInfo>, Error> {
+                let name = row.get_named::<String>("name")?;
+                let hidden = if extended { row.get_named::<i64>("hidden")? } else { 0 };
+                let mode = match hidden {
+                    0 => None,
+                    1 => return Ok(None), // Virtual-table module's private column.
+                    2 => Some("VIRTUAL"),
+                    3 => Some("STORED"),
+                    _ => return Err(Error::Custom(format!("Unknown SQLite column role {hidden} on {table_name}.{name}"))),
+                };
+                let sqlite_generated = match mode {
+                    None => None,
+                    Some(mode) => {
+                        let expression = expressions.remove(&name).ok_or_else(|| Error::Custom(format!(
+                            "Missing generated expression for SQLite column {table_name}.{name}"
+                        )))?;
+                        Some(format!("GENERATED ALWAYS AS ({expression}) {mode}"))
+                    }
+                };
+                let sql_type = row.get_named::<String>("type")?;
+                let notnull = row.get_named::<i64>("notnull")?;
+                let dflt_value = row.get_named::<Option<String>>("dflt_value")?;
+                let pk = row.get_named::<i64>("pk")?;
                 let parsed_type = ParsedSqlType::parse(&sql_type);
 
-                Some(ColumnInfo {
+                Ok(Some(ColumnInfo {
                     name,
                     sql_type,
                     parsed_type,
                     sqlite_collation: None,
+                    sqlite_generated,
                     // Ordinary rowid tables permit NULL in non-alias primary
                     // keys unless explicitly forbidden. Fix up actual rowid
                     // aliases once the table definition is available.
@@ -709,9 +734,17 @@ impl Introspector {
                     primary_key: pk > 0,
                     auto_increment: false, // SQLite doesn't report this via PRAGMA
                     comment: None,         // SQLite doesn't support column comments
-                })
-            })
-            .collect();
+                }))
+            })();
+            match column {
+                Ok(Some(column)) => columns.push(column),
+                Ok(None) => {}
+                Err(error) => return Outcome::Err(error),
+            }
+        }
+        if !expressions.is_empty() {
+            return Outcome::Err(Error::Custom(format!("SQLite omitted generated columns from table_xinfo for {table_name}")));
+        }
         Outcome::Ok(columns)
     }
 
@@ -788,6 +821,7 @@ impl Introspector {
                     sql_type,
                     parsed_type,
                     sqlite_collation: None,
+                    sqlite_generated: None,
                     nullable: nullable_str == "YES",
                     default,
                     primary_key: false, // filled in by table_info
@@ -874,6 +908,7 @@ impl Introspector {
                     sql_type,
                     parsed_type,
                     sqlite_collation: None,
+                    sqlite_generated: None,
                     nullable: null == "YES",
                     default,
                     primary_key: key == "PRI",
@@ -1643,6 +1678,42 @@ fn sqlite_uses_autoincrement(create_table_sql: &str) -> bool {
     sqlite_tokens(create_table_sql).any(|(_, token)| token.eq_ignore_ascii_case("AUTOINCREMENT"))
 }
 
+/// Keep expression bytes between a column-level AS and its matching right
+/// parenthesis. Quoted tokens and comments never affect nesting or commas.
+fn sqlite_generated_expressions(sql: &str) -> HashMap<String, &str> {
+    let mut tokens = sqlite_tokens(sql).peekable();
+    let mut expressions = HashMap::new();
+    if !tokens.any(|(_, token)| token == "(") {
+        return expressions;
+    }
+    let mut depth = 0;
+    let mut column = None;
+    let mut expression_start = None;
+    while let Some((offset, token)) = tokens.next() {
+        match token {
+            "(" => depth += 1,
+            ")" if depth == 0 => break,
+            ")" => {
+                depth -= 1;
+                if depth == 0 && let (Some(name), Some(start)) = (column, expression_start.take()) {
+                    expressions.insert(sqlite_constraint_name(name), &sql[start..offset]);
+                }
+            }
+            "," if depth == 0 => {
+                column = None;
+                expression_start = None;
+            }
+            _ if depth == 0 && column.is_none() => column = Some(token),
+            _ if depth == 0 && token.eq_ignore_ascii_case("AS")
+                && let Some(&(start, "(")) = tokens.peek() => {
+                    expression_start = Some(start + 1);
+            }
+            _ => {}
+        }
+    }
+    expressions
+}
+
 fn sqlite_inline_desc_primary_key(sql: &str) -> Option<String> {
     let mut tokens = sqlite_tokens(sql).map(|(_, token)| token);
     if !tokens.any(|token| token == "(") {
@@ -2051,6 +2122,7 @@ mod tests {
                 sql_type: "INTEGER".to_string(),
                 parsed_type: ParsedSqlType::parse("INTEGER"),
                 sqlite_collation: None,
+                sqlite_generated: None,
                 nullable: false,
                 default: None,
                 primary_key: true,
@@ -2239,6 +2311,7 @@ mod tests {
             sql_type: ty.into(),
             parsed_type: ParsedSqlType::parse(ty),
             sqlite_collation: None,
+            sqlite_generated: None,
             nullable: !pk,
             default: None,
             primary_key: pk,

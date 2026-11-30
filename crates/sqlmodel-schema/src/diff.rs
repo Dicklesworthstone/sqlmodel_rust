@@ -897,7 +897,7 @@ fn diff_columns(
     // Detect column renames (identical definition, different name) within the table.
     let removed: Vec<&ColumnInfo> = current
         .iter()
-        .filter(|c| !expected_map.contains_key(c.name.as_str()))
+        .filter(|c| !expected_map.contains_key(c.name.as_str()) && c.sqlite_generated.is_none())
         .collect();
     let added: Vec<&ColumnInfo> = expected
         .iter()
@@ -931,11 +931,13 @@ fn diff_columns(
     }
 
     // Dropped columns
-    for name in current_map.keys() {
+    for (name, column) in &current_map {
         if renamed_from.contains(*name) {
             continue;
         }
-        if !expected_map.contains_key(name) {
+        // Model schemas describe writable fields. A catalog-generated column
+        // can remain database-managed. Dropping it requires an explicit op.
+        if !expected_map.contains_key(name) && column.sqlite_generated.is_none() {
             diff.add_destructive_op(
                 SchemaOperation::DropColumn {
                     table: table.to_string(),
@@ -1610,6 +1612,7 @@ mod tests {
             sql_type: sql_type.to_string(),
             parsed_type: ParsedSqlType::parse(sql_type),
             sqlite_collation: None,
+            sqlite_generated: None,
             nullable,
             default: None,
             primary_key: false,
