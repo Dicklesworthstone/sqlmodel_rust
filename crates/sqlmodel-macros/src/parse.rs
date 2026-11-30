@@ -182,10 +182,14 @@ pub struct RelationshipAttr {
     /// (`Lazy<Team>` → `Team::TABLE_NAME`), so this can never disagree with it.
     #[allow(dead_code)]
     pub model: String,
-    /// Local FK column (for ManyToOne/OneToOne).
+    /// FK column: local for to-one relationships, remote for OneToMany.
     pub foreign_key: Option<String>,
+    /// Ordered local columns for a composite relationship key.
+    pub local_keys: Option<Vec<String>>,
     /// Remote FK column (for OneToMany).
     pub remote_key: Option<String>,
+    /// Ordered remote columns for a composite relationship key.
+    pub remote_keys: Option<Vec<String>>,
     /// Link table for ManyToMany relationships.
     pub link_table: Option<LinkTableAttr>,
     /// The field on the related model that points back.
@@ -240,6 +244,24 @@ pub struct LinkTableAttr {
     pub local_column: String,
     /// Column pointing to the remote model.
     pub remote_column: String,
+    /// Ordered link columns pointing to the local model.
+    pub local_columns: Option<Vec<String>>,
+    /// Ordered link columns pointing to the remote model.
+    pub remote_columns: Option<Vec<String>>,
+}
+
+impl LinkTableAttr {
+    pub fn local_cols(&self) -> &[String] {
+        self.local_columns
+            .as_deref()
+            .unwrap_or_else(|| std::slice::from_ref(&self.local_column))
+    }
+
+    pub fn remote_cols(&self) -> &[String] {
+        self.remote_columns
+            .as_deref()
+            .unwrap_or_else(|| std::slice::from_ref(&self.remote_column))
+    }
 }
 
 /// Relationship kind as detected from field type.
@@ -464,7 +486,7 @@ pub fn parse_model(input: &DeriveInput) -> Result<ModelDef> {
         // For now, just allow it - the generate phase will handle defaults
     }
 
-    Ok(ModelDef {
+    let model = ModelDef {
         name,
         table_name,
         table_alias,
@@ -472,7 +494,52 @@ pub fn parse_model(input: &DeriveInput) -> Result<ModelDef> {
         generics,
         config,
         crate_path,
-    })
+    };
+    validate_relationship_key_lengths(&model)?;
+    Ok(model)
+}
+
+/// Check only tuple lengths available in this derive; related model metadata
+/// is resolved later by the eager planner. Link sides need not match each other.
+fn validate_relationship_key_lengths(model: &ModelDef) -> Result<()> {
+    let primary_key_len = (!model.fields.iter().any(|field| field.parent))
+        .then(|| model.primary_key_fields().len())
+        .filter(|len| *len > 0);
+    for field in model.relationship_fields() {
+        let Some(rel) = &field.relationship else {
+            continue;
+        };
+        let fk_is_remote = rel.kind == RelationshipKindAttr::OneToMany;
+        let local_len = rel
+            .local_keys
+            .as_ref()
+            .map(Vec::len)
+            .or_else(|| (rel.foreign_key.is_some() && !fk_is_remote).then_some(1))
+            .or(primary_key_len);
+        let remote_len = rel.remote_keys.as_ref().map(Vec::len).or_else(|| {
+            (rel.remote_key.is_some() || (fk_is_remote && rel.foreign_key.is_some())).then_some(1)
+        });
+        let check = |left: Option<usize>, right: Option<usize>, side: &str| {
+            if let (Some(left), Some(right)) = (left, right)
+                && left != right
+            {
+                return Err(Error::new_spanned(
+                    &field.name,
+                    format!("relationship {side} key lengths differ: {left} and {right}"),
+                ));
+            }
+            Ok(())
+        };
+        if rel.kind == RelationshipKindAttr::ManyToMany {
+            if let Some(link) = &rel.link_table {
+                check(local_len, Some(link.local_cols().len()), "local/link")?;
+                check(remote_len, Some(link.remote_cols().len()), "remote/link")?;
+            }
+        } else {
+            check(local_len, remote_len, "local/remote")?;
+        }
+    }
+    Ok(())
 }
 
 /// Parsed struct-level attributes result.
@@ -1378,6 +1445,38 @@ fn parse_field_attrs(
     Ok(result)
 }
 
+/// Parse an ordered, nonempty tuple of distinct column names.
+fn parse_relationship_keys(
+    meta: &syn::meta::ParseNestedMeta<'_>,
+    name: &str,
+) -> Result<Vec<String>> {
+    let input = meta.value()?;
+    let content;
+    syn::bracketed!(content in input);
+    let values = content.parse_terminated(|input| input.parse::<syn::LitStr>(), syn::Token![,])?;
+    if values.is_empty() {
+        return Err(meta.error(format!("{name} must contain at least one column")));
+    }
+    let mut keys = Vec::with_capacity(values.len());
+    for value in values {
+        let key = value.value();
+        if key.trim().is_empty() {
+            return Err(Error::new_spanned(
+                value,
+                format!("{name} contains an empty column"),
+            ));
+        }
+        if keys.contains(&key) {
+            return Err(Error::new_spanned(
+                value,
+                format!("{name} contains duplicate column `{key}`"),
+            ));
+        }
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
 /// Parse the content of a relationship(...) attribute.
 fn parse_relationship_content(
     meta: &syn::meta::ParseNestedMeta<'_>,
@@ -1385,7 +1484,9 @@ fn parse_relationship_content(
 ) -> Result<RelationshipAttr> {
     let mut model: Option<String> = None;
     let mut foreign_key: Option<String> = None;
+    let mut local_keys: Option<Vec<String>> = None;
     let mut remote_key: Option<String> = None;
+    let mut remote_keys: Option<Vec<String>> = None;
     let mut back_populates: Option<String> = None;
     let mut lazy = false;
     let mut cascade_delete = false;
@@ -1422,6 +1523,11 @@ fn parse_relationship_content(
                     "expected string literal for foreign_key",
                 ));
             }
+        } else if path.is_ident("local_keys") {
+            if local_keys.is_some() {
+                return Err(nested.error("duplicate relationship local_keys"));
+            }
+            local_keys = Some(parse_relationship_keys(&nested, "local_keys")?);
         } else if path.is_ident("remote_key") {
             let value: Lit = nested.value()?.parse()?;
             if let Lit::Str(lit_str) = value {
@@ -1432,6 +1538,11 @@ fn parse_relationship_content(
                     "expected string literal for remote_key",
                 ));
             }
+        } else if path.is_ident("remote_keys") {
+            if remote_keys.is_some() {
+                return Err(nested.error("duplicate relationship remote_keys"));
+            }
+            remote_keys = Some(parse_relationship_keys(&nested, "remote_keys")?);
         } else if path.is_ident("back_populates") {
             let value: Lit = nested.value()?.parse()?;
             if let Lit::Str(lit_str) = value {
@@ -1513,10 +1624,12 @@ fn parse_relationship_content(
         } else if path.is_ident("many_to_many") {
             many_to_many = true;
         } else if path.is_ident("link_table") {
-            // Parse link_table(table = "...", local_column = "...", remote_column = "...")
+            // Each link side accepts a scalar column or an ordered column tuple.
             let mut table: Option<String> = None;
             let mut local_column: Option<String> = None;
             let mut remote_column: Option<String> = None;
+            let mut local_columns: Option<Vec<String>> = None;
+            let mut remote_columns: Option<Vec<String>> = None;
 
             nested.parse_nested_meta(|link_meta| {
                 let link_path = &link_meta.path;
@@ -1534,6 +1647,11 @@ fn parse_relationship_content(
                     } else {
                         return Err(Error::new_spanned(value, "expected string for local_column"));
                     }
+                } else if link_path.is_ident("local_columns") {
+                    if local_columns.is_some() {
+                        return Err(link_meta.error("duplicate link_table local_columns"));
+                    }
+                    local_columns = Some(parse_relationship_keys(&link_meta, "local_columns")?);
                 } else if link_path.is_ident("remote_column") {
                     let value: Lit = link_meta.value()?.parse()?;
                     if let Lit::Str(lit_str) = value {
@@ -1544,25 +1662,41 @@ fn parse_relationship_content(
                             "expected string for remote_column",
                         ));
                     }
+                } else if link_path.is_ident("remote_columns") {
+                    if remote_columns.is_some() {
+                        return Err(link_meta.error("duplicate link_table remote_columns"));
+                    }
+                    remote_columns = Some(parse_relationship_keys(&link_meta, "remote_columns")?);
                 } else {
                     return Err(Error::new_spanned(
                         link_path,
-                        "unknown link_table attribute (expected: table, local_column, remote_column)",
+                        "unknown link_table attribute (expected: table, local_column, local_columns, remote_column, remote_columns)",
                     ));
                 }
                 Ok(())
             })?;
 
-            if let (Some(t), Some(lc), Some(rc)) = (table, local_column, remote_column) {
+            if local_column.is_some() && local_columns.is_some() {
+                return Err(nested.error("cannot combine local_column and local_columns"));
+            }
+            if remote_column.is_some() && remote_columns.is_some() {
+                return Err(nested.error("cannot combine remote_column and remote_columns"));
+            }
+            if let Some(table) = table
+                && (local_column.is_some() || local_columns.is_some())
+                && (remote_column.is_some() || remote_columns.is_some())
+            {
                 link_table = Some(LinkTableAttr {
-                    table: t,
-                    local_column: lc,
-                    remote_column: rc,
+                    table,
+                    local_column: local_column.unwrap_or_default(),
+                    remote_column: remote_column.unwrap_or_default(),
+                    local_columns,
+                    remote_columns,
                 });
             } else {
                 return Err(Error::new_spanned(
                     path,
-                    "link_table requires table, local_column, and remote_column",
+                    "link_table requires table, local_column or local_columns, and remote_column or remote_columns",
                 ));
             }
         } else if path.is_ident("order_by") {
@@ -1630,7 +1764,7 @@ fn parse_relationship_content(
             return Err(Error::new_spanned(
                 path,
                 "unknown relationship attribute. \
-                 Valid: model, foreign_key, remote_key, back_populates, lazy, \
+                 Valid: model, foreign_key, local_keys, remote_key, remote_keys, back_populates, lazy, \
                  cascade_delete, passive_deletes, one_to_one, many_to_many, link_table, \
                  order_by, lazy_strategy, cascade, uselist",
             ));
@@ -1657,10 +1791,28 @@ fn parse_relationship_content(
         kind = RelationshipKindAttr::ManyToMany;
     }
 
+    if remote_key.is_some() && remote_keys.is_some() {
+        return Err(meta.error("cannot combine remote_key and remote_keys"));
+    }
+    if foreign_key.is_some() {
+        if kind == RelationshipKindAttr::OneToMany && remote_keys.is_some() {
+            return Err(meta.error(
+                "foreign_key is remote for one-to-many; cannot combine it with remote_keys",
+            ));
+        }
+        if kind != RelationshipKindAttr::OneToMany && local_keys.is_some() {
+            return Err(meta.error(
+                "foreign_key is local for this relationship; cannot combine it with local_keys",
+            ));
+        }
+    }
+
     Ok(RelationshipAttr {
         model,
         foreign_key,
+        local_keys,
         remote_key,
+        remote_keys,
         link_table,
         back_populates,
         lazy,
@@ -2125,6 +2277,324 @@ mod tests {
     }
 
     #[test]
+    fn composite_relationship_keys_preserve_order_and_independent_link_sides() {
+        let input: DeriveInput = parse_quote! {
+            struct Parent {
+                #[sqlmodel(primary_key)] tenant: i64,
+                #[sqlmodel(primary_key)] id: i64,
+                external_id: i64,
+                #[sqlmodel(relationship(model = "Child", remote_keys = ["owner_id", "owner_tenant",]))]
+                children: RelatedMany<Child>,
+                #[sqlmodel(relationship(
+                    model = "Tag", remote_keys = ["tenant", "kind", "id"],
+                    link_table(table = "parent_tags", local_columns = ["parent_tenant", "parent_id"],
+                        remote_columns = ["tag_tenant", "tag_kind", "tag_id"])
+                ))]
+                tags: RelatedMany<Tag>,
+                #[sqlmodel(relationship(
+                    model = "Role", remote_key = "id",
+                    link_table(table = "parent_roles", local_columns = ["parent_tenant", "parent_id"],
+                        remote_column = "role_id")
+                ))]
+                roles: RelatedMany<Role>,
+                #[sqlmodel(relationship(
+                    model = "Tag", local_keys = ["external_id"],
+                    link_table(table = "external_tags", local_column = "parent_external_id",
+                        remote_columns = ["tag_tenant", "tag_id"])
+                ))]
+                external_tags: RelatedMany<Tag>,
+            }
+        };
+        let model = parse_model(&input).expect("ordered composite and mixed link mappings");
+        let fields = model.relationship_fields();
+        let children = fields[0].relationship.as_ref().unwrap();
+        assert_eq!(
+            children.remote_keys.as_ref().unwrap(),
+            &["owner_id", "owner_tenant"]
+        );
+        let tags = fields[1].relationship.as_ref().unwrap();
+        assert_eq!(
+            tags.remote_keys.as_ref().unwrap(),
+            &["tenant", "kind", "id"]
+        );
+        let link = tags.link_table.as_ref().unwrap();
+        assert_eq!(link.local_cols(), &["parent_tenant", "parent_id"]);
+        assert_eq!(link.remote_cols(), &["tag_tenant", "tag_kind", "tag_id"]);
+        let roles = fields[2]
+            .relationship
+            .as_ref()
+            .unwrap()
+            .link_table
+            .as_ref()
+            .unwrap();
+        assert_eq!(roles.local_cols(), &["parent_tenant", "parent_id"]);
+        assert_eq!(roles.remote_cols(), &["role_id"]);
+        assert!(
+            roles.remote_columns.is_none(),
+            "preserve singular link syntax"
+        );
+        let external = fields[3].relationship.as_ref().unwrap();
+        assert_eq!(external.local_keys.as_ref().unwrap(), &["external_id"]);
+        let link = external.link_table.as_ref().unwrap();
+        assert_eq!(link.local_cols(), &["parent_external_id"]);
+        assert_eq!(link.remote_cols(), &["tag_tenant", "tag_id"]);
+        assert!(link.local_columns.is_none());
+    }
+
+    #[test]
+    fn composite_to_one_foreign_key_can_differ_from_own_primary_key_arity() {
+        let input: DeriveInput = parse_quote! {
+            struct Player {
+                #[sqlmodel(primary_key)] id: i64,
+                team_tenant: i64,
+                team_no: i64,
+                #[sqlmodel(relationship(model = "Team", local_keys = ["team_tenant", "team_no"]))]
+                team: Lazy<Team>,
+            }
+        };
+        let model = parse_model(&input).expect("local FK refers to the target's composite key");
+        let rel = model.relationship_fields()[0]
+            .relationship
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            rel.local_keys.as_ref().unwrap(),
+            &["team_tenant", "team_no"]
+        );
+        assert!(
+            rel.remote_keys.is_none(),
+            "related model key arity is resolved later"
+        );
+    }
+
+    #[test]
+    fn composite_relationship_tuples_reject_empty_invalid_and_repeated_columns() {
+        for (attrs, expected) in [
+            (quote::quote!(local_keys = []), "at least one column"),
+            (quote::quote!(remote_keys = []), "at least one column"),
+            (quote::quote!(local_keys = ["tenant", ""]), "empty column"),
+            (
+                quote::quote!(remote_keys = ["tenant", "tenant"]),
+                "duplicate column",
+            ),
+            (quote::quote!(local_keys = ["tenant", 42]), "string literal"),
+            (
+                quote::quote!(local_keys = ["id"], local_keys = ["id"]),
+                "duplicate relationship local_keys",
+            ),
+            (
+                quote::quote!(remote_keys = ["id"], remote_keys = ["id"]),
+                "duplicate relationship remote_keys",
+            ),
+            (
+                quote::quote!(link_table(
+                    table = "links",
+                    local_columns = [],
+                    remote_column = "id"
+                )),
+                "at least one column",
+            ),
+            (
+                quote::quote!(link_table(
+                    table = "links",
+                    local_column = "id",
+                    remote_columns = []
+                )),
+                "at least one column",
+            ),
+            (
+                quote::quote!(link_table(
+                    table = "links",
+                    local_columns = ["id", "id"],
+                    remote_column = "id"
+                )),
+                "duplicate column",
+            ),
+            (
+                quote::quote!(link_table(
+                    table = "links",
+                    local_column = "id",
+                    remote_columns = [" "]
+                )),
+                "empty column",
+            ),
+            (
+                quote::quote!(link_table(
+                    table = "links",
+                    local_columns = ["id"],
+                    local_columns = ["other"],
+                    remote_column = "id"
+                )),
+                "duplicate link_table local_columns",
+            ),
+            (
+                quote::quote!(link_table(
+                    table = "links",
+                    local_column = "id",
+                    remote_columns = ["id"],
+                    remote_columns = ["other"]
+                )),
+                "duplicate link_table remote_columns",
+            ),
+        ] {
+            let input: DeriveInput = parse_quote! {
+                struct Parent {
+                    #[sqlmodel(primary_key)] id: i64,
+                    #[sqlmodel(relationship(model = "Child", #attrs))]
+                    child: Lazy<Child>,
+                }
+            };
+            let error = parse_model(&input).unwrap_err().to_string();
+            assert!(error.contains(expected), "{attrs}: {error}");
+        }
+    }
+
+    #[test]
+    fn relationship_tuple_conflicts_follow_the_foreign_key_direction() {
+        for (attrs, ty, expected) in [
+            (
+                quote::quote!(foreign_key = "team_id", local_keys = ["team_id"]),
+                parse_quote!(Lazy<Team>),
+                "foreign_key is local",
+            ),
+            (
+                quote::quote!(local_keys = ["team_id"], foreign_key = "team_id"),
+                parse_quote!(Related<Team>),
+                "foreign_key is local",
+            ),
+            (
+                quote::quote!(foreign_key = "parent_id", remote_keys = ["parent_id"]),
+                parse_quote!(RelatedMany<Child>),
+                "foreign_key is remote",
+            ),
+            (
+                quote::quote!(remote_key = "parent_id", remote_keys = ["parent_id"]),
+                parse_quote!(RelatedMany<Child>),
+                "cannot combine remote_key",
+            ),
+            (
+                quote::quote!(remote_keys = ["parent_id"], remote_key = "parent_id"),
+                parse_quote!(RelatedMany<Child>),
+                "cannot combine remote_key",
+            ),
+            (
+                quote::quote!(link_table(
+                    table = "links",
+                    local_column = "a",
+                    local_columns = ["a"],
+                    remote_column = "b"
+                )),
+                parse_quote!(RelatedMany<Child>),
+                "cannot combine local_column",
+            ),
+            (
+                quote::quote!(link_table(
+                    table = "links",
+                    local_column = "a",
+                    remote_columns = ["b"],
+                    remote_column = "b"
+                )),
+                parse_quote!(RelatedMany<Child>),
+                "cannot combine remote_column",
+            ),
+        ] {
+            let ty: Type = ty;
+            let input: DeriveInput = parse_quote! {
+                struct Parent {
+                    #[sqlmodel(primary_key)] id: i64,
+                    #[sqlmodel(relationship(model = "Child", #attrs))]
+                    related: #ty,
+                }
+            };
+            let error = parse_model(&input).unwrap_err().to_string();
+            assert!(error.contains(expected), "{attrs}: {error}");
+        }
+
+        // A scalar key and a tuple on opposite sides are not competing declarations.
+        for (attrs, ty) in [
+            (
+                quote::quote!(foreign_key = "team_id", remote_keys = ["id"]),
+                parse_quote!(Lazy<Team>),
+            ),
+            (
+                quote::quote!(local_keys = ["id"], foreign_key = "parent_id"),
+                parse_quote!(RelatedMany<Child>),
+            ),
+        ] {
+            let ty: Type = ty;
+            let input: DeriveInput = parse_quote! {
+                struct Parent {
+                    #[sqlmodel(primary_key)] id: i64,
+                    #[sqlmodel(relationship(model = "Child", #attrs))]
+                    related: #ty,
+                }
+            };
+            parse_model(&input).expect("direction-sensitive key definitions");
+        }
+    }
+
+    #[test]
+    fn relationship_tuple_lengths_are_checked_when_both_sides_are_known() {
+        for (attrs, ty, expected) in [
+            (
+                quote::quote!(remote_keys = ["parent_id"]),
+                parse_quote!(RelatedMany<Child>),
+                "local/remote",
+            ),
+            (
+                quote::quote!(local_keys = ["tenant", "id"], remote_key = "id"),
+                parse_quote!(Lazy<Child>),
+                "local/remote",
+            ),
+            (
+                quote::quote!(link_table(
+                    table = "links",
+                    local_column = "parent_id",
+                    remote_columns = ["tenant", "id"]
+                )),
+                parse_quote!(RelatedMany<Child>),
+                "local/link",
+            ),
+            (
+                quote::quote!(
+                    local_keys = ["id"],
+                    link_table(
+                        table = "links",
+                        local_columns = ["tenant", "id"],
+                        remote_column = "child_id"
+                    )
+                ),
+                parse_quote!(RelatedMany<Child>),
+                "local/link",
+            ),
+            (
+                quote::quote!(
+                    remote_keys = ["tenant", "id"],
+                    link_table(
+                        table = "links",
+                        local_columns = ["tenant", "id"],
+                        remote_column = "child_id"
+                    )
+                ),
+                parse_quote!(RelatedMany<Child>),
+                "remote/link",
+            ),
+        ] {
+            let ty: Type = ty;
+            let input: DeriveInput = parse_quote! {
+                struct Parent {
+                    #[sqlmodel(primary_key)] tenant: i64,
+                    #[sqlmodel(primary_key)] id: i64,
+                    #[sqlmodel(relationship(model = "Child", #attrs))]
+                    related: #ty,
+                }
+            };
+            let error = parse_model(&input).unwrap_err().to_string();
+            assert!(error.contains(expected), "{attrs}: {error}");
+        }
+    }
+
+    #[test]
     fn test_parse_relationship_with_back_populates() {
         let input: DeriveInput = parse_quote! {
             struct Hero {
@@ -2505,8 +2975,9 @@ mod tests {
 
         let err = parse_model(&input).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("requires table, local_column, and remote_column"),
+            err.to_string().contains(
+                "requires table, local_column or local_columns, and remote_column or remote_columns"
+            ),
             "Expected incomplete link_table error, got: {err}"
         );
     }

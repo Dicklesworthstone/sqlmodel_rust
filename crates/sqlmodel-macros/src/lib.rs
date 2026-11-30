@@ -1248,6 +1248,23 @@ fn relationship_container(ty: &syn::Type) -> Option<(String, syn::Type)> {
     Some((ident, inner))
 }
 
+/// Use identical link metadata in the model constant and hydrated collections.
+fn generate_link_table(
+    link: &parse::LinkTableAttr,
+    core: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let table = &link.table;
+    if link.local_columns.is_none() && link.remote_columns.is_none() {
+        let local = &link.local_column;
+        let remote = &link.remote_column;
+        quote::quote! { #core::LinkTableInfo::new(#table, #local, #remote) }
+    } else {
+        let local = link.local_cols();
+        let remote = link.remote_cols();
+        quote::quote! { #core::LinkTableInfo::composite(#table, &[#(#local),*], &[#(#remote),*]) }
+    }
+}
+
 /// Generate `Model::hydrate_relationship`: assign each relationship field from
 /// the prefixed rows an eager-loading JOIN produced. Without this the eager
 /// query fetched the related columns and threw them away.
@@ -1279,16 +1296,25 @@ fn generate_hydrate_relationship(
         let name_str = field_name.to_string();
         let body = if container == "RelatedMany" {
             let fresh = if let Some(ref lt) = rel.link_table {
-                let table = &lt.table;
-                let local_col = &lt.local_column;
-                let remote_col = &lt.remote_column;
+                let link = generate_link_table(lt, core);
                 quote::quote! {
-                    <#field_ty>::with_link_table(
-                        #core::LinkTableInfo::new(#table, #local_col, #remote_col)
-                    )
+                    <#field_ty>::with_link_table(#link)
                 }
             } else {
-                let fk = rel.foreign_key.clone().unwrap_or_default();
+                // RelatedMany's lazy query API takes one FK column. Retain it
+                // for scalar mappings without truncating a composite tuple.
+                let fk = if let Some(keys) = &rel.remote_keys {
+                    if keys.len() == 1 {
+                        keys[0].as_str()
+                    } else {
+                        ""
+                    }
+                } else {
+                    rel.remote_key
+                        .as_deref()
+                        .or(rel.foreign_key.as_deref())
+                        .unwrap_or_default()
+                };
                 quote::quote! { <#field_ty>::new(#fk) }
             };
             quote::quote! {
@@ -1297,8 +1323,11 @@ fn generate_hydrate_relationship(
                     objects.push(<#related_ty as #core::Model>::from_row(row)?);
                 }
                 let mut loaded = #fresh;
-                if let Some(pk) = self.primary_key_value().into_iter().next() {
-                    loaded.set_parent_pk(pk);
+                let parent_pk = self.primary_key_value();
+                if parent_pk.len() == 1 {
+                    loaded.set_parent_pk(parent_pk[0].clone());
+                } else if !parent_pk.is_empty() {
+                    loaded.set_parent_pk(#core::Value::Array(parent_pk));
                 }
                 let _ = loaded.set_loaded(objects);
                 self.#field_name = loaded;
@@ -1392,15 +1421,23 @@ fn generate_relationships(
         // `local_key` for every kind made a one-to-many JOIN look for the
         // child's column on the parent table.
         let fk_is_remote = matches!(rel.kind, RelationshipKindAttr::OneToMany);
-        let local_key_call = match &rel.foreign_key {
-            Some(fk) if !fk_is_remote => quote::quote! { .local_key(#fk) },
-            _ => quote::quote! {},
+        let local_key_call = if let Some(keys) = &rel.local_keys {
+            quote::quote! { .local_keys(&[#(#keys),*]) }
+        } else {
+            match &rel.foreign_key {
+                Some(fk) if !fk_is_remote => quote::quote! { .local_key(#fk) },
+                _ => quote::quote! {},
+            }
         };
 
-        let remote_key_call = match (&rel.remote_key, &rel.foreign_key) {
-            (Some(rk), _) => quote::quote! { .remote_key(#rk) },
-            (None, Some(fk)) if fk_is_remote => quote::quote! { .remote_key(#fk) },
-            _ => quote::quote! {},
+        let remote_key_call = if let Some(keys) = &rel.remote_keys {
+            quote::quote! { .remote_keys(&[#(#keys),*]) }
+        } else {
+            match (&rel.remote_key, &rel.foreign_key) {
+                (Some(rk), _) => quote::quote! { .remote_key(#rk) },
+                (None, Some(fk)) if fk_is_remote => quote::quote! { .remote_key(#fk) },
+                _ => quote::quote! {},
+            }
         };
 
         let back_populates_call = if let Some(ref bp) = rel.back_populates {
@@ -1410,12 +1447,8 @@ fn generate_relationships(
         };
 
         let link_table_call = if let Some(ref lt) = rel.link_table {
-            let table = &lt.table;
-            let local_col = &lt.local_column;
-            let remote_col = &lt.remote_column;
-            quote::quote! {
-                .link_table(#core::LinkTableInfo::new(#table, #local_col, #remote_col))
-            }
+            let link = generate_link_table(lt, core);
+            quote::quote! { .link_table(#link) }
         } else {
             quote::quote! {}
         };
@@ -1872,6 +1905,90 @@ fn is_cx_path(ty: &syn::Type) -> bool {
 mod crate_path_tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn composite_relationship_codegen_preserves_keys_in_metadata_and_hydration() {
+        let input: syn::DeriveInput = parse_quote! {
+            #[sqlmodel(table = "parents", crate = "custom_facade")]
+            struct Parent {
+                #[sqlmodel(primary_key)] tenant: i64,
+                #[sqlmodel(primary_key)] number: i64,
+                owner_tenant: i64,
+                owner_number: i64,
+                #[sqlmodel(relationship(model = "Owner", local_keys = ["owner_tenant", "owner_number"]))]
+                owner: Lazy<Owner>,
+                #[sqlmodel(relationship(model = "Child", remote_keys = ["parent_tenant", "parent_number"]))]
+                children: RelatedMany<Child>,
+                #[sqlmodel(relationship(
+                    model = "Tag",
+                    link_table(table = "parent_tags", local_columns = ["parent_tenant", "parent_number"],
+                        remote_columns = ["tag_tenant", "tag_number", "version"])
+                ))]
+                tags: RelatedMany<Tag>,
+            }
+        };
+        let model = parse_model(&input).expect("composite relationships");
+        let core = quote::quote!(custom_facade::__private::core);
+        let metadata = generate_relationships(&model, &core).to_string();
+        let hydration = generate_hydrate_relationship(&model, &core).to_string();
+        let local = quote::quote!(.local_keys(&["owner_tenant", "owner_number"])).to_string();
+        let remote = quote::quote!(.remote_keys(&["parent_tenant", "parent_number"])).to_string();
+        assert!(metadata.contains(&local), "{metadata}");
+        assert!(metadata.contains(&remote), "{metadata}");
+        let link = quote::quote!(custom_facade::__private::core::LinkTableInfo::composite(
+            "parent_tags",
+            &["parent_tenant", "parent_number"],
+            &["tag_tenant", "tag_number", "version"]
+        ))
+        .to_string();
+        assert!(
+            metadata.contains(&link),
+            "relationship metadata: {metadata}"
+        );
+        assert!(
+            hydration.contains(&link),
+            "hydrated collection metadata: {hydration}"
+        );
+        let parent_tuple =
+            quote::quote!(custom_facade::__private::core::Value::Array(parent_pk)).to_string();
+        assert!(hydration.contains(&parent_tuple), "{hydration}");
+        syn::parse2::<syn::File>(generate_model_impl(&model))
+            .expect("complete composite derive expansion is valid Rust syntax");
+    }
+
+    #[test]
+    fn scalar_relationship_codegen_retains_link_layout_and_explicit_remote_column() {
+        let input: syn::DeriveInput = parse_quote! {
+            #[sqlmodel(crate = "custom_facade")]
+            struct Parent {
+                #[sqlmodel(primary_key)] id: i64,
+                #[sqlmodel(relationship(model = "Child", remote_key = "parent_id"))]
+                children: RelatedMany<Child>,
+                #[sqlmodel(relationship(
+                    model = "Tag",
+                    link_table(table = "parent_tags", local_column = "parent_id", remote_column = "tag_id")
+                ))]
+                tags: RelatedMany<Tag>,
+            }
+        };
+        let model = parse_model(&input).expect("existing scalar relationships");
+        let core = quote::quote!(custom_facade::__private::core);
+        let metadata = generate_relationships(&model, &core).to_string();
+        let hydration = generate_hydrate_relationship(&model, &core).to_string();
+        let link = quote::quote!(custom_facade::__private::core::LinkTableInfo::new(
+            "parent_tags",
+            "parent_id",
+            "tag_id"
+        ))
+        .to_string();
+        assert!(metadata.contains(&link), "{metadata}");
+        assert!(hydration.contains(&link), "{hydration}");
+        let related_many: syn::Type = parse_quote!(RelatedMany<Child>);
+        let remote_column = quote::quote!(<#related_many>::new("parent_id")).to_string();
+        assert!(hydration.contains(&remote_column), "{hydration}");
+        syn::parse2::<syn::File>(generate_model_impl(&model))
+            .expect("existing scalar derive expansion is valid Rust syntax");
+    }
 
     #[test]
     fn explicit_crate_path_eliminates_hardcoded_sqlmodel_core_in_model_codegen() {

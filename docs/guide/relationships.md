@@ -45,6 +45,95 @@ pub struct Player {
 
 ---
 
+## Relationships with Composite Keys
+
+Use ordered `local_keys` and `remote_keys` lists when a relationship compares more
+than one column. Local columns belong to the model declaring the relationship;
+remote columns belong to its related model. An unspecified side uses that model's
+primary-key columns in declaration order.
+
+```rust
+use sqlmodel::prelude::*;
+use sqlmodel::{Lazy, RelatedMany};
+
+#[derive(Model, Debug, Clone)]
+#[sqlmodel(table = "tenant_teams")]
+struct TenantTeam {
+    #[sqlmodel(primary_key)]
+    tenant_id: i64,
+    #[sqlmodel(primary_key)]
+    team_no: i64,
+
+    #[sqlmodel(relationship(
+        model = "TenantPlayer",
+        remote_keys = ["team_tenant", "team_no"],
+        cascade_delete
+    ))]
+    players: RelatedMany<TenantPlayer>,
+
+    #[sqlmodel(relationship(
+        model = "TenantTag",
+        link_table(
+            table = "tenant_team_tags",
+            local_columns = ["team_tenant", "team_no"],
+            remote_columns = ["tag_tenant", "tag_no"]
+        )
+    ))]
+    tags: RelatedMany<TenantTag>,
+}
+
+#[derive(Model, Debug, Clone)]
+#[sqlmodel(table = "tenant_players")]
+struct TenantPlayer {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    team_tenant: i64,
+    team_no: i64,
+
+    #[sqlmodel(relationship(
+        model = "TenantTeam",
+        local_keys = ["team_tenant", "team_no"]
+    ))]
+    team: Lazy<TenantTeam>,
+}
+
+#[derive(Model, Debug, Clone)]
+#[sqlmodel(table = "tenant_tags")]
+struct TenantTag {
+    #[sqlmodel(primary_key)]
+    tenant_id: i64,
+    #[sqlmodel(primary_key)]
+    tag_no: i64,
+}
+```
+
+These declarations supply relationship metadata for eager joins and Session
+cascade planning. The order is significant: `team_tenant` matches `tenant_id`,
+and `team_no` matches `team_no`. A player's own primary key can still be a single
+column while its foreign key references a composite team key.
+
+Each link-table side can independently use a singular column or a list. For
+example, a scalar parent can use `local_column = "owner_id"` with
+`remote_columns = ["tag_tenant", "tag_no"]` for a composite child. The two link
+sides do not need the same number of columns; each must match its corresponding
+model key. Existing singular declarations retain their behavior.
+
+The derive rejects empty or repeated tuple columns, competing scalar/plural
+definitions of the same side, and key-length mismatches known from the declaring
+model. Related-model key lengths are validated by the eager planner before SQL
+runs. Eagerly hydrated `RelatedMany` collections retain the complete link
+metadata and expose composite parent values as `Value::Array` through
+`parent_pk()`; scalar parent values remain scalar.
+
+Use `EagerLoader` for these composite to-one and one-to-many relationships. The
+scalar `Session::load_lazy`, `load_many`, and `load_one_to_many` interfaces still
+accept one foreign-key value or column; declaring `local_keys` does not initialize
+a `Lazy` FK tuple or extend those interfaces. The explicit
+`Session::load_many_to_many_pk` and `flush_related_many_pk` methods accept complete
+parent tuples for composite link-table operations.
+
+---
+
 ## Eager Loading (`EagerLoader`)
 
 When fetching a parent entity, related entities can be loaded in a single query via `EagerLoader`:
