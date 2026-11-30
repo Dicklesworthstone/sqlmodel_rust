@@ -1084,18 +1084,25 @@ fn diff_foreign_keys(
     let current = current_table.foreign_keys.as_slice();
     let existing_groups = named_composite_keys(current);
     let wanted_groups = named_composite_keys(expected);
+    let mut matched_groups = HashSet::new();
     for (&name, members) in &existing_groups {
-        if let Some(wanted) = wanted_groups.get(name)
-            && members.len() == wanted.len()
-            && members
-                .iter()
-                .zip(wanted)
-                .all(|(a, b)| a.column == b.column && fk_matches(dialect, a, b))
-        {
+        // SQLite assigns transient ids in PRAGMA output and omits declared
+        // constraint names, so only the ordered column pairs identify a match.
+        let matching = wanted_groups.iter().find(|(wanted_name, wanted)| {
+            (dialect == Dialect::Sqlite || **wanted_name == name)
+                && !matched_groups.contains(**wanted_name)
+                && members.len() == wanted.len()
+                && members
+                    .iter()
+                    .zip(wanted.iter())
+                    .all(|(a, b)| a.column == b.column && fk_matches(dialect, a, b))
+        });
+        if let Some((&wanted_name, _)) = matching {
+            matched_groups.insert(wanted_name);
             continue;
         }
         if expected.iter().any(|fk| {
-            fk.name.as_deref() == Some(name)
+            (dialect != Dialect::Sqlite && fk.name.as_deref() == Some(name))
                 || members.iter().any(|member| member.column == fk.column)
         }) {
             diff.add_op(SchemaOperation::UnsupportedCompositeForeignKey {
@@ -1112,7 +1119,7 @@ fn diff_foreign_keys(
     }
     if let Some(name) = wanted_groups
         .keys()
-        .find(|name| !existing_groups.contains_key(**name))
+        .find(|name| !matched_groups.contains(**name))
     {
         diff.add_op(SchemaOperation::UnsupportedCompositeForeignKey {
             table: table.to_owned(),
@@ -1441,10 +1448,16 @@ fn table_signature(table: &TableInfo, dialect: Dialect) -> String {
     parts.push(format!("fks={}", fks.join("|")));
     // Scalar and composite references can share all individual column pairs.
     // A guessed rename must retain the grouping and the order of each key.
-    for (name, group) in named_composite_keys(&table.foreign_keys) {
-        let ordinals: Vec<_> = group.iter().map(|fk| fk.column.as_str()).collect();
-        parts.push(format!("composite_fk={name}:{ordinals:?}"));
-    }
+    let mut group_signatures: Vec<_> = named_composite_keys(&table.foreign_keys)
+        .into_iter()
+        .map(|(name, group)| {
+            let ordinals: Vec<_> = group.iter().map(|fk| fk.column.as_str()).collect();
+            let recorded_name = if dialect == Dialect::Sqlite { "" } else { name };
+            format!("composite_fk={recorded_name}:{ordinals:?}")
+        })
+        .collect();
+    group_signatures.sort();
+    parts.extend(group_signatures);
 
     let mut uniques: Vec<String> = table
         .unique_constraints
@@ -1683,6 +1696,21 @@ mod tests {
                 "{create}"
             );
             assert_eq!(create.matches("FOREIGN KEY").count(), 1);
+            if dialect == Dialect::Sqlite {
+                let drop_member = SchemaOperation::DropColumn {
+                    table: children.name.clone(),
+                    column: "x".into(),
+                    table_info: Some(children.clone()),
+                };
+                let replace_member = SchemaOperation::AddForeignKey {
+                    table: children.name.clone(),
+                    fk: children.foreign_keys[0].clone(),
+                    table_info: Some(children.clone()),
+                };
+                for op in [drop_member, replace_member] {
+                    assert_eq!(ddl.generate(&op), [UNSUPPORTED_COMPOSITE_FK]);
+                }
+            }
             let mut current = DatabaseSchema::new(dialect);
             current.tables.insert("children".into(), children.clone());
             assert!(schema_diff(&current, &current).is_empty());

@@ -26,7 +26,9 @@ impl Scenario for Migrations {
     async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
         let d = driver.name();
         let q = |name: &str| driver.dialect().quote_identifier(name);
-        if driver.dialect() != Dialect::Sqlite {
+        if driver.dialect() == Dialect::Sqlite {
+            check_sqlite_composite_rebuild(cx, conn).await;
+        } else {
             check_composite_catalog(cx, conn, driver.dialect()).await;
         }
         let widgets = unique_table("e2e_mig_widgets");
@@ -264,6 +266,131 @@ impl Scenario for Migrations {
                 &format!("{d}: drop {t}"),
             );
         }
+    }
+}
+
+// An unrelated column change reconstructs the child from a live snapshot.
+async fn check_sqlite_composite_rebuild<C: Connection>(cx: &Cx, conn: &C) {
+    let parent = unique_table("e2e_pair_parent");
+    let child = unique_table("e2e_pair_child");
+    let history = unique_table("e2e_pair_history");
+    for sql in [
+        "PRAGMA foreign_keys=ON".to_owned(),
+        format!(
+            "CREATE TABLE {parent} (k1 INTEGER, k2 INTEGER, PRIMARY KEY (k1,k2), UNIQUE (k2,k1))"
+        ),
+        format!(
+            "CREATE TABLE {child} (x INTEGER, y INTEGER, a INTEGER, b INTEGER, label TEXT NOT NULL,
+            CONSTRAINT implicit_pair FOREIGN KEY (y,x) REFERENCES {parent} ON DELETE CASCADE,
+            CONSTRAINT explicit_pair FOREIGN KEY (b,a) REFERENCES {parent}(k2,k1))"
+        ),
+        format!("INSERT INTO {parent} VALUES (1,2), (2,1)"),
+        format!("INSERT INTO {child} VALUES (2,1,1,2,'kept')"),
+    ] {
+        expect_outcome(
+            conn.execute(cx, &sql, &[]).await,
+            "set up compound SQLite references",
+        );
+    }
+    let inspector = Introspector::new(Dialect::Sqlite);
+    let before = expect_outcome(
+        inspector.table_info(cx, conn, &child).await,
+        "introspect compound foreign keys",
+    );
+    let mut model = before.clone();
+    for fk in &mut model.foreign_keys {
+        fk.name = Some(
+            if fk.column == "x" || fk.column == "y" {
+                "implicit_pair"
+            } else {
+                "explicit_pair"
+            }
+            .into(),
+        );
+    }
+    let change = SchemaOperation::AlterColumnNullable {
+        table: child.clone(),
+        column: before.column("label").unwrap().clone(),
+        from_nullable: false,
+        to_nullable: true,
+        table_info: Some(before),
+    };
+    let ddl = generator_for_dialect(Dialect::Sqlite);
+    let migration = Migration::from_operations(&[change], &*ddl, "relax label");
+    let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+    expect_outcome(
+        runner.migrate(cx, conn).await,
+        "rebuild with composite keys",
+    );
+    for rolled_back in [false, true] {
+        if rolled_back {
+            expect_outcome(
+                runner.rollback(cx, conn).await,
+                "roll back rebuild with composite keys",
+            );
+        }
+        let after = expect_outcome(
+            inspector.table_info(cx, conn, &child).await,
+            "reread rebuilt keys",
+        );
+        assert_eq!(after.foreign_keys.len(), 4);
+        let mut actual = sqlmodel_schema::DatabaseSchema::new(Dialect::Sqlite);
+        actual.tables.insert(child.clone(), after);
+        let mut wanted = actual.clone();
+        wanted
+            .tables
+            .get_mut(&child)
+            .unwrap()
+            .foreign_keys
+            .clone_from(&model.foreign_keys);
+        assert!(
+            sqlmodel_schema::diff::schema_diff(&actual, &wanted).is_empty(),
+            "PRAGMA ids may change across rebuilds"
+        );
+        let raw = expect_outcome(
+            conn.query(cx, &format!("PRAGMA foreign_key_list({child})"), &[])
+                .await,
+            "raw member targets",
+        );
+        let targets: Vec<_> = raw
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named::<String>("from").unwrap(),
+                    row.get_named::<Option<String>>("to").unwrap(),
+                )
+            })
+            .collect();
+        for pair in [
+            ("y", None),
+            ("x", None),
+            ("b", Some("k2")),
+            ("a", Some("k1")),
+        ] {
+            assert!(
+                targets.contains(&(pair.0.to_owned(), pair.1.map(str::to_owned))),
+                "{targets:?}"
+            );
+        }
+        for invalid in ["x = 1", "a = 2"] {
+            assert!(matches!(
+                conn.execute(cx, &format!("UPDATE {child} SET {invalid}"), &[])
+                    .await,
+                Outcome::Err(_)
+            ));
+        }
+        let rows = expect_outcome(
+            conn.query(cx, &format!("SELECT label FROM {child}"), &[])
+                .await,
+            "read retained child",
+        );
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), "kept");
+    }
+    for table in [child, parent, history] {
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+            "clean up SQLite composite keys",
+        );
     }
 }
 

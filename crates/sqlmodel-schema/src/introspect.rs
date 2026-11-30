@@ -255,18 +255,32 @@ pub struct ColumnInfo {
 /// Information about a foreign key constraint.
 #[derive(Debug, Clone)]
 pub struct ForeignKeyInfo {
-    /// Constraint name
+    /// Constraint name. SQLite composite keys receive a snapshot-local group
+    /// name because PRAGMA foreign_key_list omits the declaration name.
     pub name: Option<String>,
     /// Local column name
     pub column: String,
     /// Referenced table
     pub foreign_table: String,
-    /// Referenced column
+    /// Referenced column, or [`Self::IMPLICIT_PRIMARY_KEY`] for a SQLite
+    /// REFERENCES clause whose target column list was omitted.
     pub foreign_column: String,
     /// ON DELETE action
     pub on_delete: Option<String>,
     /// ON UPDATE action
     pub on_update: Option<String>,
+}
+
+impl ForeignKeyInfo {
+    /// An omitted SQLite target column list refers to the parent's primary
+    /// key as a whole. This value contains NUL, which cannot occur in a SQL
+    /// identifier, so even an explicitly quoted empty identifier stays distinct.
+    pub const IMPLICIT_PRIMARY_KEY: &'static str = "\0implicit primary key";
+
+    /// Whether this member references the parent's implicit primary key.
+    pub fn references_implicit_primary_key(&self) -> bool {
+        self.foreign_column == Self::IMPLICIT_PRIMARY_KEY
+    }
 }
 
 /// Information about an index.
@@ -1037,27 +1051,31 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let fks: Vec<ForeignKeyInfo> = rows
+        let parts = rows
             .iter()
-            .filter_map(|row| {
-                let table = row.get_named::<String>("table").ok()?;
-                let from = row.get_named::<String>("from").ok()?;
-                let to = row.get_named::<String>("to").ok()?;
-                let on_update = row.get_named::<String>("on_update").ok();
-                let on_delete = row.get_named::<String>("on_delete").ok();
-
-                Some(ForeignKeyInfo {
-                    name: None, // SQLite doesn't name FK constraints in PRAGMA output
-                    column: from,
-                    foreign_table: table,
-                    foreign_column: to,
-                    on_delete: on_delete.filter(|s| s != "NO ACTION"),
-                    on_update: on_update.filter(|s| s != "NO ACTION"),
-                })
+            .map(|row| {
+                let id = row.get_named::<i64>("id")?;
+                let seq = row.get_named::<i64>("seq")?;
+                let target = row
+                    .get_named::<Option<String>>("to")?
+                    .unwrap_or_else(|| ForeignKeyInfo::IMPLICIT_PRIMARY_KEY.to_owned());
+                let fk = ForeignKeyInfo {
+                    name: None,
+                    column: row.get_named("from")?,
+                    foreign_table: row.get_named("table")?,
+                    foreign_column: target,
+                    on_update: Some(row.get_named::<String>("on_update")?)
+                        .filter(|s| s != "NO ACTION"),
+                    on_delete: Some(row.get_named::<String>("on_delete")?)
+                        .filter(|s| s != "NO ACTION"),
+                };
+                Ok((id, seq, fk))
             })
-            .collect();
-
-        Outcome::Ok(fks)
+            .collect::<Result<Vec<_>, Error>>();
+        match parts.and_then(group_sqlite_foreign_keys) {
+            Ok(fks) => Outcome::Ok(fks),
+            Err(error) => Outcome::Err(error),
+        }
     }
 
     async fn postgres_foreign_keys<C: Connection>(
@@ -1448,6 +1466,30 @@ fn build_postgres_type(
 
 fn normalize_check_expression(definition: &str) -> String {
     crate::ddl::model_check_expression(definition).to_owned()
+}
+
+/// PRAGMA foreign_key_list exposes a shared id and a per-member sequence,
+/// but no declaration name. Keep scalar keys unnamed and give each composite
+/// a name local to this snapshot. SQLite diffs compare their ordered members.
+fn group_sqlite_foreign_keys(
+    mut parts: Vec<(i64, i64, ForeignKeyInfo)>,
+) -> Result<Vec<ForeignKeyInfo>, Error> {
+    parts.sort_by_key(|(id, seq, _)| (*id, *seq));
+    for group in parts.chunk_by_mut(|a, b| a.0 == b.0) {
+        let id = group[0].0;
+        let composite = group.len() > 1;
+        for (ordinal, (_, seq, fk)) in group.iter_mut().enumerate() {
+            if usize::try_from(*seq) != Ok(ordinal) {
+                return Err(Error::Custom(format!(
+                    "SQLite foreign key {id} has a missing or duplicated member"
+                )));
+            }
+            if composite {
+                fk.name = Some(format!("sqlmodel_sqlite_fk_{id}"));
+            }
+        }
+    }
+    Ok(parts.into_iter().map(|(_, _, fk)| fk).collect())
 }
 
 /// SQLite auto-assigns a single-column `INTEGER PRIMARY KEY` (the rowid alias)

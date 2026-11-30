@@ -468,6 +468,13 @@ fn sqlite_drop_primary_key_recreate(table: &TableInfo) -> Vec<String> {
     sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
 }
 
+/// Low-level scalar operations can also be invoked without the differ.
+fn touches_composite_key(table: &TableInfo, column: &str, name: Option<&str>) -> bool {
+    crate::diff::named_composite_keys(&table.foreign_keys)
+        .into_iter()
+        .any(|(group, members)| Some(group) == name || members.iter().any(|fk| fk.column == column))
+}
+
 fn sqlite_add_foreign_key_recreate(table: &TableInfo, fk: &ForeignKeyInfo) -> Vec<String> {
     let table_name = table.name.as_str();
     let replacement_name = format!(
@@ -476,8 +483,11 @@ fn sqlite_add_foreign_key_recreate(table: &TableInfo, fk: &ForeignKeyInfo) -> Ve
         sanitize_temp_ident(&fk.column)
     );
 
+    if touches_composite_key(table, &fk.column, fk.name.as_deref()) {
+        return vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()];
+    }
     let mut new_table = table.clone();
-    // Keep one FK per local column (SQLite/SQLModel model metadata assumes this).
+    // This scalar replacement cannot remove a member of a composite key.
     new_table.foreign_keys.retain(|x| x.column != fk.column);
     new_table.foreign_keys.push(fk.clone());
 
@@ -545,6 +555,9 @@ fn sqlite_drop_column_recreate(table: &TableInfo, drop_column: &str) -> Vec<Stri
         )];
     }
 
+    if touches_composite_key(table, &drop_column, None) {
+        return vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()];
+    }
     let mut new_table = table.clone();
     new_table.columns.retain(|c| c.name != drop_column);
     new_table.primary_key.retain(|c| c != &drop_column);

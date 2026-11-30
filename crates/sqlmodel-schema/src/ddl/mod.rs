@@ -174,10 +174,11 @@ fn format_fk_constraint(fk: &ForeignKeyInfo, dialect: Dialect) -> String {
 }
 
 fn format_fk_columns(fk: &ForeignKeyInfo, dialect: Dialect, source: &str, target: &str) -> String {
-    let mut sql = format!(
-        "FOREIGN KEY ({source}) REFERENCES {}({target})",
-        quote_identifier(&fk.foreign_table, dialect),
-    );
+    let table = quote_identifier(&fk.foreign_table, dialect);
+    let mut sql = format!("FOREIGN KEY ({source}) REFERENCES {table}");
+    if !fk.references_implicit_primary_key() {
+        sql.push_str(&format!("({target})"));
+    }
 
     let on_delete = format_referential_action(fk.on_delete.as_ref());
     let on_update = format_referential_action(fk.on_update.as_ref());
@@ -286,7 +287,8 @@ fn generate_create_table_with_if_not_exists(
     for (name, members) in groups {
         let first = members[0];
         if members.iter().any(|fk| {
-            fk.foreign_table != first.foreign_table
+            fk.references_implicit_primary_key() != first.references_implicit_primary_key()
+                || fk.foreign_table != first.foreign_table
                 || format_referential_action(fk.on_delete.as_ref())
                     != format_referential_action(first.on_delete.as_ref())
                 || format_referential_action(fk.on_update.as_ref())
