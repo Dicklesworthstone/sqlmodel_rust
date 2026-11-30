@@ -191,6 +191,22 @@ pub trait Model: Sized + Send + Sync {
     #[allow(clippy::result_large_err)]
     fn from_row(row: &Row) -> Result<Self>;
 
+    /// Assign a database-generated primary key without rebuilding the model.
+    ///
+    /// Sessions call this after a successful auto-increment INSERT so loaded
+    /// relationships and fields that are not stored in the database survive.
+    /// The derive implements it for `primary_key, auto_increment` fields using
+    /// checked value conversion. Hand-written models with generated keys must
+    /// implement the same contract; unsupported columns must return an error.
+    #[allow(clippy::result_large_err)]
+    fn set_generated_primary_key(&mut self, column: &str, value: Value) -> Result<()> {
+        let _ = value;
+        Err(crate::Error::Custom(format!(
+            "model `{}` cannot assign generated primary key `{column}`",
+            Self::TABLE_NAME
+        )))
+    }
+
     /// If this is a joined-table inheritance *child* model, return the base (parent) table row.
     ///
     /// This enables query builders to implement joined inheritance DML (base+child insert/update/delete)

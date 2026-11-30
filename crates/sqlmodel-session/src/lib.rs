@@ -255,6 +255,8 @@ pub struct ObjectKey {
     type_id: TypeId,
     /// Hash of the primary key value(s).
     pk_hash: u64,
+    /// Keeps transient identities separate from database primary keys.
+    transient: bool,
 }
 
 impl ObjectKey {
@@ -264,6 +266,7 @@ impl ObjectKey {
         Self {
             type_id: TypeId::of::<M>(),
             pk_hash: hash_values(&pk_values),
+            transient: false,
         }
     }
 
@@ -272,6 +275,20 @@ impl ObjectKey {
         Self {
             type_id: TypeId::of::<M>(),
             pk_hash: hash_values(pk),
+            transient: false,
+        }
+    }
+
+    fn transient<M: Model + 'static>() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TRANSIENT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_TRANSIENT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("session transient identity space exhausted");
+        Self {
+            type_id: TypeId::of::<M>(),
+            pk_hash: id,
+            transient: true,
         }
     }
 
@@ -481,6 +498,8 @@ pub enum ObjectState {
 struct TrackedObject {
     /// The actual object (type-erased).
     object: Box<dyn Any + Send + Sync>,
+    /// Retains the caller's insertion token after a generated key is assigned.
+    insert_tracking: Option<InsertTracking>,
     /// Original serialized state for dirty checking.
     original_state: Option<Vec<u8>>,
     /// Current object state.
@@ -503,6 +522,94 @@ struct TrackedObject {
     /// Set of expired attribute names (None = all expired, Some(empty) = none expired).
     /// When Some(non-empty), only those specific attributes need reload.
     expired_attributes: Option<std::collections::HashSet<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct InsertTracking {
+    key: ObjectKey,
+    assign_key: fn(&mut TrackedObject, &str, i64) -> Result<(), Error>,
+}
+
+#[allow(clippy::result_large_err)]
+fn assign_generated_key<M: Model + 'static>(
+    tracked: &mut TrackedObject,
+    column: &str,
+    id: i64,
+) -> Result<(), Error> {
+    let object = tracked.object.downcast_mut::<M>().ok_or_else(|| {
+        Error::Custom("session generated-key callback has an incompatible model type".to_string())
+    })?;
+    object.set_generated_primary_key(column, Value::BigInt(id))?;
+    let row = object.to_row();
+    tracked.column_names = row.iter().map(|(name, _)| *name).collect();
+    tracked.values = row.into_iter().map(|(_, value)| value).collect();
+    tracked.pk_values = object.primary_key_value();
+    Ok(())
+}
+
+struct SessionInsert {
+    sql: String,
+    values: Vec<Value>,
+    generated_column: Option<&'static str>,
+}
+
+impl TrackedObject {
+    #[allow(clippy::result_large_err)]
+    fn insert_statement(&self, dialect: sqlmodel_core::Dialect) -> Result<SessionInsert, Error> {
+        let mut generated_column = None;
+        let mut columns = Vec::new();
+        let mut values = Vec::new();
+        for (column, value) in self.column_names.iter().zip(&self.values) {
+            let field = self.fields.iter().find(|field| field.column_name == *column);
+            let generated = field.is_some_and(|field| {
+                field.primary_key
+                    && field.auto_increment
+                    && (field.skip_insert || matches!(value, Value::Null | Value::Default))
+            });
+            if generated {
+                if generated_column.replace(*column).is_some() {
+                    return Err(Error::Custom(
+                        "Session insert supports one generated primary-key column per row"
+                            .to_string(),
+                    ));
+                }
+                continue;
+            }
+            if field.is_some_and(|field| field.skip_insert) || matches!(value, Value::Default) {
+                continue;
+            }
+            columns.push(dialect.quote_identifier(column));
+            values.push(value.clone());
+        }
+
+        let table = dialect.quote_table(self.table_name);
+        let mut sql = if columns.is_empty() {
+            if dialect == sqlmodel_core::Dialect::Mysql {
+                format!("INSERT INTO {table} () VALUES ()")
+            } else {
+                format!("INSERT INTO {table} DEFAULT VALUES")
+            }
+        } else {
+            let placeholders: Vec<String> =
+                (1..=values.len()).map(|index| dialect.placeholder(index)).collect();
+            format!(
+                "INSERT INTO {table} ({}) VALUES ({})",
+                columns.join(", "),
+                placeholders.join(", ")
+            )
+        };
+        if let Some(column) = generated_column
+            && dialect == sqlmodel_core::Dialect::Postgres
+        {
+            sql.push_str(" RETURNING ");
+            sql.push_str(&dialect.quote_identifier(column));
+        }
+        Ok(SessionInsert {
+            sql,
+            values,
+            generated_column,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -659,8 +766,27 @@ impl<C: Connection> Session<C> {
     /// Add a new object to the session.
     ///
     /// The object will be INSERTed on the next `flush()` call.
-    pub fn add<M: Model + Clone + Send + Sync + Serialize + 'static>(&mut self, obj: &M) {
-        let key = ObjectKey::from_model(obj);
+    ///
+    /// Returns a token for [`Self::tracked`], which retrieves the session's
+    /// cloned model, including its generated key after flush. The supplied
+    /// object itself is never mutated. Each call with an incomplete primary
+    /// key queues a distinct clone, even when their field values are identical.
+    /// Calls with a complete primary key keep the existing identity semantics.
+    pub fn add<M: Model + Clone + Send + Sync + Serialize + 'static>(
+        &mut self,
+        obj: &M,
+    ) -> ObjectKey {
+        let pk_values = obj.primary_key_value();
+        let key = if pk_values.is_empty()
+            || pk_values.iter().any(|v| matches!(v, Value::Null | Value::Default))
+            || M::fields().iter().any(|field| {
+                field.primary_key && field.auto_increment && field.skip_insert
+            })
+        {
+            ObjectKey::transient::<M>()
+        } else {
+            ObjectKey::from_pk::<M>(&pk_values)
+        };
 
         // If already tracked, update the object and its values
         if let Some(tracked) = self.identity_map.get_mut(&key) {
@@ -687,7 +813,7 @@ impl<C: Connection> Session<C> {
                     }
                 }
             }
-            return;
+            return tracked.insert_tracking.map_or(key, |insert| insert.key);
         }
 
         // Extract column data from the model while we have the concrete type
@@ -697,10 +823,12 @@ impl<C: Connection> Session<C> {
 
         // Extract primary key info
         let pk_columns: Vec<&'static str> = M::PRIMARY_KEY.to_vec();
-        let pk_values = obj.primary_key_value();
-
         let tracked = TrackedObject {
             object: Box::new(obj.clone()),
+            insert_tracking: Some(InsertTracking {
+                key,
+                assign_key: assign_generated_key::<M>,
+            }),
             original_state: None, // New objects have no original state
             state: ObjectState::New,
             table_name: M::TABLE_NAME,
@@ -715,6 +843,35 @@ impl<C: Connection> Session<C> {
 
         self.identity_map.insert(key, tracked);
         self.pending_new.push(key);
+        key
+    }
+
+    /// Get the last tracked clone for a token returned by [`Self::add`].
+    ///
+    /// This performs no database query. A token continues to identify the
+    /// model after a generated primary key is assigned and after a reload.
+    /// Expired models return their cached snapshot; use `get` or `refresh`
+    /// when a fresh database value is needed. Deleted, detached, and rolled
+    /// back new objects return `None`. Tokens are specific to their session.
+    pub fn tracked<M: Model + Clone + 'static>(&self, key: &ObjectKey) -> Option<M> {
+        let resolved = self.resolve_tracked_key(key)?;
+        let tracked = self.identity_map.get(&resolved)?;
+        if matches!(tracked.state, ObjectState::Deleted | ObjectState::Detached) {
+            return None;
+        }
+        tracked.object.downcast_ref::<M>().cloned()
+    }
+
+    fn resolve_tracked_key(&self, key: &ObjectKey) -> Option<ObjectKey> {
+        if self.identity_map.contains_key(key) {
+            return Some(*key);
+        }
+        self.identity_map.iter().find_map(|(current, tracked)| {
+            tracked
+                .insert_tracking
+                .is_some_and(|insert| insert.key == *key)
+                .then_some(*current)
+        })
     }
 
     /// Add multiple objects to the session at once.
@@ -732,22 +889,35 @@ impl<C: Connection> Session<C> {
     /// session.add_all(users.iter());
     /// ```
     ///
-    /// All objects will be INSERTed on the next `flush()` call.
-    pub fn add_all<'a, M, I>(&mut self, objects: I)
+    /// All objects will be INSERTed on the next `flush()` call. Returns their
+    /// insertion tokens in input order; use [`Self::tracked`] to retrieve each
+    /// clone and its generated primary key after flushing.
+    pub fn add_all<'a, M, I>(&mut self, objects: I) -> Vec<ObjectKey>
     where
         M: Model + Clone + Send + Sync + Serialize + 'static,
         I: IntoIterator<Item = &'a M>,
     {
-        for obj in objects {
-            self.add(obj);
-        }
+        objects.into_iter().map(|obj| self.add(obj)).collect()
     }
 
     /// Delete an object from the session.
     ///
     /// The object will be DELETEd on the next `flush()` call.
+    /// For a queued object without a primary key, use [`Self::delete_tracked`]
+    /// with the token returned by [`Self::add`].
     pub fn delete<M: Model + 'static>(&mut self, obj: &M) {
-        let key = ObjectKey::from_model(obj);
+        self.delete_tracked(&ObjectKey::from_model(obj));
+    }
+
+    /// Delete the exact tracked object identified by an insertion token.
+    ///
+    /// Before insertion this withdraws only that queued clone. After insertion
+    /// it schedules a DELETE using the generated primary key. Unknown tokens
+    /// have no effect.
+    pub fn delete_tracked(&mut self, key: &ObjectKey) {
+        let Some(key) = self.resolve_tracked_key(key) else {
+            return;
+        };
 
         if let Some(tracked) = self.identity_map.get_mut(&key) {
             match tracked.state {
@@ -886,6 +1056,7 @@ impl<C: Connection> Session<C> {
 
         let tracked = TrackedObject {
             object: Box::new(obj.clone()),
+            insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
             original_state: serialized,
             state: ObjectState::Persistent,
             table_name: M::TABLE_NAME,
@@ -947,10 +1118,23 @@ impl<C: Connection> Session<C> {
         pk_values: &[Value],
         options: &GetOptions,
     ) -> Outcome<Option<M>, Error> {
+        self.get_with_options_impl(cx, pk_values, options, false).await
+    }
+
+    async fn get_with_options_impl<
+        M: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
+    >(
+        &mut self,
+        cx: &Cx,
+        pk_values: &[Value],
+        options: &GetOptions,
+        refresh: bool,
+    ) -> Outcome<Option<M>, Error> {
         let key = ObjectKey::from_pk::<M>(pk_values);
 
         // Check identity map first (unless with_for_update which needs fresh DB state)
-        if !options.with_for_update
+        if !refresh
+            && !options.with_for_update
             && let Some(tracked) = self.identity_map.get(&key)
         {
             match tracked.state {
@@ -1039,6 +1223,7 @@ impl<C: Connection> Session<C> {
 
         let tracked = TrackedObject {
             object: Box::new(obj.clone()),
+            insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
             original_state: serialized,
             state: ObjectState::Persistent,
             table_name: M::TABLE_NAME,
@@ -1063,8 +1248,17 @@ impl<C: Connection> Session<C> {
     }
 
     /// Detach an object from the session.
+    /// For an object without a primary key, use [`Self::expunge_tracked`].
     pub fn expunge<M: Model + 'static>(&mut self, obj: &M) {
-        let key = ObjectKey::from_model(obj);
+        self.expunge_tracked(&ObjectKey::from_model(obj));
+    }
+
+    /// Detach the exact object identified by an insertion token, including a
+    /// queued clone that has not yet received its generated key.
+    pub fn expunge_tracked(&mut self, key: &ObjectKey) {
+        let Some(key) = self.resolve_tracked_key(key) else {
+            return;
+        };
         if let Some(tracked) = self.identity_map.get_mut(&key) {
             tracked.state = ObjectState::Detached;
         }
@@ -1394,20 +1588,21 @@ impl<C: Connection> Session<C> {
 
         tracing::debug!(pk = ?pk_values, "Refreshing object from database");
 
-        // Remove from pending queues since we're reloading
-        self.pending_dirty.retain(|k| k != &key);
-
-        // Remove from identity map to force reload
-        self.identity_map.remove(&key);
-
-        // Reload from database
-        let result = self.get_by_pk::<M>(cx, &pk_values).await;
+        // Keep the tracked snapshot and its insertion token until the query
+        // succeeds. Failure, cancellation, or dropping this future cannot
+        // discard identity or pending edits.
+        let result = self
+            .get_with_options_impl::<M>(cx, &pk_values, &GetOptions::default(), true)
+            .await;
 
         match &result {
             Outcome::Ok(Some(_)) => {
+                self.pending_dirty.retain(|pending| pending != &key);
                 tracing::debug!("Object refreshed successfully");
             }
             Outcome::Ok(None) => {
+                self.identity_map.remove(&key);
+                self.pending_dirty.retain(|pending| pending != &key);
                 tracing::debug!("Object no longer exists in database");
             }
             _ => {}
@@ -1473,6 +1668,10 @@ impl<C: Connection> Session<C> {
     /// Flush pending changes to the database.
     ///
     /// This executes INSERT, UPDATE, and DELETE statements but does NOT commit.
+    /// Generated-key inserts require an active session transaction: the default
+    /// configuration begins one automatically; with `auto_begin = false`, call
+    /// [`Self::begin`] first. This allows recovery when an INSERT is interrupted
+    /// before its generated ID is acknowledged.
     pub async fn flush(&mut self, cx: &Cx) -> Outcome<(), Error> {
         // A flush requested under an already-cancelled `Cx` must not touch the
         // database: the pending changes stay pending so a later flush with a
@@ -1508,6 +1707,27 @@ impl<C: Connection> Session<C> {
         }
 
         let dialect = self.connection.dialect();
+
+        // Obtaining a generated key and attaching the clone are one unit of
+        // work. Without a transaction an interrupted INSERT could be durable
+        // while its ID is unknown, making safe recovery impossible. Reject
+        // that configuration before executing any of this flush's statements.
+        if !self.in_transaction {
+            for key in &self.pending_new {
+                if let Some(tracked) = self.identity_map.get(key) {
+                    match tracked.insert_statement(dialect) {
+                        Ok(insert) if insert.generated_column.is_some() => {
+                            return Outcome::Err(Error::Custom(
+                                "generated-key Session inserts require an active transaction; call begin() or enable auto_begin"
+                                    .to_string(),
+                            ));
+                        }
+                        Err(error) => return Outcome::Err(error),
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
 
         // 1. Execute DELETEs first (to respect FK constraints), including explicit cascades.
         // Keep the queue owned by the session across every await. Dropping this
@@ -1959,58 +2179,77 @@ impl<C: Connection> Session<C> {
         // 2. Execute INSERTs
         let inserts = self.pending_new.clone();
         for key in &inserts {
+            let mut persisted_key = *key;
             if let Some(tracked) = self.identity_map.get_mut(key) {
                 // Skip if already persistent (was inserted in a previous attempt before error)
                 if tracked.state == ObjectState::Persistent {
                     continue;
                 }
 
-                // Build INSERT statement using stored column names and values,
-                // leaving `skip_insert` columns to the database.
-                let inserted: Vec<(&'static str, Value)> = tracked
-                    .column_names
-                    .iter()
-                    .zip(tracked.values.iter())
-                    .filter(|(col, _)| {
-                        !tracked
-                            .fields
-                            .iter()
-                            .any(|f| f.column_name == **col && f.skip_insert)
-                    })
-                    .map(|(col, value)| (*col, value.clone()))
-                    .collect();
-                let columns_sql: Vec<String> = inserted
-                    .iter()
-                    .map(|(c, _)| dialect.quote_identifier(c))
-                    .collect();
-                let placeholders: Vec<String> = (1..=inserted.len())
-                    .map(|i| dialect.placeholder(i))
-                    .collect();
-                let insert_values: Vec<Value> = inserted.into_iter().map(|(_, v)| v).collect();
-
-                let sql = format!(
-                    "INSERT INTO {} ({}) VALUES ({})",
-                    dialect.quote_identifier(tracked.table_name),
-                    columns_sql.join(", "),
-                    placeholders.join(", ")
-                );
+                let insert = match tracked.insert_statement(dialect) {
+                    Ok(insert) => insert,
+                    Err(error) => return Outcome::Err(error),
+                };
 
                 if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                     return outcome;
                 }
-                match self.connection.execute(cx, &sql, &insert_values).await {
-                    Outcome::Ok(_) => {
-                        tracked.state = ObjectState::Persistent;
-                        self.inserted_in_transaction.insert(*key);
-                        // Set original_state for future dirty checking (serialize current values)
-                        tracked.original_state =
-                            Some(serde_json::to_vec(&tracked.values).unwrap_or_default());
+
+                if let Some(column) = insert.generated_column {
+                    let Some(tracking) = tracked.insert_tracking else {
+                        return Outcome::Err(Error::Custom(
+                            "Session has no generated-key assignment callback for this model"
+                                .to_string(),
+                        ));
+                    };
+                    // An interrupted INSERT may already have reached the database.
+                    // Until both its ID and the identity-map transition are known,
+                    // require rollback instead of risking a duplicate on retry.
+                    self.rollback_required = true;
+                    let id = match self.connection.insert(cx, &insert.sql, &insert.values).await {
+                        Outcome::Ok(id) => id,
+                        Outcome::Err(error) => return Outcome::Err(error),
+                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                    };
+                    // Record the acknowledged write before calling user model code.
+                    tracked.state = ObjectState::Persistent;
+                    self.inserted_in_transaction.insert(*key);
+                    if let Err(error) = (tracking.assign_key)(tracked, column, id) {
+                        return Outcome::Err(error);
                     }
-                    Outcome::Err(e) => return Outcome::Err(e),
-                    Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => return Outcome::Panicked(p),
+                    persisted_key = ObjectKey {
+                        type_id: key.type_id,
+                        pk_hash: hash_values(&tracked.pk_values),
+                        transient: false,
+                    };
+                } else {
+                    match self.connection.execute(cx, &insert.sql, &insert.values).await {
+                        Outcome::Ok(_) => {}
+                        Outcome::Err(error) => return Outcome::Err(error),
+                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                    }
+                    tracked.state = ObjectState::Persistent;
+                    self.inserted_in_transaction.insert(*key);
                 }
+                tracked.original_state = serde_json::to_vec(&tracked.values).ok();
             }
+            if persisted_key != *key {
+                if self.identity_map.contains_key(&persisted_key) {
+                    self.rollback_required = self.in_transaction;
+                    return Outcome::Err(Error::Custom(
+                        "generated primary key conflicts with another tracked model".to_string(),
+                    ));
+                }
+                if let Some(tracked) = self.identity_map.remove(key) {
+                    self.identity_map.insert(persisted_key, tracked);
+                }
+                self.inserted_in_transaction.remove(key);
+                self.inserted_in_transaction.insert(persisted_key);
+            }
+            self.pending_new.retain(|pending| pending != key);
+            self.rollback_required = false;
         }
         self.pending_new.clear();
 
@@ -2653,6 +2892,7 @@ impl<C: Connection> Session<C> {
 
                     let tracked = TrackedObject {
                         object: Box::new(obj.clone()),
+                        insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
                         original_state: serialized,
                         state: ObjectState::Persistent,
                         table_name: T::TABLE_NAME,
@@ -3073,6 +3313,7 @@ impl<C: Connection> Session<C> {
 
                         TrackedObject {
                             object: Box::new(child.clone()),
+                            insert_tracking: None,
                             original_state: serialized,
                             state: ObjectState::Persistent,
                             table_name: Child::TABLE_NAME,
@@ -3939,6 +4180,68 @@ mod tests {
         }
     }
 
+    /// The cached field is deliberately absent from to_row/from_row, so tests
+    /// catch generated-key assignment that accidentally rebuilds the model.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct GeneratedTeam {
+        id: Option<i32>,
+        name: String,
+        cached: String,
+    }
+
+    impl GeneratedTeam {
+        fn new(name: &str) -> Self {
+            Self {
+                id: None,
+                name: name.to_string(),
+                cached: "loaded relationship state".to_string(),
+            }
+        }
+    }
+
+    impl Model for GeneratedTeam {
+        const TABLE_NAME: &'static str = "generated_teams";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            &[
+                sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::Integer)
+                    .primary_key(true)
+                    .auto_increment(true),
+                sqlmodel_core::FieldInfo::new("name", "name", sqlmodel_core::SqlType::Text),
+            ]
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("id", self.id.map_or(Value::Null, Value::Int)),
+                ("name", Value::Text(self.name.clone())),
+            ]
+        }
+
+        fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self {
+                id: row.get_named("id")?,
+                name: row.get_named("name")?,
+                cached: String::new(),
+            })
+        }
+
+        fn set_generated_primary_key(&mut self, column: &str, value: Value) -> Result<(), Error> {
+            assert_eq!(column, "id");
+            self.id = value.try_into()?;
+            Ok(())
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![self.id.map_or(Value::Null, Value::Int)]
+        }
+
+        fn is_new(&self) -> bool {
+            self.id.is_none()
+        }
+    }
+
     /// Two non-key columns, so a test can tell "the changed column" from
     /// "every column".
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4023,6 +4326,12 @@ mod tests {
         last_sql: Option<String>,
         execute_calls: usize,
         executed: Vec<(String, Vec<Value>)>,
+        insert_calls: usize,
+        inserted: Vec<(String, Vec<Value>)>,
+        insert_outcomes: std::collections::VecDeque<Outcome<i64, Error>>,
+        stall_insert_at: Option<usize>,
+        query_outcome: Option<Outcome<Vec<Row>, Error>>,
+        stall_query: bool,
         /// Suspend this call before recording any database effect.
         stall_execute_at: Option<usize>,
         /// Return this error once, after recording the next COMMIT attempt.
@@ -4072,6 +4381,13 @@ mod tests {
                     let mut guard = state.lock().expect("lock poisoned");
                     guard.query_calls += 1;
                     guard.last_sql = Some(sql.clone());
+                    if let Some(outcome) = guard.query_outcome.take() {
+                        return outcome;
+                    }
+                }
+                let stall = state.lock().expect("lock poisoned").stall_query;
+                if stall {
+                    std::future::pending::<()>().await;
                 }
 
                 let mut rows = Vec::new();
@@ -4081,11 +4397,17 @@ mod tests {
                 for v in params {
                     if is_teams {
                         match v {
-                            Value::BigInt(1) => rows.push(Row::new(
+                            Value::TinyInt(1)
+                            | Value::SmallInt(1)
+                            | Value::Int(1)
+                            | Value::BigInt(1) => rows.push(Row::new(
                                 vec!["id".into(), "name".into()],
                                 vec![Value::BigInt(1), Value::Text("Avengers".into())],
                             )),
-                            Value::BigInt(2) => rows.push(Row::new(
+                            Value::TinyInt(2)
+                            | Value::SmallInt(2)
+                            | Value::Int(2)
+                            | Value::BigInt(2) => rows.push(Row::new(
                                 vec!["id".into(), "name".into()],
                                 vec![Value::BigInt(2), Value::Text("X-Men".into())],
                             )),
@@ -4169,10 +4491,26 @@ mod tests {
         fn insert(
             &self,
             _cx: &Cx,
-            _sql: &str,
-            _params: &[Value],
+            sql: &str,
+            params: &[Value],
         ) -> impl Future<Output = Outcome<i64, Error>> + Send {
-            async { Outcome::Ok(0) }
+            let state = Arc::clone(&self.state);
+            let sql = sql.to_string();
+            let params = params.to_vec();
+            async move {
+                let stall = {
+                    let mut guard = state.lock().expect("lock poisoned");
+                    guard.insert_calls += 1;
+                    guard.stall_insert_at == Some(guard.insert_calls)
+                };
+                if stall {
+                    std::future::pending::<()>().await;
+                }
+                let mut guard = state.lock().expect("lock poisoned");
+                guard.inserted.push((sql, params));
+                let id = i64::try_from(guard.insert_calls).expect("mock insert count fits i64");
+                guard.insert_outcomes.pop_front().unwrap_or(Outcome::Ok(id))
+            }
         }
 
         fn batch(
@@ -4298,6 +4636,267 @@ mod tests {
         fn rollback(self, _cx: &Cx) -> impl Future<Output = Outcome<(), Error>> + Send {
             async { Outcome::Ok(()) }
         }
+    }
+
+    #[test]
+    fn transient_tokens_keep_identical_models_distinct_and_withdraw_individually() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(state));
+        let team = GeneratedTeam::new("Same values");
+        let first = session.add(&team);
+        let second = session.add(&team);
+        let third = session.add(&team);
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        assert_eq!(session.pending_new_count(), 3);
+
+        session.delete_tracked(&first);
+        session.expunge_tracked(&second);
+        assert!(session.tracked::<GeneratedTeam>(&first).is_none());
+        assert!(session.tracked::<GeneratedTeam>(&second).is_none());
+        assert_eq!(session.tracked::<GeneratedTeam>(&third), Some(team.clone()));
+        assert_eq!(session.pending_new_count(), 1);
+
+        let bulk = session.add_all([&team, &team]);
+        assert_eq!(bulk.len(), 2);
+        assert_ne!(bulk[0], bulk[1]);
+        assert_eq!(session.tracked::<GeneratedTeam>(&bulk[0]), Some(team.clone()));
+        assert_eq!(session.tracked::<GeneratedTeam>(&bulk[1]), Some(team));
+        assert_eq!(session.pending_new_count(), 3);
+    }
+
+    #[test]
+    fn generated_inserts_rekey_preserve_fields_and_support_later_crud() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for (dialect, expected_sql) in [
+            (
+                sqlmodel_core::Dialect::Postgres,
+                "INSERT INTO \"generated_teams\" (\"name\") VALUES ($1) RETURNING \"id\"",
+            ),
+            (
+                sqlmodel_core::Dialect::Sqlite,
+                "INSERT INTO \"generated_teams\" (\"name\") VALUES (?1)",
+            ),
+            (
+                sqlmodel_core::Dialect::Mysql,
+                "INSERT INTO \x60generated_teams\x60 (\x60name\x60) VALUES (?)",
+            ),
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut connection = MockConnection::new(Arc::clone(&state));
+            connection.dialect = dialect;
+            let mut session = Session::new(connection);
+            let original = GeneratedTeam::new("Original");
+            let tokens = session.add_all([&original, &original]);
+            let first = tokens[0];
+            let second = tokens[1];
+
+            rt.block_on(async {
+                unwrap_outcome(session.flush(&cx).await);
+                let saved = session.tracked::<GeneratedTeam>(&first).expect("first model");
+                let other = session.tracked::<GeneratedTeam>(&second).expect("second model");
+                assert_eq!(saved.id, Some(1));
+                assert_eq!(other.id, Some(2));
+                assert_eq!(saved.cached, original.cached);
+                assert_eq!(original.id, None);
+                assert_eq!(session.pending_new_count(), 0);
+                assert_eq!(session.tracked_count(), 2);
+                let cached = unwrap_outcome(session.get::<GeneratedTeam>(&cx, 1_i64).await);
+                assert_eq!(cached, Some(saved.clone()));
+                assert_eq!(state.lock().unwrap().query_calls, 0);
+
+                let mut edited = saved.clone();
+                edited.name = "Changed".to_string();
+                session.mark_dirty(&edited);
+                unwrap_outcome(session.flush(&cx).await);
+                assert_eq!(session.tracked::<GeneratedTeam>(&first), Some(edited));
+
+                session.delete_tracked(&second);
+                unwrap_outcome(session.flush(&cx).await);
+                assert!(session.tracked::<GeneratedTeam>(&second).is_none());
+
+                session.expire(&saved, None);
+                let reloaded = unwrap_outcome(session.get::<GeneratedTeam>(&cx, 1_i64).await)
+                    .expect("reloaded model");
+                assert_eq!(reloaded.name, "Avengers");
+                assert_eq!(session.tracked::<GeneratedTeam>(&first), Some(reloaded));
+            });
+
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.inserted.len(), 2);
+            for (sql, params) in &guard.inserted {
+                assert_eq!(sql, expected_sql);
+                assert_eq!(params, &[Value::Text("Original".to_string())]);
+            }
+            let update = guard.executed.iter().find(|(sql, _)| sql.starts_with("UPDATE"))
+                .expect("generated model UPDATE");
+            assert_eq!(update.1, vec![Value::Text("Changed".to_string()), Value::Int(1)]);
+            let delete = guard.executed.iter().find(|(sql, _)| sql.starts_with("DELETE"))
+                .expect("generated model DELETE");
+            assert_eq!(delete.1, vec![Value::Int(2)]);
+        }
+    }
+
+    #[test]
+    fn generated_inserts_require_transaction_before_any_flush_statement() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::with_config(
+            MockConnection::new(Arc::clone(&state)),
+            SessionConfig { auto_begin: false, ..SessionConfig::default() },
+        );
+        let mut explicit = GeneratedTeam::new("Explicit ID");
+        explicit.id = Some(77);
+        session.add(&explicit);
+        let generated = session.add(&GeneratedTeam::new("Generated ID"));
+        rt.block_on(async {
+            let outcome = session.flush(&cx).await;
+            assert!(matches!(
+                outcome,
+                Outcome::Err(Error::Custom(message)) if message.contains("active transaction")
+            ));
+            assert_eq!(session.pending_new_count(), 2);
+            {
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.execute_calls, 0);
+                assert_eq!(guard.insert_calls, 0);
+            }
+            unwrap_outcome(session.begin(&cx).await);
+            unwrap_outcome(session.flush(&cx).await);
+            assert_eq!(session.tracked::<GeneratedTeam>(&generated).unwrap().id, Some(1));
+        });
+    }
+
+    #[test]
+    fn failed_generated_insert_keeps_prefix_and_blocks_replay_until_rollback() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState {
+            insert_outcomes: [
+                Outcome::Ok(1),
+                Outcome::Err(Error::Custom("second INSERT failed".to_string())),
+            ].into(),
+            ..MockState::default()
+        }));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let first = session.add(&GeneratedTeam::new("First"));
+        let second = session.add(&GeneratedTeam::new("Second"));
+        rt.block_on(async {
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+            assert_eq!(session.tracked::<GeneratedTeam>(&first).unwrap().id, Some(1));
+            assert_eq!(session.tracked::<GeneratedTeam>(&second).unwrap().id, None);
+            assert_eq!(session.pending_new_count(), 1);
+            assert!(session.rollback_required);
+            assert!(matches!(
+                session.flush(&cx).await,
+                Outcome::Err(Error::Transaction(error))
+                    if error.kind == TransactionErrorKind::RollbackRequired
+            ));
+            assert_eq!(state.lock().unwrap().insert_calls, 2);
+            unwrap_outcome(session.rollback(&cx).await);
+            assert!(session.tracked::<GeneratedTeam>(&first).is_none());
+            assert!(session.tracked::<GeneratedTeam>(&second).is_none());
+            assert_eq!(session.tracked_count(), 0);
+        });
+    }
+
+    #[test]
+    fn generated_key_overflow_requires_rollback_without_mutating_model() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState {
+            insert_outcomes: [Outcome::Ok(i64::from(i32::MAX) + 1)].into(),
+            ..MockState::default()
+        }));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let original = GeneratedTeam::new("Overflow");
+        let key = session.add(&original);
+        rt.block_on(async {
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Type(_))));
+            assert_eq!(session.tracked::<GeneratedTeam>(&key), Some(original));
+            assert!(session.rollback_required);
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+            assert_eq!(state.lock().unwrap().insert_calls, 1);
+            unwrap_outcome(session.rollback(&cx).await);
+            assert!(session.tracked::<GeneratedTeam>(&key).is_none());
+        });
+    }
+
+    #[test]
+    fn dropped_generated_insert_retains_tokens_and_requires_rollback() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState {
+            stall_insert_at: Some(2),
+            ..MockState::default()
+        }));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let first = session.add(&GeneratedTeam::new("First"));
+        let second = session.add(&GeneratedTeam::new("Second"));
+        drop_pending_flush(&mut session, &cx);
+        assert_eq!(session.tracked::<GeneratedTeam>(&first).unwrap().id, Some(1));
+        assert_eq!(session.tracked::<GeneratedTeam>(&second).unwrap().id, None);
+        assert!(session.rollback_required);
+        assert_eq!(session.pending_new_count(), 1);
+        state.lock().unwrap().stall_insert_at = None;
+        rt.block_on(async {
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+            assert_eq!(state.lock().unwrap().insert_calls, 2);
+            unwrap_outcome(session.rollback(&cx).await);
+        });
+        assert!(session.tracked::<GeneratedTeam>(&first).is_none());
+        assert!(session.tracked::<GeneratedTeam>(&second).is_none());
+    }
+
+    #[test]
+    fn interrupted_refresh_preserves_insertion_token_and_pending_edits() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let key = session.add(&GeneratedTeam::new("Original"));
+        let mut edited = rt.block_on(async {
+            unwrap_outcome(session.flush(&cx).await);
+            session.tracked::<GeneratedTeam>(&key).unwrap()
+        });
+        edited.name = "Pending change".to_string();
+        session.mark_dirty(&edited);
+
+        for failure in [
+            Outcome::Err(Error::Custom("refresh failed".to_string())),
+            Outcome::Cancelled(CancelReason::user("refresh cancelled")),
+        ] {
+            state.lock().unwrap().query_outcome = Some(failure);
+            rt.block_on(async {
+                assert!(!session.refresh(&cx, &edited).await.is_ok());
+            });
+            assert_eq!(session.tracked::<GeneratedTeam>(&key), Some(edited.clone()));
+            assert_eq!(session.pending_dirty_count(), 1);
+        }
+
+        state.lock().unwrap().stall_query = true;
+        let mut refresh = Box::pin(session.refresh(&cx, &edited));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(refresh.as_mut().poll(&mut context).is_pending());
+        drop(refresh);
+        assert_eq!(session.tracked::<GeneratedTeam>(&key), Some(edited.clone()));
+        assert_eq!(session.pending_dirty_count(), 1);
+
+        state.lock().unwrap().stall_query = false;
+        let refreshed = rt.block_on(async {
+            unwrap_outcome(session.refresh(&cx, &edited).await).expect("refreshed model")
+        });
+        assert_eq!(refreshed.name, "Avengers");
+        assert_eq!(session.tracked::<GeneratedTeam>(&key), Some(refreshed.clone()));
+        assert_eq!(session.pending_dirty_count(), 0);
+
+        state.lock().unwrap().query_outcome = Some(Outcome::Ok(Vec::new()));
+        rt.block_on(async {
+            assert!(unwrap_outcome(session.refresh(&cx, &refreshed).await).is_none());
+        });
+        assert!(session.tracked::<GeneratedTeam>(&key).is_none());
     }
 
     fn suspend_execute_after(state: &Mutex<MockState>, completed: usize) {
@@ -5162,6 +5761,7 @@ mod tests {
             team_key,
             TrackedObject {
                 object: Box::new(team.clone()),
+                insert_tracking: None,
                 original_state: None,
                 state: ObjectState::Persistent,
                 table_name: TeamComposite::TABLE_NAME,
@@ -5193,6 +5793,7 @@ mod tests {
                 key,
                 TrackedObject {
                     object: Box::new(child),
+                    insert_tracking: None,
                     original_state: None,
                     state: ObjectState::Persistent,
                     table_name: HeroCompositeChild::TABLE_NAME,
@@ -5261,6 +5862,7 @@ mod tests {
             team_key,
             TrackedObject {
                 object: Box::new(team.clone()),
+                insert_tracking: None,
                 original_state: None,
                 state: ObjectState::Persistent,
                 table_name: TeamCompositePassive::TABLE_NAME,
@@ -5283,6 +5885,7 @@ mod tests {
             ObjectKey::from_model(&child),
             TrackedObject {
                 object: Box::new(child),
+                insert_tracking: None,
                 original_state: None,
                 state: ObjectState::Persistent,
                 table_name: HeroCompositeChild::TABLE_NAME,
@@ -5442,6 +6045,7 @@ mod tests {
             key,
             TrackedObject {
                 object: Box::new(parent.clone()),
+                insert_tracking: None,
                 original_state: None,
                 state: ObjectState::Persistent,
                 table_name: MmParentComposite::TABLE_NAME,

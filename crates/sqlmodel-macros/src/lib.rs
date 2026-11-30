@@ -225,6 +225,7 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
 
     // Generate from_row implementation
     let from_row_body = generate_from_row(model, &core);
+    let generated_pk_body = generate_set_generated_primary_key(model, &core);
     // Generate hydrate_relationship implementation (eager loading)
     let hydrate_body = generate_hydrate_relationship(model, &core);
 
@@ -313,6 +314,14 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
                 #from_row_body
             }
 
+            fn set_generated_primary_key(
+                &mut self,
+                column: &str,
+                value: #core::Value,
+            ) -> #core::Result<()> {
+                #generated_pk_body
+            }
+
             fn hydrate_relationship(
                 &mut self,
                 relationship: &str,
@@ -349,6 +358,39 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
         #hybrid_impl
 
         #joined_inheritance_check
+    }
+}
+
+/// Assign only the generated key, preserving every other field and relationship.
+fn generate_set_generated_primary_key(
+    model: &ModelDef,
+    core: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let arms = model.fields.iter().filter_map(|field| {
+        if !field.primary_key || !field.auto_increment || field.skip {
+            return None;
+        }
+        let column = &field.column_name;
+        let name = &field.name;
+        Some(quote::quote! {
+            #column => {
+                self.#name = ::std::convert::TryFrom::try_from(value)?;
+                Ok(())
+            }
+        })
+    });
+    quote::quote! {
+        match column {
+            #(#arms,)*
+            _ => {
+                let _ = value;
+                Err(#core::Error::Custom(::std::format!(
+                    "model `{}` cannot assign generated primary key `{}`",
+                    <Self as #core::Model>::TABLE_NAME,
+                    column,
+                )))
+            }
+        }
     }
 }
 

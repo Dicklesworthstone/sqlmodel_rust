@@ -1143,6 +1143,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: pk as u64,
+                transient: false,
             },
             table,
             columns: vec!["id", "name"],
@@ -1155,6 +1156,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: pk as u64,
+                transient: false,
             },
             table,
             pk_columns: vec!["id"],
@@ -1167,6 +1169,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: pk as u64,
+                transient: false,
             },
             table,
             pk_columns: vec!["id"],
@@ -1552,6 +1555,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: pk as u64,
+                transient: false,
             },
             table,
             columns,
@@ -1569,6 +1573,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: pk as u64,
+                transient: false,
             },
             table,
             pk_columns,
@@ -1587,6 +1592,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: pk as u64,
+                transient: false,
             },
             table,
             pk_columns,
@@ -1747,6 +1753,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: 1,
+                transient: false,
             },
             table: "order_items",
             pk_columns: vec!["order_id", "item_id"],
@@ -1765,6 +1772,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: 1,
+                transient: false,
             },
             table: "user",
             pk_columns: vec!["select", "from"],
@@ -1812,6 +1820,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: 1,
+                transient: false,
             },
             table: "order_items",
             pk_columns: vec!["order_id", "item_id"],
@@ -1870,6 +1879,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: 1,
+                transient: false,
             },
             table: "wide_table",
             columns: vec!["a", "b", "c", "d", "e"],
@@ -1894,6 +1904,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: 1,
+                transient: false,
             },
             table: "items",
             pk_columns: vec!["id"],
@@ -1930,6 +1941,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: 1,
+                transient: false,
             },
             table: "orphan_table",
             pk_columns: vec![], // No PK columns - invalid!
@@ -1948,6 +1960,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: 1,
+                transient: false,
             },
             table: "orphan_table",
             pk_columns: vec![], // No PK columns - invalid!
@@ -1968,6 +1981,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: 1,
+                transient: false,
             },
             table: "nothing_to_update",
             pk_columns: vec!["id"],
@@ -1988,6 +2002,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: 1,
+                transient: false,
             },
             table: "empty_insert",
             columns: vec![], // No columns - invalid!
@@ -2044,6 +2059,7 @@ mod tests {
             key: ObjectKey {
                 type_id: TypeId::of::<()>(),
                 pk_hash: 1,
+                transient: false,
             },
             table: "teams",
             pk_columns: vec!["id"],

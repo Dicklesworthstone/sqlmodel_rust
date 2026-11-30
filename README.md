@@ -338,6 +338,24 @@ async fn transfer<C: Connection>(cx: &Cx, conn: C) -> Outcome<i64, Error> {
 }
 ```
 
+### 5. Session Inserts with Generated Keys
+
+For models with an auto-increment primary key, each call to `Session::add(&model)` queues a
+distinct clone when the key is unset. The method returns an `ObjectKey` tracking token. After
+a successful `flush`, `session.tracked::<YourModel>(&token)` returns the tracked clone with its
+database-generated key. The caller's original struct is unchanged; assigning the generated key
+preserves the tracked clone's other fields and loaded relationships.
+`add_all` returns a vector of tracking tokens in input order for the same bulk-insert workflow.
+
+Keep the token when you need to withdraw an unsaved object with `delete_tracked(&token)` or
+detach it with `expunge_tracked(&token)`. After insertion the same token continues to identify the
+object, including after a reload; normal `get`, update, and delete operations use the generated
+primary key. `tracked` reads the cached snapshot without querying the database.
+
+Generated-key inserts require a session transaction. The default `auto_begin` setting provides
+one; when it is disabled, call `begin` before flushing. An interrupted generated-key insert requires
+rollback before retrying, so an uncertain insert cannot silently be issued twice.
+
 ---
 
 ## Console Output

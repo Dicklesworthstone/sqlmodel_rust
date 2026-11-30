@@ -134,6 +134,34 @@ struct AuthorTag {
     tag_id: i64,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_generated")]
+struct GeneratedRecord {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(unique)]
+    name: String,
+    #[sqlmodel(skip)]
+    local_notes: Vec<String>,
+}
+
+impl GeneratedRecord {
+    fn new(name: &str) -> Self {
+        Self {
+            id: None,
+            name: name.to_string(),
+            local_notes: vec![format!("notes for {name}")],
+        }
+    }
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_generated_only")]
+struct GeneratedOnly {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+}
+
 /// One author's `name` and `email`, read with raw SQL.
 async fn name_and_email<C: Connection>(
     cx: &Cx,
@@ -700,6 +728,10 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
     let ran = run_owned_on_every_driver(&cx, &StatementReuse);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
+    let ran = run_owned_on_every_driver(&cx, &GeneratedKeys);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 }
@@ -1491,6 +1523,179 @@ impl OwnedScenario for IdentityAndLoads {
     }
 }
 
+/// Generated primary keys must not collapse distinct new objects or leave
+/// their tracked snapshots addressed by NULL after a successful insert.
+struct GeneratedKeys;
+
+impl OwnedScenario for GeneratedKeys {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let table = dialect.quote_identifier(<GeneratedRecord as Model>::TABLE_NAME);
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await,
+            &format!("{d}: drop generated-key table"),
+        );
+        for statement in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<GeneratedRecord>()
+            .build()
+        {
+            expect_outcome(conn.execute(cx, &statement, &[]).await, "generated-key DDL");
+        }
+
+        let mut session = Session::new(conn);
+        let first = GeneratedRecord::new("first");
+        let second = GeneratedRecord::new("second");
+        let first_key = session.add(&first);
+        let second_key = session.add(&second);
+        assert_ne!(
+            first_key, second_key,
+            "{d}: NULL keys have separate identities"
+        );
+        assert_eq!(session.pending_new_count(), 2, "{d}");
+        let withdrawn = session.add(&GeneratedRecord::new("withdrawn"));
+        let detached = session.add(&GeneratedRecord::new("detached"));
+        assert_eq!(session.pending_new_count(), 4, "{d}");
+        session.delete_tracked(&withdrawn);
+        session.expunge_tracked(&detached);
+        assert!(session.tracked::<GeneratedRecord>(&withdrawn).is_none());
+        assert!(session.tracked::<GeneratedRecord>(&detached).is_none());
+        assert_eq!(session.pending_new_count(), 2, "{d}: tokens remove exact pending clones");
+        expect_outcome(session.flush(cx).await, "flush generated keys");
+
+        let mut inserted_first = session
+            .tracked::<GeneratedRecord>(&first_key)
+            .expect("first tracked object survives key assignment");
+        let inserted_second = session
+            .tracked::<GeneratedRecord>(&second_key)
+            .expect("second tracked object survives key assignment");
+        let first_id = inserted_first.id.expect("database generated first ID");
+        let second_id = inserted_second.id.expect("database generated second ID");
+        assert_ne!(first_id, second_id, "{d}: independently generated IDs");
+        assert_eq!(inserted_first.local_notes, first.local_notes, "{d}");
+        assert_eq!(inserted_second.local_notes, second.local_notes, "{d}");
+        assert_eq!(first.id, None, "add stores a clone of the caller's object");
+        assert_eq!(
+            count(cx, session.connection(), &table, "inserted rows").await,
+            2,
+            "{d}"
+        );
+        assert_eq!(session.pending_new_count(), 0, "{d}");
+
+        // Dirty tracking and identity lookup must now use the actual database key.
+        inserted_first.name = "updated-first".into();
+        session.mark_dirty(&inserted_first);
+        expect_outcome(session.commit(cx).await, "commit generated-key update");
+        let reloaded = expect_outcome(
+            session.get::<GeneratedRecord>(cx, first_id).await,
+            "get inserted object by generated key",
+        )
+        .expect("first row exists");
+        assert_eq!(reloaded.name, "updated-first", "{d}");
+        assert_eq!(
+            session.tracked::<GeneratedRecord>(&first_key).unwrap().id,
+            Some(first_id),
+            "{d}: retained insertion token survives reload"
+        );
+
+        session.delete(&inserted_second);
+        expect_outcome(session.commit(cx).await, "delete by generated key");
+        assert_eq!(
+            count(cx, session.connection(), &table, "after delete").await,
+            1,
+            "{d}"
+        );
+
+        let batch: Vec<_> = ["third", "fourth", "fifth"]
+            .into_iter()
+            .map(GeneratedRecord::new)
+            .collect();
+        session.add_all(&batch);
+        assert_eq!(
+            session.pending_new_count(),
+            3,
+            "{d}: add_all retains every NULL key"
+        );
+        expect_outcome(session.commit(cx).await, "commit generated-key batch");
+        let rows = expect_outcome(
+            session
+                .connection()
+                .query(cx, &format!("SELECT name FROM {table} ORDER BY name"), &[])
+                .await,
+            "read generated-key batch",
+        );
+        let names: Vec<String> = rows.iter().map(|row| row.get_as(0).unwrap()).collect();
+        assert_eq!(names, ["fifth", "fourth", "third", "updated-first"], "{d}");
+
+        // Failure after one generated insert still rolls the entire batch back.
+        let mut session = Session::new(session.into_connection());
+        session.add_all(&[
+            GeneratedRecord::new("duplicate"),
+            GeneratedRecord::new("duplicate"),
+        ]);
+        assert!(matches!(session.flush(cx).await, Outcome::Err(_)), "{d}");
+        expect_outcome(session.rollback(cx).await, "rollback generated-key batch");
+        assert_eq!(
+            count(cx, session.connection(), &table, "after failed batch").await,
+            4,
+            "{d}"
+        );
+        session.add(&GeneratedRecord::new("recovered"));
+        expect_outcome(session.commit(cx).await, "generated-key recovery");
+        assert_eq!(
+            count(cx, session.connection(), &table, "after recovery").await,
+            5,
+            "{d}"
+        );
+        expect_outcome(
+            session
+                .connection()
+                .execute(cx, &format!("DROP TABLE {table}"), &[])
+                .await,
+            "drop generated-key table",
+        );
+
+        // A model containing only a generated key has no bound INSERT columns.
+        let only_table = dialect.quote_identifier(<GeneratedOnly as Model>::TABLE_NAME);
+        expect_outcome(
+            session.connection()
+                .execute(cx, &format!("DROP TABLE IF EXISTS {only_table}"), &[])
+                .await,
+            "drop stale generated-only table",
+        );
+        for statement in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<GeneratedOnly>()
+            .build()
+        {
+            expect_outcome(
+                session.connection().execute(cx, &statement, &[]).await,
+                "generated-only DDL",
+            );
+        }
+        let one = session.add(&GeneratedOnly { id: None });
+        let two = session.add(&GeneratedOnly { id: None });
+        expect_outcome(session.flush(cx).await, "flush default-only inserts");
+        let one_id = session.tracked::<GeneratedOnly>(&one).unwrap().id.unwrap();
+        let two_id = session.tracked::<GeneratedOnly>(&two).unwrap().id.unwrap();
+        assert_ne!(one_id, two_id, "{d}: default-only inserts generate distinct keys");
+        expect_outcome(session.commit(cx).await, "commit default-only inserts");
+        assert_eq!(
+            count(cx, session.connection(), &only_table, "default-only rows").await,
+            2,
+            "{d}"
+        );
+        expect_outcome(
+            session.connection()
+                .execute(cx, &format!("DROP TABLE {only_table}"), &[])
+                .await,
+            "drop generated-only table",
+        );
+    }
+}
+
 /// The batch-shaped entry points: `add_all` and the `sqlmodel_update` family
 /// (dictionary update, patch-model update that leaves `None` alone, and the
 /// `update_fields` filter), each proven on the database with raw SQL.
@@ -1602,6 +1807,7 @@ impl OwnedScenario for BatchOps {
             UpdateOptions::default().update_fields(["name"]),
         )
         .expect("filtered update");
+        assert_eq!(five.name, "Only", "{d}");
         s.mark_dirty(&five);
         expect_outcome(s.commit(cx).await, &format!("{d}: commit filtered update"));
         assert_eq!(
