@@ -569,6 +569,23 @@ pub trait Connection: Send + Sync {
         params: &[Value],
     ) -> impl Future<Output = Outcome<u64, crate::Error>> + Send;
 
+    /// Release any backend resources held for an explicitly prepared statement.
+    ///
+    /// Server-backed handles and their clones can no longer execute after
+    /// successful release. Drivers that prepare transiently and retain just the
+    /// SQL need no cleanup. Drivers that allocate server statements override
+    /// this default. Call this on the connection that prepared the handle.
+    fn close_prepared(
+        &self,
+        cx: &Cx,
+        _stmt: &PreparedStatement,
+    ) -> impl Future<Output = Outcome<(), crate::Error>> + Send {
+        std::future::ready(match crate::cancel_requested(cx) {
+            Some(reason) => Outcome::Cancelled(reason),
+            None => Outcome::Ok(()),
+        })
+    }
+
     /// Check if the connection is still valid by sending a ping.
     fn ping(&self, cx: &Cx) -> impl Future<Output = Outcome<(), crate::Error>> + Send;
 

@@ -2119,6 +2119,26 @@ impl MySqlAsyncConnection {
         }
     }
 
+    /// Close a prepared statement with observable write errors and cancellation.
+    pub async fn try_close_prepared_async(
+        &mut self,
+        cx: &Cx,
+        stmt: &PreparedStatement,
+    ) -> Outcome<(), Error> {
+        await_cancellable(cx, async {
+            if self.registered_statement(stmt).is_none() {
+                return Outcome::Err(connection_error("Unknown prepared statement"));
+            }
+            let mut exchange = match MySqlExchangeGuard::new(self) {
+                Ok(exchange) => exchange,
+                Err(error) => return Outcome::Err(error),
+            };
+            let outcome = exchange.connection.close_prepared_exchange(stmt).await;
+            exchange.finish(outcome)
+        })
+        .await
+    }
+
     /// Close a prepared statement.
     ///
     /// The server sends no acknowledgement. A complete write makes the
@@ -3037,6 +3057,27 @@ impl Connection for SharedMySqlConnection {
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
             guard.prepare_async(cx, &sql).await
+        }
+    }
+
+    fn close_prepared(
+        &self,
+        cx: &Cx,
+        stmt: &PreparedStatement,
+    ) -> impl Future<Output = Outcome<(), Error>> + Send {
+        let inner = Arc::clone(&self.inner);
+        let stmt = stmt.clone();
+        async move {
+            if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+                return Outcome::Cancelled(reason);
+            }
+            let mut guard = match lock_owned(inner, cx).await {
+                Outcome::Ok(guard) => guard,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            };
+            guard.try_close_prepared_async(cx, &stmt).await
         }
     }
 
@@ -4251,7 +4292,14 @@ mod tests {
             // An unpolled borrowed operation has not touched the protocol.
             drop(conn.close_prepared_async(&stmt));
             assert!(conn.prepared_stmts.contains_key(&1));
-            conn.close_prepared_async(&stmt).await;
+            assert!(matches!(
+                conn.try_close_prepared_async(&cx, &stmt).await,
+                Outcome::Ok(())
+            ));
+            assert!(matches!(
+                conn.try_close_prepared_async(&cx, &stmt).await,
+                Outcome::Err(_)
+            ));
             assert!(!conn.physically_closed.load(Ordering::Acquire));
             assert!(conn.prepared_stmts.is_empty());
             assert!(conn.statement_cache.is_empty());

@@ -473,6 +473,14 @@ impl<C: Connection> Connection for CapturingConnection<C> {
         self.inner.execute_prepared(cx, stmt, params).await
     }
 
+    async fn close_prepared(
+        &self,
+        cx: &Cx,
+        stmt: &sqlmodel_core::PreparedStatement,
+    ) -> Outcome<(), Error> {
+        self.inner.close_prepared(cx, stmt).await
+    }
+
     async fn ping(&self, cx: &Cx) -> Outcome<(), Error> {
         self.inner.ping(cx).await
     }

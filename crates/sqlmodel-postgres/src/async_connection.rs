@@ -683,6 +683,24 @@ impl PgAsyncConnection {
         self.statement_order.clear();
     }
 
+    /// Release an explicitly prepared handle and its server-side statement.
+    pub async fn close_prepared_async(
+        &mut self,
+        cx: &Cx,
+        stmt: &PreparedStatement,
+    ) -> Outcome<(), Error> {
+        let name = match self.prepared.get(&stmt.id()) {
+            Some(meta) if meta.handle.same_preparation(stmt) => meta.name.clone(),
+            _ => {
+                return Outcome::Err(query_error_msg(
+                    format!("Unknown prepared statement id {}", stmt.id()),
+                    QueryErrorKind::Database,
+                ));
+            }
+        };
+        self.close_statement_async(cx, &name).await
+    }
+
     /// Close a named prepared statement on the server.
     pub async fn close_statement_async(&mut self, cx: &Cx, name: &str) -> Outcome<(), Error> {
         let guard = match PgExchangeGuard::new(self) {
@@ -719,6 +737,8 @@ impl PgAsyncConnection {
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         }
 
+        let mut acknowledged = false;
+        let mut failure = None;
         loop {
             let msg = match self.receive_message(cx).await {
                 Outcome::Ok(m) => m,
@@ -727,13 +747,27 @@ impl PgAsyncConnection {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
             match msg {
-                BackendMessage::CloseComplete => {}
+                BackendMessage::CloseComplete => acknowledged = true,
                 BackendMessage::ReadyForQuery(status) => {
+                    if failure.is_none() && !acknowledged {
+                        return Outcome::Err(protocol_error("Missing PostgreSQL CloseComplete"));
+                    }
                     self.state = ConnectionState::Ready(TransactionStatusState::from(status));
+                    if let Some(error) = failure {
+                        return Outcome::Err(error);
+                    }
+                    self.prepared.retain(|_, meta| meta.name != name);
+                    self.statement_cache
+                        .retain(|_, cached_name| cached_name != name);
+                    self.statement_order
+                        .retain(|key| self.statement_cache.contains_key(key));
                     return Outcome::Ok(());
                 }
-                BackendMessage::ErrorResponse(_) => {}
+                BackendMessage::ErrorResponse(fields) => {
+                    failure.get_or_insert_with(|| error_from_fields(&fields));
+                }
                 BackendMessage::NoticeResponse(_) => {}
+                // Auxiliary server messages may arrive before ReadyForQuery.
                 _ => {}
             }
         }
@@ -2277,6 +2311,27 @@ impl Connection for SharedPgConnection {
         }
     }
 
+    fn close_prepared(
+        &self,
+        cx: &Cx,
+        stmt: &PreparedStatement,
+    ) -> impl Future<Output = Outcome<(), Error>> + Send {
+        let inner = Arc::clone(&self.inner);
+        let stmt = stmt.clone();
+        async move {
+            if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+                return Outcome::Cancelled(reason);
+            }
+            let mut guard = match lock_owned(inner, cx).await {
+                Outcome::Ok(guard) => guard,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            };
+            guard.close_prepared_async(cx, &stmt).await
+        }
+    }
+
     fn query_prepared(
         &self,
         cx: &Cx,
@@ -3238,6 +3293,19 @@ mod tests {
                 }
                 send_frame(&mut stream, b'Z', b"I");
             }
+            for reject in [true, false] {
+                let mut expected = vec![b'S'];
+                expected.extend_from_slice(statement_name);
+                expected.push(0);
+                assert_eq!(read_server_frame(&mut stream, true), (Some(b'C'), expected));
+                assert_eq!(read_server_frame(&mut stream, true), (Some(b'S'), vec![]));
+                if reject {
+                    send_frame(&mut stream, b'E', b"SERROR\0C55000\0Mcannot close now\0\0");
+                } else {
+                    send_frame(&mut stream, b'3', &[]);
+                }
+                send_frame(&mut stream, b'Z', b"I");
+            }
             assert_eq!(read_server_frame(&mut stream, true), (Some(b'X'), vec![]));
             assert_peer_closed(&mut stream);
         });
@@ -3321,6 +3389,22 @@ mod tests {
                 ),
                 "a drained server type error must preserve prepared statement reuse"
             );
+            assert!(matches!(
+                connection.close_prepared(&cx, &unrelated).await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                connection.close_prepared(&cx, &statement).await,
+                Outcome::Err(Error::Query(error)) if error.sqlstate.as_deref() == Some("55000")
+            ));
+            assert!(matches!(
+                connection.close_prepared(&cx, &statement).await,
+                Outcome::Ok(())
+            ));
+            assert!(matches!(
+                connection.query_prepared(&cx, &statement, &two).await,
+                Outcome::Err(_)
+            ));
             connection.close(&cx).await.unwrap();
         });
         server.join().expect("scripted typed Bind exchange");
