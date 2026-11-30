@@ -393,41 +393,6 @@ impl From<[u8; 16]> for Value {
     }
 }
 
-/// Convert a `Vec<String>` into a `Value::Array`.
-impl From<Vec<String>> for Value {
-    fn from(v: Vec<String>) -> Self {
-        Value::Array(v.into_iter().map(Value::Text).collect())
-    }
-}
-
-/// Convert a `Vec<i32>` into a `Value::Array`.
-impl From<Vec<i32>> for Value {
-    fn from(v: Vec<i32>) -> Self {
-        Value::Array(v.into_iter().map(Value::Int).collect())
-    }
-}
-
-/// Convert a `Vec<i64>` into a `Value::Array`.
-impl From<Vec<i64>> for Value {
-    fn from(v: Vec<i64>) -> Self {
-        Value::Array(v.into_iter().map(Value::BigInt).collect())
-    }
-}
-
-/// Convert a `Vec<f64>` into a `Value::Array`.
-impl From<Vec<f64>> for Value {
-    fn from(v: Vec<f64>) -> Self {
-        Value::Array(v.into_iter().map(Value::Double).collect())
-    }
-}
-
-/// Convert a `Vec<bool>` into a `Value::Array`.
-impl From<Vec<bool>> for Value {
-    fn from(v: Vec<bool>) -> Self {
-        Value::Array(v.into_iter().map(Value::Bool).collect())
-    }
-}
-
 // TryFrom implementations for extracting values
 
 use crate::error::{Error, TypeError};
@@ -864,10 +829,15 @@ where
     let serde_json::Value::Array(values) = document else {
         return Err(invalid("expected a JSON array"));
     };
+    // A tagged object identifies the old MySQL encoding, in which serde
+    // represented the unit variant Value::Null by the JSON string "Null".
+    let tagged = values.iter().any(serde_json::Value::is_object);
     values
         .into_iter()
         .map(|element| {
             let scalar = match element {
+                serde_json::Value::Null => Value::Null,
+                serde_json::Value::String(s) if tagged && s == "Null" => Value::Null,
                 serde_json::Value::Number(n) if n.is_i64() => Value::BigInt(n.as_i64().unwrap()),
                 serde_json::Value::Number(n) if n.is_f64() => Value::Double(n.as_f64().unwrap()),
                 serde_json::Value::String(s) => {
@@ -890,49 +860,36 @@ where
         .collect()
 }
 
-/// TryFrom for `Vec<String>` - extracts text array.
-impl TryFrom<Value> for Vec<String> {
-    type Error = Error;
+// Each supported element can be required or nullable. The existing Option
+// conversions distinguish SQL NULL elements from the values they contain.
+macro_rules! impl_array_values {
+    ($($element:ty),+ $(,)?) => {
+        $(
+            impl From<Vec<$element>> for Value {
+                fn from(values: Vec<$element>) -> Self {
+                    Value::Array(values.into_iter().map(Value::from).collect())
+                }
+            }
 
-    fn try_from(value: Value) -> Result<Self, Self::Error> {
-        decode_array(value)
-    }
+            impl TryFrom<Value> for Vec<$element> {
+                type Error = Error;
+
+                fn try_from(value: Value) -> crate::Result<Self> {
+                    decode_array(value)
+                }
+            }
+        )+
+    };
 }
 
-/// TryFrom for `Vec<i32>` - extracts integer array.
-impl TryFrom<Value> for Vec<i32> {
-    type Error = Error;
-
-    fn try_from(value: Value) -> Result<Self, Self::Error> {
-        decode_array(value)
-    }
-}
-
-/// TryFrom for `Vec<i64>` - extracts bigint array.
-impl TryFrom<Value> for Vec<i64> {
-    type Error = Error;
-
-    fn try_from(value: Value) -> Result<Self, Self::Error> {
-        decode_array(value)
-    }
-}
-
-/// TryFrom for `Vec<bool>` - extracts boolean array.
-impl TryFrom<Value> for Vec<bool> {
-    type Error = Error;
-
-    fn try_from(value: Value) -> Result<Self, Self::Error> {
-        decode_array(value)
-    }
-}
-
-impl TryFrom<Value> for Vec<f64> {
-    type Error = Error;
-
-    fn try_from(value: Value) -> Result<Self, Self::Error> {
-        decode_array(value)
-    }
-}
+impl_array_values!(String, i32, i64, bool, f64);
+impl_array_values!(
+    Option<String>,
+    Option<i32>,
+    Option<i64>,
+    Option<bool>,
+    Option<f64>
+);
 
 // ---------------------------------------------------------------------------
 // ISO-8601 text forms of the temporal payloads
@@ -1026,6 +983,50 @@ mod tests {
         let decoded = Vec::<f64>::try_from(Value::Text(array_json_text(&specials))).unwrap();
         assert_eq!(decoded[0], f64::INFINITY);
         assert!(decoded[1].is_nan());
+    }
+
+    #[test]
+    fn nullable_array_elements_round_trip_in_native_and_json_storage() {
+        fn check<T>(values: Vec<Option<T>>)
+        where
+            T: Clone + PartialEq + std::fmt::Debug,
+            Value: From<Vec<Option<T>>>,
+            Vec<Option<T>>: TryFrom<Value, Error = Error>,
+        {
+            let native = Value::from(values.clone());
+            let Value::Array(elements) = &native else {
+                panic!("expected SQL array")
+            };
+            let text = array_json_text(elements);
+            let json = serde_json::from_str(&text).unwrap();
+            for stored in [
+                native,
+                Value::Json(json),
+                Value::Text(text.clone()),
+                Value::Bytes(text.into_bytes()),
+            ] {
+                assert_eq!(Vec::<Option<T>>::try_from(stored).unwrap(), values);
+            }
+        }
+
+        check(vec![
+            Some("NULL".to_string()),
+            None,
+            Some("Null".to_string()),
+            Some(String::new()),
+        ]);
+        check(vec![None, Some(i32::MIN), None]);
+        check(vec![Some(i64::MAX), None]);
+        check(vec![None, Some(false), Some(true)]);
+        check(vec![None, Some(-1.5_f64)]);
+        check(Vec::<Option<String>>::new());
+        check(vec![None::<bool>, None]);
+        let legacy = serde_json::json!(["Null", {"Text":"Null"}]);
+        assert_eq!(
+            Vec::<Option<String>>::try_from(Value::Json(legacy)).unwrap(),
+            [None, Some("Null".to_string())]
+        );
+        assert!(Vec::<Option<i32>>::try_from(Value::Text(r#"[1,"typo"]"#.into())).is_err());
     }
 
     #[test]

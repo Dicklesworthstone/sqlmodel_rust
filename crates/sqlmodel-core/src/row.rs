@@ -609,6 +609,13 @@ macro_rules! impl_array_from_value {
 }
 
 impl_array_from_value!(String, i32, i64, bool, f64);
+impl_array_from_value!(
+    Option<String>,
+    Option<i32>,
+    Option<i64>,
+    Option<bool>,
+    Option<f64>
+);
 
 impl<T: FromValue> FromValue for Option<T> {
     fn from_value(value: &Value) -> Result<Self> {
@@ -733,7 +740,7 @@ mod tests {
                 Value::from(Vec::<i32>::new()),
                 Value::Null,
                 Value::Bytes(vec![0, 128, 255]),
-                Value::Text("[1,false]".into()),
+                Value::Text("[1,null]".into()),
             ],
         );
 
@@ -755,6 +762,27 @@ mod tests {
             matches!(row.get_named::<Vec<i32>>("bad"), Err(Error::Type(e))
             if e.column.as_deref() == Some("bad"))
         );
+    }
+
+    #[test]
+    fn nullable_columns_and_nullable_array_elements_are_independent() {
+        type Column = Option<Vec<Option<String>>>;
+        for (stored, expected) in [
+            (Value::Null, None),
+            (Value::Array(vec![]), Some(vec![])),
+            (Value::Json(serde_json::json!([null])), Some(vec![None])),
+            (
+                Value::Text(r#"["NULL",null]"#.into()),
+                Some(vec![Some("NULL".to_owned()), None]),
+            ),
+        ] {
+            let row = Row::new(vec!["items".to_owned()], vec![stored]);
+            let column: Column = row.get_named("items").unwrap();
+            assert_eq!(column, expected);
+            let stored = Value::from(column);
+            let round_trip = Row::new(vec!["items".to_owned()], vec![stored]);
+            assert_eq!(round_trip.get_as::<Column>(0).unwrap(), expected);
+        }
     }
 
     /// Servers report unquoted identifiers in their own case (MySQL returns

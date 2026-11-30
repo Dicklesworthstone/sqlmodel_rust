@@ -22,6 +22,8 @@ pub(super) fn array_element_type(ty: &Type) -> Option<&Type> {
     let GenericArgument::Type(inner) = args.args.first()? else {
         return None;
     };
+    // Nullable elements have the same database type as their present values.
+    let inner = unwrap_option_type(inner);
     matches!(
         type_to_string(inner).as_str(),
         "bool" | "i32" | "i64" | "f64" | "String" | "std::string::String" | "alloc::string::String"
@@ -284,6 +286,17 @@ mod tests {
         let ty: Type = parse_quote!(String);
         let result = infer_sql_type(&ty, &core).to_string();
         assert!(result.contains("Text"));
+    }
+
+    #[test]
+    fn nullable_array_elements_retain_the_element_sql_type() {
+        let ty: Type = parse_quote!(Option<Vec<Option<i64>>>);
+        let core = quote! { ::sqlmodel_core };
+        assert_eq!(
+            infer_sql_type(&ty, &core).to_string(),
+            infer_sql_type(&parse_quote!(Vec<i64>), &core).to_string(),
+        );
+        assert!(array_element_type(&parse_quote!(Vec<u8>)).is_none());
     }
 
     #[test]
