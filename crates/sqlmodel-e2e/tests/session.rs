@@ -136,6 +136,32 @@ struct AuthorTag {
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_lazy_targets")]
+struct CompositeLazyTarget {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key, column = "target_key")]
+    id: i64,
+    label: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_lazy_owners")]
+struct CompositeLazyOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    target_tenant: Option<i64>,
+    #[sqlmodel(column = "target_ref")]
+    target_id: Option<i64>,
+    #[sqlmodel(relationship(
+        model = "CompositeLazyTarget",
+        local_keys = ["target_ref", "target_tenant"],
+        remote_keys = ["target_key", "tenant"]
+    ))]
+    target: Lazy<CompositeLazyTarget>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "e2e_session_generated")]
 struct GeneratedRecord {
     #[sqlmodel(primary_key, auto_increment)]
@@ -1492,6 +1518,10 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
     let ran = run_owned_on_every_driver(&cx, &IdentityAndLoads);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
+    let ran = run_owned_on_every_driver(&cx, &CompositeLazyLoads);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
@@ -3169,6 +3199,149 @@ async fn fresh_tables<C: Connection>(cx: &Cx, conn: &C, driver: &DriverUnderTest
             conn.execute(cx, &stmt, &[]).await,
             &format!("{d}: ddl `{stmt}`"),
         );
+    }
+}
+
+/// Row-derived lazy relationships preserve mapped columns and resolve complete
+/// composite primary keys through both Session and the LazyLoader adapter.
+struct CompositeLazyLoads;
+
+impl OwnedScenario for CompositeLazyLoads {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let targets = dialect.quote_table(CompositeLazyTarget::TABLE_NAME);
+        let owners = dialect.quote_table(CompositeLazyOwner::TABLE_NAME);
+        for table in [&owners, &targets] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                    .await,
+                d,
+            );
+        }
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<CompositeLazyTarget>()
+            .create_table::<CompositeLazyOwner>()
+            .build()
+        {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let mut session = Session::new(CapturingConnection::new(conn));
+        session.add_all(&[
+            CompositeLazyTarget {
+                tenant: 7,
+                id: 11,
+                label: "Correct tuple".into(),
+            },
+            CompositeLazyTarget {
+                tenant: 11,
+                id: 7,
+                label: "Reversed tuple".into(),
+            },
+        ]);
+        for (id, target_id) in [(1, Some(11)), (2, None)] {
+            session.add(&CompositeLazyOwner {
+                id,
+                target_tenant: Some(7),
+                target_id,
+                target: Lazy::empty(),
+            });
+        }
+        expect_outcome(session.commit(cx).await, d);
+        let mut session = Session::new(session.into_connection());
+        let owner = expect_outcome(session.get::<CompositeLazyOwner>(cx, 1_i64).await, d)
+            .expect("stored composite owner");
+        let batch_owner = owner.clone();
+        let mut direct = owner.target.clone();
+        assert_eq!(
+            owner.target.fk_columns(),
+            Some(&["target_key", "tenant"][..])
+        );
+        assert_eq!(
+            owner.target.fk(),
+            Some(&Value::Array(vec![Value::BigInt(11), Value::BigInt(7)])),
+            "{d}: derive retains local mapped-column order"
+        );
+
+        session.connection().clear();
+        assert!(expect_outcome(
+            session.load_lazy(&owner.target, cx).await,
+            d
+        ));
+        let target = owner.target.get().expect("Session-loaded target");
+        assert_eq!(
+            (target.tenant, target.id),
+            (7, 11),
+            "{d}: Session tuple lookup"
+        );
+        assert_eq!(target.label, "Correct tuple");
+        let statements = session.connection().statements();
+        assert_eq!(statements.len(), 1, "{d}: one composite SELECT");
+        assert_eq!(statements[0].1, [Value::BigInt(7), Value::BigInt(11)]);
+
+        session.expunge(target);
+        session.connection().clear();
+        let target = expect_outcome(direct.load(cx, &mut session).await, d)
+            .expect("direct Lazy::load target");
+        assert_eq!(
+            (target.tenant, target.id),
+            (7, 11),
+            "{d}: LazyLoader tuple lookup"
+        );
+        assert_eq!(target.label, "Correct tuple");
+        assert_eq!(session.connection().statements().len(), 1);
+        assert_eq!(
+            session.connection().statements()[0].1,
+            [Value::BigInt(7), Value::BigInt(11)]
+        );
+
+        let mut absent = expect_outcome(session.get::<CompositeLazyOwner>(cx, 2_i64).await, d)
+            .expect("nullable composite owner");
+        assert!(
+            absent.target.is_empty(),
+            "{d}: one NULL FK component is absent"
+        );
+        session.connection().clear();
+        assert!(!expect_outcome(
+            session.load_lazy(&absent.target, cx).await,
+            d
+        ));
+        assert!(expect_outcome(absent.target.load(cx, &mut session).await, d).is_none());
+        assert!(session.connection().statements().is_empty());
+
+        let mut alternate = Lazy::<CompositeLazyTarget>::from_fk_columns(
+            Value::Array(vec![Value::BigInt(7), Value::BigInt(11)]),
+            &["tenant", "label"],
+        );
+        assert!(matches!(
+            session.load_lazy(&alternate, cx).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("alternate-key")
+        ));
+        assert!(matches!(
+            alternate.load(cx, &mut session).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("alternate-key")
+        ));
+        assert!(!alternate.is_loaded());
+        assert!(session.connection().statements().is_empty());
+        assert!(matches!(
+            session.load_many::<CompositeLazyOwner, CompositeLazyTarget, _>(
+                cx, std::slice::from_ref(&batch_owner), |owner| &owner.target
+            ).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("single primary key")
+        ));
+        assert!(!batch_owner.target.is_loaded());
+        assert!(session.connection().statements().is_empty());
+
+        for table in [&owners, &targets] {
+            expect_outcome(
+                session
+                    .connection()
+                    .execute(cx, &format!("DROP TABLE {table}"), &[])
+                    .await,
+                d,
+            );
+        }
     }
 }
 

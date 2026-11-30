@@ -5,7 +5,7 @@
 //! builder, session/UoW, eager/lazy loaders) to generate correct SQL and load
 //! related objects without runtime reflection.
 
-use crate::field::FieldInfo;
+use crate::field::{FieldInfo, InheritanceInfo};
 use crate::{Error, Model, Value};
 use asupersync::{Cx, Outcome};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -220,11 +220,26 @@ pub struct RelationshipInfo {
     /// letting higher layers (query builder, eager loaders) build stable projections for
     /// related models without runtime reflection.
     pub related_fields_fn: fn() -> &'static [FieldInfo],
+
+    /// Function returning the related model's declared primary key column order.
+    ///
+    /// Older hand-written metadata that only supplies fields may leave this empty;
+    /// loaders can then fall back to the fields marked as primary keys.
+    pub related_primary_key_fn: fn() -> &'static [&'static str],
+
+    /// Function returning the related model's relationships for nested eager paths.
+    ///
+    /// A callback avoids recursive constant evaluation for self-referential models
+    /// and pairs of models that refer to each other.
+    pub related_relationships_fn: fn() -> &'static [RelationshipInfo],
+
+    /// Function returning the related model's inheritance configuration.
+    pub related_inheritance_fn: fn() -> InheritanceInfo,
 }
 
 impl PartialEq for RelationshipInfo {
     fn eq(&self, other: &Self) -> bool {
-        // Intentionally ignore `related_fields_fn`: function-pointer equality is not stable
+        // Intentionally ignore metadata callbacks: function-pointer equality is not stable
         // across codegen units and is not part of the semantic identity of a relationship.
         self.name == other.name
             && self.related_table == other.related_table
@@ -248,6 +263,22 @@ impl Eq for RelationshipInfo {}
 impl RelationshipInfo {
     fn empty_related_fields() -> &'static [FieldInfo] {
         &[]
+    }
+
+    fn empty_related_primary_key() -> &'static [&'static str] {
+        &[]
+    }
+
+    fn empty_related_relationships() -> &'static [RelationshipInfo] {
+        &[]
+    }
+
+    fn model_primary_key<M: Model>() -> &'static [&'static str] {
+        M::PRIMARY_KEY
+    }
+
+    fn model_relationships<M: Model>() -> &'static [RelationshipInfo] {
+        M::RELATIONSHIPS
     }
 
     /// Create a new relationship with required fields.
@@ -275,6 +306,9 @@ impl RelationshipInfo {
             cascade: None,
             uselist: None,
             related_fields_fn: Self::empty_related_fields,
+            related_primary_key_fn: Self::empty_related_primary_key,
+            related_relationships_fn: Self::empty_related_relationships,
+            related_inheritance_fn: InheritanceInfo::none,
         }
     }
 
@@ -308,11 +342,25 @@ impl RelationshipInfo {
 
     /// Provide the related model's `Model::fields()` function pointer.
     ///
-    /// Derive macros should set this for relationship fields so query builders can
-    /// project and alias the related columns deterministically.
+    /// Hand-written leaf relationships can use this when only projection metadata
+    /// is available. Use [`Self::related_model`] to support nested paths and the
+    /// related model's declared primary key order and inheritance configuration.
     #[must_use]
     pub const fn related_fields(mut self, f: fn() -> &'static [FieldInfo]) -> Self {
         self.related_fields_fn = f;
+        self
+    }
+
+    /// Supply the complete related model metadata through deferred callbacks.
+    ///
+    /// This is safe in a model's `RELATIONSHIPS` constant even when `M` is the
+    /// declaring model itself: its relationships are read only when traversed.
+    #[must_use]
+    pub const fn related_model<M: Model>(mut self) -> Self {
+        self.related_fields_fn = M::fields;
+        self.related_primary_key_fn = Self::model_primary_key::<M>;
+        self.related_relationships_fn = Self::model_relationships::<M>;
+        self.related_inheritance_fn = M::inheritance;
         self
     }
 
@@ -561,8 +609,72 @@ pub fn validate_back_populates<Source: crate::Model, Target: crate::Model>(
 /// `sqlmodel-core`). `sqlmodel-session` provides the blanket impl.
 pub trait LazyLoader<M: Model> {
     /// Load an object by primary key.
+    ///
+    /// Composite keys use `Value::Array` in `M::PRIMARY_KEY` order. For a
+    /// single-column key an array remains that column's scalar value.
     fn get(&mut self, cx: &Cx, pk: Value)
     -> impl Future<Output = Outcome<Option<M>, Error>> + Send;
+}
+
+/// Resolve a stored foreign key into the related model's declared primary key
+/// order. Alternate unique-key relationships can be eager-loaded, but must not
+/// accidentally query a different row through a primary-key-only lazy loader.
+#[allow(clippy::result_large_err)]
+fn relationship_primary_key<M: Model>(
+    fk: Option<&Value>,
+    columns: Option<&[&str]>,
+) -> crate::Result<Option<Value>> {
+    let Some(fk) = fk else {
+        return Ok(None);
+    };
+    let columns = columns.unwrap_or(M::PRIMARY_KEY);
+    let invalid = |detail: &str| {
+        Error::Custom(format!(
+            "cannot lazily load relationship to `{}` through columns {columns:?}: {detail}; \
+             supported primary-key columns are {:?}",
+            M::TABLE_NAME,
+            M::PRIMARY_KEY
+        ))
+    };
+    if columns.is_empty() || columns.len() != M::PRIMARY_KEY.len() {
+        return Err(invalid(
+            "lookup columns must match the complete primary key",
+        ));
+    }
+    let indexes: Vec<usize> = M::PRIMARY_KEY
+        .iter()
+        .map(|key| {
+            columns
+                .iter()
+                .position(|column| column == key)
+                .ok_or_else(|| invalid("alternate-key lazy loading is not supported"))
+        })
+        .collect::<crate::Result<_>>()?;
+    let values = if columns.len() == 1 {
+        // An array can itself be the value of a single SQL primary-key column.
+        std::slice::from_ref(fk)
+    } else if let Value::Array(values) = fk {
+        if values.len() != columns.len() {
+            return Err(invalid("foreign-key tuple has the wrong number of values"));
+        }
+        values.as_slice()
+    } else {
+        return Err(invalid(
+            "a composite foreign key requires a Value::Array tuple",
+        ));
+    };
+    if values.iter().any(|value| matches!(value, Value::Default)) {
+        return Err(invalid("DEFAULT is not a concrete foreign-key value"));
+    }
+    if values.iter().any(Value::is_null) {
+        return Ok(None);
+    }
+    let mut ordered: Vec<Value> = indexes.iter().map(|&index| values[index].clone()).collect();
+    if ordered.len() == 1 {
+        Ok(ordered.pop())
+    } else {
+        Ok(Some(Value::Array(ordered)))
+    }
 }
 
 /// A related single object (many-to-one or one-to-one).
@@ -571,9 +683,13 @@ pub trait LazyLoader<M: Model> {
 /// - **Empty**: no relationship (`fk_value` is None)
 /// - **Unloaded**: has FK value but not fetched yet (`fk_value` is Some, `loaded` unset)
 /// - **Loaded**: the object has been fetched and cached (`loaded` set)
+///
+/// Cached objects are stored indirectly, so a model can contain `Related<Self>`
+/// or participate in a cycle of related model types.
 pub struct Related<T: Model> {
     fk_value: Option<Value>,
-    loaded: OnceLock<Option<T>>,
+    fk_columns: Option<&'static [&'static str]>,
+    loaded: OnceLock<Option<Box<T>>>,
 }
 
 impl<T: Model> Related<T> {
@@ -582,6 +698,7 @@ impl<T: Model> Related<T> {
     pub const fn empty() -> Self {
         Self {
             fk_value: None,
+            fk_columns: None,
             loaded: OnceLock::new(),
         }
     }
@@ -591,6 +708,20 @@ impl<T: Model> Related<T> {
     pub fn from_fk(fk: impl Into<Value>) -> Self {
         Self {
             fk_value: Some(fk.into()),
+            fk_columns: None,
+            loaded: OnceLock::new(),
+        }
+    }
+
+    /// Store a foreign key in the order of explicit related lookup columns.
+    ///
+    /// The tuple remains available through [`Self::fk`]; primary-key loaders
+    /// use [`Self::lookup_primary_key`] to validate and reorder it.
+    #[must_use]
+    pub fn from_fk_columns(fk: impl Into<Value>, columns: &'static [&'static str]) -> Self {
+        Self {
+            fk_value: Some(fk.into()),
+            fk_columns: Some(columns),
             loaded: OnceLock::new(),
         }
     }
@@ -599,9 +730,10 @@ impl<T: Model> Related<T> {
     #[must_use]
     pub fn loaded(obj: T) -> Self {
         let cell = OnceLock::new();
-        let _ = cell.set(Some(obj));
+        let _ = cell.set(Some(Box::new(obj)));
         Self {
             fk_value: None,
+            fk_columns: None,
             loaded: cell,
         }
     }
@@ -609,7 +741,7 @@ impl<T: Model> Related<T> {
     /// Get the loaded object (None if not loaded or loaded as null).
     #[must_use]
     pub fn get(&self) -> Option<&T> {
-        self.loaded.get().and_then(|o| o.as_ref())
+        self.loaded.get().and_then(|o| o.as_deref())
     }
 
     /// Check if the relationship has been loaded (including loaded-null).
@@ -630,9 +762,25 @@ impl<T: Model> Related<T> {
         self.fk_value.as_ref()
     }
 
+    /// Explicit related lookup columns, or `None` for primary-key order.
+    #[must_use]
+    pub fn fk_columns(&self) -> Option<&'static [&'static str]> {
+        self.fk_columns
+    }
+
+    /// Validate the lookup mapping and return its value in primary-key order.
+    ///
+    /// Alternate-key mappings fail explicitly. A NULL component returns `None`.
+    #[allow(clippy::result_large_err)]
+    pub fn lookup_primary_key(&self) -> crate::Result<Option<Value>> {
+        relationship_primary_key::<T>(self.fk(), self.fk_columns)
+    }
+
     /// Set the loaded object (internal use by query system).
     pub fn set_loaded(&self, obj: Option<T>) -> Result<(), Option<T>> {
-        self.loaded.set(obj)
+        self.loaded
+            .set(obj.map(Box::new))
+            .map_err(|rejected| rejected.map(|obj| *obj))
     }
 }
 
@@ -646,6 +794,7 @@ impl<T: Model + Clone> Clone for Related<T> {
     fn clone(&self) -> Self {
         let cloned = Self {
             fk_value: self.fk_value.clone(),
+            fk_columns: self.fk_columns,
             loaded: OnceLock::new(),
         };
 
@@ -670,6 +819,7 @@ impl<T: Model + fmt::Debug> fmt::Debug for Related<T> {
         f.debug_struct("Related")
             .field("state", &state)
             .field("fk_value", &self.fk_value)
+            .field("fk_columns", &self.fk_columns)
             .field("loaded", &self.get())
             .finish()
     }
@@ -1096,8 +1246,10 @@ impl<'a, T: Model> IntoIterator for &'a RelatedMany<T> {
 pub struct Lazy<T: Model> {
     /// Foreign key value (if any).
     fk_value: Option<Value>,
-    /// Loaded object (cached after first load).
-    loaded: OnceLock<Option<T>>,
+    /// Explicit related lookup columns, if different metadata was supplied.
+    fk_columns: Option<&'static [&'static str]>,
+    /// Loaded object (cached after first load). Indirection permits `Lazy<Self>`.
+    loaded: OnceLock<Option<Box<T>>>,
     /// Whether load() has been called.
     load_attempted: std::sync::atomic::AtomicBool,
 }
@@ -1108,6 +1260,7 @@ impl<T: Model> Lazy<T> {
     pub fn empty() -> Self {
         Self {
             fk_value: None,
+            fk_columns: None,
             loaded: OnceLock::new(),
             load_attempted: std::sync::atomic::AtomicBool::new(false),
         }
@@ -1118,6 +1271,22 @@ impl<T: Model> Lazy<T> {
     pub fn from_fk(fk: impl Into<Value>) -> Self {
         Self {
             fk_value: Some(fk.into()),
+            fk_columns: None,
+            loaded: OnceLock::new(),
+            load_attempted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Store a foreign key in explicit related-column order.
+    ///
+    /// Primary-key permutations are reordered by [`Self::lookup_primary_key`].
+    /// Alternate-key mappings can hold an eagerly loaded value, but attempting
+    /// to load them lazily returns an error before calling the loader.
+    #[must_use]
+    pub fn from_fk_columns(fk: impl Into<Value>, columns: &'static [&'static str]) -> Self {
+        Self {
+            fk_value: Some(fk.into()),
+            fk_columns: Some(columns),
             loaded: OnceLock::new(),
             load_attempted: std::sync::atomic::AtomicBool::new(false),
         }
@@ -1127,9 +1296,10 @@ impl<T: Model> Lazy<T> {
     #[must_use]
     pub fn loaded(obj: T) -> Self {
         let cell = OnceLock::new();
-        let _ = cell.set(Some(obj));
+        let _ = cell.set(Some(Box::new(obj)));
         Self {
             fk_value: None,
+            fk_columns: None,
             loaded: cell,
             load_attempted: std::sync::atomic::AtomicBool::new(true),
         }
@@ -1148,9 +1318,13 @@ impl<T: Model> Lazy<T> {
             return Outcome::Ok(self.get());
         }
 
-        let Some(fk) = self.fk_value.clone() else {
-            let _ = self.set_loaded(None);
-            return Outcome::Ok(None);
+        let fk = match self.lookup_primary_key() {
+            Ok(Some(fk)) => fk,
+            Ok(None) => {
+                let _ = self.set_loaded(None);
+                return Outcome::Ok(None);
+            }
+            Err(error) => return Outcome::Err(error),
         };
 
         match loader.get(cx, fk).await {
@@ -1167,7 +1341,7 @@ impl<T: Model> Lazy<T> {
     /// Get the loaded object (None if not loaded or FK is null).
     #[must_use]
     pub fn get(&self) -> Option<&T> {
-        self.loaded.get().and_then(|o| o.as_ref())
+        self.loaded.get().and_then(|o| o.as_deref())
     }
 
     /// Check if load() has been called.
@@ -1189,17 +1363,31 @@ impl<T: Model> Lazy<T> {
         self.fk_value.as_ref()
     }
 
+    /// Explicit related lookup columns, or `None` for primary-key order.
+    #[must_use]
+    pub fn fk_columns(&self) -> Option<&'static [&'static str]> {
+        self.fk_columns
+    }
+
+    /// Validate the lookup mapping and return its value in primary-key order.
+    ///
+    /// Alternate-key mappings fail explicitly. A NULL component returns `None`.
+    #[allow(clippy::result_large_err)]
+    pub fn lookup_primary_key(&self) -> crate::Result<Option<Value>> {
+        relationship_primary_key::<T>(self.fk(), self.fk_columns)
+    }
+
     /// Set the loaded object (internal use by Session::load_many).
     ///
     /// Returns `Ok(())` if successfully set, `Err` if already loaded.
     pub fn set_loaded(&self, obj: Option<T>) -> Result<(), Option<T>> {
-        match self.loaded.set(obj) {
+        match self.loaded.set(obj.map(Box::new)) {
             Ok(()) => {
                 self.load_attempted
                     .store(true, std::sync::atomic::Ordering::Release);
                 Ok(())
             }
-            Err(v) => Err(v),
+            Err(v) => Err(v.map(|obj| *obj)),
         }
     }
 
@@ -1222,6 +1410,7 @@ impl<T: Model + Clone> Clone for Lazy<T> {
     fn clone(&self) -> Self {
         let cloned = Self {
             fk_value: self.fk_value.clone(),
+            fk_columns: self.fk_columns,
             loaded: OnceLock::new(),
             load_attempted: std::sync::atomic::AtomicBool::new(
                 self.load_attempted
@@ -1250,6 +1439,7 @@ impl<T: Model + fmt::Debug> fmt::Debug for Lazy<T> {
         f.debug_struct("Lazy")
             .field("state", &state)
             .field("fk_value", &self.fk_value)
+            .field("fk_columns", &self.fk_columns)
             .field("loaded", &self.get())
             .field(
                 "load_attempted",
@@ -1398,6 +1588,131 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Clone)]
+    struct CompositeTarget;
+
+    impl Model for CompositeTarget {
+        const TABLE_NAME: &'static str = "composite_targets";
+        const PRIMARY_KEY: &'static [&'static str] = &["tenant", "number"];
+
+        fn fields() -> &'static [FieldInfo] {
+            &[]
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![]
+        }
+
+        fn from_row(_row: &Row) -> Result<Self> {
+            Ok(Self)
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![Value::from(1_i64), Value::from(7_i64)]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn relationship_lookup_preserves_original_columns_and_reorders_primary_key_tuples() {
+        let stored = Value::Array(vec![Value::from(7_i64), Value::from(1_i64)]);
+        let ordered = Value::Array(vec![Value::from(1_i64), Value::from(7_i64)]);
+        let lazy = Lazy::<CompositeTarget>::from_fk_columns(stored.clone(), &["number", "tenant"]);
+        let related =
+            Related::<CompositeTarget>::from_fk_columns(stored.clone(), &["number", "tenant"]);
+        assert_eq!(lazy.lookup_primary_key().unwrap(), Some(ordered.clone()));
+        assert_eq!(related.lookup_primary_key().unwrap(), Some(ordered));
+        assert_eq!(lazy.fk(), Some(&stored));
+        assert_eq!(related.fk(), Some(&stored));
+        assert_eq!(lazy.clone().fk_columns(), Some(&["number", "tenant"][..]));
+        assert_eq!(
+            related.clone().fk_columns(),
+            Some(&["number", "tenant"][..])
+        );
+
+        // The same Value::Array is one value for a one-column primary key.
+        let scalar_array = Lazy::<Team>::from_fk(stored.clone());
+        assert_eq!(scalar_array.lookup_primary_key().unwrap(), Some(stored));
+    }
+
+    #[test]
+    fn relationship_lookup_validates_mapping_tuple_arity_and_null_components() {
+        for value in [
+            Value::from(1_i64),
+            Value::Array(vec![Value::from(1_i64)]),
+            Value::Array(vec![Value::from(1_i64), Value::Default]),
+        ] {
+            assert!(
+                Lazy::<CompositeTarget>::from_fk(value)
+                    .lookup_primary_key()
+                    .is_err()
+            );
+        }
+        let nullable =
+            Lazy::<CompositeTarget>::from_fk(Value::Array(vec![Value::from(1_i64), Value::Null]));
+        assert!(nullable.lookup_primary_key().unwrap().is_none());
+        let alternate = Related::<CompositeTarget>::from_fk_columns(
+            Value::Array(vec![Value::from(1_i64), Value::from(7_i64)]),
+            &["tenant", "external_id"],
+        );
+        let error = alternate.lookup_primary_key().unwrap_err().to_string();
+        assert!(
+            error.contains("alternate-key lazy loading is not supported"),
+            "{error}"
+        );
+        assert!(error.contains("external_id"), "{error}");
+    }
+
+    #[test]
+    fn lazy_alternate_key_remains_eager_readable_but_reset_refuses_a_wrong_primary_key_lookup() {
+        #[derive(Default)]
+        struct Loader {
+            calls: usize,
+        }
+        impl LazyLoader<Team> for Loader {
+            fn get(
+                &mut self,
+                _cx: &Cx,
+                _pk: Value,
+            ) -> impl Future<Output = Outcome<Option<Team>, Error>> + Send {
+                self.calls += 1;
+                async { Outcome::Ok(None) }
+            }
+        }
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        rt.block_on(async {
+            let mut lazy = Lazy::<Team>::from_fk_columns("Avengers", &["name"]);
+            lazy.set_loaded(Some(Team {
+                id: Some(1),
+                name: "Avengers".into(),
+            }))
+            .unwrap();
+            let mut loader = Loader::default();
+            assert!(matches!(
+                lazy.load(&cx, &mut loader).await,
+                Outcome::Ok(Some(_))
+            ));
+            assert_eq!(loader.calls, 0);
+            lazy.reset();
+            let Outcome::Err(error) = lazy.load(&cx, &mut loader).await else {
+                panic!("an alternate lookup must not silently query the primary key");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("alternate-key lazy loading is not supported")
+            );
+            assert_eq!(loader.calls, 0);
+            assert!(!lazy.is_loaded());
+            assert_eq!(lazy.fk(), Some(&Value::from("Avengers")));
+            assert_eq!(lazy.fk_columns(), Some(&["name"][..]));
+        });
+    }
+
     #[test]
     fn test_related_empty_creates_unloaded_state() {
         let rel = Related::<Team>::empty();
@@ -1446,6 +1761,12 @@ mod tests {
         assert!(rel.set_loaded(None).is_ok());
         assert!(rel.is_loaded());
         assert!(rel.set_loaded(None).is_err());
+        let rejected = Team {
+            id: Some(2),
+            name: "Rejected".into(),
+        };
+        assert_eq!(rel.set_loaded(Some(rejected.clone())), Err(Some(rejected)));
+        assert!(rel.get().is_none());
     }
 
     #[test]
@@ -1841,6 +2162,12 @@ mod tests {
         assert!(lazy.set_loaded(None).is_ok());
         assert!(lazy.is_loaded());
         assert!(lazy.set_loaded(None).is_err());
+        let rejected = Team {
+            id: Some(2),
+            name: "Rejected".into(),
+        };
+        assert_eq!(lazy.set_loaded(Some(rejected.clone())), Err(Some(rejected)));
+        assert!(lazy.get().is_none());
     }
 
     #[test]
@@ -2097,6 +2424,143 @@ mod tests {
         assert!(lazy.set_loaded(None).is_err());
     }
 
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct RecursivePerson {
+        id: i64,
+        manager: Lazy<RecursivePerson>,
+        mentor: Related<RecursivePerson>,
+        profile: Related<RecursiveProfile>,
+    }
+
+    impl RecursivePerson {
+        fn new(id: i64) -> Self {
+            Self {
+                id,
+                manager: Lazy::empty(),
+                mentor: Related::empty(),
+                profile: Related::empty(),
+            }
+        }
+    }
+
+    impl Model for RecursivePerson {
+        const TABLE_NAME: &'static str = "recursive_people";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        const RELATIONSHIPS: &'static [RelationshipInfo] = &[
+            RelationshipInfo::new("manager", Self::TABLE_NAME, RelationshipKind::ManyToOne)
+                .related_model::<Self>(),
+            RelationshipInfo::new("mentor", Self::TABLE_NAME, RelationshipKind::ManyToOne)
+                .related_model::<Self>(),
+            RelationshipInfo::new("profile", "recursive_profiles", RelationshipKind::OneToOne)
+                .related_model::<RecursiveProfile>(),
+        ];
+
+        fn fields() -> &'static [FieldInfo] {
+            static FIELDS: &[FieldInfo] =
+                &[FieldInfo::new("id", "id", crate::SqlType::BigInt).primary_key(true)];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![("id", self.id.into())]
+        }
+
+        fn from_row(row: &Row) -> Result<Self> {
+            Ok(Self::new(row.get_named("id")?))
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![self.id.into()]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct RecursiveProfile {
+        id: i64,
+        owner: Lazy<RecursivePerson>,
+    }
+
+    impl Model for RecursiveProfile {
+        const TABLE_NAME: &'static str = "recursive_profiles";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        const RELATIONSHIPS: &'static [RelationshipInfo] = &[RelationshipInfo::new(
+            "owner",
+            RecursivePerson::TABLE_NAME,
+            RelationshipKind::ManyToOne,
+        )
+        .related_model::<RecursivePerson>()];
+
+        fn fields() -> &'static [FieldInfo] {
+            RecursivePerson::fields()
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![("id", self.id.into())]
+        }
+
+        fn from_row(row: &Row) -> Result<Self> {
+            Ok(Self {
+                id: row.get_named("id")?,
+                owner: Lazy::empty(),
+            })
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![self.id.into()]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn to_one_wrappers_support_self_and_mutually_recursive_models() {
+        let manager = RecursivePerson::new(2);
+        manager
+            .mentor
+            .set_loaded(Some(RecursivePerson::new(3)))
+            .unwrap();
+        let mut person = RecursivePerson::new(1);
+        person.manager = Lazy::from_fk(2_i64);
+        person.manager.set_loaded(Some(manager)).unwrap();
+        person
+            .profile
+            .set_loaded(Some(RecursiveProfile {
+                id: 4,
+                owner: Lazy::loaded(RecursivePerson::new(5)),
+            }))
+            .unwrap();
+
+        let cloned = person.clone();
+        assert_eq!(cloned.manager.get().unwrap().mentor.get().unwrap().id, 3);
+        assert_eq!(cloned.profile.get().unwrap().owner.get().unwrap().id, 5);
+        let serialized = serde_json::to_value(&person).unwrap();
+        assert_eq!(serialized["manager"]["mentor"]["id"], 3);
+        assert_eq!(serialized["profile"]["owner"]["id"], 5);
+        let decoded: RecursivePerson = serde_json::from_value(serialized).unwrap();
+        assert_eq!(decoded.manager.get().unwrap().id, 2);
+        assert_eq!(decoded.profile.get().unwrap().owner.get().unwrap().id, 5);
+
+        person.manager.reset();
+        assert!(!person.manager.is_loaded());
+        assert!(person.manager.get().is_none());
+        assert_eq!(person.manager.fk(), Some(&Value::from(2_i64)));
+        assert!(cloned.manager.is_loaded());
+
+        let profile = &RecursivePerson::RELATIONSHIPS[2];
+        let owner = &(profile.related_relationships_fn)()[0];
+        assert_eq!(
+            (owner.related_relationships_fn)(),
+            RecursivePerson::RELATIONSHIPS
+        );
+        assert_eq!((owner.related_primary_key_fn)(), &["id"]);
+    }
+
     // ========================================================================
     // Relationship Lookup Helper Tests
     // ========================================================================
@@ -2110,25 +2574,13 @@ mod tests {
     impl Model for Hero {
         const TABLE_NAME: &'static str = "heroes";
         const PRIMARY_KEY: &'static [&'static str] = &["id"];
-        const RELATIONSHIPS: &'static [RelationshipInfo] = &[RelationshipInfo {
-            name: "team",
-            related_table: "teams",
-            kind: RelationshipKind::ManyToOne,
-            local_key: Some("team_id"),
-            local_keys: None,
-            remote_key: None,
-            remote_keys: None,
-            link_table: None,
-            back_populates: Some("heroes"),
-            lazy: false,
-            cascade_delete: false,
-            passive_deletes: PassiveDeletes::Active,
-            order_by: None,
-            lazy_strategy: None,
-            cascade: None,
-            uselist: None,
-            related_fields_fn: TeamWithRelationships::fields,
-        }];
+        const RELATIONSHIPS: &'static [RelationshipInfo] =
+            &[
+                RelationshipInfo::new("team", "teams", RelationshipKind::ManyToOne)
+                    .local_key("team_id")
+                    .back_populates("heroes")
+                    .related_model::<TeamWithRelationships>(),
+            ];
 
         fn fields() -> &'static [FieldInfo] {
             &[]
@@ -2167,25 +2619,13 @@ mod tests {
     impl Model for TeamWithRelationships {
         const TABLE_NAME: &'static str = "teams";
         const PRIMARY_KEY: &'static [&'static str] = &["id"];
-        const RELATIONSHIPS: &'static [RelationshipInfo] = &[RelationshipInfo {
-            name: "heroes",
-            related_table: "heroes",
-            kind: RelationshipKind::OneToMany,
-            local_key: None,
-            local_keys: None,
-            remote_key: Some("team_id"),
-            remote_keys: None,
-            link_table: None,
-            back_populates: Some("team"),
-            lazy: false,
-            cascade_delete: false,
-            passive_deletes: PassiveDeletes::Active,
-            order_by: None,
-            lazy_strategy: None,
-            cascade: None,
-            uselist: None,
-            related_fields_fn: Hero::fields,
-        }];
+        const RELATIONSHIPS: &'static [RelationshipInfo] =
+            &[
+                RelationshipInfo::new("heroes", "heroes", RelationshipKind::OneToMany)
+                    .remote_key("team_id")
+                    .back_populates("team")
+                    .related_model::<Hero>(),
+            ];
 
         fn fields() -> &'static [FieldInfo] {
             &[]

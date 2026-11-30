@@ -227,7 +227,8 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
     let from_row_body = generate_from_row(model, &core);
     let generated_pk_body = generate_set_generated_primary_key(model, &core);
     // Generate hydrate_relationship implementation (eager loading)
-    let hydrate_body = generate_hydrate_relationship(model, &core);
+    let hydrate_body = generate_hydrate_relationship(model, &core, false);
+    let eager_hydrate_body = generate_hydrate_relationship(model, &core, true);
 
     // Generate primary_key_value implementation
     let pk_value_body = generate_primary_key_value(model, &core);
@@ -328,6 +329,16 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
                 rows: &[#core::Row],
             ) -> #core::Result<()> {
                 #hydrate_body
+            }
+
+            fn hydrate_eager_relationship(
+                &mut self,
+                relationship: &str,
+                rows: &[&#core::Row],
+                prefix: &str,
+                nested: &[#core::EagerRelation],
+            ) -> #core::Result<()> {
+                #eager_hydrate_body
             }
 
             fn primary_key_value(&self) -> Vec<#core::Value> {
@@ -835,14 +846,90 @@ fn generate_from_row(
         })
         .collect();
 
-    // Handle relationship fields with Default (they're not in the DB row)
+    // Relationship objects are not stored in the row, but their local foreign
+    // key columns are. Seed to-one wrappers with the complete typed tuple so a
+    // later lazy load (or reset after eager loading) can resolve the same object.
     let relationship_fields: Vec<_> = model
         .fields
         .iter()
         .filter(|f| f.relationship.is_some())
         .map(|f| {
             let field_name = &f.name;
-            quote::quote! { #field_name: Default::default() }
+            let field_ty = &f.ty;
+            let default = quote::quote! { #field_name: Default::default() };
+            let Some((container, _)) = relationship_container(field_ty) else {
+                return default;
+            };
+            if container == "RelatedMany" {
+                return default;
+            }
+            let rel = f.relationship.as_ref().expect("filtered relationship");
+            let local_columns: Vec<&str> = if let Some(keys) = &rel.local_keys {
+                keys.iter().map(String::as_str).collect()
+            } else if let Some(key) = &rel.foreign_key {
+                vec![key.as_str()]
+            } else {
+                let keys = model.primary_key_fields();
+                if keys.is_empty() {
+                    model.fields.iter()
+                        .find(|field| field.name == "id" && !field.skip)
+                        .map(|field| vec![field.column_name.as_str()])
+                        .unwrap_or_default()
+                } else {
+                    keys.iter().map(|field| field.column_name.as_str()).collect()
+                }
+            };
+            if local_columns.is_empty() {
+                return default;
+            }
+            let values: Vec<_> = local_columns.iter().map(|column| {
+                if let Some(mapped) = model.select_fields().iter()
+                    .find(|field| field.column_name == *column)
+                {
+                    let ty = &mapped.ty;
+                    quote::quote! {
+                        match #row_ident.get_by_name(#column) {
+                            Some(value) if !matches!(value, #core::Value::Null | #core::Value::Default) => {
+                                #core::Value::from(#row_ident.get_named::<#ty>(#column)?)
+                            }
+                            _ => #core::Value::Null,
+                        }
+                    }
+                } else {
+                    quote::quote! {
+                        #row_ident.get_by_name(#column).cloned().unwrap_or(#core::Value::Null)
+                    }
+                }
+            }).collect();
+            let construct = if let Some(columns) = &rel.remote_keys {
+                quote::quote! { <#field_ty>::from_fk_columns(__sm_fk, &[#(#columns),*]) }
+            } else if let Some(column) = &rel.remote_key {
+                quote::quote! { <#field_ty>::from_fk_columns(__sm_fk, &[#column]) }
+            } else {
+                quote::quote! { <#field_ty>::from_fk(__sm_fk) }
+            };
+            let key = if values.len() == 1 {
+                let value = &values[0];
+                quote::quote! {
+                    let __sm_fk = #value;
+                    if matches!(__sm_fk, #core::Value::Null | #core::Value::Default) {
+                        <#field_ty>::empty()
+                    } else {
+                        #construct
+                    }
+                }
+            } else {
+                quote::quote! {
+                    let __sm_values = vec![#(#values),*];
+                    if __sm_values.iter().any(|value| matches!(value, #core::Value::Null | #core::Value::Default)) {
+                        <#field_ty>::empty()
+                    } else {
+                        let __sm_fk = #core::Value::Array(__sm_values);
+                        #construct
+                    }
+                }
+            };
+            quote::quote! { #field_name: { #key } }
         })
         .collect();
 
@@ -1265,17 +1352,23 @@ fn generate_link_table(
     }
 }
 
-/// Generate `Model::hydrate_relationship`: assign each relationship field from
-/// the prefixed rows an eager-loading JOIN produced. Without this the eager
-/// query fetched the related columns and threw them away.
+/// Generate leaf or recursive relationship hydration with identical wrapper
+/// metadata. Recursive hydration keeps full joined rows until descendants have
+/// been decoded; the legacy leaf hook receives already projected related rows.
 fn generate_hydrate_relationship(
     model: &ModelDef,
     core: &proc_macro2::TokenStream,
+    eager: bool,
 ) -> proc_macro2::TokenStream {
     let relationship_fields = model.relationship_fields();
     if relationship_fields.is_empty() {
+        let unused = if eager {
+            quote::quote! { let _ = (rows, prefix, nested); }
+        } else {
+            quote::quote! { let _ = rows; }
+        };
         return quote::quote! {
-            let _ = rows;
+            #unused
             Err(#core::Error::Custom(format!(
                 "model `{}` has no relationship `{relationship}`",
                 <Self as #core::Model>::TABLE_NAME
@@ -1317,11 +1410,20 @@ fn generate_hydrate_relationship(
                 };
                 quote::quote! { <#field_ty>::new(#fk) }
             };
-            quote::quote! {
-                let mut objects = Vec::with_capacity(rows.len());
-                for row in rows {
-                    objects.push(<#related_ty as #core::Model>::from_row(row)?);
+            let decode = if eager {
+                quote::quote! {
+                    let objects = #core::hydrate_eager_rows::<#related_ty>(rows, prefix, nested)?;
                 }
+            } else {
+                quote::quote! {
+                    let mut objects = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        objects.push(<#related_ty as #core::Model>::from_row(row)?);
+                    }
+                }
+            };
+            quote::quote! {
+                #decode
                 let mut loaded = #fresh;
                 let parent_pk = self.primary_key_value();
                 if parent_pk.len() == 1 {
@@ -1333,14 +1435,25 @@ fn generate_hydrate_relationship(
                 self.#field_name = loaded;
             }
         } else {
+            let decode = if eager {
+                quote::quote! {
+                    let object = #core::hydrate_eager_rows::<#related_ty>(rows, prefix, nested)?
+                        .into_iter().next();
+                }
+            } else {
+                quote::quote! {
+                    let object = match rows.first() {
+                        Some(row) => Some(<#related_ty as #core::Model>::from_row(row)?),
+                        None => None,
+                    };
+                }
+            };
             quote::quote! {
-                let object = match rows.first() {
-                    Some(row) => Some(<#related_ty as #core::Model>::from_row(row)?),
-                    None => None,
-                };
-                let loaded = match self.#field_name.fk().cloned() {
-                    Some(fk) => <#field_ty>::from_fk(fk),
-                    None => <#field_ty>::empty(),
+                #decode
+                let loaded = match (self.#field_name.fk().cloned(), self.#field_name.fk_columns()) {
+                    (Some(fk), Some(columns)) => <#field_ty>::from_fk_columns(fk, columns),
+                    (Some(fk), None) => <#field_ty>::from_fk(fk),
+                    (None, _) => <#field_ty>::empty(),
                 };
                 let _ = loaded.set_loaded(object);
                 self.#field_name = loaded;
@@ -1527,7 +1640,7 @@ fn generate_relationships(
                 <#related_ty as #core::Model>::TABLE_NAME,
                 #kind_ts
             )
-            .related_fields(<#related_ty as #core::Model>::fields)
+            .related_model::<#related_ty>()
             #local_key_call
             #remote_key_call
             #back_populates_call
@@ -1930,7 +2043,7 @@ mod crate_path_tests {
         let model = parse_model(&input).expect("composite relationships");
         let core = quote::quote!(custom_facade::__private::core);
         let metadata = generate_relationships(&model, &core).to_string();
-        let hydration = generate_hydrate_relationship(&model, &core).to_string();
+        let hydration = generate_hydrate_relationship(&model, &core, false).to_string();
         let local = quote::quote!(.local_keys(&["owner_tenant", "owner_number"])).to_string();
         let remote = quote::quote!(.remote_keys(&["parent_tenant", "parent_number"])).to_string();
         assert!(metadata.contains(&local), "{metadata}");
@@ -1974,7 +2087,7 @@ mod crate_path_tests {
         let model = parse_model(&input).expect("existing scalar relationships");
         let core = quote::quote!(custom_facade::__private::core);
         let metadata = generate_relationships(&model, &core).to_string();
-        let hydration = generate_hydrate_relationship(&model, &core).to_string();
+        let hydration = generate_hydrate_relationship(&model, &core, false).to_string();
         let link = quote::quote!(custom_facade::__private::core::LinkTableInfo::new(
             "parent_tags",
             "parent_id",
@@ -1988,6 +2101,97 @@ mod crate_path_tests {
         assert!(hydration.contains(&remote_column), "{hydration}");
         syn::parse2::<syn::File>(generate_model_impl(&model))
             .expect("existing scalar derive expansion is valid Rust syntax");
+    }
+
+    #[test]
+    fn recursive_relationship_codegen_uses_deferred_metadata_and_full_joined_rows() {
+        let input: syn::DeriveInput = parse_quote! {
+            #[sqlmodel(table = "employees", crate = "custom_facade")]
+            struct Employee {
+                #[sqlmodel(primary_key)] id: i64,
+                manager_id: Option<i64>,
+                mentor_id: Option<i64>,
+                #[sqlmodel(relationship(model = "Employee", foreign_key = "manager_id"))]
+                manager: Lazy<Employee>,
+                #[sqlmodel(relationship(model = "Employee", foreign_key = "mentor_id"))]
+                mentor: Related<Employee>,
+                #[sqlmodel(relationship(model = "Employee", remote_key = "manager_id"))]
+                reports: RelatedMany<Employee>,
+            }
+        };
+        let model = parse_model(&input).expect("self-referential relationship model");
+        let core = quote::quote!(custom_facade::__private::core);
+        let metadata = generate_relationships(&model, &core).to_string();
+        let callback = quote::quote!(.related_model::<Employee>()).to_string();
+        assert_eq!(metadata.matches(&callback).count(), 3, "{metadata}");
+        assert!(!metadata.contains(":: RELATIONSHIPS"), "{metadata}");
+
+        let hydration = generate_hydrate_relationship(&model, &core, true).to_string();
+        let employee_ty: syn::Type = parse_quote!(Employee);
+        let recurse =
+            quote::quote!(#core::hydrate_eager_rows::<#employee_ty>(rows, prefix, nested)?)
+                .to_string();
+        assert_eq!(hydration.matches(&recurse).count(), 3, "{hydration}");
+        syn::parse2::<syn::File>(generate_model_impl(&model))
+            .expect("complete recursive derive expansion is valid Rust syntax");
+    }
+
+    #[test]
+    fn to_one_row_hydration_seeds_typed_tuples_and_preserves_lookup_columns() {
+        let input: syn::DeriveInput = parse_quote! {
+            #[sqlmodel(crate = "custom_facade")]
+            struct Child {
+                #[sqlmodel(primary_key)] id: i64,
+                #[sqlmodel(column = "owner_number")] owner_id: Option<i32>,
+                owner_tenant: Option<i64>,
+                owner_name: Option<String>,
+                #[sqlmodel(relationship(model = "Parent",
+                    local_keys = ["owner_number", "owner_tenant"],
+                    remote_keys = ["number", "tenant"]))]
+                owner: Lazy<Parent>,
+                #[sqlmodel(relationship(model = "Person", foreign_key = "owner_name", remote_key = "name"))]
+                named_owner: Related<Person>,
+            }
+        };
+        let model = parse_model(&input).expect("typed and alternate-key relationships");
+        let core = quote::quote!(custom_facade::__private::core);
+        let hydration = generate_from_row(&model, &core).to_string();
+        let owner_id_ty: syn::Type = parse_quote!(Option<i32>);
+        assert!(
+            hydration
+                .contains(&quote::quote!(get_named::<#owner_id_ty>("owner_number")).to_string()),
+            "{hydration}"
+        );
+        assert!(
+            hydration.contains(
+                &quote::quote!(from_fk_columns(__sm_fk, &["number", "tenant"])).to_string()
+            ),
+            "{hydration}"
+        );
+        assert!(
+            hydration.contains(&quote::quote!(from_fk_columns(__sm_fk, &["name"])).to_string()),
+            "{hydration}"
+        );
+        assert!(
+            hydration.contains(
+                &quote::quote!(custom_facade::__private::core::Value::Array(__sm_values))
+                    .to_string()
+            ),
+            "{hydration}"
+        );
+        for eager in [false, true] {
+            let replacement = generate_hydrate_relationship(&model, &core, eager).to_string();
+            assert!(
+                replacement.contains(&quote::quote!(self.owner.fk_columns()).to_string()),
+                "{replacement}"
+            );
+            assert!(
+                replacement.contains(&quote::quote!(from_fk_columns(fk, columns)).to_string()),
+                "{replacement}"
+            );
+        }
+        syn::parse2::<syn::File>(generate_model_impl(&model))
+            .expect("complete foreign-key seeding expansion is valid Rust syntax");
     }
 
     #[test]

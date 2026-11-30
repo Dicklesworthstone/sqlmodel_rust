@@ -109,6 +109,7 @@ pub use sqlmodel_core::{
     DumpMode,
     DumpOptions,
     DumpResult,
+    EagerRelation,
     Error,
     Field,
     FieldInfo,
@@ -117,6 +118,9 @@ pub use sqlmodel_core::{
     // Inheritance types
     InheritanceInfo,
     InheritanceStrategy,
+    Lazy,
+    LazyLoader,
+    LinkTableInfo,
     Model,
     ModelDump,
     Outcome,
@@ -124,6 +128,8 @@ pub use sqlmodel_core::{
     // Relationship field types
     Related,
     RelatedMany,
+    RelationshipInfo,
+    RelationshipKind,
     Result,
     Row,
     SqlEnum,
@@ -141,6 +147,7 @@ pub use sqlmodel_core::{
     ValidateOptions,
     ValidateResult,
     Value,
+    hydrate_eager_rows,
 };
 pub use sqlmodel_core::{RetryDecision, RetryPolicy, retry_transaction};
 
@@ -691,6 +698,7 @@ pub mod prelude {
         IsolationLevel,
         Join,
         JoinType,
+        Lazy,
         Migration,
         MigrationRunner,
         Model,
@@ -725,6 +733,8 @@ pub mod prelude {
         Pool,
         PoolConfig,
         RegionId,
+        Related,
+        RelatedMany,
         Result,
         // Retry-on-conflict for MVCC transactions
         RetryPolicy,

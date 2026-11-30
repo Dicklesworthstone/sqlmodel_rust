@@ -70,8 +70,8 @@ pub use fields_set::FieldsSet;
 pub use hybrid::Hybrid;
 pub use identifiers::{quote_ident, quote_ident_mysql, sanitize_identifier};
 pub use model::{
-    AttributeChange, AutoIncrement, ExtraFieldsBehavior, Model, ModelConfig, ModelEvents,
-    SoftDelete, Timestamps,
+    AttributeChange, AutoIncrement, EagerRelation, ExtraFieldsBehavior, Model, ModelConfig,
+    ModelEvents, SoftDelete, Timestamps, hydrate_eager_rows,
 };
 pub use relationship::{
     Lazy, LazyLoader, LinkTableInfo, PassiveDeletes, Related, RelatedMany, RelationshipInfo,

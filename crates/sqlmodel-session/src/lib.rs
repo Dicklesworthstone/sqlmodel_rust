@@ -3278,14 +3278,18 @@ impl<C: Connection> Session<C> {
             return Outcome::Ok(lazy.get().is_some());
         }
 
-        // If no FK, set as empty and return
-        let Some(fk) = lazy.fk().filter(|fk| !matches!(fk, Value::Null)) else {
-            let _ = lazy.set_loaded(None);
-            return Outcome::Ok(false);
+        // Validate declared remote columns before issuing SQL. Composite FK
+        // components may need reordering to the related model's PK order.
+        let fk = match lazy.lookup_primary_key() {
+            Ok(Some(fk)) => fk,
+            Ok(None) => {
+                let _ = lazy.set_loaded(None);
+                return Outcome::Ok(false);
+            }
+            Err(error) => return Outcome::Err(error),
         };
 
-        // Fetch from database using get()
-        let obj = match self.get::<T>(cx, fk.clone()).await {
+        let obj = match <Self as LazyLoader<T>>::get(self, cx, fk).await {
             Outcome::Ok(obj) => obj,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -3343,16 +3347,19 @@ impl<C: Connection> Session<C> {
         self.record_lazy_load(P::TABLE_NAME, T::TABLE_NAME);
         // Collect all FK values that need loading
         let mut fk_values: Vec<Value> = Vec::new();
-        let mut fk_indices: Vec<usize> = Vec::new();
+        let mut load_keys: Vec<(usize, Option<Value>)> = Vec::new();
 
         for (idx, obj) in objects.iter().enumerate() {
             let lazy = accessor(obj);
-            if !lazy.is_loaded()
-                && !lazy.is_empty()
-                && let Some(fk) = lazy.fk()
-            {
-                fk_values.push(fk.clone());
-                fk_indices.push(idx);
+            if !lazy.is_loaded() {
+                let key = match lazy.lookup_primary_key() {
+                    Ok(key) => key,
+                    Err(error) => return Outcome::Err(error),
+                };
+                if let Some(fk) = &key {
+                    fk_values.push(fk.clone());
+                }
+                load_keys.push((idx, key));
             }
         }
 
@@ -3366,12 +3373,9 @@ impl<C: Connection> Session<C> {
         );
 
         if fk_values.is_empty() {
-            // Nothing to load - mark all empty/loaded Lazy fields
-            for obj in objects {
-                let lazy = accessor(obj);
-                if !lazy.is_loaded() && lazy.is_empty() {
-                    let _ = lazy.set_loaded(None);
-                }
+            // Validate every mapping before publishing even empty caches.
+            for (index, _) in load_keys {
+                let _ = accessor(&objects[index]).set_loaded(None);
             }
             return Outcome::Ok(0);
         }
@@ -3461,20 +3465,19 @@ impl<C: Connection> Session<C> {
 
         // Populate each Lazy field
         let mut loaded_count = 0;
-        for obj in objects {
-            let lazy = accessor(obj);
-            if !lazy.is_loaded() {
-                if let Some(fk) = lazy.fk() {
-                    let fk_hash = hash_values(std::slice::from_ref(fk));
-                    let related = lookup.get(&fk_hash).cloned();
-                    let found = related.is_some();
-                    let _ = lazy.set_loaded(related);
-                    if found {
-                        loaded_count += 1;
-                    }
-                } else {
-                    let _ = lazy.set_loaded(None);
-                }
+        for (index, key) in load_keys {
+            let lazy = accessor(&objects[index]);
+            if lazy.is_loaded() {
+                continue;
+            }
+            let related = key.and_then(|fk| {
+                let fk_hash = hash_values(std::slice::from_ref(&fk));
+                lookup.get(&fk_hash).cloned()
+            });
+            let found = related.is_some();
+            let _ = lazy.set_loaded(related);
+            if found {
+                loaded_count += 1;
             }
         }
 
@@ -4715,12 +4718,15 @@ where
     C: Connection,
     M: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
 {
-    fn get(
-        &mut self,
-        cx: &Cx,
-        pk: Value,
-    ) -> impl Future<Output = Outcome<Option<M>, Error>> + Send {
-        Session::get(self, cx, pk)
+    async fn get(&mut self, cx: &Cx, pk: Value) -> Outcome<Option<M>, Error> {
+        match pk {
+            // An array is a tuple only for a multi-column primary key.
+            // A single array-typed PK remains one bound SQL value.
+            Value::Array(values) if M::PRIMARY_KEY.len() > 1 => {
+                self.get_by_pk::<M>(cx, &values).await
+            }
+            value => Session::get(self, cx, value).await,
+        }
     }
 }
 
@@ -5067,6 +5073,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct MockState {
         query_calls: usize,
+        queried: Vec<(String, Vec<Value>)>,
         last_sql: Option<String>,
         execute_calls: usize,
         executed: Vec<(String, Vec<Value>)>,
@@ -5133,6 +5140,7 @@ mod tests {
                     let mut guard = state.lock().expect("lock poisoned");
                     guard.query_calls += 1;
                     guard.last_sql = Some(sql.clone());
+                    guard.queried.push((sql.clone(), params.clone()));
                     if let Some(outcome) = guard
                         .query_outcome
                         .take()
@@ -6646,6 +6654,202 @@ mod tests {
                     );
                 });
             }
+        }
+    }
+
+    #[test]
+    fn lazy_loaders_resolve_composite_foreign_keys_in_primary_key_order() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for loader in ["session", "lazy"] {
+            for reversed in [false, true] {
+                let state = Arc::new(Mutex::new(MockState::default()));
+                let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+                let (values, columns): (Vec<Value>, &'static [&'static str]) = if reversed {
+                    (vec![Value::BigInt(9), Value::BigInt(7)], &["id2", "id1"])
+                } else {
+                    (vec![Value::BigInt(7), Value::BigInt(9)], &["id1", "id2"])
+                };
+                let stored_fk = Value::Array(values);
+                let mut lazy = Lazy::<TeamComposite>::from_fk_columns(stored_fk.clone(), columns);
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+                    vec!["id1".into(), "id2".into()],
+                    vec![Value::Int(7), Value::Int(9)],
+                )]));
+                rt.block_on(async {
+                    if loader == "session" {
+                        assert!(unwrap_outcome(session.load_lazy(&lazy, &cx).await));
+                    } else {
+                        assert!(unwrap_outcome(lazy.load(&cx, &mut session).await).is_some());
+                    }
+                    let target = lazy.get().expect("composite target");
+                    assert_eq!((target.id1, target.id2), (Some(7), Some(9)));
+                    assert_eq!(lazy.fk(), Some(&stored_fk), "original relationship order");
+                    let cached = unwrap_outcome(
+                        session
+                            .get_by_pk::<TeamComposite>(&cx, &[Value::Int(7), Value::BigInt(9)])
+                            .await,
+                    )
+                    .expect("identity-map target");
+                    assert_eq!((cached.id1, cached.id2), (Some(7), Some(9)));
+                    assert!(unwrap_outcome(session.load_lazy(&lazy, &cx).await));
+                });
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.query_calls, 1, "{loader}: reversed={reversed}");
+                assert_eq!(guard.queried[0].1, [Value::BigInt(7), Value::BigInt(9)]);
+                assert!(guard.queried[0].0.contains("\"id1\" = $1 AND \"id2\" = $2"));
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_loaders_reject_alternate_keys_before_sql_but_preserve_eager_caches() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for loader in ["session", "lazy"] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            // The numeric FK could otherwise return Team(id=1), even though
+            // this relationship explicitly targets the non-PK name column.
+            let mut lazy = Lazy::<Team>::from_fk_columns(1_i64, &["name"]);
+            rt.block_on(async {
+                if loader == "session" {
+                    assert!(matches!(
+                        session.load_lazy(&lazy, &cx).await,
+                        Outcome::Err(Error::Custom(message)) if message.contains("alternate-key")
+                    ));
+                } else {
+                    assert!(matches!(
+                        lazy.load(&cx, &mut session).await,
+                        Outcome::Err(Error::Custom(message)) if message.contains("alternate-key")
+                    ));
+                }
+                assert!(!lazy.is_loaded());
+                assert_eq!(session.tracked_count(), 0);
+                let eager = Team {
+                    id: Some(23),
+                    name: "1".into(),
+                };
+                lazy.set_loaded(Some(eager.clone())).expect("eager value");
+                if loader == "session" {
+                    assert!(unwrap_outcome(session.load_lazy(&lazy, &cx).await));
+                    assert_eq!(lazy.get(), Some(&eager));
+                } else {
+                    assert_eq!(
+                        unwrap_outcome(lazy.load(&cx, &mut session).await),
+                        Some(&eager)
+                    );
+                }
+            });
+            assert_eq!(state.lock().unwrap().query_calls, 0, "{loader}");
+        }
+    }
+
+    #[test]
+    fn load_many_validates_all_lookup_mappings_before_publishing_any_cache() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let heroes = [
+            Hero {
+                id: Some(1),
+                team: Lazy::empty(),
+            },
+            Hero {
+                id: Some(2),
+                team: Lazy::from_fk_columns(1_i64, &["id"]),
+            },
+            Hero {
+                id: Some(3),
+                team: Lazy::from_fk_columns(1_i64, &["name"]),
+            },
+        ];
+        rt.block_on(async {
+            assert!(matches!(
+                session.load_many::<Hero, Team, _>(&cx, &heroes, |hero| &hero.team).await,
+                Outcome::Err(Error::Custom(message)) if message.contains("alternate-key")
+            ));
+            assert!(heroes.iter().all(|hero| !hero.team.is_loaded()));
+            assert_eq!(session.tracked_count(), 0);
+            assert_eq!(state.lock().unwrap().query_calls, 0);
+
+            let eager = Team {
+                id: Some(23),
+                name: "1".into(),
+            };
+            heroes[2]
+                .team
+                .set_loaded(Some(eager.clone()))
+                .expect("eager target");
+            assert_eq!(
+                unwrap_outcome(
+                    session
+                        .load_many::<Hero, Team, _>(&cx, &heroes, |hero| &hero.team)
+                        .await
+                ),
+                1
+            );
+            assert!(heroes[0].team.is_loaded());
+            assert!(heroes[0].team.get().is_none());
+            assert_eq!(heroes[1].team.get().unwrap().id, Some(1));
+            assert_eq!(heroes[2].team.get(), Some(&eager));
+        });
+        assert_eq!(state.lock().unwrap().query_calls, 1);
+    }
+
+    #[test]
+    fn lazy_loader_keeps_a_single_array_primary_key_as_one_parameter() {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        struct ArrayKey {
+            id: Value,
+        }
+
+        impl Model for ArrayKey {
+            const TABLE_NAME: &'static str = "array_keys";
+            const PRIMARY_KEY: &'static [&'static str] = &["id"];
+            fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+                &[]
+            }
+            fn to_row(&self) -> Vec<(&'static str, Value)> {
+                vec![("id", self.id.clone())]
+            }
+            fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+                Ok(Self {
+                    id: row.get_named("id")?,
+                })
+            }
+            fn primary_key_value(&self) -> Vec<Value> {
+                vec![self.id.clone()]
+            }
+            fn is_new(&self) -> bool {
+                false
+            }
+        }
+
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for loader in ["session", "lazy"] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let key = Value::Array(vec![Value::BigInt(7), Value::BigInt(9)]);
+            let mut lazy = Lazy::<ArrayKey>::from_fk_columns(key.clone(), &["id"]);
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+                vec!["id".into()],
+                vec![key.clone()],
+            )]));
+            rt.block_on(async {
+                if loader == "session" {
+                    assert!(unwrap_outcome(session.load_lazy(&lazy, &cx).await));
+                } else {
+                    assert!(unwrap_outcome(lazy.load(&cx, &mut session).await).is_some());
+                }
+            });
+            assert_eq!(lazy.get().unwrap().id, key);
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.queried[0].1, [key]);
+            assert!(guard.queried[0].0.contains("\"id\" = $1"));
+            assert!(!guard.queried[0].0.contains("$2"));
         }
     }
 

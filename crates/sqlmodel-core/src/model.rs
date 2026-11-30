@@ -9,6 +9,107 @@ use crate::field::{FieldInfo, InheritanceInfo};
 use crate::relationship::RelationshipInfo;
 use crate::row::Row;
 use crate::value::Value;
+use std::collections::{HashMap, HashSet};
+
+/// One resolved relationship in an eager-loading projection tree.
+///
+/// The prefix identifies this path's columns in the joined row. Different paths
+/// to the same model have distinct prefixes so their objects cannot be mixed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EagerRelation {
+    /// The relationship field on the containing model.
+    pub relationship: &'static str,
+    /// The SQL projection prefix, without its trailing `__` separator.
+    pub prefix: String,
+    /// Relationships to hydrate on each object loaded at this path.
+    pub nested: Vec<EagerRelation>,
+}
+
+/// Reconstruct a model graph from joined rows without discarding nested fanout.
+///
+/// Every occurrence of an identity remains in its row group until all requested
+/// descendants have been hydrated. A child repeated by two joined collections
+/// is returned once, while both collections still receive every joined row.
+/// Result ordering follows the first occurrence of each model in `rows`.
+///
+/// Columns for `M` must have the supplied `prefix`, followed by `__`. An all-NULL
+/// projection represents an absent LEFT JOIN target. Missing projections and
+/// malformed rows are errors. Models without a primary key are grouped by their
+/// mapped row values. Joined-inheritance parent projections are retained for
+/// `Model::from_row`.
+#[allow(clippy::result_large_err)]
+pub fn hydrate_eager_rows<M: Model>(
+    rows: &[&Row],
+    prefix: &str,
+    includes: &[EagerRelation],
+) -> Result<Vec<M>> {
+    let mut identities = HashMap::<String, usize>::new();
+    let mut groups: Vec<(M, Vec<&Row>)> = Vec::new();
+    for &row in rows {
+        let Some(projected) = eager_projection(row, prefix, M::inheritance())? else {
+            continue;
+        };
+        let model = M::from_row(&projected)?;
+        let primary_key = model.primary_key_value();
+        let identity = if primary_key.is_empty() {
+            format!("{:?}", model.to_row())
+        } else {
+            format!("{primary_key:?}")
+        };
+        if let Some(&index) = identities.get(&identity) {
+            groups[index].1.push(row);
+        } else {
+            identities.insert(identity, groups.len());
+            groups.push((model, vec![row]));
+        }
+    }
+
+    let mut models = Vec::with_capacity(groups.len());
+    for (mut model, joined_rows) in groups {
+        for include in includes {
+            model.hydrate_eager_relationship(
+                include.relationship,
+                &joined_rows,
+                &include.prefix,
+                &include.nested,
+            )?;
+        }
+        models.push(model);
+    }
+    Ok(models)
+}
+
+#[allow(clippy::result_large_err)]
+fn eager_projection(row: &Row, prefix: &str, inheritance: InheritanceInfo) -> Result<Option<Row>> {
+    if !row.has_prefix(prefix) {
+        return Err(crate::Error::Custom(format!(
+            "missing eager projection for prefix `{prefix}`"
+        )));
+    }
+    let projected = row.subset_by_prefix(prefix);
+    if projected.values().all(Value::is_null) {
+        return Ok(None);
+    }
+
+    if inheritance.strategy.requires_join()
+        && let Some(parent) = inheritance.parent
+        && !projected.has_prefix(parent)
+    {
+        // Joined-inheritance root SELECTs project parent columns under their
+        // physical table prefix. Keep that prefix for the embedded parent decoder.
+        let parent_prefix = format!("{parent}__");
+        let (columns, values) = projected
+            .iter()
+            .chain(
+                row.iter()
+                    .filter(|(name, _)| name.starts_with(&parent_prefix)),
+            )
+            .map(|(name, value)| (name.to_owned(), value.clone()))
+            .unzip();
+        return Ok(Some(Row::new(columns, values)));
+    }
+    Ok(Some(projected))
+}
 
 /// Behavior for handling extra fields during validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -240,6 +341,76 @@ pub trait Model: Sized + Send + Sync {
             "model `{}` has no eager hydration for relationship `{relationship}`",
             Self::TABLE_NAME
         )))
+    }
+
+    /// Hydrate a relationship path from the complete joined rows for this model.
+    ///
+    /// Generated implementations recursively call [`hydrate_eager_rows`] for
+    /// the related type before assigning its wrapper. The full rows must remain
+    /// available until nested collections have been populated.
+    ///
+    /// The default supports hand-written leaf hydration through
+    /// [`Self::hydrate_relationship`], removing NULL targets and duplicate child
+    /// identities. Hand-written models must override this hook for nested paths;
+    /// otherwise a nested request fails explicitly.
+    #[allow(clippy::result_large_err)]
+    fn hydrate_eager_relationship(
+        &mut self,
+        relationship: &str,
+        rows: &[&Row],
+        prefix: &str,
+        nested: &[EagerRelation],
+    ) -> Result<()> {
+        if !nested.is_empty() {
+            return Err(crate::Error::Custom(format!(
+                "model `{}` has no nested eager hydration for relationship `{relationship}`",
+                Self::TABLE_NAME
+            )));
+        }
+        let info = Self::RELATIONSHIPS
+            .iter()
+            .find(|info| info.name == relationship)
+            .ok_or_else(|| {
+                crate::Error::Custom(format!(
+                    "model `{}` has no relationship `{relationship}`",
+                    Self::TABLE_NAME
+                ))
+            })?;
+        let declared_keys = (info.related_primary_key_fn)();
+        let keys: Vec<&str> = if declared_keys.is_empty() {
+            (info.related_fields_fn)()
+                .iter()
+                .filter(|field| field.primary_key)
+                .map(|field| field.column_name)
+                .collect()
+        } else {
+            declared_keys.to_vec()
+        };
+        let mut seen = HashSet::new();
+        let mut related_rows = Vec::new();
+        for &row in rows {
+            let Some(projected) = eager_projection(row, prefix, (info.related_inheritance_fn)())?
+            else {
+                continue;
+            };
+            let values: Vec<&Value> = if keys.is_empty() {
+                projected.values().collect()
+            } else {
+                keys.iter()
+                    .map(|key| {
+                        projected.get_by_name(key).ok_or_else(|| {
+                            crate::Error::Custom(format!(
+                                "missing eager primary key column `{prefix}__{key}`"
+                            ))
+                        })
+                    })
+                    .collect::<Result<_>>()?
+            };
+            if seen.insert(format!("{values:?}")) {
+                related_rows.push(projected);
+            }
+        }
+        self.hydrate_relationship(relationship, &related_rows)
     }
 
     /// Get the value of the primary key field(s).
@@ -497,6 +668,277 @@ mod tests {
             err.to_string()
                 .contains("no eager hydration for relationship `team`"),
             "{err}"
+        );
+    }
+
+    #[derive(Debug)]
+    struct EagerNode {
+        tenant: i64,
+        id: i64,
+        children: Vec<EagerNode>,
+        siblings: Vec<EagerNode>,
+    }
+
+    impl Model for EagerNode {
+        const TABLE_NAME: &'static str = "nodes";
+        const PRIMARY_KEY: &'static [&'static str] = &["tenant", "id"];
+        const RELATIONSHIPS: &'static [RelationshipInfo] = &[
+            RelationshipInfo::new("children", "nodes", crate::RelationshipKind::OneToMany)
+                .related_model::<Self>(),
+            RelationshipInfo::new("siblings", "nodes", crate::RelationshipKind::OneToMany)
+                .related_model::<Self>(),
+        ];
+
+        fn fields() -> &'static [FieldInfo] {
+            static FIELDS: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("tenant", "tenant", SqlType::BigInt).primary_key(true),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![("id", self.id.into()), ("tenant", self.tenant.into())]
+        }
+
+        fn from_row(row: &Row) -> Result<Self> {
+            Ok(Self {
+                tenant: row.get_named("tenant")?,
+                id: row.get_named("id")?,
+                children: Vec::new(),
+                siblings: Vec::new(),
+            })
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![self.tenant.into(), self.id.into()]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+
+        fn hydrate_eager_relationship(
+            &mut self,
+            relationship: &str,
+            rows: &[&Row],
+            prefix: &str,
+            nested: &[EagerRelation],
+        ) -> Result<()> {
+            match relationship {
+                "children" => self.children = hydrate_eager_rows(rows, prefix, nested)?,
+                "siblings" => self.siblings = hydrate_eager_rows(rows, prefix, nested)?,
+                other => return Err(crate::Error::Custom(format!("unknown path {other}"))),
+            }
+            Ok(())
+        }
+    }
+
+    fn eager_row(
+        root: (i64, i64),
+        child: Option<(i64, i64)>,
+        grandchild: Option<(i64, i64)>,
+        sibling: Option<(i64, i64)>,
+    ) -> Row {
+        let mut names = Vec::new();
+        let mut values = Vec::new();
+        for (prefix, key) in [
+            ("roots", Some(root)),
+            ("kids", child),
+            ("leaves", grandchild),
+            ("siblings", sibling),
+        ] {
+            names.extend([format!("{prefix}__tenant"), format!("{prefix}__id")]);
+            let (tenant, id) = key.map_or((Value::Null, Value::Null), |(tenant, id)| {
+                (tenant.into(), id.into())
+            });
+            values.extend([tenant, id]);
+        }
+        Row::new(names, values)
+    }
+
+    #[test]
+    fn eager_hydration_preserves_nested_and_sibling_fanout_with_composite_identities() {
+        let mut rows = Vec::new();
+        for sibling in [100, 101] {
+            for grandchild in [90, 91] {
+                rows.push(eager_row(
+                    (1, 1),
+                    Some((1, 7)),
+                    Some((1, grandchild)),
+                    Some((1, sibling)),
+                ));
+            }
+            rows.push(eager_row(
+                (1, 1),
+                Some((2, 7)),
+                Some((2, 92)),
+                Some((1, sibling)),
+            ));
+        }
+        rows.push(eager_row((1, 2), None, None, None));
+        let includes = [
+            EagerRelation {
+                relationship: "children",
+                prefix: "kids".into(),
+                nested: vec![EagerRelation {
+                    relationship: "children",
+                    prefix: "leaves".into(),
+                    nested: vec![],
+                }],
+            },
+            EagerRelation {
+                relationship: "siblings",
+                prefix: "siblings".into(),
+                nested: vec![],
+            },
+        ];
+        let borrowed: Vec<&Row> = rows.iter().collect();
+        let models = hydrate_eager_rows::<EagerNode>(&borrowed, "roots", &includes).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, 1);
+        assert_eq!(models[1].id, 2);
+        let children = &models[0].children;
+        assert_eq!(children.len(), 2);
+        assert_eq!((children[0].tenant, children[0].id), (1, 7));
+        assert_eq!((children[1].tenant, children[1].id), (2, 7));
+        assert_eq!(
+            children[0]
+                .children
+                .iter()
+                .map(|node| node.id)
+                .collect::<Vec<_>>(),
+            vec![90, 91]
+        );
+        assert_eq!(children[1].children[0].id, 92);
+        assert_eq!(
+            models[0]
+                .siblings
+                .iter()
+                .map(|node| node.id)
+                .collect::<Vec<_>>(),
+            vec![100, 101]
+        );
+        assert!(models[1].children.is_empty());
+        assert!(models[1].siblings.is_empty());
+    }
+
+    #[test]
+    fn related_model_callbacks_preserve_declared_keys_and_self_references() {
+        let relation = &EagerNode::RELATIONSHIPS[0];
+        assert_eq!((relation.related_primary_key_fn)(), &["tenant", "id"]);
+        assert_eq!((relation.related_fields_fn)()[0].column_name, "id");
+        let nested = (relation.related_relationships_fn)();
+        assert_eq!(nested, EagerNode::RELATIONSHIPS);
+        assert_eq!((nested[0].related_relationships_fn)(), nested);
+    }
+
+    #[derive(Debug)]
+    struct LegacyParent {
+        children: Vec<EagerNode>,
+    }
+
+    impl Model for LegacyParent {
+        const TABLE_NAME: &'static str = "legacy_parents";
+        const PRIMARY_KEY: &'static [&'static str] = &[];
+        const RELATIONSHIPS: &'static [RelationshipInfo] =
+            &[
+                RelationshipInfo::new("children", "nodes", crate::RelationshipKind::OneToMany)
+                    .related_fields(EagerNode::fields),
+            ];
+
+        fn fields() -> &'static [FieldInfo] {
+            &[]
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![]
+        }
+
+        fn from_row(_row: &Row) -> Result<Self> {
+            Ok(Self { children: vec![] })
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+
+        fn hydrate_relationship(&mut self, relationship: &str, rows: &[Row]) -> Result<()> {
+            assert_eq!(relationship, "children");
+            self.children = rows
+                .iter()
+                .map(EagerNode::from_row)
+                .collect::<Result<_>>()?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn manual_leaf_hydration_deduplicates_and_refuses_unsupported_nested_paths() {
+        let rows = [
+            eager_row((1, 1), Some((1, 7)), None, Some((1, 100))),
+            eager_row((1, 1), Some((1, 7)), None, Some((1, 101))),
+            eager_row((1, 1), Some((2, 7)), None, None),
+            eager_row((1, 1), None, None, None),
+        ];
+        let borrowed: Vec<&Row> = rows.iter().collect();
+        let mut model = LegacyParent { children: vec![] };
+        model
+            .hydrate_eager_relationship("children", &borrowed, "kids", &[])
+            .unwrap();
+        assert_eq!(model.children.len(), 2);
+        let nested = [EagerRelation {
+            relationship: "children",
+            prefix: "leaves".into(),
+            nested: vec![],
+        }];
+        let error = model
+            .hydrate_eager_relationship("children", &borrowed, "kids", &nested)
+            .unwrap_err();
+        assert!(error.to_string().contains("no nested eager hydration"));
+        assert_eq!(model.children.len(), 2);
+    }
+
+    #[test]
+    fn eager_hydration_reports_missing_projections_and_invalid_rows() {
+        let row = eager_row((1, 1), None, None, None);
+        let error = hydrate_eager_rows::<EagerNode>(&[&row], "missing", &[]).unwrap_err();
+        assert!(error.to_string().contains("missing eager projection"));
+        let malformed = Row::new(
+            vec!["roots__tenant".into(), "roots__id".into()],
+            vec![Value::from(1_i64), Value::Text("invalid id".into())],
+        );
+        assert!(hydrate_eager_rows::<EagerNode>(&[&malformed], "roots", &[]).is_err());
+        let mut legacy = LegacyParent { children: vec![] };
+        let missing_key = Row::new(vec!["kids__id".into()], vec![Value::from(1_i64)]);
+        let error = legacy
+            .hydrate_eager_relationship("children", &[&missing_key], "kids", &[])
+            .unwrap_err();
+        assert!(error.to_string().contains("kids__tenant"));
+    }
+
+    #[test]
+    fn eager_projection_retains_joined_inheritance_parent_columns() {
+        let row = Row::new(
+            vec!["employees__id".into(), "people__name".into()],
+            vec![Value::from(1_i64), Value::Text("Alice".into())],
+        );
+        let mut inheritance = InheritanceInfo::joined_table();
+        inheritance.parent = Some("people");
+        let projected = eager_projection(&row, "employees", inheritance)
+            .unwrap()
+            .unwrap();
+        assert_eq!(projected.get_named::<i64>("id").unwrap(), 1);
+        assert_eq!(
+            projected
+                .subset_by_prefix("people")
+                .get_named::<String>("name")
+                .unwrap(),
+            "Alice"
         );
     }
 
