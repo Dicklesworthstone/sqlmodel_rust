@@ -596,6 +596,20 @@ impl FromValue for Vec<u8> {
     }
 }
 
+// Use the same element checks for native arrays and the JSON representations
+// returned by the SQLite and MySQL drivers.
+macro_rules! impl_array_from_value {
+    ($($element:ty),+ $(,)?) => {
+        $(impl FromValue for Vec<$element> {
+            fn from_value(value: &Value) -> Result<Self> {
+                Self::try_from(value.clone())
+            }
+        })+
+    };
+}
+
+impl_array_from_value!(String, i32, i64, bool, f64);
+
 impl<T: FromValue> FromValue for Option<T> {
     fn from_value(value: &Value) -> Result<Self> {
         if value.is_null() {
@@ -700,6 +714,47 @@ mod tests {
         // Typed name access
         assert_eq!(row.get_named::<i32>("id").unwrap(), 42);
         assert_eq!(row.get_named::<String>("name").unwrap(), "Bob");
+    }
+
+    #[test]
+    fn typed_vector_columns_round_trip_through_rows() {
+        let row = Row::new(
+            [
+                "words", "ints", "wide", "flags", "floats", "empty", "absent", "bytes", "bad",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            vec![
+                Value::from(vec!["hello".to_owned()]),
+                Value::Text("[1,-7]".into()),
+                Value::from(vec![i64::MAX]),
+                Value::Json(serde_json::json!([true, false])),
+                Value::from(vec![1.5_f64]),
+                Value::from(Vec::<i32>::new()),
+                Value::Null,
+                Value::Bytes(vec![0, 128, 255]),
+                Value::Text("[1,false]".into()),
+            ],
+        );
+
+        assert_eq!(row.get_named::<Vec<String>>("words").unwrap(), ["hello"]);
+        assert_eq!(
+            row.get_named::<Option<Vec<i32>>>("ints").unwrap(),
+            Some(vec![1, -7])
+        );
+        assert_eq!(row.get_named::<Vec<i64>>("wide").unwrap(), [i64::MAX]);
+        assert_eq!(row.get_named::<Vec<bool>>("flags").unwrap(), [true, false]);
+        assert_eq!(row.get_named::<Vec<f64>>("floats").unwrap(), [1.5]);
+        assert_eq!(
+            row.get_named::<Option<Vec<i32>>>("empty").unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(row.get_named::<Option<Vec<i32>>>("absent").unwrap(), None);
+        assert_eq!(row.get_named::<Vec<u8>>("bytes").unwrap(), [0, 128, 255]);
+        assert!(
+            matches!(row.get_named::<Vec<i32>>("bad"), Err(Error::Type(e))
+            if e.column.as_deref() == Some("bad"))
+        );
     }
 
     /// Servers report unquoted identifiers in their own case (MySQL returns
