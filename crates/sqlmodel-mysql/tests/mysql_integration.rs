@@ -750,3 +750,39 @@ fn mysql_parameterized_queries_are_prepared_once_and_executed_per_call() {
         assert!(evicted >= 8, "evicted statements are closed, got {evicted}");
     });
 }
+
+#[test]
+#[ignore = "requires SQLMODEL_TEST_MYSQL_URL (run with -- --ignored)"]
+fn prepared_select_star_tracks_schema_changes() {
+    let cfg = common::require_mysql_config();
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+
+    rt.block_on(async {
+        let conn = unwrap_outcome(SharedMySqlConnection::connect(&cx, cfg).await);
+        let table = test_table_name("sqlmodel_reprepare");
+        let create = format!("CREATE TEMPORARY TABLE `{table}` (id INT PRIMARY KEY)");
+        let insert = format!("INSERT INTO `{table}` VALUES (3)");
+        unwrap_outcome(conn.execute(&cx, &create, &[]).await);
+        unwrap_outcome(conn.execute(&cx, &insert, &[]).await);
+
+        let sql = format!("SELECT * FROM `{table}` WHERE id = ?");
+        let stmt = unwrap_outcome(conn.prepare(&cx, &sql).await);
+        let arg = [Value::Int(3)];
+        let before = unwrap_outcome(conn.query_prepared(&cx, &stmt, &arg).await);
+        assert_eq!(before[0].get_named::<i64>("id").unwrap(), 3);
+
+        let add = format!("ALTER TABLE `{table}` ADD COLUMN label VARCHAR(12) DEFAULT 'new' FIRST");
+        unwrap_outcome(conn.execute(&cx, &add, &[]).await);
+        let after = unwrap_outcome(conn.query_prepared(&cx, &stmt, &arg).await);
+        assert_eq!(after[0].get_named::<String>("label").unwrap(), "new");
+        assert_eq!(after[0].get_named::<i64>("id").unwrap(), 3);
+
+        let drop_label = format!("ALTER TABLE `{table}` DROP COLUMN label");
+        unwrap_outcome(conn.execute(&cx, &drop_label, &[]).await);
+        let restored = unwrap_outcome(conn.query_prepared(&cx, &stmt, &arg).await);
+        assert_eq!(restored[0].get_named::<i64>("id").unwrap(), 3);
+        assert!(restored[0].get_by_name("label").is_none());
+        unwrap_outcome(conn.close_prepared(&cx, &stmt).await);
+    });
+}

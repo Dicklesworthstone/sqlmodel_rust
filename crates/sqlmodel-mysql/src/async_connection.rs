@@ -93,13 +93,9 @@ pub const STATEMENT_CACHE_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone)]
 struct PreparedStmtMeta {
-    /// Server-assigned statement ID (stored for potential future use in close/reset)
+    /// Server-assigned statement ID used for execution and close.
     statement_id: u32,
     handle: PreparedStatement,
-    /// Parameter column definitions (for type encoding)
-    params: Vec<ColumnDef>,
-    /// Result column definitions (for binary decoding)
-    columns: Vec<ColumnDef>,
 }
 
 /// Connection stream wrapper for sync/async compatibility.
@@ -1912,7 +1908,6 @@ impl MySqlAsyncConnection {
         };
 
         // Read parameter column definitions
-        let mut param_defs = Vec::with_capacity(prep_ok.num_params as usize);
         for _ in 0..prep_ok.num_params {
             let (payload, _) = match self.read_packet_async().await {
                 Outcome::Ok(p) => p,
@@ -1920,9 +1915,8 @@ impl MySqlAsyncConnection {
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-            match self.parse_column_def(&payload) {
-                Ok(col) => param_defs.push(col),
-                Err(e) => return Outcome::Err(e),
+            if let Err(e) = self.parse_column_def(&payload) {
+                return Outcome::Err(e);
             }
         }
 
@@ -1946,7 +1940,7 @@ impl MySqlAsyncConnection {
         }
 
         // Read column definitions
-        let mut column_defs = Vec::with_capacity(prep_ok.num_columns as usize);
+        let mut column_names = Vec::with_capacity(prep_ok.num_columns as usize);
         for _ in 0..prep_ok.num_columns {
             let (payload, _) = match self.read_packet_async().await {
                 Outcome::Ok(p) => p,
@@ -1955,7 +1949,7 @@ impl MySqlAsyncConnection {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
             match self.parse_column_def(&payload) {
-                Ok(col) => column_defs.push(col),
+                Ok(col) => column_names.push(col.name),
                 Err(e) => return Outcome::Err(e),
             }
         }
@@ -1978,11 +1972,10 @@ impl MySqlAsyncConnection {
             }
         }
 
-        let column_names = column_defs.iter().map(|c| c.name.clone()).collect();
         let handle = PreparedStatement::with_columns(
             u64::from(prep_ok.statement_id),
             sql.to_string(),
-            param_defs.len(),
+            usize::from(prep_ok.num_params),
             column_names,
         );
         self.prepared_stmts.insert(
@@ -1990,8 +1983,6 @@ impl MySqlAsyncConnection {
             PreparedStmtMeta {
                 statement_id: prep_ok.statement_id,
                 handle: handle.clone(),
-                params: param_defs,
-                columns: column_defs,
             },
         );
         Outcome::Ok(handle)
@@ -2037,10 +2028,10 @@ impl MySqlAsyncConnection {
         let meta = self
             .registered_statement(stmt)
             .ok_or_else(|| connection_error("Unknown prepared statement"))?;
-        if params.len() != meta.params.len() {
+        if params.len() != meta.handle.param_count() {
             return Err(connection_error(format!(
                 "Expected {} parameters, got {}",
-                meta.params.len(),
+                meta.handle.param_count(),
                 params.len()
             )));
         }
@@ -2098,8 +2089,7 @@ impl MySqlAsyncConnection {
             }
             _ => {
                 // Result set - read binary protocol rows
-                self.read_binary_result_set_async(&payload, &meta.columns)
-                    .await
+                self.read_binary_result_set_async(&payload).await
             }
         }
     }
@@ -2175,7 +2165,6 @@ impl MySqlAsyncConnection {
     async fn read_binary_result_set_async(
         &mut self,
         first_packet: &[u8],
-        columns: &[ColumnDef],
     ) -> Outcome<Vec<Row>, Error> {
         // First packet contains column count
         let mut reader = PacketReader::new(first_packet);
@@ -2184,8 +2173,8 @@ impl MySqlAsyncConnection {
             return Outcome::Err(protocol_error("Invalid column count"));
         };
 
-        // The column definitions were already provided from prepare
-        // But server sends them again in binary result set - we need to read them
+        // MySQL can reprepare a statement after a schema change. The execute
+        // response describes the actual binary row layout for this execution.
         let mut result_columns = Vec::with_capacity(column_count);
         for _ in 0..column_count {
             let (payload, _) = match self.read_packet_async().await {
@@ -2199,13 +2188,6 @@ impl MySqlAsyncConnection {
                 Err(e) => return Outcome::Err(e),
             }
         }
-
-        // Use the columns from the result set if available, otherwise use prepared metadata
-        let cols = if result_columns.len() == columns.len() {
-            &result_columns
-        } else {
-            columns
-        };
 
         // Check for EOF packet
         let server_caps = self.server_caps.as_ref().map_or(0, |c| c.capabilities);
@@ -2253,7 +2235,7 @@ impl MySqlAsyncConnection {
                     return Outcome::Err(query_error(&err));
                 }
                 RowPacket::Row => {
-                    let row = self.parse_binary_row(&payload, cols);
+                    let row = self.parse_binary_row(&payload, &result_columns);
                     rows.push(row);
                 }
             }
@@ -3979,17 +3961,12 @@ mod tests {
     }
 
     fn seed_raw_prepared(connection: &mut MySqlAsyncConnection, sql: &str) {
-        let column = connection
-            .parse_column_def(&column_payload())
-            .expect("valid scripted column definition");
-        let handle = PreparedStatement::new(1, sql.to_string(), 1);
+        let handle = PreparedStatement::with_columns(1, sql.to_string(), 1, vec!["v".into()]);
         connection.prepared_stmts.insert(
             1,
             PreparedStmtMeta {
                 statement_id: 1,
                 handle: handle.clone(),
-                params: vec![column.clone()],
-                columns: vec![column],
             },
         );
         connection.statement_cache.insert(sql.to_string(), handle);
@@ -4984,6 +4961,36 @@ mod tests {
             }
             ok(tx.commit(&cx).await);
             assert_eq!(ok(conn.execute(&cx, "UPDATE after commit", &[]).await), 1);
+        });
+        server.finish();
+    }
+
+    #[test]
+    fn reprepared_statement_uses_execution_column_count_and_names() {
+        let mut extra_column = column_payload();
+        extra_column[8] = b'w';
+        extra_column[10] = b'w';
+        let [low, high] = IDLE_STATUS.to_le_bytes();
+        let eof = vec![0xfe, 0, 0, low, high];
+        let server = ScriptServer::start(vec![ScriptStep {
+            command: "EXECUTE",
+            reply: ScriptReply::Packets(vec![
+                vec![2],
+                column_payload(),
+                extra_column,
+                eof.clone(),
+                vec![0, 0, 7, 0, 0, 0, 9, 0, 0, 0],
+                eof,
+            ]),
+        }]);
+        run(async {
+            let cx = Cx::for_testing();
+            let mut conn = server.connect_raw().await;
+            seed_raw_prepared(&mut conn, "SELECT * FROM items WHERE id = ?");
+            let stmt = conn.statement_cache["SELECT * FROM items WHERE id = ?"].clone();
+            let rows = ok(conn.query_prepared_async(&cx, &stmt, &[Value::Int(1)]).await);
+            assert_eq!(rows[0].get_named::<i64>("v").unwrap(), 7);
+            assert_eq!(rows[0].get_named::<i64>("w").unwrap(), 9);
         });
         server.finish();
     }
