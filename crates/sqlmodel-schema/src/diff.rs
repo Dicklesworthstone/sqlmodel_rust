@@ -268,16 +268,24 @@ impl SchemaOperation {
                 table,
                 name,
                 table_info,
-            } => table_info
-                .as_ref()?
-                .foreign_keys
-                .iter()
-                .find(|fk| fk_effective_name(table, fk) == *name)
-                .map(|fk| SchemaOperation::AddForeignKey {
+            } => {
+                let mut matches = table_info
+                    .as_ref()?
+                    .foreign_keys
+                    .iter()
+                    .filter(|fk| fk_effective_name(table, fk) == *name);
+                let fk = matches.next()?;
+                // Catalogs describe composite keys with multiple rows sharing
+                // a constraint name. AddForeignKey represents one column pair.
+                if matches.next().is_some() {
+                    return None;
+                }
+                Some(SchemaOperation::AddForeignKey {
                     table: table.clone(),
                     fk: fk.clone(),
                     table_info: self.table_info_after(),
-                }),
+                })
+            }
             SchemaOperation::AddUnique {
                 table, constraint, ..
             } => Some(SchemaOperation::DropUnique {
@@ -1524,6 +1532,27 @@ mod tests {
             indexes: Vec::new(),
             comment: None,
         }
+    }
+
+    #[test]
+    fn composite_foreign_key_drop_has_no_single_column_inverse() {
+        let mut table = make_table("lines", vec![]);
+        for column in ["order_id", "line_no"] {
+            table.foreign_keys.push(ForeignKeyInfo {
+                name: Some("line_fk".into()),
+                column: column.into(),
+                foreign_table: "items".into(),
+                foreign_column: column.into(),
+                on_delete: None,
+                on_update: None,
+            });
+        }
+        let drop = SchemaOperation::DropForeignKey {
+            table: table.name.clone(),
+            name: "line_fk".into(),
+            table_info: Some(table),
+        };
+        assert!(drop.inverse().is_none());
     }
 
     /// The inverse of a recreate-based operation carries the table as it is
