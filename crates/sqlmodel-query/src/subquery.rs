@@ -1,6 +1,6 @@
 //! Dialect-aware subquery builders.
 
-use crate::clause::{Limit, Offset, OrderBy, Where};
+use crate::clause::{Limit, Offset, OrderBy, Where, append_pagination};
 use crate::expr::Dialect;
 use crate::join::Join;
 use sqlmodel_core::Value;
@@ -38,6 +38,10 @@ pub struct SelectQuery {
 impl SelectQuery {
     /// Build the SQL query and parameters with a specific dialect.
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
+        self.build_query(dialect, false)
+    }
+
+    fn build_query(&self, dialect: Dialect, for_exists: bool) -> (String, Vec<Value>) {
         let mut sql = String::new();
         let mut params = Vec::new();
 
@@ -47,7 +51,9 @@ impl SelectQuery {
             sql.push_str("DISTINCT ");
         }
 
-        if self.columns.is_empty() {
+        if for_exists && self.columns.is_empty() && !self.distinct {
+            sql.push('1');
+        } else if self.columns.is_empty() {
             sql.push('*');
         } else {
             sql.push_str(&self.columns.join(", "));
@@ -95,15 +101,7 @@ impl SelectQuery {
             sql.push_str(&order_strs.join(", "));
         }
 
-        // LIMIT
-        if let Some(Limit(n)) = self.limit {
-            sql.push_str(&format!(" LIMIT {}", n));
-        }
-
-        // OFFSET
-        if let Some(Offset(n)) = self.offset {
-            sql.push_str(&format!(" OFFSET {}", n));
-        }
+        append_pagination(&mut sql, dialect, self.limit, self.offset);
 
         // FOR UPDATE
         if self.for_update {
@@ -113,44 +111,12 @@ impl SelectQuery {
         (sql, params)
     }
 
-    /// Build an optimized EXISTS subquery (SELECT 1 instead of SELECT *).
+    /// Build an EXISTS subquery without changing the number of selected rows.
+    ///
+    /// A plain SELECT * can use SELECT 1. Explicit projections may contain
+    /// aggregates, and DISTINCT plus OFFSET depends on the projected values,
+    /// so those projections and pagination must be retained.
     pub fn build_exists_subquery_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
-        let mut sql = String::new();
-        let mut params = Vec::new();
-
-        // SELECT 1 for optimal EXISTS performance
-        sql.push_str("SELECT 1 FROM ");
-        sql.push_str(&dialect.quote_table(&self.table));
-
-        // JOINs (if any)
-        for join in &self.joins {
-            sql.push_str(&join.build_with_dialect(dialect, &mut params, 0));
-        }
-
-        // WHERE
-        if let Some(where_clause) = &self.where_clause {
-            let (where_sql, where_params) = where_clause.build_with_dialect(dialect, params.len());
-            sql.push_str(" WHERE ");
-            sql.push_str(&where_sql);
-            params.extend(where_params);
-        }
-
-        // GROUP BY (rare in EXISTS but supported)
-        if !self.group_by.is_empty() {
-            sql.push_str(" GROUP BY ");
-            sql.push_str(&self.group_by.join(", "));
-        }
-
-        // HAVING (rare in EXISTS but supported)
-        if let Some(having) = &self.having {
-            let (having_sql, having_params) = having.build_with_dialect(dialect, params.len());
-            sql.push_str(" HAVING ");
-            sql.push_str(&having_sql);
-            params.extend(having_params);
-        }
-
-        // Note: ORDER BY, LIMIT, OFFSET are omitted in EXISTS subquery as they have no effect
-
-        (sql, params)
+        self.build_query(dialect, true)
     }
 }

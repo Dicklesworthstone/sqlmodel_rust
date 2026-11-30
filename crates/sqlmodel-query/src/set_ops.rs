@@ -23,8 +23,8 @@
 //!     .order_by(Expr::col("name").asc());
 //! ```
 
-use crate::clause::OrderBy;
-use crate::expr::Dialect;
+use crate::clause::{Limit, Offset, OrderBy, append_pagination};
+use crate::expr::{Dialect, adjust_placeholder_indices};
 use sqlmodel_core::Value;
 
 /// Type of set operation.
@@ -75,6 +75,10 @@ pub struct SetOperation {
 
 impl SetOperation {
     /// Create a new set operation from a single query.
+    ///
+    /// Every query must use the requested output dialect and number its own
+    /// parameters starting at one. The builder rebases numbered placeholders
+    /// when combining queries, so independently built SELECTs can be composed.
     pub fn new(query_sql: impl Into<String>, params: Vec<Value>) -> Self {
         Self {
             queries: vec![(query_sql.into(), params)],
@@ -165,9 +169,18 @@ impl SetOperation {
                 sql.push(' ');
             }
 
-            // Wrap each query in parentheses for clarity
-            sql.push('(');
-            sql.push_str(query_sql);
+            // SQLite compound SELECT operands cannot be parenthesized directly.
+            // A derived table also preserves each operand's local ORDER/LIMIT.
+            if dialect == Dialect::Sqlite {
+                sql.push_str("SELECT * FROM (");
+            } else {
+                sql.push('(');
+            }
+            sql.push_str(&adjust_placeholder_indices(
+                query_sql,
+                params.len(),
+                dialect,
+            ));
             sql.push(')');
 
             params.extend(query_params.clone());
@@ -196,17 +209,12 @@ impl SetOperation {
             sql.push_str(&order_strs.join(", "));
         }
 
-        // LIMIT
-        if let Some(limit) = self.limit {
-            sql.push_str(" LIMIT ");
-            sql.push_str(&limit.to_string());
-        }
-
-        // OFFSET
-        if let Some(offset) = self.offset {
-            sql.push_str(" OFFSET ");
-            sql.push_str(&offset.to_string());
-        }
+        append_pagination(
+            &mut sql,
+            dialect,
+            self.limit.map(Limit),
+            self.offset.map(Offset),
+        );
 
         (sql, params)
     }
@@ -356,7 +364,7 @@ mod tests {
             vec![Value::Text("admin".to_string())],
         )
         .union(
-            "SELECT * FROM users WHERE role = $2",
+            "SELECT * FROM users WHERE role = $1",
             vec![Value::Text("manager".to_string())],
         );
 
@@ -484,7 +492,7 @@ mod tests {
             vec![Value::Text("admin".to_string())],
         )
         .union_all(
-            "SELECT name, email FROM users WHERE department = $2",
+            "SELECT name, email FROM users WHERE department = $1",
             vec![Value::Text("engineering".to_string())],
         )
         .order_by(Expr::col("name").asc())
@@ -509,5 +517,83 @@ mod tests {
         assert_eq!(SetOpType::IntersectAll.as_sql(), "INTERSECT ALL");
         assert_eq!(SetOpType::Except.as_sql(), "EXCEPT");
         assert_eq!(SetOpType::ExceptAll.as_sql(), "EXCEPT ALL");
+    }
+
+    #[test]
+    fn compound_queries_rebase_independent_parameters() {
+        for (dialect, marker) in [(Dialect::Postgres, "$"), (Dialect::Sqlite, "?")] {
+            let query = SetOperation::new(
+                format!("SELECT {marker}1 AS value WHERE {marker}2 > 0"),
+                vec![Value::Int(10), Value::Int(1)],
+            )
+            .union_all(format!("SELECT {marker}1 AS value"), vec![Value::Int(20)])
+            .except(format!("SELECT {marker}1 AS value"), vec![Value::Int(30)]);
+            let (sql, params) = query.build_with_dialect(dialect);
+            let operand = if dialect == Dialect::Sqlite {
+                "SELECT * FROM "
+            } else {
+                ""
+            };
+            assert_eq!(
+                sql,
+                format!(
+                    "{operand}(SELECT {marker}1 AS value WHERE {marker}2 > 0) UNION ALL {operand}(SELECT {marker}3 AS value) EXCEPT {operand}(SELECT {marker}4 AS value)"
+                )
+            );
+            assert_eq!(
+                params,
+                vec![
+                    Value::Int(10),
+                    Value::Int(1),
+                    Value::Int(20),
+                    Value::Int(30)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_set_operands_preserve_local_pagination() {
+        let (sql, params) = SetOperation::new(
+            "SELECT value FROM first_values ORDER BY value LIMIT 1",
+            vec![],
+        )
+        .union_all(
+            "SELECT value FROM second_values ORDER BY value DESC LIMIT 2 OFFSET 1",
+            vec![],
+        )
+        .order_by(Expr::col("value").asc())
+        .limit(2)
+        .build_with_dialect(Dialect::Sqlite);
+        assert_eq!(
+            sql,
+            "SELECT * FROM (SELECT value FROM first_values ORDER BY value LIMIT 1) UNION ALL SELECT * FROM (SELECT value FROM second_values ORDER BY value DESC LIMIT 2 OFFSET 1) ORDER BY \"value\" ASC LIMIT 2"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn mysql_set_parameters_remain_positional() {
+        let (sql, params) = SetOperation::new("SELECT ? AS value", vec![Value::Int(10)])
+            .union_all("SELECT ? AS value", vec![Value::Int(20)])
+            .build_with_dialect(Dialect::Mysql);
+        assert_eq!(sql, "(SELECT ? AS value) UNION ALL (SELECT ? AS value)");
+        assert_eq!(params, vec![Value::Int(10), Value::Int(20)]);
+    }
+
+    #[test]
+    fn set_offset_without_limit_uses_dialect_syntax() {
+        for (dialect, suffix) in [
+            (Dialect::Postgres, " OFFSET 1"),
+            (Dialect::Sqlite, " LIMIT -1 OFFSET 1"),
+            (Dialect::Mysql, " LIMIT 18446744073709551615 OFFSET 1"),
+        ] {
+            let (sql, params) = SetOperation::new("SELECT 10 AS value", vec![])
+                .union_all("SELECT 20 AS value", vec![])
+                .offset(1)
+                .build_with_dialect(dialect);
+            assert!(sql.ends_with(suffix));
+            assert!(params.is_empty());
+        }
     }
 }

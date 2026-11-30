@@ -129,6 +129,28 @@ pub struct Limit(pub u64);
 #[derive(Debug, Clone, Copy)]
 pub struct Offset(pub u64);
 
+/// Render pagination consistently for SELECTs, subqueries, and set operations.
+/// SQLite and MySQL require a LIMIT whenever OFFSET is present.
+pub(crate) fn append_pagination(
+    sql: &mut String,
+    dialect: Dialect,
+    limit: Option<Limit>,
+    offset: Option<Offset>,
+) {
+    if let Some(Limit(n)) = limit {
+        sql.push_str(&format!(" LIMIT {n}"));
+    } else if offset.is_some() {
+        match dialect {
+            Dialect::Postgres => {}
+            Dialect::Sqlite => sql.push_str(" LIMIT -1"),
+            Dialect::Mysql => sql.push_str(" LIMIT 18446744073709551615"),
+        }
+    }
+    if let Some(Offset(n)) = offset {
+        sql.push_str(&format!(" OFFSET {n}"));
+    }
+}
+
 /// GROUP BY clause helper.
 #[derive(Debug, Clone)]
 pub struct GroupBy {

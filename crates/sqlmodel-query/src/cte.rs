@@ -28,7 +28,7 @@
 //!     });
 //! ```
 
-use crate::expr::{Dialect, Expr};
+use crate::expr::{Dialect, Expr, adjust_placeholder_indices};
 use sqlmodel_core::Value;
 
 /// A Common Table Expression (WITH clause).
@@ -122,6 +122,7 @@ impl Cte {
     /// * `sql` - The SQL query for the CTE
     pub fn as_select(mut self, sql: impl Into<String>) -> Self {
         self.query_sql = sql.into();
+        self.query_params.clear();
         self
     }
 
@@ -130,7 +131,7 @@ impl Cte {
     /// # Arguments
     ///
     /// * `sql` - The SQL query for the CTE
-    /// * `params` - Parameters to bind
+    /// * `params` - Parameters to bind, numbered starting at one in this query
     pub fn as_select_with_params(mut self, sql: impl Into<String>, params: Vec<Value>) -> Self {
         self.query_sql = sql.into();
         self.query_params = params;
@@ -144,10 +145,11 @@ impl Cte {
     /// * `sql` - The recursive term SQL
     pub fn union_all(mut self, sql: impl Into<String>) -> Self {
         self.union_sql = Some(sql.into());
+        self.union_params.clear();
         self
     }
 
-    /// Add a UNION ALL clause with parameters.
+    /// Add a UNION ALL clause with parameters numbered starting at one.
     pub fn union_all_with_params(mut self, sql: impl Into<String>, params: Vec<Value>) -> Self {
         self.union_sql = Some(sql.into());
         self.union_params = params;
@@ -211,7 +213,7 @@ impl Cte {
         // UNION ALL for recursive CTEs
         if let Some(union) = &self.union_sql {
             sql.push_str(" UNION ALL ");
-            sql.push_str(union);
+            sql.push_str(&adjust_placeholder_indices(union, params.len(), dialect));
             params.extend(self.union_params.clone());
         }
 
@@ -289,10 +291,14 @@ impl WithQuery {
     /// Set the main query.
     pub fn select(mut self, sql: impl Into<String>) -> Self {
         self.main_sql = sql.into();
+        self.main_params.clear();
         self
     }
 
-    /// Set the main query with parameters.
+    /// Set the main query with parameters numbered starting at one.
+    ///
+    /// Each CTE and the main query use independent parameter lists. Numbered
+    /// placeholders are rebased when building the complete statement.
     pub fn select_with_params(mut self, sql: impl Into<String>, params: Vec<Value>) -> Self {
         self.main_sql = sql.into();
         self.main_params = params;
@@ -325,6 +331,7 @@ impl WithQuery {
                 .iter()
                 .map(|cte| {
                     let (cte_sql, cte_params) = cte.build(dialect);
+                    let cte_sql = adjust_placeholder_indices(&cte_sql, params.len(), dialect);
                     params.extend(cte_params);
                     cte_sql
                 })
@@ -335,7 +342,11 @@ impl WithQuery {
         }
 
         // Main query
-        sql.push_str(&self.main_sql);
+        sql.push_str(&adjust_placeholder_indices(
+            &self.main_sql,
+            params.len(),
+            dialect,
+        ));
         params.extend(self.main_params.clone());
 
         (sql, params)
@@ -490,7 +501,7 @@ mod tests {
             .as_select_with_params("SELECT * FROM items WHERE price > $1", vec![Value::Int(50)]);
 
         let query = WithQuery::new().with_cte(cte).select_with_params(
-            "SELECT * FROM filtered WHERE category = $2",
+            "SELECT * FROM filtered WHERE category = $1",
             vec![Value::Text("electronics".to_string())],
         );
 
@@ -545,5 +556,74 @@ mod tests {
             base_pos < agg_pos,
             "base_data should come before aggregated"
         );
+    }
+
+    #[test]
+    fn recursive_ctes_rebase_every_independent_parameter_list() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let first = dialect.placeholder(1);
+            let query = WithQuery::new()
+                .with_cte(
+                    Cte::new("seed")
+                        .as_select_with_params(format!("SELECT {first} AS n"), vec![Value::Int(2)]),
+                )
+                .with_cte(
+                    Cte::recursive("numbers")
+                        .columns(&["n"])
+                        .as_select_with_params(
+                            format!("SELECT n + {first} FROM seed"),
+                            vec![Value::Int(1)],
+                        )
+                        .union_all_with_params(
+                            format!("SELECT n + 1 FROM numbers WHERE n < {first}"),
+                            vec![Value::Int(6)],
+                        ),
+                )
+                .select_with_params(
+                    format!("SELECT n FROM numbers WHERE n > {first}"),
+                    vec![Value::Int(4)],
+                );
+            let (sql, params) = query.build_with_dialect(dialect);
+            let seed = dialect.quote_identifier("seed");
+            let numbers = dialect.quote_identifier("numbers");
+            let n = dialect.quote_identifier("n");
+            assert_eq!(
+                sql,
+                format!(
+                    "WITH RECURSIVE {seed} AS (SELECT {} AS n), {numbers} ({n}) AS (SELECT n + {} FROM seed UNION ALL SELECT n + 1 FROM numbers WHERE n < {}) SELECT n FROM numbers WHERE n > {}",
+                    dialect.placeholder(1),
+                    dialect.placeholder(2),
+                    dialect.placeholder(3),
+                    dialect.placeholder(4),
+                )
+            );
+            assert_eq!(
+                params,
+                vec![Value::Int(2), Value::Int(1), Value::Int(6), Value::Int(4)]
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_parameterized_cte_terms_discards_old_bindings() {
+        let cte = Cte::recursive("numbers")
+            .columns(&["n"])
+            .as_select_with_params("SELECT $1", vec![Value::Int(10)])
+            .as_select("SELECT 1")
+            .union_all_with_params(
+                "SELECT n + 1 FROM numbers WHERE n < $1",
+                vec![Value::Int(20)],
+            )
+            .union_all("SELECT n + 1 FROM numbers WHERE n < 3");
+        let (sql, params) = WithQuery::new()
+            .with_cte(cte)
+            .select_with_params("SELECT n FROM numbers WHERE n > $1", vec![Value::Int(30)])
+            .select("SELECT n FROM numbers")
+            .build();
+        assert_eq!(
+            sql,
+            "WITH RECURSIVE \"numbers\" (\"n\") AS (SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < 3) SELECT n FROM numbers"
+        );
+        assert!(params.is_empty());
     }
 }

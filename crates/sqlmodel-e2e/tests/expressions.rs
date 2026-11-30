@@ -9,6 +9,7 @@ use asupersync::Cx;
 use sqlmodel::prelude::*;
 use sqlmodel::{Dialect, SchemaBuilder, Select};
 use sqlmodel_e2e::{DriverUnderTest, Scenario, expect_outcome, run_on_every_driver};
+use sqlmodel_query::{Cte, SetOperation, WithQuery};
 
 #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
 #[sqlmodel(table = "e2e_expr_items")]
@@ -452,6 +453,159 @@ impl Scenario for Expressions {
             .await
             .is_empty(),
             "{d}: EXISTS false removes every row"
+        );
+
+        // EXISTS must preserve row cardinality, not only the WHERE predicate.
+        for (label, predicate, expected_len) in [
+            ("LIMIT 0", select!(Item).limit(0).into_exists(), 0),
+            ("exhausted OFFSET", select!(Item).offset(6).into_exists(), 0),
+            ("remaining OFFSET", select!(Item).offset(5).into_exists(), 6),
+            (
+                "aggregate on empty input",
+                select!(Item)
+                    .columns(&["COUNT(*)"])
+                    .filter(price().gt(9000))
+                    .into_exists(),
+                6,
+            ),
+            (
+                "DISTINCT before OFFSET",
+                select!(Item)
+                    .columns(&["category"])
+                    .distinct()
+                    .filter(Expr::col("category").eq("tools"))
+                    .offset(1)
+                    .into_exists(),
+                0,
+            ),
+        ] {
+            assert_eq!(
+                ids(cx, conn, select!(Item).filter(predicate), label)
+                    .await
+                    .len(),
+                expected_len,
+                "{d}: EXISTS {label}"
+            );
+        }
+        assert_eq!(
+            ids(cx, conn, select!(Item).offset(4), "OFFSET without LIMIT").await,
+            [5, 6],
+            "{d}: standalone OFFSET"
+        );
+
+        // Each independently built SELECT starts its parameters at one. Composing
+        // them must preserve both values, including branch-local pagination.
+        let (tools_sql, tools_params) = select!(Item)
+            .columns(&["id"])
+            .filter(Expr::col("category").eq("tools"))
+            .build_with_dialect(dialect);
+        let (hardware_sql, hardware_params) = select!(Item)
+            .columns(&["id"])
+            .filter(Expr::col("category").eq("hardware"))
+            .build_with_dialect(dialect);
+        let (sql, params) = SetOperation::new(tools_sql, tools_params)
+            .union(hardware_sql, hardware_params)
+            .order_by(Expr::col("id").asc())
+            .build_with_dialect(dialect);
+        let rows = expect_outcome(conn.query(cx, &sql, &params).await, "parameterized UNION");
+        let combined: Vec<i64> = rows.iter().map(|r| r.get_as(0).unwrap()).collect();
+        assert_eq!(
+            combined,
+            [1, 2, 3, 4],
+            "{d}: UNION keeps each branch's bindings"
+        );
+
+        let (tools_sql, tools_params) = select!(Item)
+            .columns(&["id"])
+            .filter(Expr::col("category").eq("tools"))
+            .order_by(Expr::col("id").desc())
+            .limit(1)
+            .build_with_dialect(dialect);
+        let (fluids_sql, fluids_params) = select!(Item)
+            .columns(&["id"])
+            .filter(Expr::col("category").eq("fluids"))
+            .order_by(Expr::col("id").asc())
+            .limit(1)
+            .build_with_dialect(dialect);
+        let (sql, params) = SetOperation::new(tools_sql, tools_params)
+            .union_all(fluids_sql, fluids_params)
+            .order_by(Expr::col("id").asc())
+            .build_with_dialect(dialect);
+        let rows = expect_outcome(conn.query(cx, &sql, &params).await, "paginated UNION ALL");
+        let combined: Vec<i64> = rows.iter().map(|r| r.get_as(0).unwrap()).collect();
+        assert_eq!(
+            combined,
+            [2, 5],
+            "{d}: branch-local ordering and limits survive"
+        );
+
+        // Bindings in later CTEs and the main query follow all earlier CTEs.
+        let (tools_sql, tools_params) = select!(Item)
+            .columns(&["id"])
+            .filter(Expr::col("category").eq("tools"))
+            .build_with_dialect(dialect);
+        let (costly_sql, costly_params) = select!(Item)
+            .columns(&["id"])
+            .filter(price().ge(100))
+            .build_with_dialect(dialect);
+        let (sql, params) = WithQuery::new()
+            .with_cte(Cte::new("tool_ids").as_select_with_params(tools_sql, tools_params))
+            .with_cte(Cte::new("costly_ids").as_select_with_params(costly_sql, costly_params))
+            .select_with_params(
+                format!(
+                    "SELECT id FROM tool_ids WHERE id IN (SELECT id FROM costly_ids) AND id < {} ORDER BY id",
+                    dialect.placeholder(1)
+                ),
+                vec![Value::BigInt(2)],
+            )
+            .build_with_dialect(dialect);
+        let rows = expect_outcome(
+            conn.query(cx, &sql, &params).await,
+            "parameterized CTE chain",
+        );
+        let selected: Vec<i64> = rows.iter().map(|r| r.get_as(0).unwrap()).collect();
+        assert_eq!(
+            selected,
+            [1],
+            "{d}: every CTE and the final query bind independently"
+        );
+
+        let sequence = Cte::recursive("item_sequence")
+            .columns(&["id"])
+            .as_select_with_params(
+                format!(
+                    "SELECT id FROM {table} WHERE id = {}",
+                    dialect.placeholder(1)
+                ),
+                vec![Value::BigInt(1)],
+            )
+            .union_all_with_params(
+                format!(
+                    "SELECT id + {} FROM item_sequence WHERE id < {}",
+                    dialect.placeholder(1),
+                    dialect.placeholder(2)
+                ),
+                vec![Value::BigInt(1), Value::BigInt(4)],
+            );
+        let (sql, params) = WithQuery::new()
+            .with_cte(sequence)
+            .select_with_params(
+                format!(
+                    "SELECT id FROM item_sequence WHERE id > {} ORDER BY id",
+                    dialect.placeholder(1)
+                ),
+                vec![Value::BigInt(2)],
+            )
+            .build_with_dialect(dialect);
+        let rows = expect_outcome(
+            conn.query(cx, &sql, &params).await,
+            "parameterized recursive CTE",
+        );
+        let selected: Vec<i64> = rows.iter().map(|r| r.get_as(0).unwrap()).collect();
+        assert_eq!(
+            selected,
+            [3, 4],
+            "{d}: recursive and outer bindings remain distinct"
         );
 
         expect_outcome(

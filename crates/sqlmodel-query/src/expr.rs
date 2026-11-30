@@ -2447,171 +2447,133 @@ impl From<f32> for Expr {
 ///
 /// Rewrites $1, $2, etc. to $offset+1, $offset+2, etc. for PostgreSQL,
 /// or ?1, ?2, etc. for SQLite. MySQL always uses ? so no adjustment needed.
+/// SQL strings, identifiers, dollar-quoted bodies, and comments are preserved.
 pub(crate) fn adjust_placeholder_indices(sql: &str, offset: usize, dialect: Dialect) -> String {
-    if offset == 0 {
+    if offset == 0 || dialect == Dialect::Mysql {
         return sql.to_string();
     }
 
-    match dialect {
-        Dialect::Postgres => {
-            // Rewrite $N to $(N+offset)
-            let mut result = String::with_capacity(sql.len() + 20);
-            let chars: Vec<char> = sql.chars().collect();
-            let mut i = 0;
-            let mut in_single_quote = false;
-            let mut in_double_quote = false;
+    let postgres = dialect == Dialect::Postgres;
+    let marker = if postgres { b'$' } else { b'?' };
+    let bytes = sql.as_bytes();
+    let mut result = String::with_capacity(sql.len());
+    let mut copied_until = 0;
+    let mut i = 0;
 
-            while i < chars.len() {
-                let c = chars[i];
-
-                if in_single_quote {
-                    result.push(c);
-                    if c == '\'' {
-                        if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                            // SQL escaped quote ('')
-                            result.push(chars[i + 1]);
-                            i += 2;
-                            continue;
-                        }
-                        in_single_quote = false;
-                    }
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if matches!(byte, b'\'' | b'"') || (!postgres && matches!(byte, b'`' | b'[')) {
+            let close = if byte == b'[' { b']' } else { byte };
+            let escape_string = postgres
+                && byte == b'\''
+                && i > 0
+                && matches!(bytes[i - 1], b'e' | b'E')
+                && (i < 2 || !sql_identifier_byte(bytes[i - 2]));
+            i += 1;
+            while i < bytes.len() {
+                if escape_string && bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == close {
                     i += 1;
-                    continue;
-                }
-
-                if in_double_quote {
-                    result.push(c);
-                    if c == '"' {
-                        if i + 1 < chars.len() && chars[i + 1] == '"' {
-                            // SQL escaped quote ("")
-                            result.push(chars[i + 1]);
-                            i += 2;
-                            continue;
-                        }
-                        in_double_quote = false;
+                    if byte != b'[' && bytes.get(i) == Some(&close) {
+                        i += 1;
+                    } else {
+                        break;
                     }
+                } else {
                     i += 1;
-                    continue;
                 }
+            }
+            continue;
+        }
 
-                if c == '\'' {
-                    in_single_quote = true;
-                    result.push(c);
-                    i += 1;
-                    continue;
-                }
-                if c == '"' {
-                    in_double_quote = true;
-                    result.push(c);
-                    i += 1;
-                    continue;
-                }
-
-                if c == '$' {
-                    let mut j = i + 1;
-                    while j < chars.len() && chars[j].is_ascii_digit() {
-                        j += 1;
-                    }
-
-                    if j > i + 1 {
-                        let num_str: String = chars[i + 1..j].iter().collect();
-                        if let Ok(n) = num_str.parse::<usize>() {
-                            result.push_str(&format!("${}", n + offset));
-                        } else {
-                            result.push('$');
-                            result.push_str(&num_str);
-                        }
-                        i = j;
-                        continue;
-                    }
-                }
-
-                result.push(c);
+        if bytes[i..].starts_with(b"--") {
+            i += 2;
+            while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
                 i += 1;
             }
-            result
+            continue;
         }
-        Dialect::Sqlite => {
-            // Rewrite ?N to ?(N+offset)
-            let mut result = String::with_capacity(sql.len() + 20);
-            let chars: Vec<char> = sql.chars().collect();
-            let mut i = 0;
-            let mut in_single_quote = false;
-            let mut in_double_quote = false;
 
-            while i < chars.len() {
-                let c = chars[i];
-
-                if in_single_quote {
-                    result.push(c);
-                    if c == '\'' {
-                        if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                            result.push(chars[i + 1]);
-                            i += 2;
-                            continue;
-                        }
-                        in_single_quote = false;
-                    }
+        if bytes[i..].starts_with(b"/*") {
+            i += 2;
+            let mut depth = 1;
+            while i < bytes.len() && depth > 0 {
+                if postgres && bytes[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
                     i += 1;
-                    continue;
                 }
+            }
+            continue;
+        }
 
-                if in_double_quote {
-                    result.push(c);
-                    if c == '"' {
-                        if i + 1 < chars.len() && chars[i + 1] == '"' {
-                            result.push(chars[i + 1]);
-                            i += 2;
-                            continue;
-                        }
-                        in_double_quote = false;
-                    }
-                    i += 1;
-                    continue;
-                }
-
-                if c == '\'' {
-                    in_single_quote = true;
-                    result.push(c);
-                    i += 1;
-                    continue;
-                }
-                if c == '"' {
-                    in_double_quote = true;
-                    result.push(c);
-                    i += 1;
-                    continue;
-                }
-
-                if c == '?' {
-                    let mut j = i + 1;
-                    while j < chars.len() && chars[j].is_ascii_digit() {
-                        j += 1;
-                    }
-
-                    if j > i + 1 {
-                        let num_str: String = chars[i + 1..j].iter().collect();
-                        if let Ok(n) = num_str.parse::<usize>() {
-                            result.push_str(&format!("?{}", n + offset));
-                        } else {
-                            result.push('?');
-                            result.push_str(&num_str);
-                        }
-                        i = j;
-                        continue;
-                    }
-                }
-
-                result.push(c);
+        // An unquoted PostgreSQL identifier may contain '$', including digits
+        // after it. Such bytes are part of the name, not bind placeholders.
+        if postgres && (byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80) {
+            i += 1;
+            while i < bytes.len() && sql_identifier_byte(bytes[i]) {
                 i += 1;
             }
-            result
+            continue;
         }
-        Dialect::Mysql => {
-            // MySQL uses ? without indices, so no adjustment needed
-            sql.to_string()
+
+        if postgres && byte == b'$' {
+            let mut tag_end = i + 1;
+            if bytes
+                .get(tag_end)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b >= 0x80)
+            {
+                tag_end += 1;
+                while tag_end < bytes.len()
+                    && (bytes[tag_end].is_ascii_alphanumeric()
+                        || bytes[tag_end] == b'_'
+                        || bytes[tag_end] >= 0x80)
+                {
+                    tag_end += 1;
+                }
+            }
+            if bytes.get(tag_end) == Some(&b'$') {
+                let delimiter = &sql[i..=tag_end];
+                let body_start = tag_end + 1;
+                i = sql[body_start..]
+                    .find(delimiter)
+                    .map_or(bytes.len(), |end| body_start + end + delimiter.len());
+                continue;
+            }
         }
+
+        if byte == marker {
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > i + 1 {
+                if let Some(index) = sql[i + 1..end]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| index.checked_add(offset))
+                {
+                    result.push_str(&sql[copied_until..=i]);
+                    result.push_str(&index.to_string());
+                    copied_until = end;
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
     }
+    result.push_str(&sql[copied_until..]);
+    result
+}
+
+fn sql_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
 }
 
 // ==================== Tests ====================
@@ -3693,6 +3655,52 @@ mod tests {
             adjusted,
             "SELECT '?1' AS s, col FROM t WHERE a = ?4 AND note = 'keep ?2'"
         );
+    }
+
+    #[test]
+    fn placeholder_rebasing_preserves_comments_and_dollar_quoted_bodies() {
+        let sql = "SELECT $1, $$literal $2 'quoted'$$, $body_1$keep $3$body_1$ \
+                   /* outer $4 /* inner $5 */ still $6 */ + $2 -- comment $7\n, $3";
+        assert_eq!(
+            adjust_placeholder_indices(sql, 4, Dialect::Postgres),
+            "SELECT $5, $$literal $2 'quoted'$$, $body_1$keep $3$body_1$ \
+             /* outer $4 /* inner $5 */ still $6 */ + $6 -- comment $7\n, $7"
+        );
+    }
+
+    #[test]
+    fn placeholder_rebasing_preserves_postgres_identifiers_and_escape_strings() {
+        let sql = r#"SELECT price$1, "quoted""$2", café$3, E'it\'s $4', $1, $é$literal $5$é$, $2"#;
+        assert_eq!(
+            adjust_placeholder_indices(sql, 5, Dialect::Postgres),
+            r#"SELECT price$1, "quoted""$2", café$3, E'it\'s $4', $6, $é$literal $5$é$, $7"#
+        );
+    }
+
+    #[test]
+    fn placeholder_rebasing_preserves_sqlite_identifiers_and_comments() {
+        let sql = "SELECT [value?1], `back``tick?2`, '?3', ?1 /* ?4 */ -- ?5\n, ?2";
+        assert_eq!(
+            adjust_placeholder_indices(sql, 6, Dialect::Sqlite),
+            "SELECT [value?1], `back``tick?2`, '?3', ?7 /* ?4 */ -- ?5\n, ?8"
+        );
+    }
+
+    #[test]
+    fn placeholder_rebasing_does_not_panic_on_invalid_or_unterminated_sql() {
+        let overflow = format!("SELECT ${}", usize::MAX);
+        assert_eq!(
+            adjust_placeholder_indices(&overflow, 1, Dialect::Postgres),
+            overflow
+        );
+        for sql in [
+            "SELECT $999999999999999999999999999999999999999",
+            "SELECT $tag$unterminated $1",
+            "SELECT 'unterminated $1",
+            "SELECT /* unterminated $1",
+        ] {
+            assert_eq!(adjust_placeholder_indices(sql, 2, Dialect::Postgres), sql);
+        }
     }
 
     // ==================== JSON Expression Tests ====================

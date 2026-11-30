@@ -1,6 +1,6 @@
 //! SELECT query builder.
 
-use crate::clause::{Limit, Offset, OrderBy, Where};
+use crate::clause::{Limit, Offset, OrderBy, Where, append_pagination};
 use crate::eager::{
     EagerLoader, IncludePath, build_aliased_column_parts, build_join_clause, find_relationship,
 };
@@ -519,15 +519,7 @@ impl<M: Model> Select<M> {
             sql.push_str(&order_strs.join(", "));
         }
 
-        // LIMIT
-        if let Some(Limit(n)) = self.limit {
-            sql.push_str(&format!(" LIMIT {}", n));
-        }
-
-        // OFFSET
-        if let Some(Offset(n)) = self.offset {
-            sql.push_str(&format!(" OFFSET {}", n));
-        }
+        append_pagination(&mut sql, dialect, self.limit, self.offset);
 
         (sql, params, join_info)
     }
@@ -784,15 +776,7 @@ impl<M: Model> Select<M> {
             sql.push_str(&order_strs.join(", "));
         }
 
-        // LIMIT
-        if let Some(Limit(n)) = self.limit {
-            sql.push_str(&format!(" LIMIT {}", n));
-        }
-
-        // OFFSET
-        if let Some(Offset(n)) = self.offset {
-            sql.push_str(&format!(" OFFSET {}", n));
-        }
+        append_pagination(&mut sql, dialect, self.limit, self.offset);
 
         // FOR UPDATE
         if self.for_update {
@@ -805,8 +789,8 @@ impl<M: Model> Select<M> {
     /// Convert this SELECT query to an EXISTS expression.
     ///
     /// Creates an `Expr::Exists` that can be used in WHERE clauses of other queries.
-    /// For performance, the SELECT is automatically optimized to `SELECT 1` when
-    /// generating the EXISTS subquery.
+    /// Plain SELECT * queries use SELECT 1. Explicit projections, DISTINCT,
+    /// and pagination are preserved because they can change row cardinality.
     ///
     /// # Example
     ///
@@ -831,14 +815,16 @@ impl<M: Model> Select<M> {
     ///
     /// Use this when embedding the EXISTS in a query for a non-default dialect.
     pub fn into_exists_with_dialect(self, dialect: Dialect) -> Expr {
-        let (sql, params) = self.build_exists_subquery_with_dialect(dialect);
+        let (sql, params) = self
+            .into_query()
+            .build_exists_subquery_with_dialect(dialect);
         Expr::exists(sql, params)
     }
 
     /// Convert this SELECT query to a NOT EXISTS expression.
     ///
     /// Creates an `Expr::Exists` (negated) that can be used in WHERE clauses.
-    /// For performance, the SELECT is automatically optimized to `SELECT 1`.
+    /// Plain SELECT * queries use SELECT 1 while retaining row cardinality.
     ///
     /// # Example
     ///
@@ -861,7 +847,9 @@ impl<M: Model> Select<M> {
 
     /// Convert this SELECT query to a NOT EXISTS expression using a specific dialect.
     pub fn into_not_exists_with_dialect(self, dialect: Dialect) -> Expr {
-        let (sql, params) = self.build_exists_subquery_with_dialect(dialect);
+        let (sql, params) = self
+            .into_query()
+            .build_exists_subquery_with_dialect(dialect);
         Expr::not_exists(sql, params)
     }
 
@@ -958,59 +946,6 @@ impl<M: Model> Select<M> {
             distinct,
             for_update,
         }
-    }
-
-    fn build_exists_subquery_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
-        let mut sql = String::new();
-        let mut params = Vec::new();
-        let mut where_clause = self.where_clause.clone();
-        let mut joins = self.joins.clone();
-
-        if let Some(expr) = sti_discriminator_filter::<M>() {
-            where_clause = Some(match where_clause {
-                Some(existing) => existing.and(expr),
-                None => Where::new(expr),
-            });
-        }
-
-        if let Some(join) = joined_inheritance_join::<M>() {
-            joins.insert(0, join);
-        }
-
-        // SELECT 1 for optimal EXISTS performance
-        sql.push_str("SELECT 1 FROM ");
-        sql.push_str(&dialect.quote_table(M::TABLE_NAME));
-
-        // JOINs (if any)
-        for join in &joins {
-            sql.push_str(&join.build_with_dialect(dialect, &mut params, 0));
-        }
-
-        // WHERE
-        if let Some(where_clause) = &where_clause {
-            let (where_sql, where_params) = where_clause.build_with_dialect(dialect, params.len());
-            sql.push_str(" WHERE ");
-            sql.push_str(&where_sql);
-            params.extend(where_params);
-        }
-
-        // GROUP BY (rare in EXISTS but supported)
-        if !self.group_by.is_empty() {
-            sql.push_str(" GROUP BY ");
-            sql.push_str(&self.group_by.join(", "));
-        }
-
-        // HAVING (rare in EXISTS but supported)
-        if let Some(having) = &self.having {
-            let (having_sql, having_params) = having.build_with_dialect(dialect, params.len());
-            sql.push_str(" HAVING ");
-            sql.push_str(&having_sql);
-            params.extend(having_params);
-        }
-
-        // Note: ORDER BY, LIMIT, OFFSET are omitted in EXISTS subquery as they have no effect
-
-        (sql, params)
     }
 
     /// Execute the query and return all matching rows as models.
@@ -1587,12 +1522,7 @@ fn build_concrete_union_sql<Base: Model>(
             .collect();
         sql.push_str(&order_strs.join(", "));
     }
-    if let Some(Limit(n)) = select.limit {
-        sql.push_str(&format!(" LIMIT {n}"));
-    }
-    if let Some(Offset(n)) = select.offset {
-        sql.push_str(&format!(" OFFSET {n}"));
-    }
+    append_pagination(&mut sql, dialect, select.limit, select.offset);
 
     (sql, params)
 }
@@ -2724,9 +2654,8 @@ mod tests {
     }
 
     #[test]
-    fn test_select_into_exists_omits_order_by_limit() {
-        // ORDER BY, LIMIT, OFFSET should be omitted from EXISTS subquery
-        // as they have no effect and add unnecessary overhead
+    fn test_select_into_exists_preserves_pagination() {
+        // Offset can make a nonempty table produce an empty subquery.
         let exists_expr = Select::<Hero>::new()
             .filter(Expr::col("active").eq(true))
             .order_by(OrderBy::asc(Expr::col("name")))
@@ -2737,14 +2666,133 @@ mod tests {
         let mut params = Vec::new();
         let sql = exists_expr.build(&mut params, 0);
 
-        // Should NOT contain ORDER BY, LIMIT, OFFSET
-        assert!(!sql.contains("ORDER BY"));
-        assert!(!sql.contains("LIMIT"));
-        assert!(!sql.contains("OFFSET"));
         assert_eq!(
             sql,
-            "EXISTS (SELECT 1 FROM \"heroes\" WHERE \"active\" = $1)"
+            "EXISTS (SELECT 1 FROM \"heroes\" WHERE \"active\" = $1 ORDER BY \"name\" ASC LIMIT 10 OFFSET 5)"
         );
+    }
+
+    #[test]
+    fn exists_preserves_zero_limit_and_aggregate_projections() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let table = dialect.quote_table("heroes");
+            let mut params = Vec::new();
+            let zero_limit = Select::<Hero>::new().limit(0).into_exists();
+            assert_eq!(
+                zero_limit.build_with_dialect(dialect, &mut params, 0),
+                format!("EXISTS (SELECT 1 FROM {table} LIMIT 0)")
+            );
+            let aggregate = Select::<Hero>::new().columns(&["COUNT(*)"]).into_exists();
+            assert_eq!(
+                aggregate.build_with_dialect(dialect, &mut params, 0),
+                format!("EXISTS (SELECT COUNT(*) FROM {table})")
+            );
+            assert!(params.is_empty());
+        }
+    }
+
+    #[test]
+    fn exists_explicit_and_deferred_dialects_preserve_distinct_and_bindings() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for negated in [false, true] {
+                let query = Select::<Hero>::new()
+                    .columns(&["name"])
+                    .distinct()
+                    .filter(Expr::col("active").eq(true))
+                    .order_by(Expr::col("name").eq("first").desc())
+                    .limit(4)
+                    .offset(1);
+                let deferred = if negated {
+                    query.clone().into_not_exists()
+                } else {
+                    query.clone().into_exists()
+                };
+                let explicit = if negated {
+                    query.into_not_exists_with_dialect(dialect)
+                } else {
+                    query.into_exists_with_dialect(dialect)
+                };
+                let mut deferred_params = vec![Value::Int(99)];
+                let mut explicit_params = deferred_params.clone();
+                let sql = deferred.build_with_dialect(dialect, &mut deferred_params, 0);
+                assert_eq!(
+                    sql,
+                    explicit.build_with_dialect(dialect, &mut explicit_params, 0)
+                );
+                assert!(sql.contains("SELECT DISTINCT name"));
+                assert!(sql.ends_with("LIMIT 4 OFFSET 1)"));
+                assert!(sql.contains(&format!(
+                    "{} = {}",
+                    dialect.quote_identifier("active"),
+                    dialect.placeholder(2)
+                )));
+                assert!(sql.contains(&format!(
+                    "{} = {} DESC",
+                    dialect.quote_identifier("name"),
+                    dialect.placeholder(3)
+                )));
+                assert_eq!(deferred_params, explicit_params);
+                assert_eq!(
+                    deferred_params,
+                    vec![
+                        Value::Int(99),
+                        Value::Bool(true),
+                        Value::Text("first".into())
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn offset_without_limit_is_valid_in_selects_and_subqueries() {
+        for (dialect, pagination) in [
+            (Dialect::Postgres, " OFFSET 2"),
+            (Dialect::Sqlite, " LIMIT -1 OFFSET 2"),
+            (Dialect::Mysql, " LIMIT 18446744073709551615 OFFSET 2"),
+        ] {
+            let query = Select::<Hero>::new().offset(2);
+            let table = dialect.quote_table("heroes");
+            let expected = format!("SELECT * FROM {table}{pagination}");
+            assert_eq!(query.build_with_dialect(dialect).0, expected);
+            assert_eq!(
+                query.clone().into_query().build_with_dialect(dialect).0,
+                expected
+            );
+            let mut params = Vec::new();
+            assert_eq!(
+                query
+                    .into_exists()
+                    .build_with_dialect(dialect, &mut params, 0),
+                format!("EXISTS (SELECT 1 FROM {table}{pagination})")
+            );
+            assert!(params.is_empty());
+        }
+    }
+
+    #[test]
+    fn eager_and_concrete_selects_share_dialect_pagination() {
+        for (dialect, pagination) in [
+            (Dialect::Postgres, " OFFSET 2"),
+            (Dialect::Sqlite, " LIMIT -1 OFFSET 2"),
+            (Dialect::Mysql, " LIMIT 18446744073709551615 OFFSET 2"),
+        ] {
+            let eager = Select::<EagerHero>::new()
+                .eager(EagerLoader::new().include("team"))
+                .offset(2)
+                .build_eager_sql_with_dialect(dialect);
+            assert!(eager.0.contains("LEFT JOIN"));
+            assert!(eager.0.ends_with(pagination));
+            assert!(eager.1.is_empty());
+
+            let concrete = Select::<ConcreteBase>::new()
+                .polymorphic_concrete2::<ConcreteManager, ConcreteEngineer>()
+                .offset(2)
+                .build_with_dialect(dialect);
+            assert!(concrete.0.contains("UNION ALL"));
+            assert!(concrete.0.ends_with(pagination));
+            assert!(concrete.1.is_empty());
+        }
     }
 
     #[test]
