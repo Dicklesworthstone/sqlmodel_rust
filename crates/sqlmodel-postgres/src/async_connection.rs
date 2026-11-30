@@ -1073,6 +1073,15 @@ impl PgAsyncConnection {
         sql: &str,
         params: &[Value],
     ) -> Outcome<PgQueryResult, Error> {
+        if params.len() > usize::from(u16::MAX) {
+            return Outcome::Err(query_error_msg(
+                format!(
+                    "PostgreSQL supports at most 65535 bind parameters, got {}",
+                    params.len()
+                ),
+                QueryErrorKind::Database,
+            ));
+        }
         let guard = match PgExchangeGuard::new(self) {
             Ok(guard) => guard,
             Err(error) => return Outcome::Err(error),
@@ -3234,6 +3243,13 @@ mod tests {
                 Outcome::Ok(connection) => connection,
                 other => panic!("connect: {other:?}"),
             };
+            // The scripted server expects Parse for the explicit prepare as
+            // its first frame. Reject an oversized ordinary Bind locally.
+            let oversized = vec![Value::Null; usize::from(u16::MAX) + 1];
+            assert!(matches!(
+                connection.query(&cx, SQL, &oversized).await,
+                Outcome::Err(Error::Query(error)) if error.message.contains("65535 bind parameters")
+            ));
             let statement = match connection.prepare(&cx, SQL).await {
                 Outcome::Ok(statement) => statement,
                 other => panic!("prepare: {other:?}"),

@@ -296,11 +296,13 @@ fn parse_command_complete(cur: &mut Cursor<'_>) -> Result<BackendMessage, Protoc
 }
 
 fn parse_parameter_description(cur: &mut Cursor<'_>) -> Result<BackendMessage, ProtocolError> {
-    let count = cur.read_i16()?;
-    if count < 0 {
-        return Err(ProtocolError::InvalidField("negative parameter count"));
+    let count = usize::from(cur.read_u16()?);
+    if cur.remaining() != count * 4 {
+        return Err(ProtocolError::InvalidField(
+            "parameter OID count does not match payload",
+        ));
     }
-    let mut oids = Vec::with_capacity(count as usize);
+    let mut oids = Vec::with_capacity(count);
     for _ in 0..count {
         oids.push(cur.read_u32()?);
     }
@@ -464,6 +466,11 @@ impl<'a> Cursor<'a> {
         Ok(i16::from_be_bytes([bytes[0], bytes[1]]))
     }
 
+    fn read_u16(&mut self) -> Result<u16, ProtocolError> {
+        let bytes = self.read_bytes(2)?;
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
     fn read_u32(&mut self) -> Result<u32, ProtocolError> {
         let bytes = self.read_bytes(4)?;
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
@@ -614,11 +621,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_parameter_description_negative_count_rejected() {
-        // PARAMETER_DESCRIPTION with negative parameter count (-1)
-        let payload = (-1_i16).to_be_bytes();
+    fn parse_parameter_description_requires_all_declared_oids() {
+        let payload = u16::MAX.to_be_bytes();
         let msg = build_message(backend_type::PARAMETER_DESCRIPTION, &payload);
         let result = MessageReader::parse_message(&msg);
         assert!(matches!(result, Err(ProtocolError::InvalidField(_))));
+    }
+
+    #[test]
+    fn parse_parameter_description_supports_full_unsigned_count() {
+        for count in [32_768_u16, u16::MAX] {
+            let mut payload = count.to_be_bytes().to_vec();
+            for i in 0..count {
+                payload.extend_from_slice(&u32::from(i).to_be_bytes());
+            }
+            let msg = build_message(backend_type::PARAMETER_DESCRIPTION, &payload);
+            let BackendMessage::ParameterDescription(oids) =
+                MessageReader::parse_message(&msg).unwrap()
+            else {
+                panic!("expected ParameterDescription");
+            };
+            assert_eq!(oids.len(), usize::from(count));
+            assert!(oids.into_iter().eq((0..count).map(u32::from)));
+        }
     }
 }

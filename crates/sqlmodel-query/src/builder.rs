@@ -2358,6 +2358,9 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     }
 
     /// Build the bulk INSERT SQL and parameters with specific dialect.
+    ///
+    /// Returns an empty SQL string when the input needs multiple statements.
+    /// Use [`Self::build_batches_with_dialect`] or [`Self::execute`] for those inputs.
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
         let batches = self.build_batches_with_dialect(dialect);
         match batches.len() {
@@ -2374,23 +2377,23 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         }
     }
 
-    /// Build bulk INSERT statements for the given dialect.
-    ///
-    /// SQLite requires column omission when defaults are used, which can
-    /// produce multiple statements to preserve correct semantics.
+    /// Build consecutive bulk INSERT statements in input order. A statement
+    /// ends when the writable columns change or its next row would exceed
+    /// the database's parameter limit. DEFAULT does not consume a bind slot.
     pub fn build_batches_with_dialect(&self, dialect: Dialect) -> Vec<(String, Vec<Value>)> {
-        enum Batch {
-            Values {
-                columns: Vec<&'static str>,
-                rows: Vec<Vec<Value>>,
-            },
-            DefaultValues,
-        }
+        let max_bindings = match dialect {
+            // Default SQLITE_MAX_VARIABLE_NUMBER in the bundled SQLite.
+            Dialect::Sqlite => 32_766,
+            // PostgreSQL Bind and MySQL prepared statements use 16-bit counts.
+            Dialect::Postgres | Dialect::Mysql => usize::from(u16::MAX),
+        };
+        self.build_batches(dialect, max_bindings)
+    }
 
+    fn build_batches(&self, dialect: Dialect, max_bindings: usize) -> Vec<(String, Vec<Value>)> {
         if self.models.is_empty() {
             return Vec::new();
         }
-
         if is_joined_inheritance_child::<M>() {
             tracing::warn!(
                 table = M::TABLE_NAME,
@@ -2399,197 +2402,79 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             return Vec::new();
         }
 
-        if dialect != Dialect::Sqlite {
-            return vec![self.build_single_with_dialect(dialect)];
-        }
-
-        let fields = M::fields();
-        let rows: Vec<Vec<(&'static str, Value)>> =
-            self.models.iter().map(|model| model.to_row()).collect();
-
-        // Preserve every explicitly supplied value, including NULL. Omitting
-        // an all-NULL column would substitute its server default and make the
-        // stored value depend on the other models in the batch.
-        let insert_columns: Vec<_> = fields
-            .iter()
-            .filter_map(|field| {
-                if field.skip_insert {
-                    return None;
-                }
-                if field.auto_increment {
-                    return Some(field.column_name);
-                }
-                let has_value = rows
-                    .iter()
-                    .any(|row| row.iter().any(|(name, _)| *name == field.column_name));
-                if has_value {
-                    Some(field.column_name)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let mut batches: Vec<Batch> = Vec::new();
-
-        for row in &rows {
-            let mut columns_for_row = Vec::new();
-            let mut values_for_row = Vec::new();
-
-            for col in &insert_columns {
-                let mut val = row
-                    .iter()
-                    .find(|(name, _)| name == col)
-                    .map_or(Value::Null, |(_, v)| v.clone());
-
-                // Map Null auto-increment fields to DEFAULT
-                if let Some(f) = fields.iter().find(|f| f.column_name == *col)
-                    && f.auto_increment
-                    && matches!(val, Value::Null)
-                {
-                    val = Value::Default;
-                }
-
-                if matches!(val, Value::Default) {
-                    continue;
-                }
-
-                columns_for_row.push(*col);
-                values_for_row.push(val);
-            }
-
-            if columns_for_row.is_empty() {
-                batches.push(Batch::DefaultValues);
-                continue;
-            }
-
-            match batches.last_mut() {
-                Some(Batch::Values { columns, rows }) if *columns == columns_for_row => {
-                    rows.push(values_for_row);
-                }
-                _ => batches.push(Batch::Values {
-                    columns: columns_for_row,
-                    rows: vec![values_for_row],
-                }),
-            }
-        }
-
+        let fields: Vec<_> = M::fields().iter().filter(|f| !f.skip_insert).collect();
         let mut statements = Vec::new();
-
-        for batch in batches {
-            match batch {
-                Batch::DefaultValues => {
-                    let mut sql = format!(
-                        "INSERT INTO {} DEFAULT VALUES",
-                        dialect.quote_table(M::TABLE_NAME)
-                    );
-                    self.append_on_conflict(dialect, &mut sql, &[]);
-                    self.append_returning(&mut sql);
-                    statements.push((sql, Vec::new()));
+        let mut batch_columns = Vec::new();
+        let mut batch_rows = Vec::new();
+        let mut batch_bindings = 0;
+        for model in self.models {
+            let mut row = model.to_row();
+            let mut columns = Vec::with_capacity(fields.len());
+            let mut values = Vec::with_capacity(fields.len());
+            let mut bindings = 0;
+            for field in &fields {
+                // A hand-written model may omit a column on just one row. Match
+                // single-row INSERT by leaving that column to the database.
+                let Some(index) = row.iter().position(|(name, _)| *name == field.column_name)
+                else {
+                    continue;
+                };
+                let (_, mut value) = row.swap_remove(index);
+                if field.auto_increment && matches!(value, Value::Null) {
+                    value = Value::Default;
                 }
-                Batch::Values { columns, rows } => {
-                    let (sql, params) = self.build_values_batch_sql(dialect, &columns, &rows);
-                    statements.push((sql, params));
-                }
-            }
-        }
-
-        statements
-    }
-
-    fn build_single_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
-        let fields = M::fields();
-        let rows: Vec<Vec<(&'static str, Value)>> =
-            self.models.iter().map(|model| model.to_row()).collect();
-
-        // NULL is a supplied value, not an instruction to use the server's
-        // default. Match the single-row insert's treatment of it.
-        let insert_columns: Vec<_> = fields
-            .iter()
-            .filter_map(|field| {
-                if field.skip_insert {
-                    return None;
-                }
-                if field.auto_increment {
-                    return Some(field.column_name);
-                }
-                let has_value = rows
-                    .iter()
-                    .any(|row| row.iter().any(|(name, _)| *name == field.column_name));
-                if has_value {
-                    Some(field.column_name)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let mut all_values = Vec::new();
-        let mut value_groups = Vec::new();
-
-        for row in &rows {
-            let values: Vec<_> = insert_columns
-                .iter()
-                .map(|col| {
-                    let val = row
-                        .iter()
-                        .find(|(name, _)| name == col)
-                        .map_or(Value::Null, |(_, v)| v.clone());
-
-                    // Map Null auto-increment fields to DEFAULT
-                    let field = fields.iter().find(|f| f.column_name == *col);
-                    if let Some(f) = field
-                        && f.auto_increment
-                        && matches!(val, Value::Null)
-                    {
-                        return Value::Default;
+                if matches!(value, Value::Default) {
+                    if dialect == Dialect::Sqlite {
+                        continue;
                     }
-                    val
-                })
-                .collect();
-
-            let mut placeholders = Vec::new();
-            for v in &values {
-                if matches!(v, Value::Default) {
-                    placeholders.push("DEFAULT".to_string());
                 } else {
-                    all_values.push(v.clone());
-                    placeholders.push(dialect.placeholder(all_values.len()));
+                    bindings += 1;
                 }
+                columns.push(field.column_name);
+                values.push(value);
             }
 
-            value_groups.push(format!("({})", placeholders.join(", ")));
+            // DEFAULT VALUES is a one-row statement in PostgreSQL and SQLite.
+            let single_default = columns.is_empty() && dialect != Dialect::Mysql;
+            if !batch_rows.is_empty()
+                && (batch_columns != columns
+                    || batch_bindings + bindings > max_bindings
+                    || single_default)
+            {
+                statements.push(self.build_values_batch_sql(
+                    dialect,
+                    &batch_columns,
+                    &mut batch_rows,
+                ));
+                batch_bindings = 0;
+            }
+            if batch_rows.is_empty() {
+                batch_columns = columns;
+            }
+            batch_rows.push(values);
+            batch_bindings += bindings;
         }
-
-        let mut sql = format!(
-            "INSERT INTO {} ({}) VALUES {}",
-            dialect.quote_table(M::TABLE_NAME),
-            quoted_list(dialect, &insert_columns),
-            value_groups.join(", ")
-        );
-
-        self.append_on_conflict(dialect, &mut sql, &insert_columns);
-        self.append_returning(&mut sql);
-
-        (sql, all_values)
+        if !batch_rows.is_empty() {
+            statements.push(self.build_values_batch_sql(dialect, &batch_columns, &mut batch_rows));
+        }
+        statements
     }
 
     fn build_values_batch_sql(
         &self,
         dialect: Dialect,
         columns: &[&'static str],
-        rows: &[Vec<Value>],
+        rows: &mut Vec<Vec<Value>>,
     ) -> (String, Vec<Value>) {
         let mut params = Vec::new();
-        let mut value_groups = Vec::new();
-
-        for row in rows {
-            let mut placeholders = Vec::new();
+        let mut value_groups = Vec::with_capacity(rows.len());
+        for row in rows.drain(..) {
+            let mut placeholders = Vec::with_capacity(row.len());
             for value in row {
                 if matches!(value, Value::Default) {
                     placeholders.push("DEFAULT".to_string());
                 } else {
-                    params.push(value.clone());
+                    params.push(value);
                     placeholders.push(dialect.placeholder(params.len()));
                 }
             }
@@ -2597,7 +2482,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         }
 
         let table_q = dialect.quote_table(M::TABLE_NAME);
-        let mut sql = if columns.is_empty() {
+        let mut sql = if columns.is_empty() && dialect != Dialect::Mysql {
             format!("INSERT INTO {table_q} DEFAULT VALUES")
         } else {
             format!(
@@ -2606,10 +2491,8 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 value_groups.join(", ")
             )
         };
-
         self.append_on_conflict(dialect, &mut sql, columns);
         self.append_returning(&mut sql);
-
         (sql, params)
     }
 
@@ -2691,7 +2574,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
 
     /// Execute the bulk INSERT and return rows affected.
     ///
-    /// If defaults require more than one statement, the builder executes all
+    /// If column shapes or parameter limits require multiple statements, it executes all
     /// statements in one transaction. A statement failure or cancellation
     /// before commit rolls back the entire batch instead of leaving a prefix
     /// inserted. This path requires a connection without an active transaction.
@@ -4836,6 +4719,121 @@ mod tests {
         );
         assert_eq!(batches[0].1.len(), 3);
         assert_eq!(batches[1].1.len(), 2);
+    }
+
+    #[test]
+    fn bulk_inserts_split_at_the_dialect_bind_limit_and_restart_numbering() {
+        let heroes: Vec<_> = (0..21_846_i64)
+            .map(|id| TestHero {
+                id: Some(id),
+                name: id.to_string(),
+                age: 26,
+            })
+            .collect();
+        let builder = InsertManyBuilder::new(&heroes)
+            .on_conflict_do_update(&["name"])
+            .returning();
+        for (dialect, maximum) in [
+            (Dialect::Sqlite, 32_766),
+            (Dialect::Postgres, 65_535),
+            (Dialect::Mysql, 65_535),
+        ] {
+            let batches = builder.build_batches_with_dialect(dialect);
+            assert_eq!(batches.len(), (heroes.len() * 3).div_ceil(maximum));
+            let first_group = format!(
+                "VALUES ({}, {}, {})",
+                dialect.placeholder(1),
+                dialect.placeholder(2),
+                dialect.placeholder(3)
+            );
+            let mut next_id = 0_i64;
+            for (sql, params) in &batches {
+                assert!(params.len() <= maximum);
+                assert!(sql.contains(&first_group));
+                assert!(sql.ends_with("RETURNING *"));
+                assert!(sql.contains(if dialect == Dialect::Mysql {
+                    "ON DUPLICATE KEY UPDATE"
+                } else {
+                    "ON CONFLICT"
+                }));
+                for row in params.chunks_exact(3) {
+                    assert_eq!(row[0], Value::BigInt(next_id));
+                    next_id += 1;
+                }
+            }
+            assert_eq!(next_id, 21_846);
+        }
+    }
+
+    #[test]
+    fn sparse_rows_do_not_turn_absent_values_into_null() {
+        struct SparseNote(i64, Option<Value>);
+        impl Model for SparseNote {
+            const TABLE_NAME: &'static str = TestDefaulted::TABLE_NAME;
+            const PRIMARY_KEY: &'static [&'static str] = TestDefaulted::PRIMARY_KEY;
+            fn fields() -> &'static [FieldInfo] {
+                TestDefaulted::fields()
+            }
+            fn to_row(&self) -> Vec<(&'static str, Value)> {
+                let mut row = vec![("id", Value::BigInt(self.0))];
+                if let Some(value) = &self.1 {
+                    row.push(("note", value.clone()));
+                }
+                row
+            }
+            fn from_row(_: &Row) -> sqlmodel_core::Result<Self> {
+                unreachable!()
+            }
+            fn primary_key_value(&self) -> Vec<Value> {
+                vec![Value::BigInt(self.0)]
+            }
+            fn is_new(&self) -> bool {
+                false
+            }
+        }
+
+        let rows = [
+            SparseNote(1, None),
+            SparseNote(2, Some(Value::Null)),
+            SparseNote(3, None),
+        ];
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let batches = InsertManyBuilder::new(&rows).build_batches_with_dialect(dialect);
+            assert_eq!(batches.len(), rows.len());
+            for ((sql, params), row) in batches.iter().zip(&rows) {
+                let single = InsertBuilder::new(row).build_with_dialect(dialect);
+                assert_eq!(sql, &single.0);
+                assert_eq!(params, &single.1);
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_bind_budget_counts_bound_nulls_and_excludes_default_literals() {
+        let rows = [
+            TestDefaulted {
+                id: 1,
+                note: Value::Default,
+            },
+            TestDefaulted {
+                id: 2,
+                note: Value::Null,
+            },
+            TestDefaulted {
+                id: 3,
+                note: Value::Default,
+            },
+        ];
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let batches = InsertManyBuilder::new(&rows).build_batches(dialect, 3);
+            assert_eq!(batches.len(), 2);
+            assert_eq!(
+                batches[0].1,
+                [Value::BigInt(1), Value::BigInt(2), Value::Null]
+            );
+            assert_eq!(batches[1].1, [Value::BigInt(3)]);
+            assert!(batches[0].0.contains("DEFAULT"));
+        }
     }
 
     #[test]

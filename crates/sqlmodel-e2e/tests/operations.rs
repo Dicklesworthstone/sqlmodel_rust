@@ -862,6 +862,47 @@ impl Scenario for BulkValueSemantics {
             );
         }
 
+        // Three bound columns per row. With 10,923 rows, the final row
+        // crosses SQLite's 32,766-parameter limit without changing shape.
+        if matches!(driver, DriverUnderTest::CSqliteMemory) {
+            let mut many: Vec<_> = (0..10_923_i64)
+                .map(|i| bulk_value(Some(10_000 + i), &format!("paged-{i}"), None))
+                .collect();
+            let last = many.last_mut().unwrap();
+            last.name = "paged-0".into();
+            assert!(matches!(
+                insert_many!(&many).execute_returning(cx, conn).await,
+                Outcome::Err(_)
+            ));
+            assert_eq!(
+                bulk_values(cx, conn).await,
+                before,
+                "later batch must roll back earlier rows"
+            );
+            many.last_mut().unwrap().name = "paged-last".into();
+            let returned = expect_outcome(
+                insert_many!(&many).execute_returning(cx, conn).await,
+                "parameter-limited RETURNING",
+            );
+            assert_eq!(returned.len(), many.len());
+            // The final statement contains exactly one row.
+            assert_eq!(
+                returned
+                    .last()
+                    .unwrap()
+                    .get_named::<String>("name")
+                    .unwrap(),
+                "paged-last"
+            );
+            expect_outcome(
+                DeleteBuilder::<BulkValue>::new()
+                    .filter(Expr::col("id").ge(10_000_i64))
+                    .execute(cx, conn)
+                    .await,
+                "clean up parameter-limited batch",
+            );
+        }
+
         // Exercise both successful commit paths after rollback, including
         // the row collection path for a multi-statement RETURNING operation.
         let successful = [
