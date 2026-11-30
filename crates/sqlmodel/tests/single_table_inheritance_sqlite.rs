@@ -206,6 +206,38 @@ fn sti_models_share_one_table_and_children_are_discriminated() {
             vec!["employee", "manager", "engineer", "manager"]
         );
 
+        let mut session = Session::new(conn);
+        let manager = unwrap_outcome(session.get::<Manager>(&cx, 2_i64).await)
+            .expect("manager subtype");
+        assert_eq!(manager, managers[0]);
+        assert!(unwrap_outcome(session.get::<Engineer>(&cx, 2_i64).await).is_none());
+        assert!(unwrap_outcome(session.get::<Manager>(&cx, 3_i64).await).is_none());
+        assert_eq!(
+            unwrap_outcome(session.get::<Employee>(&cx, 2_i64).await)
+                .expect("base model accepts every subtype")
+                .kind,
+            "manager"
+        );
+
+        // A refresh must evict a row that moved to a sibling subtype. If
+        // that change is rolled back, the original model can be loaded again.
+        unwrap_outcome(session.begin(&cx).await);
+        unwrap_outcome(
+            session
+                .connection()
+                .execute(&cx, "UPDATE employees SET kind = 'engineer' WHERE id = 2", &[])
+                .await,
+        );
+        assert!(unwrap_outcome(session.refresh(&cx, &manager).await).is_none());
+        assert!(!session.contains(&manager));
+        assert!(unwrap_outcome(session.get::<Engineer>(&cx, 2_i64).await).is_some());
+        unwrap_outcome(session.rollback(&cx).await);
+        assert_eq!(
+            unwrap_outcome(session.get::<Manager>(&cx, 2_i64).await),
+            Some(manager)
+        );
+        let conn = session.into_connection();
+
         // UPDATE through a child model keeps the discriminator and touches only that row.
         let updated = unwrap_outcome(
             update!(&Manager {

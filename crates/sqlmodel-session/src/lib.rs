@@ -60,6 +60,7 @@ use sqlmodel_core::{
     TransactionMode, Value,
 };
 use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
@@ -520,9 +521,9 @@ struct TrackedObject {
     /// Decode database values through the model before serializing a snapshot,
     /// preserving its integer widths, custom conversions and skipped fields.
     snapshot_row: fn(&sqlmodel_core::Row) -> Result<Vec<u8>, Error>,
-    /// Joined children require the query builder's parent projections before
-    /// their model can decode a database row. Ordinary tables use SELECT *.
-    snapshot_query: fn(sqlmodel_core::Dialect, &[Value]) -> Option<(String, Vec<Value>)>,
+    /// Read this concrete model by primary key, including any inherited
+    /// projections or subtype predicate used by ordinary Session lookups.
+    snapshot_query: fn(sqlmodel_core::Dialect, &[Value]) -> (String, Cow<'_, [Value]>),
     /// Current object state.
     state: ObjectState,
     /// Table name for this object.
@@ -562,20 +563,43 @@ fn snapshot_model_row<M: Model>(row: &sqlmodel_core::Row) -> Result<Vec<u8>, Err
     })
 }
 
-fn snapshot_model_query<M: Model>(
+/// Use the same subtype filtering and row aliases as a typed SELECT. Plain
+/// models can reuse the caller's key bindings without allocating a new tuple.
+fn model_lookup_query<M: Model>(
     dialect: sqlmodel_core::Dialect,
     pk_values: &[Value],
-) -> Option<(String, Vec<Value>)> {
+) -> (String, Cow<'_, [Value]>) {
     let inheritance = M::inheritance();
-    if !inheritance.strategy.requires_join() || inheritance.parent.is_none() {
-        return None;
+    if (inheritance.strategy.requires_join() && inheritance.parent.is_some())
+        || (inheritance.discriminator_column.is_some() && inheritance.discriminator_value.is_some())
+    {
+        let mut query = sqlmodel_query::Select::<M>::new().limit(1);
+        for (column, value) in M::PRIMARY_KEY.iter().zip(pk_values) {
+            query = query.filter(
+                sqlmodel_query::Expr::qualified(M::TABLE_NAME, *column).eq(value.clone()),
+            );
+        }
+        let (sql, params) = query.build_with_dialect(dialect);
+        return (sql, Cow::Owned(params));
     }
-    let mut query = sqlmodel_query::Select::<M>::new().limit(1);
-    for (column, value) in M::PRIMARY_KEY.iter().zip(pk_values) {
-        query =
-            query.filter(sqlmodel_query::Expr::qualified(M::TABLE_NAME, *column).eq(value.clone()));
-    }
-    Some(query.build_with_dialect(dialect))
+
+    let predicates: Vec<_> = M::PRIMARY_KEY
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            format!(
+                "{} = {}",
+                dialect.quote_identifier(column),
+                dialect.placeholder(index + 1)
+            )
+        })
+        .collect();
+    let sql = format!(
+        "SELECT * FROM {} WHERE {} LIMIT 1",
+        dialect.quote_table(M::TABLE_NAME),
+        predicates.join(" AND ")
+    );
+    (sql, Cow::Borrowed(pk_values))
 }
 
 /// Build one portable relationship lookup without losing tuple correlation.
@@ -1084,7 +1108,7 @@ impl<C: Connection> Session<C> {
             }),
             original_state: None, // New objects have no original state
             snapshot_row: snapshot_model_row::<M>,
-            snapshot_query: snapshot_model_query::<M>,
+            snapshot_query: model_lookup_query::<M>,
             state: ObjectState::New,
             table_name: M::TABLE_NAME,
             column_names,
@@ -1284,6 +1308,7 @@ impl<C: Connection> Session<C> {
     /// This is the most flexible form of `get()` supporting:
     /// - Composite primary keys via `&[Value]`
     /// - `with_for_update` for row locking
+    /// - Joined-inheritance parent fields and single-table subtype discrimination
     ///
     /// PostgreSQL and MySQL hold a requested row lock until this session commits
     /// or rolls back. With `auto_begin = false`, call [`Self::begin`] first.
@@ -1363,25 +1388,8 @@ impl<C: Connection> Session<C> {
             }
         }
 
-        let pk_columns = M::PRIMARY_KEY;
         let dialect = self.connection.dialect();
-        let where_parts: Vec<String> = pk_columns
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                format!(
-                    "{} = {}",
-                    dialect.quote_identifier(col),
-                    dialect.placeholder(i + 1)
-                )
-            })
-            .collect();
-
-        let mut sql = format!(
-            "SELECT * FROM {} WHERE {} LIMIT 1",
-            dialect.quote_identifier(M::TABLE_NAME),
-            where_parts.join(" AND ")
-        );
+        let (mut sql, params) = model_lookup_query::<M>(dialect, pk_values);
 
         // Add FOR UPDATE if requested
         if options.with_for_update {
@@ -1417,7 +1425,7 @@ impl<C: Connection> Session<C> {
             }
             self.rollback_required = true;
         }
-        let rows = match self.connection.query(cx, &sql, pk_values).await {
+        let rows = match self.connection.query(cx, &sql, &params).await {
             Outcome::Ok(rows) => {
                 if options.with_for_update {
                     self.rollback_required = false;
@@ -1465,7 +1473,7 @@ impl<C: Connection> Session<C> {
             insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
             original_state: serialized,
             snapshot_row: snapshot_model_row::<M>,
-            snapshot_query: snapshot_model_query::<M>,
+            snapshot_query: model_lookup_query::<M>,
             state: ObjectState::Persistent,
             table_name: M::TABLE_NAME,
             column_names,
@@ -2181,25 +2189,7 @@ impl<C: Connection> Session<C> {
                     "a rollback-expired DELETE requires a complete primary key".to_string(),
                 ));
             }
-            let predicates: Vec<_> = tracked
-                .pk_columns
-                .iter()
-                .enumerate()
-                .map(|(index, column)| {
-                    format!(
-                        "{} = {}",
-                        dialect.quote_identifier(column),
-                        dialect.placeholder(index + 1)
-                    )
-                })
-                .collect();
-            let sql = format!(
-                "SELECT * FROM {} WHERE {} LIMIT 1",
-                dialect.quote_table(tracked.table_name),
-                predicates.join(" AND ")
-            );
-            let (sql, params) = (tracked.snapshot_query)(dialect, &tracked.pk_values)
-                .unwrap_or_else(|| (sql, tracked.pk_values.clone()));
+            let (sql, params) = (tracked.snapshot_query)(dialect, &tracked.pk_values);
             let rows = match self.connection.query(cx, &sql, &params).await {
                 Outcome::Ok(rows) => rows,
                 Outcome::Err(error) => return Outcome::Err(error),
@@ -3827,7 +3817,7 @@ impl<C: Connection> Session<C> {
                 insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
                 original_state: serialized,
                 snapshot_row: snapshot_model_row::<T>,
-                snapshot_query: snapshot_model_query::<T>,
+                snapshot_query: model_lookup_query::<T>,
                 state: ObjectState::Persistent,
                 table_name: T::TABLE_NAME,
                 column_names,
@@ -4370,7 +4360,7 @@ impl<C: Connection> Session<C> {
                     insert_tracking: None,
                     original_state: serialized,
                     snapshot_row: snapshot_model_row::<Child>,
-                    snapshot_query: snapshot_model_query::<Child>,
+                    snapshot_query: model_lookup_query::<Child>,
                     state: ObjectState::Persistent,
                     table_name: Child::TABLE_NAME,
                     column_names,
@@ -9021,7 +9011,7 @@ mod tests {
                 state: ObjectState::Persistent,
                 table_name: TeamComposite::TABLE_NAME,
                 snapshot_row: snapshot_model_row::<TeamComposite>,
-                snapshot_query: snapshot_model_query::<TeamComposite>,
+                snapshot_query: model_lookup_query::<TeamComposite>,
                 column_names: vec!["id1", "id2"],
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id1", "id2"],
@@ -9055,7 +9045,7 @@ mod tests {
                     state: ObjectState::Persistent,
                     table_name: HeroCompositeChild::TABLE_NAME,
                     snapshot_row: snapshot_model_row::<HeroCompositeChild>,
-                    snapshot_query: snapshot_model_query::<HeroCompositeChild>,
+                    snapshot_query: model_lookup_query::<HeroCompositeChild>,
                     column_names: vec!["id", "team_id1", "team_id2"],
                     values: vec![Value::BigInt(child_id), Value::BigInt(1), Value::BigInt(2)],
                     pk_columns: vec!["id"],
@@ -9128,7 +9118,7 @@ mod tests {
                 state: ObjectState::Persistent,
                 table_name: TeamCompositePassive::TABLE_NAME,
                 snapshot_row: snapshot_model_row::<TeamCompositePassive>,
-                snapshot_query: snapshot_model_query::<TeamCompositePassive>,
+                snapshot_query: model_lookup_query::<TeamCompositePassive>,
                 column_names: vec!["id1", "id2"],
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id1", "id2"],
@@ -9153,7 +9143,7 @@ mod tests {
                 state: ObjectState::Persistent,
                 table_name: HeroCompositeChild::TABLE_NAME,
                 snapshot_row: snapshot_model_row::<HeroCompositeChild>,
-                snapshot_query: snapshot_model_query::<HeroCompositeChild>,
+                snapshot_query: model_lookup_query::<HeroCompositeChild>,
                 column_names: vec!["id", "team_id1", "team_id2"],
                 values: vec![Value::BigInt(10), Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id"],
@@ -9327,7 +9317,7 @@ mod tests {
                 state: ObjectState::Persistent,
                 table_name: MmParentComposite::TABLE_NAME,
                 snapshot_row: snapshot_model_row::<MmParentComposite>,
-                snapshot_query: snapshot_model_query::<MmParentComposite>,
+                snapshot_query: model_lookup_query::<MmParentComposite>,
                 column_names: vec!["id1", "id2"],
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id1", "id2"],

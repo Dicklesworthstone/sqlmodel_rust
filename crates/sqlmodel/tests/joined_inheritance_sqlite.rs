@@ -247,6 +247,30 @@ fn sqlite_joined_inheritance_select_hydrates_parent_and_polymorphic_base() {
                 name: "Bob".to_string(),
             })
         );
+
+        let mut session = Session::new(conn);
+        let loaded = unwrap_outcome(session.get::<Student>(&cx, 1_i64).await)
+            .expect("joined student");
+        assert_eq!(loaded, students[0]);
+        assert!(unwrap_outcome(session.get::<Student>(&cx, 2_i64).await).is_none());
+        unwrap_outcome(
+            session
+                .connection()
+                .execute(
+                    &cx,
+                    &format!("UPDATE {} SET name = 'Alicia' WHERE id = 1", Person::TABLE_NAME),
+                    &[],
+                )
+                .await,
+        );
+        assert_eq!(
+            unwrap_outcome(session.get::<Student>(&cx, 1_i64).await),
+            Some(loaded.clone())
+        );
+        let refreshed = unwrap_outcome(session.refresh(&cx, &loaded).await)
+            .expect("joined student after parent update");
+        assert_eq!(refreshed.person.name, "Alicia");
+        assert_eq!(refreshed.grade, "A");
     });
 }
 
