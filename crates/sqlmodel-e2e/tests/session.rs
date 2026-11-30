@@ -1663,6 +1663,153 @@ impl OwnedScenario for RollbackSnapshots {
         );
         expect_outcome(session.commit(cx).await, d);
 
+        // A fresh Session has no transaction-start snapshot to journal when
+        // the first load follows a raw/bulk FK change. Rollback must recover
+        // delete ordering from the database even if merge changes Expired
+        // back to Persistent before the caller schedules the deletion.
+        let mut session = Session::new(CapturingConnection::new(session.into_connection()));
+        for update in ["raw", "bulk", "merge"] {
+            expect_outcome(session.begin(cx).await, d);
+            if update == "bulk" {
+                expect_outcome(
+                    session
+                        .bulk_update(cx, std::slice::from_ref(&changed))
+                        .await,
+                    &format!("{d}: first observation after bulk update"),
+                );
+            } else {
+                expect_outcome(
+                    session
+                        .connection()
+                        .execute(
+                            cx,
+                            &format!("UPDATE {branches} SET root_id = 2 WHERE id = 10"),
+                            &[],
+                        )
+                        .await,
+                    d,
+                );
+            }
+            let first_root = expect_outcome(session.get::<OrderedRoot>(cx, 1_i64).await, d)
+                .expect("first observed root");
+            let first_branch = expect_outcome(session.get::<OrderedBranch>(cx, 10_i64).await, d)
+                .expect("first observed branch");
+            assert_eq!(first_branch.root_id, 2, "{d}: {update} uncommitted FK");
+            expect_outcome(session.rollback(cx).await, d);
+            if update == "merge" {
+                expect_outcome(
+                    session.merge_without_load(cx, first_branch.clone()).await,
+                    d,
+                );
+            }
+
+            session.delete(&first_root);
+            session.delete(&first_branch);
+            session.connection().clear();
+            expect_outcome(
+                session.flush(cx).await,
+                &format!("{d}: {update} first-observation rollback DELETEs"),
+            );
+            let statements = session.connection().statements();
+            let first_delete = statements
+                .iter()
+                .position(|(sql, _)| sql.starts_with("DELETE"))
+                .expect("DELETE was executed");
+            assert_eq!(
+                statements[..first_delete]
+                    .iter()
+                    .filter(|(sql, _)| sql.starts_with("SELECT"))
+                    .count(),
+                2,
+                "{d}: {update} refresh both snapshots before any DELETE"
+            );
+            let deletes: Vec<_> = statements
+                .iter()
+                .filter(|(sql, _)| sql.starts_with("DELETE"))
+                .collect();
+            assert_eq!(deletes.len(), 2, "{d}: {update} complete delete batch");
+            assert!(
+                deletes[0].0.contains(OrderedBranch::TABLE_NAME),
+                "{d}: child first"
+            );
+            assert!(
+                deletes[1].0.contains(OrderedRoot::TABLE_NAME),
+                "{d}: parent last"
+            );
+            assert_eq!(count(cx, session.connection(), &branches, d).await, 0);
+            assert_eq!(count(cx, session.connection(), &roots, d).await, 1);
+
+            expect_outcome(session.rollback(cx).await, d);
+            assert_eq!(count(cx, session.connection(), &branches, d).await, 1);
+            assert_eq!(count(cx, session.connection(), &roots, d).await, 2);
+            session = Session::new(session.into_connection());
+        }
+
+        // Existing child-only Session writes can track a joined-inheritance
+        // child after its base row exists. Its rollback DELETE refresh needs
+        // parent-prefixed projections even though DELETE still targets only
+        // the child table, matching the original Session write behavior.
+        let inherited_parent = dialect.quote_table(BulkParent::TABLE_NAME);
+        let inherited_child = dialect.quote_table(BulkChild::TABLE_NAME);
+        for table in [&inherited_child, &inherited_parent] {
+            expect_outcome(
+                session
+                    .connection()
+                    .execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                    .await,
+                d,
+            );
+        }
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<BulkParent>()
+            .create_table::<BulkChild>()
+            .build()
+        {
+            expect_outcome(session.connection().execute(cx, &sql, &[]).await, d);
+        }
+        let inherited = BulkChild::new(Some(71), "Parent remains", "Child is deleted");
+        session.add(&inherited.parent);
+        expect_outcome(session.commit(cx).await, d);
+        session.add(&inherited);
+        expect_outcome(session.commit(cx).await, d);
+        expect_outcome(session.begin(cx).await, d);
+        expect_outcome(session.rollback(cx).await, d);
+        session.delete(&inherited);
+        session.connection().clear();
+        expect_outcome(
+            session.flush(cx).await,
+            &format!("{d}: joined child refresh"),
+        );
+        assert!(session.connection().statements().iter().any(|(sql, _)| {
+            sql.starts_with("SELECT")
+                && sql.contains("INNER JOIN")
+                && sql.contains(BulkParent::TABLE_NAME)
+                && sql.contains(BulkChild::TABLE_NAME)
+        }));
+        assert_eq!(
+            count(cx, session.connection(), &inherited_child, d).await,
+            0
+        );
+        assert_eq!(
+            count(cx, session.connection(), &inherited_parent, d).await,
+            1
+        );
+        expect_outcome(session.rollback(cx).await, d);
+        assert_eq!(
+            count(cx, session.connection(), &inherited_child, d).await,
+            1
+        );
+        for table in [&inherited_child, &inherited_parent] {
+            expect_outcome(
+                session
+                    .connection()
+                    .execute(cx, &format!("DROP TABLE {table}"), &[])
+                    .await,
+                d,
+            );
+        }
+
         for table in [&branches, &roots] {
             expect_outcome(
                 session

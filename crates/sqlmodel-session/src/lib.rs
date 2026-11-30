@@ -515,6 +515,12 @@ struct TrackedObject {
     insert_tracking: Option<InsertTracking>,
     /// Original serialized state for dirty checking.
     original_state: Option<Vec<u8>>,
+    /// Decode database values through the model before serializing a snapshot,
+    /// preserving its integer widths, custom conversions and skipped fields.
+    snapshot_row: fn(&sqlmodel_core::Row) -> Result<Vec<u8>, Error>,
+    /// Joined children require the query builder's parent projections before
+    /// their model can decode a database row. Ordinary tables use SELECT *.
+    snapshot_query: fn(sqlmodel_core::Dialect, &[Value]) -> Option<(String, Vec<Value>)>,
     /// Current object state.
     state: ObjectState,
     /// Table name for this object.
@@ -541,6 +547,33 @@ struct TrackedObject {
 struct InsertTracking {
     key: ObjectKey,
     assign_key: fn(&mut TrackedObject, &str, i64) -> Result<(), Error>,
+}
+
+#[allow(clippy::result_large_err)]
+fn snapshot_model_row<M: Model>(row: &sqlmodel_core::Row) -> Result<Vec<u8>, Error> {
+    let model = M::from_row(row)?;
+    let values: Vec<_> = model.to_row().into_iter().map(|(_, value)| value).collect();
+    serde_json::to_vec(&values).map_err(|error| {
+        Error::Custom(format!(
+            "cannot snapshot a rollback-expired DELETE row: {error}"
+        ))
+    })
+}
+
+fn snapshot_model_query<M: Model>(
+    dialect: sqlmodel_core::Dialect,
+    pk_values: &[Value],
+) -> Option<(String, Vec<Value>)> {
+    let inheritance = M::inheritance();
+    if !inheritance.strategy.requires_join() || inheritance.parent.is_none() {
+        return None;
+    }
+    let mut query = sqlmodel_query::Select::<M>::new().limit(1);
+    for (column, value) in M::PRIMARY_KEY.iter().zip(pk_values) {
+        query =
+            query.filter(sqlmodel_query::Expr::qualified(M::TABLE_NAME, *column).eq(value.clone()));
+    }
+    Some(query.build_with_dialect(dialect))
 }
 
 #[allow(clippy::result_large_err)]
@@ -681,6 +714,11 @@ pub struct Session<C: Connection> {
     /// First database snapshot displaced by an UPDATE or reload in this
     /// transaction. Subsequent flushes compare against the latest write/read.
     rollback_snapshots: HashMap<ObjectKey, Vec<u8>>,
+    /// A rollback can invalidate a row first observed after an untracked
+    /// write, so even the first saved snapshot need not describe durable data.
+    /// Keep this separately from ObjectState: add/merge/delete can replace the
+    /// Expired state without reloading the database's foreign-key values.
+    rollback_expired_snapshots: std::collections::HashSet<ObjectKey>,
     /// Previously persistent objects removed by acknowledged DELETEs. Keep
     /// their identities out of normal reads until commit or rollback decides
     /// whether the rows are gone. A replacement INSERT may reuse the same key.
@@ -733,6 +771,7 @@ impl<C: Connection> Session<C> {
             pending_dirty: Vec::new(),
             inserted_in_transaction: std::collections::HashSet::new(),
             rollback_snapshots: HashMap::new(),
+            rollback_expired_snapshots: std::collections::HashSet::new(),
             deleted_in_transaction: HashMap::new(),
             config,
             n1_tracker: None,
@@ -869,6 +908,8 @@ impl<C: Connection> Session<C> {
                 assign_key: assign_generated_key::<M>,
             }),
             original_state: None, // New objects have no original state
+            snapshot_row: snapshot_model_row::<M>,
+            snapshot_query: snapshot_model_query::<M>,
             state: ObjectState::New,
             table_name: M::TABLE_NAME,
             column_names,
@@ -963,6 +1004,7 @@ impl<C: Connection> Session<C> {
                 ObjectState::New => {
                     // If it's new, just remove it entirely
                     self.identity_map.remove(&key);
+                    self.rollback_expired_snapshots.remove(&key);
                     self.pending_new.retain(|k| k != &key);
                 }
                 ObjectState::Persistent | ObjectState::Expired => {
@@ -1203,6 +1245,8 @@ impl<C: Connection> Session<C> {
             object: Box::new(obj.clone()),
             insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
             original_state: serialized,
+            snapshot_row: snapshot_model_row::<M>,
+            snapshot_query: snapshot_model_query::<M>,
             state: ObjectState::Persistent,
             table_name: M::TABLE_NAME,
             column_names,
@@ -1219,6 +1263,7 @@ impl<C: Connection> Session<C> {
         // does, so rollback cannot retain that uncommitted foreign-key state.
         self.remember_rollback_snapshot(&key);
         self.identity_map.insert(key, tracked);
+        self.rollback_expired_snapshots.remove(&key);
 
         Outcome::Ok(Some(obj))
     }
@@ -1639,6 +1684,7 @@ impl<C: Connection> Session<C> {
     /// Hide an acknowledged deletion without throwing away the row's identity
     /// before the transaction is durable. Never restore a rolled-back INSERT.
     fn forget_deleted_object(&mut self, key: &ObjectKey) {
+        self.rollback_expired_snapshots.remove(key);
         if let Some(tracked) = self.identity_map.remove(key)
             && self.in_transaction
             && !self.inserted_in_transaction.contains(key)
@@ -1680,6 +1726,104 @@ impl<C: Connection> Session<C> {
             ));
         }
         self.begin(cx).await
+    }
+
+    /// Resolve rollback-expired DELETE snapshots before planning any writes.
+    /// Reads are staged as a batch: an error, cancellation or dropped future
+    /// must leave both the original snapshots and all caller intent intact.
+    async fn refresh_rollback_delete_snapshots(&mut self, cx: &Cx) -> Outcome<(), Error> {
+        let keys: Vec<_> = self
+            .pending_delete
+            .iter()
+            .filter(|key| self.rollback_expired_snapshots.contains(key))
+            .filter(|key| {
+                self.identity_map
+                    .get(key)
+                    .is_some_and(|tracked| tracked.state == ObjectState::Deleted)
+            })
+            .copied()
+            .collect();
+        if keys.is_empty() {
+            return Outcome::Ok(());
+        }
+        match self.ensure_write_transaction(cx).await {
+            Outcome::Ok(()) => {}
+            failure => return failure,
+        }
+
+        let dialect = self.connection.dialect();
+        let mut snapshots = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                return outcome;
+            }
+            let tracked = &self.identity_map[&key];
+            if tracked.pk_columns.is_empty()
+                || tracked.pk_columns.len() != tracked.pk_values.len()
+                || tracked
+                    .pk_values
+                    .iter()
+                    .any(|value| matches!(value, Value::Null | Value::Default))
+            {
+                return Outcome::Err(Error::Custom(
+                    "a rollback-expired DELETE requires a complete primary key".to_string(),
+                ));
+            }
+            let predicates: Vec<_> = tracked
+                .pk_columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| {
+                    format!(
+                        "{} = {}",
+                        dialect.quote_identifier(column),
+                        dialect.placeholder(index + 1)
+                    )
+                })
+                .collect();
+            let sql = format!(
+                "SELECT * FROM {} WHERE {} LIMIT 1",
+                dialect.quote_table(tracked.table_name),
+                predicates.join(" AND ")
+            );
+            let (sql, params) = (tracked.snapshot_query)(dialect, &tracked.pk_values)
+                .unwrap_or_else(|| (sql, tracked.pk_values.clone()));
+            let rows = match self.connection.query(cx, &sql, &params).await {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+            let snapshot = if let Some(row) = rows.first() {
+                match (tracked.snapshot_row)(row) {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(error) => return Outcome::Err(error),
+                }
+            } else {
+                None
+            };
+            snapshots.push((key, snapshot));
+        }
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome;
+        }
+
+        for (key, snapshot) in snapshots {
+            if let Some(snapshot) = snapshot {
+                if let Some(tracked) = self.identity_map.get_mut(&key) {
+                    tracked.original_state = Some(snapshot);
+                }
+                self.rollback_expired_snapshots.remove(&key);
+            } else {
+                // A raw INSERT first observed in the aborted transaction can
+                // disappear on rollback. It must not cause relationship
+                // cascades against a parent that no longer exists.
+                self.forget_deleted_object(&key);
+                self.pending_delete.retain(|pending| pending != &key);
+                self.pending_dirty.retain(|pending| pending != &key);
+            }
+        }
+        Outcome::Ok(())
     }
 
     fn unknown_commit_error(cause: Option<&Error>) -> Error {
@@ -1955,6 +2099,8 @@ impl<C: Connection> Session<C> {
     /// or reject an immediate constraint violation during the flush.
     /// Foreign keys must already contain their target values. Flush a parent
     /// that needs a generated key before assigning its ID to a new child.
+    /// After rollback, pending DELETEs reload their database snapshots before
+    /// dependency planning. All refreshes must succeed before any write runs.
     pub async fn flush(&mut self, cx: &Cx) -> Outcome<(), Error> {
         // A flush requested under an already-cancelled `Cx` must not touch the
         // database: the pending changes stay pending so a later flush with a
@@ -1977,6 +2123,14 @@ impl<C: Connection> Session<C> {
         }
         if let Err(e) = self.event_callbacks.fire(SessionEvent::BeforeFlush) {
             return Outcome::Err(e);
+        }
+
+        // A row first loaded after a raw write has no reliable transaction-
+        // start snapshot. Refresh rollback-expired DELETEs before ordering or
+        // cascades, including when add/merge has since made them persistent.
+        match self.refresh_rollback_delete_snapshots(cx).await {
+            Outcome::Ok(()) => {}
+            failure => return failure,
         }
 
         // Plan both write groups before a cascading DELETE can detach rows.
@@ -2983,6 +3137,7 @@ impl<C: Connection> Session<C> {
             self.identity_map.clear();
             self.inserted_in_transaction.clear();
             self.rollback_snapshots.clear();
+            self.rollback_expired_snapshots.clear();
             self.deleted_in_transaction.clear();
             self.pending_new.clear();
             self.pending_delete.clear();
@@ -3058,16 +3213,21 @@ impl<C: Connection> Session<C> {
         self.identity_map
             .extend(self.deleted_in_transaction.drain());
 
-        // Keep expired clones available to callers with insertion tokens, but
-        // compare re-submitted edits and order deletes against the state before
-        // the first UPDATE or refresh in the rolled-back transaction.
+        // Restore known baselines for re-submitted edits while preserving
+        // expired clones and insertion tokens. A row first observed inside
+        // this transaction can still have an unknown earlier state, so delete
+        // planning must refresh surviving identities before trusting them.
         for (key, snapshot) in self.rollback_snapshots.drain() {
             if let Some(tracked) = self.identity_map.get_mut(&key) {
                 tracked.original_state = Some(snapshot);
             }
         }
 
-        for tracked in self.identity_map.values_mut() {
+        self.rollback_expired_snapshots.clear();
+        for (key, tracked) in &mut self.identity_map {
+            if tracked.original_state.is_some() {
+                self.rollback_expired_snapshots.insert(*key);
+            }
             if matches!(
                 tracked.state,
                 ObjectState::Persistent | ObjectState::Deleted | ObjectState::Expired
@@ -3281,6 +3441,8 @@ impl<C: Connection> Session<C> {
                 object: Box::new(obj.clone()),
                 insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
                 original_state: serialized,
+                snapshot_row: snapshot_model_row::<T>,
+                snapshot_query: snapshot_model_query::<T>,
                 state: ObjectState::Persistent,
                 table_name: T::TABLE_NAME,
                 column_names,
@@ -3292,6 +3454,7 @@ impl<C: Connection> Session<C> {
                 expired_attributes: None,
             };
             self.identity_map.insert(key, tracked);
+            self.rollback_expired_snapshots.remove(&key);
 
             lookup.insert(pk_hash, obj);
         }
@@ -3708,6 +3871,8 @@ impl<C: Connection> Session<C> {
                     object: Box::new(child.clone()),
                     insert_tracking: None,
                     original_state: serialized,
+                    snapshot_row: snapshot_model_row::<Child>,
+                    snapshot_query: snapshot_model_query::<Child>,
                     state: ObjectState::Persistent,
                     table_name: Child::TABLE_NAME,
                     column_names,
@@ -4911,6 +5076,7 @@ mod tests {
         insert_outcomes: std::collections::VecDeque<Outcome<i64, Error>>,
         stall_insert_at: Option<usize>,
         query_outcome: Option<Outcome<Vec<Row>, Error>>,
+        query_outcomes: std::collections::VecDeque<Outcome<Vec<Row>, Error>>,
         stall_query: bool,
         /// Suspend this call before recording any database effect.
         stall_execute_at: Option<usize>,
@@ -4967,7 +5133,11 @@ mod tests {
                     let mut guard = state.lock().expect("lock poisoned");
                     guard.query_calls += 1;
                     guard.last_sql = Some(sql.clone());
-                    if let Some(outcome) = guard.query_outcome.take() {
+                    if let Some(outcome) = guard
+                        .query_outcome
+                        .take()
+                        .or_else(|| guard.query_outcomes.pop_front())
+                    {
                         return outcome;
                     }
                 }
@@ -6294,7 +6464,22 @@ mod tests {
                 session.delete(team);
             }
             rt.block_on(async { unwrap_outcome(session.begin(&cx).await) });
-            state.lock().unwrap().executed.clear();
+            {
+                let mut guard = state.lock().unwrap();
+                guard.executed.clear();
+                guard.query_outcomes = teams
+                    .iter()
+                    .map(|team| {
+                        Outcome::Ok(vec![Row::new(
+                            vec!["id".into(), "name".into()],
+                            vec![
+                                Value::BigInt(team.id.unwrap()),
+                                Value::Text(team.name.clone()),
+                            ],
+                        )])
+                    })
+                    .collect();
+            }
             rt.block_on(async { unwrap_outcome(session.flush(&cx).await) });
             assert_eq!(session.pending_delete_count(), 0);
             assert_eq!(session.tracked_count(), 0);
@@ -7365,6 +7550,8 @@ mod tests {
                 original_state: None,
                 state: ObjectState::Persistent,
                 table_name: TeamComposite::TABLE_NAME,
+                snapshot_row: snapshot_model_row::<TeamComposite>,
+                snapshot_query: snapshot_model_query::<TeamComposite>,
                 column_names: vec!["id1", "id2"],
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id1", "id2"],
@@ -7397,6 +7584,8 @@ mod tests {
                     original_state: None,
                     state: ObjectState::Persistent,
                     table_name: HeroCompositeChild::TABLE_NAME,
+                    snapshot_row: snapshot_model_row::<HeroCompositeChild>,
+                    snapshot_query: snapshot_model_query::<HeroCompositeChild>,
                     column_names: vec!["id", "team_id1", "team_id2"],
                     values: vec![Value::BigInt(child_id), Value::BigInt(1), Value::BigInt(2)],
                     pk_columns: vec!["id"],
@@ -7468,6 +7657,8 @@ mod tests {
                 original_state: None,
                 state: ObjectState::Persistent,
                 table_name: TeamCompositePassive::TABLE_NAME,
+                snapshot_row: snapshot_model_row::<TeamCompositePassive>,
+                snapshot_query: snapshot_model_query::<TeamCompositePassive>,
                 column_names: vec!["id1", "id2"],
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id1", "id2"],
@@ -7491,6 +7682,8 @@ mod tests {
                 original_state: None,
                 state: ObjectState::Persistent,
                 table_name: HeroCompositeChild::TABLE_NAME,
+                snapshot_row: snapshot_model_row::<HeroCompositeChild>,
+                snapshot_query: snapshot_model_query::<HeroCompositeChild>,
                 column_names: vec!["id", "team_id1", "team_id2"],
                 values: vec![Value::BigInt(10), Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id"],
@@ -7663,6 +7856,8 @@ mod tests {
                 original_state: None,
                 state: ObjectState::Persistent,
                 table_name: MmParentComposite::TABLE_NAME,
+                snapshot_row: snapshot_model_row::<MmParentComposite>,
+                snapshot_query: snapshot_model_query::<MmParentComposite>,
                 column_names: vec!["id1", "id2"],
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id1", "id2"],
@@ -8748,6 +8943,270 @@ mod tests {
                 ["Committed", "First flush", "Last flush", "Last flush"].map(Value::from)
             );
         }
+    }
+
+    #[test]
+    fn rollback_first_observation_refreshes_delete_dependencies_after_reattachment() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for reattach in ["delete", "add", "mark_dirty", "merge", "get"] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                unwrap_outcome(session.begin(&cx).await);
+                // First observation follows an untracked UPDATE that removed
+                // the child's FK. Neither identity has a pre-transaction row.
+                state.lock().unwrap().query_outcomes = [1, 2]
+                    .map(|id| {
+                        Outcome::Ok(vec![Row::new(
+                            vec!["id".into(), "parent_id".into()],
+                            vec![Value::BigInt(id), Value::Null],
+                        )])
+                    })
+                    .into();
+                let root = unwrap_outcome(session.get::<DependencyRow<3>>(&cx, 1_i64).await)
+                    .expect("root");
+                let mut child = unwrap_outcome(session.get::<DependencyRow<3>>(&cx, 2_i64).await)
+                    .expect("child");
+                assert!(session.rollback_snapshots.is_empty());
+                unwrap_outcome(session.rollback(&cx).await);
+
+                // The database again contains child -> root. Drivers may
+                // decode an INTEGER as BigInt while the model uses i32.
+                state.lock().unwrap().query_outcomes = [None, Some(1)]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, parent)| {
+                        Outcome::Ok(vec![Row::new(
+                            vec!["id".into(), "parent_id".into()],
+                            vec![
+                                Value::BigInt(index as i64 + 1),
+                                parent.map_or(Value::Null, Value::BigInt),
+                            ],
+                        )])
+                    })
+                    .collect();
+                match reattach {
+                    "add" => {
+                        child.parent_id = Some(99);
+                        session.add(&child);
+                    }
+                    "mark_dirty" => session.mark_dirty(&child),
+                    "merge" => {
+                        unwrap_outcome(session.merge_without_load(&cx, child.clone()).await);
+                    }
+                    "get" => {
+                        unwrap_outcome(session.get::<DependencyRow<3>>(&cx, 1_i64).await);
+                        child = unwrap_outcome(session.get::<DependencyRow<3>>(&cx, 2_i64).await)
+                            .expect("reloaded child");
+                    }
+                    _ => {}
+                }
+                session.delete(&root);
+                session.delete(&child);
+                unwrap_outcome(session.flush(&cx).await);
+                let guard = state.lock().unwrap();
+                let deleted_ids: Vec<_> = guard
+                    .executed
+                    .iter()
+                    .filter(|(sql, _)| sql.starts_with("DELETE"))
+                    .map(|(_, params)| params[0].as_i64().unwrap())
+                    .collect();
+                assert_eq!(deleted_ids, [2, 1], "{reattach}: child before parent");
+                assert_eq!(guard.query_calls, 4, "{reattach}: two fresh rows");
+                drop(guard);
+
+                // A refreshed snapshot must still use the model's Value
+                // representation when rollback restores the deleted identity.
+                unwrap_outcome(session.rollback(&cx).await);
+                session.add(&DependencyRow::<3> {
+                    id: 2,
+                    parent_id: Some(1),
+                });
+                assert_eq!(
+                    session.pending_dirty_count(),
+                    0,
+                    "{reattach}: typed snapshot"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn rollback_delete_refresh_failures_preserve_the_entire_pending_batch() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for failure in ["error", "cancelled", "panicked", "malformed", "dropped"] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let teams = rt.block_on(async {
+                unwrap_outcome(session.begin(&cx).await);
+                let first = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+                let second = unwrap_outcome(session.get::<Team>(&cx, 2_i64).await).unwrap();
+                unwrap_outcome(session.rollback(&cx).await);
+                [first, second]
+            });
+            for team in &teams {
+                session.delete(team);
+            }
+            let keys = session.pending_delete.clone();
+            let originals: Vec<_> = keys
+                .iter()
+                .map(|key| session.identity_map[key].original_state.clone())
+                .collect();
+            {
+                let mut guard = state.lock().unwrap();
+                guard.executed.clear();
+                guard.query_outcomes.push_back(Outcome::Ok(vec![Row::new(
+                    vec!["id".into(), "name".into()],
+                    vec![Value::BigInt(1), Value::Text("Fresh database value".into())],
+                )]));
+                if failure == "dropped" {
+                    guard.stall_query = true;
+                } else {
+                    guard.query_outcomes.push_back(match failure {
+                        "error" => retry_terminal(RetryTerminal::Error, "delete refresh"),
+                        "cancelled" => retry_terminal(RetryTerminal::Cancelled, "delete refresh"),
+                        "panicked" => retry_terminal(RetryTerminal::Panicked, "delete refresh"),
+                        _ => Outcome::Ok(vec![Row::new(
+                            vec!["id".into(), "name".into()],
+                            vec![
+                                Value::Text("invalid integer".into()),
+                                Value::Text("bad".into()),
+                            ],
+                        )]),
+                    });
+                }
+            }
+            if failure == "dropped" {
+                drop_pending_flush(&mut session, &cx);
+            } else {
+                assert!(!rt.block_on(session.flush(&cx)).is_ok(), "{failure}");
+            }
+            assert_eq!(session.pending_delete, keys, "{failure}: complete queue");
+            for (key, original) in keys.iter().zip(&originals) {
+                assert_eq!(
+                    session.identity_map[key].original_state, *original,
+                    "{failure}"
+                );
+                assert!(
+                    session.rollback_expired_snapshots.contains(key),
+                    "{failure}"
+                );
+                assert_eq!(session.identity_map[key].state, ObjectState::Deleted);
+            }
+            assert!(
+                state
+                    .lock()
+                    .unwrap()
+                    .executed
+                    .iter()
+                    .all(|(sql, _)| sql == "BEGIN"),
+                "{failure}: no DML before every refresh succeeds"
+            );
+            state.lock().unwrap().stall_query = false;
+            rt.block_on(async {
+                unwrap_outcome(session.rollback(&cx).await);
+                for team in &teams {
+                    session.delete(team);
+                }
+                unwrap_outcome(session.flush(&cx).await);
+            });
+            assert_eq!(session.pending_delete_count(), 0);
+            assert_eq!(session.tracked_count(), 0);
+        }
+    }
+
+    #[test]
+    fn rollback_delete_refresh_respects_composite_keys_and_manual_transactions() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for dialect in [
+            sqlmodel_core::Dialect::Sqlite,
+            sqlmodel_core::Dialect::Postgres,
+            sqlmodel_core::Dialect::Mysql,
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::with_config(
+                MockConnection {
+                    state: Arc::clone(&state),
+                    dialect,
+                },
+                SessionConfig {
+                    auto_begin: false,
+                    ..SessionConfig::default()
+                },
+            );
+            rt.block_on(async {
+                unwrap_outcome(session.begin(&cx).await);
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+                    vec!["id1".into(), "id2".into()],
+                    vec![Value::BigInt(7), Value::BigInt(9)],
+                )]));
+                let parent = unwrap_outcome(
+                    session
+                        .get_by_pk::<TeamComposite>(&cx, &[Value::BigInt(7), Value::BigInt(9)])
+                        .await,
+                )
+                .expect("composite parent");
+                unwrap_outcome(session.rollback(&cx).await);
+                session.delete(&parent);
+                state.lock().unwrap().executed.clear();
+                assert!(matches!(
+                    session.flush(&cx).await,
+                    Outcome::Err(Error::Custom(_))
+                ));
+                assert_eq!(state.lock().unwrap().query_calls, 1);
+                assert!(state.lock().unwrap().executed.is_empty());
+                assert_eq!(session.pending_delete_count(), 1);
+
+                unwrap_outcome(session.begin(&cx).await);
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+                    vec!["id1".into(), "id2".into()],
+                    vec![Value::Int(7), Value::Int(9)],
+                )]));
+                unwrap_outcome(session.flush(&cx).await);
+                let guard = state.lock().unwrap();
+                assert_eq!(
+                    guard.last_sql.as_deref(),
+                    Some(
+                        format!(
+                            "SELECT * FROM {} WHERE {} = {} AND {} = {} LIMIT 1",
+                            dialect.quote_table(TeamComposite::TABLE_NAME),
+                            dialect.quote_identifier("id1"),
+                            dialect.placeholder(1),
+                            dialect.quote_identifier("id2"),
+                            dialect.placeholder(2),
+                        )
+                        .as_str()
+                    )
+                );
+                let (_, params) = guard.executed.last().expect("parent DELETE");
+                assert_eq!(params, &[Value::BigInt(7), Value::BigInt(9)]);
+            });
+        }
+    }
+
+    #[test]
+    fn rollback_of_untracked_insert_does_not_cascade_a_missing_parent() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        rt.block_on(async {
+            unwrap_outcome(session.begin(&cx).await);
+            let parent = unwrap_outcome(session.get::<TeamWithHeroes>(&cx, 1_i64).await)
+                .expect("first load of raw INSERT");
+            unwrap_outcome(session.rollback(&cx).await);
+            session.delete(&parent);
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(Vec::new()));
+            unwrap_outcome(session.flush(&cx).await);
+            assert_eq!(session.pending_delete_count(), 0);
+            assert_eq!(session.tracked_count(), 0);
+        });
+        assert!(state.lock().unwrap().executed.iter().all(|(sql, _)| {
+            !sql.starts_with("DELETE") && !sql.starts_with("UPDATE") && !sql.starts_with("INSERT")
+        }));
     }
 
     #[test]
