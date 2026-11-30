@@ -632,6 +632,9 @@ pub struct Session<C: Connection> {
     /// Objects whose INSERT ran inside the current transaction. A rollback
     /// makes them transient again (their rows are gone); a commit forgets them.
     inserted_in_transaction: std::collections::HashSet<ObjectKey>,
+    /// First database snapshot displaced by an acknowledged UPDATE in this
+    /// transaction. Subsequent flushes compare against the latest write.
+    pre_update_snapshots: HashMap<ObjectKey, Vec<u8>>,
     /// Configuration.
     config: SessionConfig,
     /// N+1 query detection tracker (optional).
@@ -678,6 +681,7 @@ impl<C: Connection> Session<C> {
             pending_delete: Vec::new(),
             pending_dirty: Vec::new(),
             inserted_in_transaction: std::collections::HashSet::new(),
+            pre_update_snapshots: HashMap::new(),
             config,
             n1_tracker: None,
             event_callbacks: SessionEventCallbacks::default(),
@@ -2284,8 +2288,13 @@ impl<C: Connection> Session<C> {
 
                 match self.connection.execute(cx, &sql, &params).await {
                     Outcome::Ok(_) => {
-                        // Update original_state to current state
-                        tracked.original_state = Some(current_state);
+                        let previous = tracked.original_state.replace(current_state);
+                        if self.in_transaction
+                            && !self.inserted_in_transaction.contains(key)
+                            && let Some(snapshot) = previous
+                        {
+                            self.pre_update_snapshots.entry(*key).or_insert(snapshot);
+                        }
                     }
                     Outcome::Err(e) => return Outcome::Err(e),
                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -2365,8 +2374,9 @@ impl<C: Connection> Session<C> {
             }
         }
 
-        // Committed: the inserts are durable, nothing to undo any more.
+        // The database has acknowledged these writes.
         self.inserted_in_transaction.clear();
+        self.pre_update_snapshots.clear();
 
         // Expire objects if configured
         if self.config.expire_on_commit {
@@ -2571,6 +2581,7 @@ impl<C: Connection> Session<C> {
         } else {
             self.identity_map.clear();
             self.inserted_in_transaction.clear();
+            self.pre_update_snapshots.clear();
             self.pending_new.clear();
             self.pending_delete.clear();
             self.pending_dirty.clear();
@@ -2622,6 +2633,14 @@ impl<C: Connection> Session<C> {
         self.pending_new.clear();
         self.pending_delete.clear();
         self.pending_dirty.clear();
+
+        // Keep expired clones available to callers with insertion tokens, but
+        // compare any re-submitted edits to the state before the first UPDATE.
+        for (key, snapshot) in self.pre_update_snapshots.drain() {
+            if let Some(tracked) = self.identity_map.get_mut(&key) {
+                tracked.original_state = Some(snapshot);
+            }
+        }
 
         // Objects inserted inside the rolled-back transaction have no row any
         // more: they become transient again (dropped from the map), so adding
@@ -6563,6 +6582,59 @@ mod tests {
             updates[0].1,
             vec![Value::Text("blue".into()), Value::BigInt(7)]
         );
+    }
+
+    #[test]
+    fn rollback_restores_the_first_update_snapshot_for_reattachment() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for rollback_on_commit in [false, true] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                let mut durable = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+                durable.name = "Committed".into();
+                session.add(&durable);
+                unwrap_outcome(session.commit(&cx).await);
+                let mut edited = durable.clone();
+                for name in ["First flush", "Last flush"] {
+                    edited.name = name.into();
+                    session.add(&edited);
+                    unwrap_outcome(session.flush(&cx).await);
+                }
+
+                if rollback_on_commit {
+                    state.lock().unwrap().commit_error =
+                        Some(Error::Transaction(sqlmodel_core::error::TransactionError {
+                            kind: TransactionErrorKind::AlreadyRolledBack,
+                            message: "transaction rolled back".into(),
+                        }));
+                    assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+                } else {
+                    state.lock().unwrap().rollback_outcome =
+                        Some(Outcome::Err(Error::Custom("rollback failed".into())));
+                    assert!(matches!(session.rollback(&cx).await, Outcome::Err(_)));
+                    unwrap_outcome(session.rollback(&cx).await);
+                }
+
+                session.add(&durable);
+                assert_eq!(session.pending_dirty_count(), 0);
+                session.add(&edited);
+                assert_eq!(session.pending_dirty_count(), 1);
+                unwrap_outcome(session.commit(&cx).await);
+            });
+            let guard = state.lock().unwrap();
+            let updates: Vec<_> = guard
+                .executed
+                .iter()
+                .filter(|(sql, _)| sql.starts_with("UPDATE"))
+                .map(|(_, params)| params[0].clone())
+                .collect();
+            assert_eq!(
+                updates,
+                ["Committed", "First flush", "Last flush", "Last flush"].map(Value::from)
+            );
+        }
     }
 
     /// An object inserted inside a transaction that is rolled back has no row
