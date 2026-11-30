@@ -653,6 +653,8 @@ fn generate_table(rng: &mut Lcg, _case: usize, name: &str) -> TableInfo {
         indexes,
         comment: None,
         sqlite_autoincrement: false,
+        sqlite_strict: false,
+        sqlite_without_rowid: false,
     }
 }
 

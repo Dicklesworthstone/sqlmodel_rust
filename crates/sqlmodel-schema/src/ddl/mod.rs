@@ -337,11 +337,18 @@ fn generate_create_table_with_if_not_exists(
 
     let table_name = quote_identifier(&table.name, dialect);
     let ine = if if_not_exists { " IF NOT EXISTS" } else { "" };
+    let options = match (dialect, table.sqlite_strict, table.sqlite_without_rowid) {
+        (Dialect::Sqlite, true, true) => " STRICT, WITHOUT ROWID",
+        (Dialect::Sqlite, true, false) => " STRICT",
+        (Dialect::Sqlite, false, true) => " WITHOUT ROWID",
+        _ => "",
+    };
     let sql = format!(
-        "CREATE TABLE{} {} (\n{}\n)",
+        "CREATE TABLE{} {} (\n{}\n){}",
         ine,
         table_name,
-        parts.join(",\n")
+        parts.join(",\n"),
+        options
     );
 
     tracing::trace!(sql = %sql, "Generated CREATE TABLE statement");
@@ -536,6 +543,8 @@ mod tests {
             indexes: Vec::new(),
             comment: None,
             sqlite_autoincrement: false,
+            sqlite_strict: false,
+            sqlite_without_rowid: false,
         }
     }
 

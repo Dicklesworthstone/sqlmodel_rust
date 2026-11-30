@@ -1938,6 +1938,8 @@ mod tests {
             indexes: Vec::new(),
             comment: None,
             sqlite_autoincrement: false,
+            sqlite_strict: false,
+            sqlite_without_rowid: false,
         };
 
         let ops = vec![crate::diff::SchemaOperation::CreateTable(table)];

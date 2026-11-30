@@ -151,6 +151,8 @@ pub fn table_schema_from_fields(
         // Model auto_increment uses SQLite's ordinary rowid alias. Explicit
         // AUTOINCREMENT is retained separately when introspecting a database.
         sqlite_autoincrement: false,
+        sqlite_strict: false,
+        sqlite_without_rowid: false,
     }
 }
 

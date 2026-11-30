@@ -220,6 +220,10 @@ pub struct TableInfo {
     /// This is distinct from `ColumnInfo::auto_increment`, which also reports
     /// implicit rowid assignment for an ordinary `INTEGER PRIMARY KEY`.
     pub sqlite_autoincrement: bool,
+    /// Enforce SQLite's lossless type conversion rules on writes.
+    pub sqlite_strict: bool,
+    /// Store rows under the declared primary key, without a separate rowid.
+    pub sqlite_without_rowid: bool,
 }
 
 impl TableInfo {
@@ -418,8 +422,12 @@ impl Introspector {
         let sqlite_sql = sqlite_catalog
             .as_ref()
             .map_or("", |catalog| catalog.table_sql.as_str());
+        let (sqlite_strict, sqlite_without_rowid) = sqlite_table_options(sqlite_sql);
         if self.dialect == Dialect::Sqlite {
             set_sqlite_column_collations(sqlite_sql, &mut columns);
+            if !sqlite_without_rowid {
+                mark_sqlite_rowid_alias(&mut columns);
+            }
         }
         let indexes = match self.dialect {
             Dialect::Sqlite => match &sqlite_catalog {
@@ -533,6 +541,8 @@ impl Introspector {
             indexes,
             comment,
             sqlite_autoincrement,
+            sqlite_strict,
+            sqlite_without_rowid,
         })
     }
 
@@ -656,7 +666,7 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let mut columns: Vec<ColumnInfo> = rows
+        let columns: Vec<ColumnInfo> = rows
             .iter()
             .filter_map(|row| {
                 let name = row.get_named::<String>("name").ok()?;
@@ -682,8 +692,6 @@ impl Introspector {
                 })
             })
             .collect();
-        mark_sqlite_rowid_alias(&mut columns);
-
         Outcome::Ok(columns)
     }
 
@@ -1614,6 +1622,28 @@ fn sqlite_uses_autoincrement(create_table_sql: &str) -> bool {
     sqlite_tokens(create_table_sql).any(|(_, token)| token.eq_ignore_ascii_case("AUTOINCREMENT"))
 }
 
+/// Table options follow the closing parenthesis of the column list. Looking
+/// at the suffix keeps column names, defaults and constraint expressions
+/// (including quoted parentheses) out of the option grammar.
+fn sqlite_table_options(sql: &str) -> (bool, bool) {
+    let Some((end, _)) = sqlite_tokens(sql).filter(|(_, token)| *token == ")").last() else {
+        return (false, false);
+    };
+    let mut tokens = sqlite_tokens(&sql[end + 1..]).map(|(_, token)| token);
+    let mut strict = false;
+    let mut without_rowid = false;
+    while let Some(token) = tokens.next() {
+        if token.eq_ignore_ascii_case("STRICT") {
+            strict = true;
+        } else if token.eq_ignore_ascii_case("WITHOUT") {
+            without_rowid = tokens
+                .next()
+                .is_some_and(|t| t.eq_ignore_ascii_case("ROWID"));
+        }
+    }
+    (strict, without_rowid)
+}
+
 /// PRAGMA table_info reports the column type but omits its COLLATE clause.
 /// Only a top-level clause in this column's own declaration sets its default
 /// collation. Comparisons inside CHECK/default/generated expressions and terms
@@ -1984,6 +2014,8 @@ mod tests {
             indexes: Vec::new(),
             comment: None,
             sqlite_autoincrement: false,
+            sqlite_strict: false,
+            sqlite_without_rowid: false,
         };
 
         assert!(table.column("id").is_some());
@@ -2021,6 +2053,21 @@ mod tests {
             "(x, trim(y, '),('))",
         ] {
             assert!(!sqlite_plain_index(special, &["x".into()]), "{special}");
+        }
+    }
+
+    #[test]
+    fn sqlite_table_options_only_read_the_suffix() {
+        let ddl =
+            "CREATE TABLE t (\"strict\" TEXT DEFAULT 'WITHOUT ROWID)', b INTEGER CHECK (b > 1))";
+        for (suffix, flags) in [
+            (" -- STRICT, WITHOUT ROWID", (false, false)),
+            (" sTRicT", (true, false)),
+            (" WITHOUT /* STRICT */ ROWID", (false, true)),
+            (" WITHOUT ROWID, STRICT", (true, true)),
+            (" STRICT, WITHOUT ROWID;", (true, true)),
+        ] {
+            assert_eq!(sqlite_table_options(&format!("{ddl}{suffix}")), flags);
         }
     }
 

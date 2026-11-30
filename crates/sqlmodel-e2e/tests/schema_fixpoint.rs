@@ -1046,6 +1046,78 @@ fn sqlite_table_rebuild_preserves_autoincrement_history_and_plain_rowid_reuse() 
     assert_eq!(ran.len(), 3, "{ran:?}");
 }
 
+struct SqliteStorageOptions;
+
+impl Scenario for SqliteStorageOptions {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let table = unique_table("e2e_strict_without_rowid");
+        let history = unique_table("e2e_strict_history");
+        let introspector = Introspector::new(Dialect::Sqlite);
+        for sql in [
+            format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, qty INTEGER, note TEXT NOT NULL) WITHOUT ROWID, STRICT"
+            ),
+            format!("INSERT INTO {table} VALUES (9, 3, 'saved')"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let before = expect_outcome(introspector.table_info(cx, conn, &table).await, d);
+        assert!(before.sqlite_without_rowid && before.sqlite_strict, "{d}");
+        assert!(!before.has_auto_pk(), "{d}");
+        let operation = SchemaOperation::AlterColumnNullable {
+            table: table.clone(),
+            column: before.column("note").unwrap().clone(),
+            from_nullable: false,
+            to_nullable: true,
+            table_info: Some(before),
+        };
+        let ddl = generator_for_dialect(Dialect::Sqlite);
+        let migration = Migration::from_operations(&[operation], &*ddl, "preserve storage options");
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        for apply in [true, false] {
+            if apply {
+                expect_outcome(runner.migrate(cx, conn).await, d);
+            } else {
+                expect_outcome(runner.rollback(cx, conn).await, d);
+            }
+            let info = expect_outcome(introspector.table_info(cx, conn, &table).await, d);
+            assert_eq!(info.column("note").unwrap().nullable, apply, "{d}");
+            assert!(info.sqlite_strict && info.sqlite_without_rowid, "{d}");
+            assert!(!info.has_auto_pk(), "{d}");
+            for sql in [
+                format!("INSERT INTO {table} VALUES (10, 'wrong type', 'probe')"),
+                format!("INSERT INTO {table} (qty, note) VALUES (4, 'no key')"),
+            ] {
+                assert!(
+                    matches!(conn.execute(cx, &sql, &[]).await, Outcome::Err(_)),
+                    "{d}: {sql}"
+                );
+            }
+            assert!(
+                matches!(
+                    conn.query(cx, &format!("SELECT rowid FROM {table}"), &[])
+                        .await,
+                    Outcome::Err(_)
+                ),
+                "{d}"
+            );
+            let rows = expect_outcome(
+                conn.query(cx, &format!("SELECT qty FROM {table} WHERE id=9"), &[])
+                    .await,
+                d,
+            );
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 3, "{d}");
+        }
+    }
+}
+
+#[test]
+fn sqlite_rebuild_retains_strict_and_without_rowid() {
+    let drivers = [DriverUnderTest::CSqliteMemory];
+    run_on_drivers(&Cx::for_testing(), &drivers, &SqliteStorageOptions);
+}
+
 struct PartialExpressionIndex;
 
 impl Scenario for PartialExpressionIndex {

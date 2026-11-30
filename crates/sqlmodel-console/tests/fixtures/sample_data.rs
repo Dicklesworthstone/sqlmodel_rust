@@ -61,6 +61,8 @@ pub fn user_table_info() -> TableInfo {
         }],
         comment: None,
         sqlite_autoincrement: false,
+        sqlite_strict: false,
+        sqlite_without_rowid: false,
     }
 }
 
@@ -96,6 +98,8 @@ pub fn posts_table_info() -> TableInfo {
         }],
         comment: None,
         sqlite_autoincrement: false,
+        sqlite_strict: false,
+        sqlite_without_rowid: false,
     }
 }
 
