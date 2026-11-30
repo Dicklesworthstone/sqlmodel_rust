@@ -1118,6 +1118,98 @@ fn sqlite_rebuild_retains_strict_and_without_rowid() {
     run_on_drivers(&Cx::for_testing(), &drivers, &SqliteStorageOptions);
 }
 
+struct SqliteRowidRebuild;
+
+impl Scenario for SqliteRowidRebuild {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        // Vary the physical primary key and the built-in name that can
+        // address rowid when declared columns shadow its other names.
+        for (decl, rowid, names, first, second, alias) in [
+            (
+                "v TEXT NOT NULL",
+                "rowid",
+                "rowid, v",
+                "-9, 'a'",
+                "43, 'b'",
+                false,
+            ),
+            (
+                "RowID TEXT, _ROWID_ TEXT, v TEXT NOT NULL, PRIMARY KEY (_ROWID_, RowID)",
+                "oid",
+                "oid, RowID, _ROWID_, v",
+                "-9, 'r', 'x', 'a'",
+                "43, 'r', 'y', 'b'",
+                false,
+            ),
+            (
+                "id INTEGER PRIMARY /* comment */ KEY DESC, v TEXT NOT NULL",
+                "rowid",
+                "rowid, id, v",
+                "-9, NULL, 'a'",
+                "43, 101, 'b'",
+                false,
+            ),
+            (
+                "id INTEGER, v TEXT NOT NULL, PRIMARY KEY (id DESC)",
+                "rowid",
+                "id, v",
+                "-9, 'a'",
+                "43, 'b'",
+                true,
+            ),
+        ] {
+            let table = unique_table("e2e_rowid_rebuild");
+            let history = unique_table("e2e_rowid_history");
+            for sql in [
+                format!("CREATE TABLE {table} ({decl})"),
+                format!("INSERT INTO {table} ({names}) VALUES ({first}), ({second})"),
+            ] {
+                expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+            }
+            let introspector = Introspector::new(Dialect::Sqlite);
+            let before = expect_outcome(introspector.table_info(cx, conn, &table).await, d);
+            assert_eq!(before.has_auto_pk(), alias, "{d}: {decl}");
+            let operation = SchemaOperation::AlterColumnNullable {
+                table: table.clone(),
+                column: before.column("v").unwrap().clone(),
+                from_nullable: false,
+                to_nullable: true,
+                table_info: Some(before),
+            };
+            let ddl = generator_for_dialect(Dialect::Sqlite);
+            let migration = Migration::from_operations(&[operation], &*ddl, "retain rowids");
+            let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+            let select = format!("SELECT {rowid}, * FROM {table} ORDER BY v");
+            let expected = expect_outcome(conn.query(cx, &select, &[]).await, d);
+            for apply in [true, false] {
+                if apply {
+                    expect_outcome(runner.migrate(cx, conn).await, d);
+                } else {
+                    expect_outcome(runner.rollback(cx, conn).await, d);
+                }
+                let after = expect_outcome(introspector.table_info(cx, conn, &table).await, d);
+                assert_eq!(after.has_auto_pk(), alias, "{d}: {decl}");
+                assert_eq!(after.column("v").unwrap().nullable, apply, "{d}");
+                let actual = expect_outcome(conn.query(cx, &select, &[]).await, d);
+                assert_eq!(actual.len(), expected.len(), "{d}: {decl}");
+                for (actual, expected) in actual.iter().zip(&expected) {
+                    assert_eq!(actual.values(), expected.values(), "{d}: {decl}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sqlite_rebuild_retains_physical_row_keys() {
+    run_on_drivers(
+        &Cx::for_testing(),
+        &[DriverUnderTest::CSqliteMemory],
+        &SqliteRowidRebuild,
+    );
+}
+
 struct PartialExpressionIndex;
 
 impl Scenario for PartialExpressionIndex {

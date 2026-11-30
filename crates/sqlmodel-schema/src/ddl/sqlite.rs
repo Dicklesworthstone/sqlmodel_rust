@@ -226,7 +226,7 @@ impl DdlGenerator for SqliteDdlGenerator {
                         .collect();
                     let replacement =
                         format!("__sqlmodel_new_{}_add_unique", sanitize_temp_ident(table));
-                    sqlite_recreate_table(&restored, &replacement, &cols, &cols)
+                    sqlite_recreate_table(snapshot, &restored, &replacement, &cols, &cols)
                 } else {
                     vec![format!(
                         "SELECT __sqlmodel_error__('SQLite ADD UNIQUE autoindex requires table_info: {}')",
@@ -324,6 +324,7 @@ fn keep_inline_uniques(table: &mut TableInfo) {
 }
 
 fn sqlite_recreate_table(
+    old_table: &TableInfo,
     new_table: &TableInfo,
     replacement_name: &str,
     insert_cols: &[String],
@@ -348,11 +349,33 @@ fn sqlite_recreate_table(
         super::generate_create_table_with_if_not_exists(&create_table, Dialect::Sqlite, false),
     ];
 
+    let mut targets = insert_cols.join(", ");
+    let mut sources = select_exprs.join(", ");
+    // INSERT ... SELECT of the declared columns alone renumbers negative
+    // and sparse rowids. A real INTEGER PRIMARY KEY is already copied as a
+    // column. Otherwise include the rowid explicitly, accounting for a user
+    // column shadowing any of SQLite's three names (even across a drop).
+    if !new_table.sqlite_without_rowid && new_table.sqlite_rowid_alias().is_none() {
+        // Leave built-in names unquoted. SQLite's DQS compatibility could
+        // turn a missing quoted identifier into a string literal.
+        let old_rowid = old_table
+            .sqlite_rowid_alias()
+            .map(|name| quote_identifier(name, Dialect::Sqlite))
+            .or_else(|| sqlite_hidden_rowid(old_table).map(str::to_owned));
+        let Some((source, target)) = old_rowid.zip(sqlite_hidden_rowid(new_table)) else {
+            return vec![format!(
+                "SELECT __sqlmodel_error__('cannot preserve inaccessible SQLite rowid for {}')",
+                sanitize_temp_ident(table_name)
+            )];
+        };
+        targets = format!("{target}, {targets}");
+        sources = format!("{source}, {sources}");
+    }
     stmts.push(format!(
         "INSERT INTO {} ({}) SELECT {} FROM {}",
         quote_identifier(replacement_name, Dialect::Sqlite),
-        insert_cols.join(", "),
-        select_exprs.join(", "),
+        targets,
+        sources,
         quote_identifier(table_name, Dialect::Sqlite)
     ));
 
@@ -415,6 +438,15 @@ fn sqlite_recreate_table(
     stmts
 }
 
+fn sqlite_hidden_rowid(table: &TableInfo) -> Option<&'static str> {
+    ["rowid", "_rowid_", "oid"].into_iter().find(|name| {
+        !table
+            .columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(name))
+    })
+}
+
 fn sqlite_fk_effective_name(table: &str, fk: &ForeignKeyInfo) -> String {
     fk.name
         .clone()
@@ -443,7 +475,7 @@ fn sqlite_add_primary_key_recreate(table: &TableInfo, pk_columns: &[String]) -> 
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
+    sqlite_recreate_table(table, &new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_drop_primary_key_recreate(table: &TableInfo) -> Vec<String> {
@@ -462,7 +494,7 @@ fn sqlite_drop_primary_key_recreate(table: &TableInfo) -> Vec<String> {
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
+    sqlite_recreate_table(table, &new_table, &replacement_name, &cols, &cols)
 }
 
 /// Low-level scalar operations can also be invoked without the differ.
@@ -494,7 +526,7 @@ fn sqlite_add_foreign_key_recreate(table: &TableInfo, fk: &ForeignKeyInfo) -> Ve
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
+    sqlite_recreate_table(table, &new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_drop_foreign_key_recreate(table: &TableInfo, name: &str) -> Vec<String> {
@@ -516,7 +548,7 @@ fn sqlite_drop_foreign_key_recreate(table: &TableInfo, name: &str) -> Vec<String
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
+    sqlite_recreate_table(table, &new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_drop_unique_recreate(table: &TableInfo, name: &str) -> Vec<String> {
@@ -538,7 +570,7 @@ fn sqlite_drop_unique_recreate(table: &TableInfo, name: &str) -> Vec<String> {
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
+    sqlite_recreate_table(table, &new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_drop_column_recreate(table: &TableInfo, drop_column: &str) -> Vec<String> {
@@ -585,7 +617,7 @@ fn sqlite_drop_column_recreate(table: &TableInfo, drop_column: &str) -> Vec<Stri
         .iter()
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
-    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
+    sqlite_recreate_table(table, &new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_alter_column_type_recreate(
@@ -627,7 +659,13 @@ fn sqlite_alter_column_type_recreate(
         })
         .collect();
 
-    sqlite_recreate_table(&new_table, &replacement_name, &insert_cols, &select_exprs)
+    sqlite_recreate_table(
+        table,
+        &new_table,
+        &replacement_name,
+        &insert_cols,
+        &select_exprs,
+    )
 }
 
 fn sqlite_alter_column_nullable_recreate(
@@ -655,7 +693,7 @@ fn sqlite_alter_column_nullable_recreate(
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
+    sqlite_recreate_table(table, &new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_alter_column_default_recreate(
@@ -683,7 +721,7 @@ fn sqlite_alter_column_default_recreate(
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
+    sqlite_recreate_table(table, &new_table, &replacement_name, &cols, &cols)
 }
 
 // ============================================================================
@@ -725,6 +763,7 @@ mod tests {
             sqlite_autoincrement: false,
             sqlite_strict: false,
             sqlite_without_rowid: false,
+            sqlite_inline_desc_pk: None,
         }
     }
 

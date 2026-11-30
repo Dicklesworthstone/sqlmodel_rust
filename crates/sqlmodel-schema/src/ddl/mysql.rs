@@ -235,6 +235,7 @@ mod tests {
             sqlite_autoincrement: false,
             sqlite_strict: false,
             sqlite_without_rowid: false,
+            sqlite_inline_desc_pk: None,
         }
     }
 

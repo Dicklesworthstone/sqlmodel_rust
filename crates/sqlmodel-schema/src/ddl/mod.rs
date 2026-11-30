@@ -263,18 +263,26 @@ fn generate_create_table_with_if_not_exists(
     } else {
         None
     };
+    let sqlite_desc_pk = table.sqlite_inline_desc_pk.as_deref().filter(|name| {
+        dialect == Dialect::Sqlite && table.primary_key.len() == 1 && table.primary_key[0] == *name
+    });
 
     // Column definitions
     for col in &table.columns {
         let mut definition = format_column_def(col, dialect);
         if sqlite_autoincrement_pk == Some(col.name.as_str()) {
             definition.push_str(" PRIMARY KEY AUTOINCREMENT");
+        } else if sqlite_desc_pk == Some(col.name.as_str()) {
+            definition.push_str(" PRIMARY KEY DESC");
         }
         parts.push(format!("  {definition}"));
     }
 
     // Primary key constraint (if not embedded in column definition)
-    if !table.primary_key.is_empty() && sqlite_autoincrement_pk.is_none() {
+    if !table.primary_key.is_empty()
+        && sqlite_autoincrement_pk.is_none()
+        && sqlite_desc_pk.is_none()
+    {
         let collations = table
             .indexes
             .iter()
@@ -545,6 +553,7 @@ mod tests {
             sqlite_autoincrement: false,
             sqlite_strict: false,
             sqlite_without_rowid: false,
+            sqlite_inline_desc_pk: None,
         }
     }
 

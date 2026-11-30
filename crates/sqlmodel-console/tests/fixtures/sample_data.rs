@@ -63,6 +63,7 @@ pub fn user_table_info() -> TableInfo {
         sqlite_autoincrement: false,
         sqlite_strict: false,
         sqlite_without_rowid: false,
+        sqlite_inline_desc_pk: None,
     }
 }
 
@@ -100,6 +101,7 @@ pub fn posts_table_info() -> TableInfo {
         sqlite_autoincrement: false,
         sqlite_strict: false,
         sqlite_without_rowid: false,
+        sqlite_inline_desc_pk: None,
     }
 }
 

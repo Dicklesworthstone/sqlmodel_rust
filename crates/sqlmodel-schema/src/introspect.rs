@@ -224,6 +224,9 @@ pub struct TableInfo {
     pub sqlite_strict: bool,
     /// Store rows under the declared primary key, without a separate rowid.
     pub sqlite_without_rowid: bool,
+    /// Column whose PRIMARY KEY was declared inline with DESC. SQLite's
+    /// historical exception makes even INTEGER a separate key in this form.
+    pub sqlite_inline_desc_pk: Option<String>,
 }
 
 impl TableInfo {
@@ -238,6 +241,21 @@ impl TableInfo {
             && self
                 .column(&self.primary_key[0])
                 .is_some_and(|c| c.auto_increment)
+    }
+
+    /// The declared column that stores the actual SQLite rowid, if present.
+    pub(crate) fn sqlite_rowid_alias(&self) -> Option<&str> {
+        let [name] = self.primary_key.as_slice() else {
+            return None;
+        };
+        (!self.sqlite_without_rowid
+            && self.sqlite_inline_desc_pk.as_ref() != Some(name)
+            && self
+                .column(name)?
+                .sql_type
+                .trim()
+                .eq_ignore_ascii_case("INTEGER"))
+        .then_some(name)
     }
 
     /// Whether this table retains SQLite's non-reusing rowid allocator.
@@ -423,9 +441,10 @@ impl Introspector {
             .as_ref()
             .map_or("", |catalog| catalog.table_sql.as_str());
         let (sqlite_strict, sqlite_without_rowid) = sqlite_table_options(sqlite_sql);
+        let sqlite_inline_desc_pk = sqlite_inline_desc_primary_key(sqlite_sql);
         if self.dialect == Dialect::Sqlite {
             set_sqlite_column_collations(sqlite_sql, &mut columns);
-            if !sqlite_without_rowid {
+            if !sqlite_without_rowid && sqlite_inline_desc_pk.is_none() {
                 mark_sqlite_rowid_alias(&mut columns);
             }
         }
@@ -543,6 +562,7 @@ impl Introspector {
             sqlite_autoincrement,
             sqlite_strict,
             sqlite_without_rowid,
+            sqlite_inline_desc_pk,
         })
     }
 
@@ -676,15 +696,15 @@ impl Introspector {
                 let pk = row.get_named::<i64>("pk").ok().unwrap_or(0);
                 let parsed_type = ParsedSqlType::parse(&sql_type);
 
-                // `PRAGMA table_info` reports `notnull = 0` for a rowid alias
-                // (`INTEGER PRIMARY KEY`) even though it can never hold NULL;
-                // a primary-key column is NOT NULL for schema purposes.
                 Some(ColumnInfo {
                     name,
                     sql_type,
                     parsed_type,
                     sqlite_collation: None,
-                    nullable: notnull == 0 && pk == 0,
+                    // Ordinary rowid tables permit NULL in non-alias primary
+                    // keys unless explicitly forbidden. Fix up actual rowid
+                    // aliases once the table definition is available.
+                    nullable: notnull == 0,
                     default: dflt_value,
                     primary_key: pk > 0,
                     auto_increment: false, // SQLite doesn't report this via PRAGMA
@@ -1614,12 +1634,42 @@ fn mark_sqlite_rowid_alias(columns: &mut [ColumnInfo]) {
     for column in columns.iter_mut() {
         if column.primary_key && column.sql_type.trim().eq_ignore_ascii_case("INTEGER") {
             column.auto_increment = true;
+            column.nullable = false;
         }
     }
 }
 
 fn sqlite_uses_autoincrement(create_table_sql: &str) -> bool {
     sqlite_tokens(create_table_sql).any(|(_, token)| token.eq_ignore_ascii_case("AUTOINCREMENT"))
+}
+
+fn sqlite_inline_desc_primary_key(sql: &str) -> Option<String> {
+    let mut tokens = sqlite_tokens(sql).map(|(_, token)| token);
+    if !tokens.any(|token| token == "(") {
+        return None;
+    }
+    let mut depth = 0;
+    let mut column = None;
+    let mut previous = ["", ""];
+    for token in tokens {
+        match token {
+            "(" => depth += 1,
+            ")" if depth == 0 => break,
+            ")" => depth -= 1,
+            "," if depth == 0 => column = None,
+            _ if depth == 0 && column.is_none() => column = Some(token),
+            _ if depth == 0
+                && token.eq_ignore_ascii_case("DESC")
+                && previous[0].eq_ignore_ascii_case("PRIMARY")
+                && previous[1].eq_ignore_ascii_case("KEY") =>
+            {
+                return column.map(sqlite_constraint_name);
+            }
+            _ => {}
+        }
+        previous = [previous[1], token];
+    }
+    None
 }
 
 /// Table options follow the closing parenthesis of the column list. Looking
@@ -2016,6 +2066,7 @@ mod tests {
             sqlite_autoincrement: false,
             sqlite_strict: false,
             sqlite_without_rowid: false,
+            sqlite_inline_desc_pk: None,
         };
 
         assert!(table.column("id").is_some());
