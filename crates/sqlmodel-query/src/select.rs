@@ -396,15 +396,16 @@ impl<M: Model> Select<M> {
     /// The filtering scope is shared by ordinary eager queries and the
     /// candidate rows of a paginated eager query. In the latter, these joins
     /// qualify parents; a second set of joins loads their complete collections.
+    #[allow(clippy::result_large_err)]
     fn build_eager_selection(
         &self,
         dialect: Dialect,
         joins: &[Join],
         where_clause: Option<&Where>,
         params: &mut Vec<Value>,
-    ) -> String {
+    ) -> sqlmodel_core::Result<String> {
         let mut sql = format!(" FROM {}", dialect.quote_table(M::TABLE_NAME));
-        self.append_eager_joins(&mut sql, dialect, params);
+        self.append_eager_joins(&mut sql, dialect, params)?;
         for join in joins {
             sql.push_str(&join.build_with_dialect(dialect, params, 0));
         }
@@ -424,20 +425,27 @@ impl<M: Model> Select<M> {
             sql.push_str(&having_sql);
             params.extend(having_params);
         }
-        sql
+        Ok(sql)
     }
 
-    fn append_eager_joins(&self, sql: &mut String, dialect: Dialect, params: &mut Vec<Value>) {
+    #[allow(clippy::result_large_err)]
+    fn append_eager_joins(
+        &self,
+        sql: &mut String,
+        dialect: Dialect,
+        params: &mut Vec<Value>,
+    ) -> sqlmodel_core::Result<()> {
         if let Some(loader) = &self.eager_loader {
             for include in loader.includes() {
                 if let Some(rel) = find_relationship::<M>(include.relationship) {
                     let (join_sql, join_params) =
-                        build_join_clause(dialect, M::TABLE_NAME, rel, params.len());
+                        build_join_clause(dialect, M::TABLE_NAME, M::PRIMARY_KEY, rel)?;
                     sql.push_str(&join_sql);
                     params.extend(join_params);
                 }
             }
         }
+        Ok(())
     }
 
     /// Select one row per parent before applying LIMIT/OFFSET. Sorting keys
@@ -447,6 +455,7 @@ impl<M: Model> Select<M> {
     /// Ranking also handles a qualifying join that has several rows per
     /// parent: its first row in the requested order determines that parent's
     /// position, just as deduplicating an ordered eager result would.
+    #[allow(clippy::result_large_err)]
     fn build_eager_page(
         &self,
         dialect: Dialect,
@@ -454,11 +463,12 @@ impl<M: Model> Select<M> {
         where_clause: Option<&Where>,
         page_alias: &str,
         params: &mut Vec<Value>,
-    ) -> (String, String, String) {
-        assert!(
-            !M::PRIMARY_KEY.is_empty(),
-            "paginated eager loading requires a model primary key"
-        );
+    ) -> sqlmodel_core::Result<(String, String, String)> {
+        if M::PRIMARY_KEY.is_empty() {
+            return Err(sqlmodel_core::Error::Custom(
+                "paginated eager loading requires a model primary key".to_string(),
+            ));
+        }
         let key_aliases: Vec<_> = (0..M::PRIMARY_KEY.len())
             .map(|i| format!("__eager_key_{i}"))
             .collect();
@@ -501,7 +511,7 @@ impl<M: Model> Select<M> {
         let candidates = format!(
             "SELECT {distinct}{}{}",
             projection.join(", "),
-            self.build_eager_selection(dialect, joins, where_clause, params)
+            self.build_eager_selection(dialect, joins, where_clause, params)?
         );
         let candidates_alias = dialect.quote_identifier("__eager_candidates");
         let ranked_alias = dialect.quote_identifier("__eager_ranked");
@@ -534,7 +544,7 @@ impl<M: Model> Select<M> {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        (page, on, outer_order)
+        Ok((page, on, outer_order))
     }
 
     /// Keep the page alias out of the namespace occupied by hydration joins.
@@ -565,10 +575,11 @@ impl<M: Model> Select<M> {
     ///
     /// Generates SELECT with aliased columns and LEFT JOINs for included relationships.
     #[tracing::instrument(level = "trace", skip(self))]
+    #[allow(clippy::result_large_err)]
     fn build_eager_with_dialect(
         &self,
         dialect: Dialect,
-    ) -> (String, Vec<Value>, Vec<EagerJoinInfo>) {
+    ) -> sqlmodel_core::Result<(String, Vec<Value>, Vec<EagerJoinInfo>)> {
         let mut sql = String::new();
         let mut params = Vec::new();
         let mut join_info = Vec::new();
@@ -651,19 +662,19 @@ impl<M: Model> Select<M> {
                 where_clause.as_ref(),
                 &page_alias,
                 &mut params,
-            );
+            )?;
             sql.push_str(&format!(
                 " FROM {} INNER JOIN ({page}) AS {} ON {on}",
                 dialect.quote_table(M::TABLE_NAME),
                 dialect.quote_identifier(&page_alias)
             ));
-            self.append_eager_joins(&mut sql, dialect, &mut params);
+            self.append_eager_joins(&mut sql, dialect, &mut params)?;
             if let Some(join) = joined_inheritance_join::<M>() {
                 sql.push_str(&join.build_with_dialect(dialect, &mut params, 0));
             }
             sql.push_str(" ORDER BY ");
             sql.push_str(&order);
-            return (sql, params, join_info);
+            return Ok((sql, params, join_info));
         }
 
         sql.push_str(&self.build_eager_selection(
@@ -671,7 +682,7 @@ impl<M: Model> Select<M> {
             &joins,
             where_clause.as_ref(),
             &mut params,
-        ));
+        )?);
 
         // ORDER BY
         if !self.order_by.is_empty() {
@@ -686,7 +697,7 @@ impl<M: Model> Select<M> {
 
         append_pagination(&mut sql, dialect, self.limit, self.offset);
 
-        (sql, params, join_info)
+        Ok((sql, params, join_info))
     }
 
     /// Execute the query with eager loading and return hydrated models.
@@ -722,13 +733,10 @@ impl<M: Model> Select<M> {
             return self.all(cx, conn).await;
         }
 
-        if self.has_eager_pagination() && M::PRIMARY_KEY.is_empty() {
-            return Outcome::Err(sqlmodel_core::Error::Custom(
-                "paginated eager loading requires a model primary key".to_string(),
-            ));
-        }
-
-        let (sql, params, join_info) = self.build_eager_with_dialect(conn.dialect());
+        let (sql, params, join_info) = match self.build_eager_with_dialect(conn.dialect()) {
+            Ok(query) => query,
+            Err(error) => return Outcome::Err(error),
+        };
 
         tracing::debug!(
             table = M::TABLE_NAME,
@@ -849,13 +857,16 @@ impl<M: Model> Select<M> {
     ///
     /// # Panics
     ///
-    /// Panics when pagination is requested for a model without a primary key.
-    /// [`Self::all_eager`] returns an error for that configuration before SQL.
+    /// Panics for invalid relationship key metadata or when pagination is
+    /// requested for a model without a primary key. [`Self::all_eager`] returns
+    /// an error for these configurations before SQL.
     pub fn build_eager_sql_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
         if !self.eager_loader.as_ref().is_some_and(|e| e.has_includes()) {
             return self.build_with_dialect(dialect);
         }
-        let (sql, params, _) = self.build_eager_with_dialect(dialect);
+        let (sql, params, _) = self
+            .build_eager_with_dialect(dialect)
+            .expect("invalid eager-loading metadata");
         (sql, params)
     }
 
@@ -2577,7 +2588,7 @@ mod tests {
 
         fn fields() -> &'static [FieldInfo] {
             static FIELDS: &[FieldInfo] = &[
-                FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt),
+                FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt).primary_key(true),
                 FieldInfo::new("name", "name", sqlmodel_core::SqlType::Text),
             ];
             FIELDS
@@ -2655,7 +2666,7 @@ mod tests {
         let loader = EagerLoader::<EagerHero>::new().include("team");
         let query = Select::<EagerHero>::new().eager(loader);
 
-        let (sql, params, join_info) = query.build_eager_with_dialect(Dialect::default());
+        let (sql, params, join_info) = query.build_eager_with_dialect(Dialect::default()).unwrap();
 
         // Should have LEFT JOIN for team relationship
         assert!(sql.contains("LEFT JOIN \"teams\""));
@@ -2682,7 +2693,7 @@ mod tests {
             .eager(loader)
             .filter(Expr::col("active").eq(true));
 
-        let (sql, params, _) = query.build_eager_with_dialect(Dialect::default());
+        let (sql, params, _) = query.build_eager_with_dialect(Dialect::default()).unwrap();
 
         assert!(sql.contains("LEFT JOIN \"teams\""));
         assert!(sql.contains("WHERE"));
@@ -2699,7 +2710,7 @@ mod tests {
             .limit(10)
             .offset(5);
 
-        let (sql, _, _) = query.build_eager_with_dialect(Dialect::default());
+        let (sql, _, _) = query.build_eager_with_dialect(Dialect::default()).unwrap();
 
         assert!(sql.contains("LEFT JOIN \"teams\""));
         assert!(sql.contains("ORDER BY"));
@@ -2850,7 +2861,7 @@ mod tests {
         let loader = EagerLoader::<EagerHero>::new().include("team");
         let query = Select::<EagerHero>::new().eager(loader).distinct();
 
-        let (sql, _, _) = query.build_eager_with_dialect(Dialect::default());
+        let (sql, _, _) = query.build_eager_with_dialect(Dialect::default()).unwrap();
 
         assert!(sql.starts_with("SELECT DISTINCT"));
     }

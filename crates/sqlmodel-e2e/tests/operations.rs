@@ -908,3 +908,491 @@ fn bulk_inserts_preserve_nulls_and_rollback_failed_batches() {
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 }
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_composite_teams")]
+struct CompositeTeamRecord {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    team_no: i64,
+    name: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_composite_players")]
+struct CompositePlayerRecord {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    player_no: i64,
+    team_tenant: Option<i64>,
+    team_no: Option<i64>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_composite_tags")]
+struct CompositeTag {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    tag_no: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_composite_links")]
+struct CompositeTeamTag {
+    #[sqlmodel(primary_key)]
+    team_tenant: i64,
+    #[sqlmodel(primary_key)]
+    team_no: i64,
+    #[sqlmodel(primary_key)]
+    tag_tenant: i64,
+    #[sqlmodel(primary_key)]
+    tag_no: i64,
+}
+
+const COMPOSITE_TEAM_TAGS: sqlmodel_core::LinkTableInfo = sqlmodel_core::LinkTableInfo::composite(
+    "e2e_ops_composite_links",
+    &["team_tenant", "team_no"],
+    &["tag_tenant", "tag_no"],
+);
+
+// The derive relationship syntax currently accepts singular key names.
+// Hand-written metadata exercises the existing composite-key Model contract.
+#[derive(Debug, Clone)]
+struct CompositeTeam {
+    record: CompositeTeamRecord,
+    players: RelatedMany<CompositePlayer>,
+    tags: RelatedMany<CompositeTag>,
+}
+
+impl Model for CompositeTeam {
+    const TABLE_NAME: &'static str = CompositeTeamRecord::TABLE_NAME;
+    const PRIMARY_KEY: &'static [&'static str] = CompositeTeamRecord::PRIMARY_KEY;
+    const RELATIONSHIPS: &'static [sqlmodel_core::RelationshipInfo] = &[
+        sqlmodel_core::RelationshipInfo::new(
+            "players",
+            CompositePlayer::TABLE_NAME,
+            sqlmodel_core::RelationshipKind::OneToMany,
+        )
+        .remote_keys(&["team_tenant", "team_no"])
+        .related_fields(CompositePlayer::fields),
+        sqlmodel_core::RelationshipInfo::new(
+            "tags",
+            CompositeTag::TABLE_NAME,
+            sqlmodel_core::RelationshipKind::ManyToMany,
+        )
+        .link_table(COMPOSITE_TEAM_TAGS)
+        .related_fields(CompositeTag::fields),
+        sqlmodel_core::RelationshipInfo::new(
+            "broken_players",
+            CompositePlayer::TABLE_NAME,
+            sqlmodel_core::RelationshipKind::OneToMany,
+        )
+        .remote_key("team_no")
+        .related_fields(CompositePlayer::fields),
+        sqlmodel_core::RelationshipInfo::new(
+            "empty_keys",
+            CompositePlayer::TABLE_NAME,
+            sqlmodel_core::RelationshipKind::OneToMany,
+        )
+        .remote_keys(&[])
+        .related_fields(CompositePlayer::fields),
+        sqlmodel_core::RelationshipInfo::new(
+            "missing_link",
+            CompositeTag::TABLE_NAME,
+            sqlmodel_core::RelationshipKind::ManyToMany,
+        )
+        .related_fields(CompositeTag::fields),
+        sqlmodel_core::RelationshipInfo::new(
+            "short_link",
+            CompositeTag::TABLE_NAME,
+            sqlmodel_core::RelationshipKind::ManyToMany,
+        )
+        .link_table(sqlmodel_core::LinkTableInfo::new(
+            "e2e_ops_composite_links",
+            "team_no",
+            "tag_no",
+        ))
+        .related_fields(CompositeTag::fields),
+    ];
+
+    fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+        CompositeTeamRecord::fields()
+    }
+
+    fn to_row(&self) -> Vec<(&'static str, Value)> {
+        self.record.to_row()
+    }
+
+    fn from_row(row: &sqlmodel_core::Row) -> sqlmodel_core::Result<Self> {
+        Ok(Self {
+            record: CompositeTeamRecord::from_row(row)?,
+            players: RelatedMany::new("team_no"),
+            tags: RelatedMany::with_link_table(COMPOSITE_TEAM_TAGS),
+        })
+    }
+
+    fn primary_key_value(&self) -> Vec<Value> {
+        self.record.primary_key_value()
+    }
+
+    fn is_new(&self) -> bool {
+        self.record.is_new()
+    }
+
+    fn hydrate_relationship(
+        &mut self,
+        relationship: &str,
+        rows: &[sqlmodel_core::Row],
+    ) -> sqlmodel_core::Result<()> {
+        match relationship {
+            "players" => {
+                let players = rows
+                    .iter()
+                    .map(CompositePlayer::from_row)
+                    .collect::<sqlmodel_core::Result<Vec<_>>>()?;
+                let _ = self.players.set_loaded(players);
+            }
+            "tags" => {
+                let tags = rows
+                    .iter()
+                    .map(CompositeTag::from_row)
+                    .collect::<sqlmodel_core::Result<Vec<_>>>()?;
+                let _ = self.tags.set_loaded(tags);
+            }
+            other => return Err(Error::Custom(format!("unexpected relationship {other}"))),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompositePlayer {
+    record: CompositePlayerRecord,
+    team: Lazy<CompositeTeam>,
+}
+
+impl Model for CompositePlayer {
+    const TABLE_NAME: &'static str = CompositePlayerRecord::TABLE_NAME;
+    const PRIMARY_KEY: &'static [&'static str] = CompositePlayerRecord::PRIMARY_KEY;
+    const RELATIONSHIPS: &'static [sqlmodel_core::RelationshipInfo] =
+        &[sqlmodel_core::RelationshipInfo::new(
+            "team",
+            CompositeTeam::TABLE_NAME,
+            sqlmodel_core::RelationshipKind::ManyToOne,
+        )
+        .local_keys(&["team_tenant", "team_no"])
+        .related_fields(CompositeTeam::fields)];
+
+    fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+        CompositePlayerRecord::fields()
+    }
+
+    fn to_row(&self) -> Vec<(&'static str, Value)> {
+        self.record.to_row()
+    }
+
+    fn from_row(row: &sqlmodel_core::Row) -> sqlmodel_core::Result<Self> {
+        Ok(Self {
+            record: CompositePlayerRecord::from_row(row)?,
+            team: Lazy::empty(),
+        })
+    }
+
+    fn primary_key_value(&self) -> Vec<Value> {
+        self.record.primary_key_value()
+    }
+
+    fn is_new(&self) -> bool {
+        self.record.is_new()
+    }
+
+    fn hydrate_relationship(
+        &mut self,
+        relationship: &str,
+        rows: &[sqlmodel_core::Row],
+    ) -> sqlmodel_core::Result<()> {
+        if relationship != "team" {
+            return Err(Error::Custom(format!(
+                "unexpected relationship {relationship}"
+            )));
+        }
+        let team = rows.first().map(CompositeTeam::from_row).transpose()?;
+        let _ = self.team.set_loaded(team);
+        Ok(())
+    }
+}
+
+fn assert_composite_team_memberships(
+    teams: &[CompositeTeam],
+    expected: &[(i64, i64)],
+    label: &str,
+) {
+    let actual: Vec<_> = teams
+        .iter()
+        .map(|team| (team.record.tenant, team.record.team_no))
+        .collect();
+    assert_eq!(actual, expected, "{label}");
+    for team in teams {
+        let tenant = team.record.tenant;
+        let team_no = team.record.team_no;
+        assert_eq!(
+            team.record.name,
+            format!("team-{tenant}-{team_no}"),
+            "{label}"
+        );
+        assert!(team.players.is_loaded() && team.tags.is_loaded(), "{label}");
+        let mut players: Vec<_> = team
+            .players
+            .iter()
+            .map(|player| (player.record.tenant, player.record.player_no))
+            .collect();
+        players.sort_unstable();
+        let expected_players = if team_no == 7 {
+            vec![(tenant, 1), (tenant, 2)]
+        } else {
+            vec![(tenant, 3)]
+        };
+        assert_eq!(
+            players, expected_players,
+            "{label}: cross-tenant or incomplete players"
+        );
+        assert!(
+            team.players.iter().all(|player| {
+                player.record.team_tenant == Some(tenant) && player.record.team_no == Some(team_no)
+            }),
+            "{label}"
+        );
+        let mut tags: Vec<_> = team
+            .tags
+            .iter()
+            .map(|tag| (tag.tenant, tag.tag_no))
+            .collect();
+        tags.sort_unstable();
+        let expected_tags = if team_no == 7 {
+            vec![(tenant, 1), (tenant, 2)]
+        } else {
+            vec![(tenant, 2)]
+        };
+        assert_eq!(
+            tags, expected_tags,
+            "{label}: cross-tenant or incomplete tags"
+        );
+    }
+}
+
+struct CompositeEagerRelationships;
+
+impl sqlmodel_e2e::OwnedScenario for CompositeEagerRelationships {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let conn = sqlmodel_e2e::CapturingConnection::new(conn);
+        let tables = [
+            CompositeTeamTag::TABLE_NAME,
+            CompositePlayerRecord::TABLE_NAME,
+            CompositeTag::TABLE_NAME,
+            CompositeTeamRecord::TABLE_NAME,
+        ];
+        for table in tables {
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("DROP TABLE IF EXISTS {}", dialect.quote_table(table)),
+                    &[],
+                )
+                .await,
+                &format!("{d}: drop stale composite {table}"),
+            );
+        }
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<CompositeTeamRecord>()
+            .create_table::<CompositePlayerRecord>()
+            .create_table::<CompositeTag>()
+            .create_table::<CompositeTeamTag>()
+            .build()
+        {
+            expect_outcome(
+                conn.execute(cx, &sql, &[]).await,
+                &format!("{d}: composite ddl"),
+            );
+        }
+        for tenant in [1_i64, 2_i64] {
+            for team_no in [7, 8] {
+                let team = CompositeTeamRecord {
+                    tenant,
+                    team_no,
+                    name: format!("team-{tenant}-{team_no}"),
+                };
+                expect_outcome(
+                    insert!(&team).execute(cx, &conn).await,
+                    &format!("{d}: composite team"),
+                );
+            }
+            for player_no in 1..=4 {
+                let team_no = match player_no {
+                    1 | 2 => Some(7),
+                    3 => Some(8),
+                    _ => None,
+                };
+                let player = CompositePlayerRecord {
+                    tenant,
+                    player_no,
+                    team_tenant: team_no.map(|_| tenant),
+                    team_no,
+                };
+                expect_outcome(
+                    insert!(&player).execute(cx, &conn).await,
+                    &format!("{d}: composite player"),
+                );
+            }
+            for tag_no in [1, 2] {
+                let tag = CompositeTag { tenant, tag_no };
+                expect_outcome(
+                    insert!(&tag).execute(cx, &conn).await,
+                    &format!("{d}: composite tag"),
+                );
+            }
+            for (team_no, tag_no) in [(7, 1), (7, 2), (8, 2)] {
+                let link = CompositeTeamTag {
+                    team_tenant: tenant,
+                    team_no,
+                    tag_tenant: tenant,
+                    tag_no,
+                };
+                expect_outcome(
+                    insert!(&link).execute(cx, &conn).await,
+                    &format!("{d}: composite link"),
+                );
+            }
+        }
+
+        for paginated in [false, true] {
+            conn.clear();
+            let mut query = select!(CompositeTeam)
+                .eager(EagerLoader::new().include("players").include("tags"))
+                .order_by(Expr::qualified(CompositeTeam::TABLE_NAME, "tenant").asc())
+                .order_by(Expr::qualified(CompositeTeam::TABLE_NAME, "team_no").asc());
+            if paginated {
+                query = query.limit(2).offset(1);
+            }
+            let label = format!("{d}: composite collections paginated={paginated}");
+            let teams = expect_outcome(query.all_eager(cx, &conn).await, &label);
+            let expected = if paginated {
+                vec![(1, 8), (2, 7)]
+            } else {
+                vec![(1, 7), (1, 8), (2, 7), (2, 8)]
+            };
+            assert_composite_team_memberships(&teams, &expected, &label);
+            assert_eq!(
+                conn.statements().len(),
+                1,
+                "{label}: eager load is one query"
+            );
+
+            conn.clear();
+            let mut query = select!(CompositePlayer)
+                .eager(EagerLoader::new().include("team"))
+                .order_by(Expr::qualified(CompositePlayer::TABLE_NAME, "tenant").asc())
+                .order_by(Expr::qualified(CompositePlayer::TABLE_NAME, "player_no").asc());
+            if paginated {
+                query = query.limit(3).offset(2);
+            }
+            let players = expect_outcome(query.all_eager(cx, &conn).await, &label);
+            let actual: Vec<_> = players
+                .iter()
+                .map(|player| (player.record.tenant, player.record.player_no))
+                .collect();
+            let expected = if paginated {
+                vec![(1, 3), (1, 4), (2, 1)]
+            } else {
+                vec![
+                    (1, 1),
+                    (1, 2),
+                    (1, 3),
+                    (1, 4),
+                    (2, 1),
+                    (2, 2),
+                    (2, 3),
+                    (2, 4),
+                ]
+            };
+            assert_eq!(actual, expected, "{label}");
+            for player in players {
+                assert!(player.team.is_loaded(), "{label}");
+                if let Some(team_no) = player.record.team_no {
+                    let team = player.team.get().expect("composite to-one must be loaded");
+                    assert_eq!(
+                        (team.record.tenant, team.record.team_no),
+                        (player.record.tenant, team_no),
+                        "{label}: wrong tenant"
+                    );
+                    assert_eq!(
+                        team.record.name,
+                        format!("team-{}-{team_no}", player.record.tenant),
+                        "{label}"
+                    );
+                } else {
+                    assert!(
+                        player.team.get().is_none(),
+                        "{label}: orphan must remain unmatched"
+                    );
+                }
+            }
+            assert_eq!(
+                conn.statements().len(),
+                1,
+                "{label}: to-one load is one query"
+            );
+        }
+
+        // Invalid metadata in ANY include prevents the entire batch from
+        // dispatching, including when an earlier include was valid.
+        for relationship in ["broken_players", "empty_keys", "missing_link", "short_link"] {
+            for paginated in [false, true] {
+                conn.clear();
+                let mut query = select!(CompositeTeam)
+                    .eager(EagerLoader::new().include("players").include(relationship));
+                if paginated {
+                    query = query.limit(1);
+                }
+                match query.all_eager(cx, &conn).await {
+                    Outcome::Err(error) => {
+                        assert!(
+                            error.to_string().contains("invalid eager relationship"),
+                            "{d}: {error}"
+                        );
+                        assert!(error.to_string().contains(relationship), "{d}: {error}");
+                    }
+                    other => panic!("{d}: malformed {relationship} should fail, got {other:?}"),
+                }
+                assert!(
+                    conn.statements().is_empty(),
+                    "{d}: malformed {relationship} dispatched SQL"
+                );
+            }
+        }
+        for table in tables {
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("DROP TABLE {}", dialect.quote_table(table)),
+                    &[],
+                )
+                .await,
+                &format!("{d}: cleanup composite {table}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn composite_eager_relationships_preserve_tenant_keys_on_every_available_driver() {
+    let cx = Cx::for_testing();
+    let ran = sqlmodel_e2e::run_owned_on_every_driver(&cx, &CompositeEagerRelationships);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+}

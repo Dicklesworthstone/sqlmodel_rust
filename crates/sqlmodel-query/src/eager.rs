@@ -145,63 +145,116 @@ pub fn find_relationship<M: Model>(name: &str) -> Option<&'static RelationshipIn
     M::RELATIONSHIPS.iter().find(|r| r.name == name)
 }
 
-/// Generate a JOIN clause for a relationship.
-#[must_use]
+/// Generate a JOIN clause for a relationship, comparing complete key tuples.
+///
+/// Explicit local/remote key metadata takes precedence. Unspecified keys use
+/// the parent's declared primary key or the related fields marked as primary
+/// keys, in metadata order. Set explicit remote keys when a hand-written
+/// model's primary-key order differs from its field metadata order.
+///
+/// Invalid or incomplete mappings fail before an eager query is dispatched.
+#[allow(clippy::result_large_err)] // Use the workspace's rich public error type.
 pub fn build_join_clause(
     dialect: Dialect,
     parent_table: &str,
+    parent_primary_key: &[&str],
     rel: &RelationshipInfo,
-    _param_offset: usize,
-) -> (String, Vec<Value>) {
-    let params = Vec::new();
-    // Every table and column is quoted for the dialect so reserved words work.
-    let q = |name: &str| dialect.quote_identifier(name);
-    let t = |name: &str| dialect.quote_table(name);
-    let parent = t(parent_table);
-    let related = t(rel.related_table);
-
-    // Get the primary key column name from the relationship, defaulting to "id"
-    let remote_pk = q(rel.remote_key.unwrap_or("id"));
-
-    let sql = match rel.kind {
-        RelationshipKind::ManyToOne | RelationshipKind::OneToOne => {
-            // LEFT JOIN related_table ON parent.fk = related.pk
-            let local_key = q(rel.local_key.unwrap_or("id"));
-            format!(" LEFT JOIN {related} ON {parent}.{local_key} = {related}.{remote_pk}")
+) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+    let invalid = |message: String| {
+        sqlmodel_core::Error::Custom(format!(
+            "invalid eager relationship `{parent_table}.{}`: {message}",
+            rel.name
+        ))
+    };
+    let related_primary_key: Vec<_> = (rel.related_fields_fn)()
+        .iter()
+        .filter(|field| field.primary_key)
+        .map(|field| field.column_name)
+        .collect();
+    // An explicitly empty tuple is invalid, not permission to guess a key.
+    let local_keys = if rel.local_keys.is_some() || rel.local_key.is_some() {
+        rel.local_key_cols()
+    } else {
+        parent_primary_key
+    };
+    let remote_keys = if rel.remote_keys.is_some() || rel.remote_key.is_some() {
+        rel.remote_key_cols()
+    } else {
+        &related_primary_key
+    };
+    let predicate = |left: &str, left_keys: &[&str], right: &str, right_keys: &[&str]| {
+        if left_keys.is_empty() || left_keys.len() != right_keys.len() {
+            return Err(invalid(format!(
+                "key tuples must have the same nonzero length (`{left}`: {}, `{right}`: {})",
+                left_keys.len(),
+                right_keys.len()
+            )));
         }
-        RelationshipKind::OneToMany => {
-            // LEFT JOIN related_table ON related.fk = parent.pk
-            // For OneToMany, remote_key is the FK on the related table pointing to us
-            let fk_on_related = q(rel.remote_key.unwrap_or("id"));
-            // And we need local_key as our PK (default "id")
-            let local_pk = q(rel.local_key.unwrap_or("id"));
-            format!(" LEFT JOIN {related} ON {related}.{fk_on_related} = {parent}.{local_pk}")
-        }
-        RelationshipKind::ManyToMany => {
-            // LEFT JOIN link_table ON parent.pk = link.local_col
-            // LEFT JOIN related_table ON link.remote_col = related.pk
-            if let Some(link) = &rel.link_table {
-                let local_pk = q(rel.local_key.unwrap_or("id"));
-                let Some(link_local_col) = link.local_cols().first().copied() else {
-                    return (String::new(), params);
-                };
-                let Some(link_remote_col) = link.remote_cols().first().copied() else {
-                    return (String::new(), params);
-                };
-                let link_t = t(link.table_name);
-                let link_local = q(link_local_col);
-                let link_remote = q(link_remote_col);
-                format!(
-                    " LEFT JOIN {link_t} ON {parent}.{local_pk} = {link_t}.{link_local} \
-                     LEFT JOIN {related} ON {link_t}.{link_remote} = {related}.{remote_pk}"
-                )
-            } else {
-                String::new()
+        for (table, keys) in [(left, left_keys), (right, right_keys)] {
+            if keys.iter().any(|column| column.is_empty()) {
+                return Err(invalid(format!("empty key column on `{table}`")));
+            }
+            for (index, column) in keys.iter().enumerate() {
+                if keys[..index].iter().any(|other| {
+                    if dialect == Dialect::Postgres {
+                        other == column
+                    } else {
+                        other.eq_ignore_ascii_case(column)
+                    }
+                }) {
+                    return Err(invalid(format!(
+                        "duplicate key column `{column}` on `{table}`"
+                    )));
+                }
             }
         }
+        let left = dialect.quote_table(left);
+        let right = dialect.quote_table(right);
+        Ok(left_keys
+            .iter()
+            .zip(right_keys)
+            .map(|(left_column, right_column)| {
+                format!(
+                    "{left}.{} = {right}.{}",
+                    dialect.quote_identifier(left_column),
+                    dialect.quote_identifier(right_column)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND "))
     };
-
-    (sql, params)
+    if parent_table.is_empty() || rel.related_table.is_empty() {
+        return Err(invalid("empty model table name".to_string()));
+    }
+    let related = dialect.quote_table(rel.related_table);
+    let sql = match rel.kind {
+        RelationshipKind::ManyToOne | RelationshipKind::OneToOne => {
+            let on = predicate(parent_table, local_keys, rel.related_table, remote_keys)?;
+            format!(" LEFT JOIN {related} ON {on}")
+        }
+        RelationshipKind::OneToMany => {
+            let on = predicate(rel.related_table, remote_keys, parent_table, local_keys)?;
+            format!(" LEFT JOIN {related} ON {on}")
+        }
+        RelationshipKind::ManyToMany => {
+            let link = rel.link_table.as_ref().ok_or_else(|| {
+                invalid("many-to-many relationship has no link table".to_string())
+            })?;
+            if link.table_name.is_empty() {
+                return Err(invalid("empty link table name".to_string()));
+            }
+            let local_on = predicate(parent_table, local_keys, link.table_name, link.local_cols())?;
+            let remote_on = predicate(
+                link.table_name,
+                link.remote_cols(),
+                rel.related_table,
+                remote_keys,
+            )?;
+            let link_table = dialect.quote_table(link.table_name);
+            format!(" LEFT JOIN {link_table} ON {local_on} LEFT JOIN {related} ON {remote_on}")
+        }
+    };
+    Ok((sql, Vec::new()))
 }
 
 /// Generate aliased column names for eager loading.
@@ -250,7 +303,8 @@ mod tests {
         const RELATIONSHIPS: &'static [RelationshipInfo] =
             &[
                 RelationshipInfo::new("team", "teams", RelationshipKind::ManyToOne)
-                    .local_key("team_id"),
+                    .local_key("team_id")
+                    .remote_key("id"),
             ];
 
         fn fields() -> &'static [FieldInfo] {
@@ -340,9 +394,10 @@ mod tests {
     #[test]
     fn test_build_join_many_to_one() {
         let rel = RelationshipInfo::new("team", "teams", RelationshipKind::ManyToOne)
-            .local_key("team_id");
+            .local_key("team_id")
+            .remote_key("id");
 
-        let (sql, params) = build_join_clause(Dialect::Sqlite, "heroes", &rel, 0);
+        let (sql, params) = build_join_clause(Dialect::Sqlite, "heroes", &["id"], &rel).unwrap();
 
         assert_eq!(
             sql,
@@ -351,7 +406,7 @@ mod tests {
         assert!(params.is_empty());
 
         // MySQL quotes with backticks.
-        let (sql, _) = build_join_clause(Dialect::Mysql, "heroes", &rel, 0);
+        let (sql, _) = build_join_clause(Dialect::Mysql, "heroes", &["id"], &rel).unwrap();
         assert_eq!(
             sql,
             " LEFT JOIN `teams` ON `heroes`.`team_id` = `teams`.`id`"
@@ -363,7 +418,7 @@ mod tests {
         let rel = RelationshipInfo::new("heroes", "heroes", RelationshipKind::OneToMany)
             .remote_key("team_id");
 
-        let (sql, params) = build_join_clause(Dialect::Sqlite, "teams", &rel, 0);
+        let (sql, params) = build_join_clause(Dialect::Sqlite, "teams", &["id"], &rel).unwrap();
 
         assert_eq!(
             sql,
@@ -374,16 +429,181 @@ mod tests {
 
     #[test]
     fn test_build_join_many_to_many() {
-        let rel =
-            RelationshipInfo::new("powers", "powers", RelationshipKind::ManyToMany).link_table(
-                sqlmodel_core::LinkTableInfo::new("hero_powers", "hero_id", "power_id"),
-            );
+        let rel = RelationshipInfo::new("powers", "powers", RelationshipKind::ManyToMany)
+            .remote_key("id")
+            .link_table(sqlmodel_core::LinkTableInfo::new(
+                "hero_powers",
+                "hero_id",
+                "power_id",
+            ));
 
-        let (sql, params) = build_join_clause(Dialect::Sqlite, "heroes", &rel, 0);
+        let (sql, params) = build_join_clause(Dialect::Sqlite, "heroes", &["id"], &rel).unwrap();
 
         assert!(sql.contains("LEFT JOIN \"hero_powers\""));
         assert!(sql.contains("LEFT JOIN \"powers\""));
         assert!(params.is_empty());
+    }
+
+    fn composite_related_fields() -> &'static [FieldInfo] {
+        static FIELDS: &[FieldInfo] = &[
+            FieldInfo::new("tenant", "tenant", sqlmodel_core::SqlType::BigInt).primary_key(true),
+            FieldInfo::new("code", "code", sqlmodel_core::SqlType::BigInt).primary_key(true),
+        ];
+        FIELDS
+    }
+
+    #[test]
+    fn composite_eager_joins_preserve_every_key_and_its_declared_order() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let q = |name: &str| dialect.quote_identifier(name);
+            for kind in [RelationshipKind::ManyToOne, RelationshipKind::OneToOne] {
+                let rel = RelationshipInfo::new("target", "targets", kind)
+                    .local_keys(&["target_tenant", "target_code"])
+                    .related_fields(composite_related_fields);
+                let (sql, params) =
+                    build_join_clause(dialect, "parents", &["tenant", "number"], &rel).unwrap();
+                assert_eq!(
+                    sql,
+                    format!(
+                        " LEFT JOIN {} ON {}.{} = {}.{} AND {}.{} = {}.{}",
+                        q("targets"),
+                        q("parents"),
+                        q("target_tenant"),
+                        q("targets"),
+                        q("tenant"),
+                        q("parents"),
+                        q("target_code"),
+                        q("targets"),
+                        q("code")
+                    )
+                );
+                assert!(params.is_empty());
+            }
+            let rel = RelationshipInfo::new("children", "children", RelationshipKind::OneToMany)
+                .remote_keys(&["parent_tenant", "parent_number"]);
+            let (sql, _) =
+                build_join_clause(dialect, "parents", &["tenant", "number"], &rel).unwrap();
+            assert_eq!(
+                sql,
+                format!(
+                    " LEFT JOIN {} ON {}.{} = {}.{} AND {}.{} = {}.{}",
+                    q("children"),
+                    q("children"),
+                    q("parent_tenant"),
+                    q("parents"),
+                    q("tenant"),
+                    q("children"),
+                    q("parent_number"),
+                    q("parents"),
+                    q("number")
+                )
+            );
+            let rel = rel
+                .local_keys(&["number", "tenant"])
+                .remote_keys(&["parent_number", "parent_tenant"]);
+            let (sql, _) =
+                build_join_clause(dialect, "parents", &["tenant", "number"], &rel).unwrap();
+            assert_eq!(
+                sql,
+                format!(
+                    " LEFT JOIN {} ON {}.{} = {}.{} AND {}.{} = {}.{}",
+                    q("children"),
+                    q("children"),
+                    q("parent_number"),
+                    q("parents"),
+                    q("number"),
+                    q("children"),
+                    q("parent_tenant"),
+                    q("parents"),
+                    q("tenant")
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn composite_eager_many_to_many_joins_both_complete_link_tuples() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let rel = RelationshipInfo::new("targets", "targets", RelationshipKind::ManyToMany)
+                .related_fields(composite_related_fields)
+                .link_table(sqlmodel_core::LinkTableInfo::composite(
+                    "links",
+                    &["parent_tenant", "parent_number"],
+                    &["target_tenant", "target_code"],
+                ));
+            let (sql, params) =
+                build_join_clause(dialect, "parents", &["tenant", "number"], &rel).unwrap();
+            let q = |name: &str| dialect.quote_identifier(name);
+            assert_eq!(
+                sql,
+                format!(
+                    " LEFT JOIN {} ON {}.{} = {}.{} AND {}.{} = {}.{} LEFT JOIN {} ON {}.{} = {}.{} AND {}.{} = {}.{}",
+                    q("links"),
+                    q("parents"),
+                    q("tenant"),
+                    q("links"),
+                    q("parent_tenant"),
+                    q("parents"),
+                    q("number"),
+                    q("links"),
+                    q("parent_number"),
+                    q("targets"),
+                    q("links"),
+                    q("target_tenant"),
+                    q("targets"),
+                    q("tenant"),
+                    q("links"),
+                    q("target_code"),
+                    q("targets"),
+                    q("code")
+                )
+            );
+            assert!(params.is_empty());
+        }
+    }
+
+    #[test]
+    fn eager_joins_reject_incomplete_mappings_instead_of_guessing_or_truncating() {
+        let direct = RelationshipInfo::new("target", "targets", RelationshipKind::ManyToOne)
+            .related_fields(composite_related_fields);
+        let many = RelationshipInfo::new("targets", "targets", RelationshipKind::ManyToMany)
+            .related_fields(composite_related_fields);
+        let link = sqlmodel_core::LinkTableInfo::composite(
+            "links",
+            &["tenant", "number"],
+            &["target_tenant", "target_code"],
+        );
+        let invalid = [
+            direct.local_key("target_id"),
+            direct.local_keys(&[]),
+            direct.remote_keys(&[]),
+            direct.local_keys(&["tenant", ""]),
+            direct.local_keys(&["tenant", "tenant"]),
+            RelationshipInfo::new("target", "targets", RelationshipKind::ManyToOne),
+            many,
+            many.link_table(sqlmodel_core::LinkTableInfo::composite(
+                "links",
+                &[],
+                &["a", "b"],
+            )),
+            many.link_table(sqlmodel_core::LinkTableInfo::new(
+                "links", "parent", "target",
+            )),
+            many.link_table(link).remote_key("id"),
+            many.link_table(sqlmodel_core::LinkTableInfo::composite(
+                "",
+                &["a", "b"],
+                &["c", "d"],
+            )),
+        ];
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for rel in &invalid {
+                let error = build_join_clause(dialect, "parents", &["tenant", "number"], rel)
+                    .expect_err("invalid key mapping must not produce a join");
+                assert!(error.to_string().contains("invalid eager relationship"));
+                assert!(error.to_string().contains(rel.name));
+            }
+        }
     }
 
     #[test]
