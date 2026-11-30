@@ -208,7 +208,10 @@ pub struct SessionConfig {
     /// Whether to auto-begin a transaction on first operation.
     /// When disabled, call [`Session::begin`] before flushing any writes.
     pub auto_begin: bool,
-    /// Whether to auto-flush before queries (not recommended for performance).
+    /// Flush pending model changes before a session lookup or relationship
+    /// load issues a database query. Cache hits and empty batches do not
+    /// flush. Explicit refresh bypasses autoflush to discard unflushed edits.
+    /// Direct calls on [`Session::connection`] bypass the unit of work.
     pub auto_flush: bool,
     /// Whether to expire objects after commit (reload from DB on next access).
     pub expire_on_commit: bool,
@@ -1347,7 +1350,7 @@ impl<C: Connection> Session<C> {
                     "flush a pending INSERT before refreshing its row".to_string(),
                 ));
             }
-            if tracked.state == ObjectState::New && options.with_for_update {
+            if tracked.state == ObjectState::New && options.with_for_update && !self.config.auto_flush {
                 return Outcome::Err(Error::Custom(
                     "flush a pending INSERT before locking its row".to_string(),
                 ));
@@ -1396,6 +1399,13 @@ impl<C: Connection> Session<C> {
                 sql.push_str(" SKIP LOCKED");
             } else if options.nowait {
                 sql.push_str(" NOWAIT");
+            }
+        }
+
+        if !refresh {
+            match self.flush_before_query(cx).await {
+                Outcome::Ok(()) => {}
+                failure => return failure.map(|()| None),
             }
         }
 
@@ -2089,6 +2099,24 @@ impl<C: Connection> Session<C> {
                     .to_string(),
             })
         })
+    }
+
+    /// Only a read that will reach the database can trigger a flush. Internal
+    /// reads used by flush itself bypass this hook.
+    async fn flush_before_query(&mut self, cx: &Cx) -> Outcome<(), Error> {
+        if !self.config.auto_flush {
+            return Outcome::Ok(());
+        }
+        if let Some(error) = self.rollback_required_error() {
+            return Outcome::Err(error);
+        }
+        if !self.pending_new.is_empty() || !self.pending_dirty.is_empty() || !self.pending_delete.is_empty() {
+            match self.flush(cx).await {
+                Outcome::Ok(()) => {}
+                failure => return failure,
+            }
+        }
+        enforce_budget(cx)
     }
 
     /// Acquire or reuse the session transaction for operations that must keep
@@ -3729,6 +3757,10 @@ impl<C: Connection> Session<C> {
             Err(error) => return Outcome::Err(error),
         };
 
+        match self.flush_before_query(cx).await {
+            Outcome::Ok(()) => {}
+            failure => return failure.map(|()| 0),
+        }
         let rows = match self.connection.query(cx, &sql, &params).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -4045,6 +4077,10 @@ impl<C: Connection> Session<C> {
 
         tracing::trace!(sql = %sql, "Many-to-many batch SQL");
 
+        match self.flush_before_query(cx).await {
+            Outcome::Ok(()) => {}
+            failure => return failure.map(|()| 0),
+        }
         let rows = match self.connection.query(cx, &sql, &params).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -4263,6 +4299,10 @@ impl<C: Connection> Session<C> {
 
         tracing::trace!(sql = %sql, "One-to-many batch SQL");
 
+        match self.flush_before_query(cx).await {
+            Outcome::Ok(()) => {}
+            failure => return failure.map(|()| 0),
+        }
         let rows = match self.connection.query(cx, &sql, &params).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -6005,6 +6045,73 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn autoflush_runs_before_database_reads_and_preserves_explicit_refresh() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::with_config(
+            MockConnection::new(Arc::clone(&state)),
+            SessionConfig { auto_flush: true, ..SessionConfig::default() },
+        );
+        rt.block_on(async {
+            let team = retry_team(3);
+            session.add(&team);
+            let cached = unwrap_outcome(session.get::<Team>(&cx, 3_i64).await);
+            assert_eq!(cached, Some(team));
+            assert_eq!(state.lock().unwrap().execute_calls, 0);
+
+            let mut existing = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+            assert_eq!(session.pending_new_count(), 0);
+            assert!(session.in_transaction());
+            assert_eq!(state.lock().unwrap().execute_calls, 2);
+
+            existing.name = "unflushed edit".into();
+            session.mark_dirty(&existing);
+            let refreshed = unwrap_outcome(session.refresh(&cx, &existing).await).unwrap();
+            assert_eq!(refreshed.name, "Avengers");
+            assert_eq!(session.pending_dirty_count(), 0);
+            assert_eq!(state.lock().unwrap().execute_calls, 2);
+
+            session.delete(&refreshed);
+            let heroes = [Hero {
+                id: Some(1),
+                team: Lazy::from_fk(2_i64),
+            }];
+            assert_eq!(
+                unwrap_outcome(session.load_many(&cx, &heroes, |hero| &hero.team).await),
+                1
+            );
+            assert_eq!(session.pending_delete_count(), 0);
+            assert_eq!(state.lock().unwrap().execute_calls, 3);
+            unwrap_outcome(session.rollback(&cx).await);
+        });
+    }
+
+    #[test]
+    fn failed_autoflush_suppresses_lookup_until_recovery() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::with_config(
+            MockConnection::new(Arc::clone(&state)),
+            SessionConfig { auto_flush: true, ..SessionConfig::default() },
+        );
+        rt.block_on(async {
+            session.add(&retry_team(3));
+            session.on_after_flush(|| Err(Error::Custom("reject flush".into())));
+            assert!(matches!(session.get::<Team>(&cx, 1_i64).await, Outcome::Err(Error::Custom(_))));
+            assert_eq!(state.lock().unwrap().query_calls, 0);
+            // The INSERT was acknowledged, so the pending queue is now empty.
+            // The failed callback still prevents reads from observing that write.
+            assert_eq!(session.pending_new_count(), 0);
+            assert!(matches!(session.get::<Team>(&cx, 1_i64).await, Outcome::Err(Error::Transaction(error)) if error.kind == TransactionErrorKind::RollbackRequired));
+            assert_eq!(state.lock().unwrap().query_calls, 0);
+            unwrap_outcome(session.rollback(&cx).await);
+            assert!(unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).is_some());
+        });
     }
 
     #[test]
