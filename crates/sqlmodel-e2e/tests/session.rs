@@ -2910,6 +2910,72 @@ fn record_session_finalization<C: Connection>(
 }
 
 #[test]
+fn postgres_session_locking_get_holds_row_until_rollback_or_commit() {
+    let Some(cfg) = postgres_session_config() else {
+        return;
+    };
+    let _watchdog = SessionWatchdog::start("PostgreSQL Session locking get");
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = rt.request_cx_with_budget(
+        Budget::new().with_deadline(asupersync::time::wall_now() + Duration::from_secs(5)),
+    );
+    rt.block_on(async {
+        let writer = expect_outcome(
+            SharedPgConnection::connect(&cx, cfg.clone()).await,
+            "lock owner",
+        );
+        let observer = expect_outcome(SharedPgConnection::connect(&cx, cfg).await, "lock observer");
+        let schema = sqlmodel_e2e::unique_table("session_row_lock");
+        let table = format!("{schema}.{}", OrderedRoot::TABLE_NAME);
+        for sql in [
+            format!("CREATE SCHEMA {schema}"),
+            format!("SET search_path TO {schema}"),
+            format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY)"),
+            format!("INSERT INTO {table} VALUES (1)"),
+        ] {
+            expect_outcome(writer.execute(&cx, &sql, &[]).await, "seed lock witness");
+        }
+
+        let mut session = Session::new(writer);
+        let options = sqlmodel_session::GetOptions::new().with_for_update(true);
+        let probe = format!("SELECT id FROM {table} WHERE id = 1 FOR UPDATE SKIP LOCKED");
+        for commit in [false, true] {
+            let locked = expect_outcome(
+                session
+                    .get_with_options::<OrderedRoot>(&cx, &[Value::BigInt(1)], &options)
+                    .await,
+                "get and lock row without explicit BEGIN",
+            )
+            .expect("target row");
+            assert_eq!(locked.id, 1);
+            assert!(
+                expect_outcome(observer.query(&cx, &probe, &[]).await, "probe held lock")
+                    .is_empty()
+            );
+            if commit {
+                expect_outcome(session.commit(&cx).await, "release lock by commit");
+            } else {
+                expect_outcome(session.rollback(&cx).await, "release lock by rollback");
+            }
+            assert_eq!(
+                expect_outcome(
+                    observer.query(&cx, &probe, &[]).await,
+                    "probe released lock"
+                )
+                .len(),
+                1
+            );
+        }
+        expect_outcome(
+            observer
+                .execute(&cx, &format!("DROP SCHEMA {schema} CASCADE"), &[])
+                .await,
+            "clean up lock witness",
+        );
+    });
+}
+
+#[test]
 fn postgres_session_commit_rejects_server_rollback_after_statement_error() {
     let Some(cfg) = postgres_session_config() else {
         return;

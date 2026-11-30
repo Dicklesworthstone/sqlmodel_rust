@@ -1282,6 +1282,10 @@ impl<C: Connection> Session<C> {
     /// - Composite primary keys via `&[Value]`
     /// - `with_for_update` for row locking
     ///
+    /// PostgreSQL and MySQL hold a requested row lock until this session commits
+    /// or rolls back. With `auto_begin = false`, call [`Self::begin`] first.
+    /// SQLite does not support SELECT FOR UPDATE. NOWAIT and SKIP LOCKED
+    /// require a locking read and are mutually exclusive.
     /// Pending deletions return `None`, including when row locking is requested.
     ///
     /// # Example
@@ -1315,6 +1319,17 @@ impl<C: Connection> Session<C> {
             Ok(key) => key,
             Err(error) => return Outcome::Err(error),
         };
+
+        if (options.skip_locked || options.nowait) && !options.with_for_update {
+            return Outcome::Err(Error::Custom(
+                "SKIP LOCKED and NOWAIT require with_for_update".to_string(),
+            ));
+        }
+        if options.skip_locked && options.nowait {
+            return Outcome::Err(Error::Custom(
+                "SKIP LOCKED and NOWAIT are mutually exclusive".to_string(),
+            ));
+        }
 
         if let Some(tracked) = self.identity_map.get(&key) {
             if tracked.state == ObjectState::Deleted {
@@ -1367,6 +1382,15 @@ impl<C: Connection> Session<C> {
 
         // Add FOR UPDATE if requested
         if options.with_for_update {
+            if dialect == sqlmodel_core::Dialect::Sqlite {
+                return Outcome::Err(Error::Custom(
+                    "SQLite does not support SELECT FOR UPDATE".to_string(),
+                ));
+            }
+            match self.ensure_transaction(cx).await {
+                Outcome::Ok(()) => {}
+                failure => return failure.map(|()| None),
+            }
             sql.push_str(" FOR UPDATE");
             if options.skip_locked {
                 sql.push_str(" SKIP LOCKED");
@@ -1375,8 +1399,21 @@ impl<C: Connection> Session<C> {
             }
         }
 
+        // An interrupted locking statement can leave locks held or the backend
+        // transaction aborted. Only a confirmed response allows more writes.
+        if options.with_for_update {
+            if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                return outcome.map(|()| None);
+            }
+            self.rollback_required = true;
+        }
         let rows = match self.connection.query(cx, &sql, pk_values).await {
-            Outcome::Ok(rows) => rows,
+            Outcome::Ok(rows) => {
+                if options.with_for_update {
+                    self.rollback_required = false;
+                }
+                rows
+            }
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
@@ -2054,9 +2091,9 @@ impl<C: Connection> Session<C> {
         })
     }
 
-    /// Multi-statement writes share the Session's transaction. They must never
-    /// acquire a nested typed transaction or autocommit a successful prefix.
-    async fn ensure_write_transaction(&mut self, cx: &Cx) -> Outcome<(), Error> {
+    /// Acquire or reuse the session transaction for operations that must keep
+    /// their database effects or locks until the caller commits or rolls back.
+    async fn ensure_transaction(&mut self, cx: &Cx) -> Outcome<(), Error> {
         if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
             return outcome;
         }
@@ -2068,7 +2105,7 @@ impl<C: Connection> Session<C> {
         }
         if !self.config.auto_begin {
             return Outcome::Err(Error::Custom(
-                "Session batch writes require an active transaction; call begin() or enable auto_begin"
+                "this Session operation requires an active transaction; call begin() or enable auto_begin"
                     .to_string(),
             ));
         }
@@ -2093,7 +2130,7 @@ impl<C: Connection> Session<C> {
         if keys.is_empty() {
             return Outcome::Ok(());
         }
-        match self.ensure_write_transaction(cx).await {
+        match self.ensure_transaction(cx).await {
             Outcome::Ok(()) => {}
             failure => return failure,
         }
@@ -4492,7 +4529,7 @@ impl<C: Connection> Session<C> {
 
         // The caller must be able to roll back a partially executed batch. A
         // raw autocommit prefix cannot be recovered safely by replaying links.
-        match self.ensure_write_transaction(cx).await {
+        match self.ensure_transaction(cx).await {
             Outcome::Ok(()) => {}
             Outcome::Err(error) => return Outcome::Err(error),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -5041,7 +5078,7 @@ impl<C: Connection> Session<C> {
             return Outcome::Ok(0);
         }
 
-        match self.ensure_write_transaction(cx).await {
+        match self.ensure_transaction(cx).await {
             Outcome::Ok(()) => {}
             Outcome::Err(error) => return Outcome::Err(error),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -5097,7 +5134,7 @@ impl<C: Connection> Session<C> {
             return Outcome::Ok(0);
         }
 
-        match self.ensure_write_transaction(cx).await {
+        match self.ensure_transaction(cx).await {
             Outcome::Ok(()) => {}
             Outcome::Err(error) => return Outcome::Err(error),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -5900,6 +5937,74 @@ mod tests {
                 .unwrap();
             assert_eq!(params, &[Value::Text("Pending".into()), Value::BigInt(1)]);
         });
+    }
+
+    #[test]
+    fn locking_reads_hold_a_session_transaction_and_reject_unavailable_locks() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let pk = [Value::BigInt(1)];
+        let lock = GetOptions::new().with_for_update(true);
+        for dialect in [
+            sqlmodel_core::Dialect::Mysql,
+            sqlmodel_core::Dialect::Postgres,
+            sqlmodel_core::Dialect::Sqlite,
+        ] {
+            for auto_begin in [false, true] {
+                let state = Arc::new(Mutex::new(MockState::default()));
+                let mut session = Session::with_config(
+                    MockConnection {
+                        state: Arc::clone(&state),
+                        dialect,
+                    },
+                    SessionConfig {
+                        auto_begin,
+                        ..SessionConfig::default()
+                    },
+                );
+                rt.block_on(async {
+                    for bad in [
+                        GetOptions::new().skip_locked(true),
+                        GetOptions::new().nowait(true),
+                        lock.clone().skip_locked(true).nowait(true),
+                    ] {
+                        assert!(matches!(session.get_with_options::<Team>(&cx, &pk, &bad).await, Outcome::Err(_)));
+                    }
+                    if dialect == sqlmodel_core::Dialect::Sqlite || !auto_begin {
+                        assert!(matches!(session.get_with_options::<Team>(&cx, &pk, &lock).await, Outcome::Err(_)));
+                        assert_eq!(state.lock().unwrap().execute_calls, 0);
+                        assert_eq!(state.lock().unwrap().query_calls, 0);
+                        if dialect == sqlmodel_core::Dialect::Sqlite {
+                            return;
+                        }
+                        unwrap_outcome(session.begin(&cx).await);
+                    }
+                    for options in [lock.clone().nowait(true), lock.clone().skip_locked(true)] {
+                        let team = unwrap_outcome(session.get_with_options::<Team>(&cx, &pk, &options).await);
+                        assert!(team.is_some());
+                        assert!(session.in_transaction());
+                        let guard = state.lock().unwrap();
+                        assert_eq!(guard.execute_calls, 1);
+                        assert_eq!(guard.executed[0].0, "BEGIN");
+                        assert!(guard.last_sql.as_deref().unwrap().ends_with(if options.nowait {
+                            "FOR UPDATE NOWAIT"
+                        } else {
+                            "FOR UPDATE SKIP LOCKED"
+                        }));
+                    }
+
+                    state.lock().unwrap().stall_query = true;
+                    {
+                        let mut get = Box::pin(session.get_with_options::<Team>(&cx, &pk, &lock));
+                        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                        assert!(get.as_mut().poll(&mut context).is_pending());
+                    }
+                    assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error)) if error.kind == TransactionErrorKind::RollbackRequired));
+                    unwrap_outcome(session.rollback(&cx).await);
+                    assert!(!session.in_transaction());
+                });
+            }
+        }
     }
 
     #[test]
