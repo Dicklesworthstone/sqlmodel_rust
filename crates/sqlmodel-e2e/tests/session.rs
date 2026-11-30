@@ -373,6 +373,149 @@ async fn count<C: Connection>(cx: &Cx, conn: &C, table: &str, label: &str) -> i6
 
 struct SessionScenario;
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_cascade_parents")]
+struct MappedCascadeParent {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    parent_no: i64,
+    code: i64,
+    #[sqlmodel(relationship(model = "CascadeByCode", local_keys = ["code"],
+        remote_key = "owner_code", cascade_delete))]
+    by_code: RelatedMany<CascadeByCode>,
+    #[sqlmodel(relationship(model = "CascadeByTuple", local_keys = ["parent_no", "tenant"],
+        remote_keys = ["ref_no", "ref_tenant"], cascade_delete, passive_deletes))]
+    by_tuple: RelatedMany<CascadeByTuple>,
+    #[sqlmodel(relationship(model = "CascadeByCode", many_to_many, local_keys = ["parent_no", "tenant"],
+        link_table(table = "e2e_cascade_links", local_columns = ["ref_no", "ref_tenant"], remote_column = "child_id"),
+        cascade_delete))]
+    links: RelatedMany<CascadeByCode>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_cascade_by_code")]
+struct CascadeByCode {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_code: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_cascade_by_tuple")]
+struct CascadeByTuple {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    ref_no: i64,
+    ref_tenant: i64,
+}
+
+struct MappedCascades;
+
+impl OwnedScenario for MappedCascades {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        if driver.dialect() == Dialect::Sqlite {
+            expect_outcome(conn.execute(cx, "PRAGMA foreign_keys = ON", &[]).await, d);
+        }
+        for sql in [
+            "DROP TABLE IF EXISTS e2e_cascade_links",
+            "DROP TABLE IF EXISTS e2e_cascade_by_tuple",
+            "DROP TABLE IF EXISTS e2e_cascade_by_code",
+            "DROP TABLE IF EXISTS e2e_cascade_parents",
+            "CREATE TABLE e2e_cascade_parents (tenant BIGINT NOT NULL, parent_no BIGINT NOT NULL, code BIGINT NOT NULL UNIQUE, PRIMARY KEY(tenant, parent_no))",
+            "CREATE TABLE e2e_cascade_by_tuple (id BIGINT PRIMARY KEY, ref_no BIGINT NOT NULL, ref_tenant BIGINT NOT NULL, FOREIGN KEY(ref_tenant, ref_no) REFERENCES e2e_cascade_parents(tenant, parent_no) ON DELETE CASCADE)",
+            "CREATE TABLE e2e_cascade_by_code (id BIGINT PRIMARY KEY, owner_code BIGINT NOT NULL)",
+            "CREATE TABLE e2e_cascade_links (ref_no BIGINT NOT NULL, ref_tenant BIGINT NOT NULL, child_id BIGINT NOT NULL)",
+            "INSERT INTO e2e_cascade_parents VALUES (1,2,101),(2,1,202)",
+            "INSERT INTO e2e_cascade_by_tuple VALUES (10,2,1),(20,1,2)",
+            "INSERT INTO e2e_cascade_by_code VALUES (10,303),(20,202),(30,101)",
+            "INSERT INTO e2e_cascade_links VALUES (2,1,10),(1,2,20)",
+        ] {
+            expect_outcome(conn.execute(cx, sql, &[]).await, d);
+        }
+        let mut session = Session::new(conn);
+        let parent = expect_outcome(
+            session
+                .get_by_pk::<MappedCascadeParent>(cx, &[1_i64.into(), 2_i64.into()])
+                .await,
+            d,
+        )
+        .unwrap();
+        let mut doomed =
+            expect_outcome(session.get::<CascadeByTuple>(cx, 10_i64).await, d).unwrap();
+        let survivor = expect_outcome(session.get::<CascadeByTuple>(cx, 20_i64).await, d).unwrap();
+        // Neither the cached parent code nor the pending child move describes
+        // the rows the database will delete.
+        expect_outcome(
+            session
+                .connection()
+                .execute(
+                    cx,
+                    "UPDATE e2e_cascade_parents SET code = 303 WHERE tenant = 1",
+                    &[],
+                )
+                .await,
+            d,
+        );
+        doomed.ref_no = 1;
+        doomed.ref_tenant = 2;
+        session.mark_dirty(&doomed);
+        session.delete(&parent);
+        expect_outcome(session.flush(cx).await, d);
+        assert!(
+            !session.contains(&doomed),
+            "{d}: detached the database-cascaded row"
+        );
+        assert!(
+            session.contains(&survivor),
+            "{d}: retained the mirror tenant's child"
+        );
+        for (sql, expected) in [
+            (
+                "SELECT id FROM e2e_cascade_by_code ORDER BY id",
+                vec![20, 30],
+            ),
+            ("SELECT id FROM e2e_cascade_by_tuple ORDER BY id", vec![20]),
+            (
+                "SELECT child_id FROM e2e_cascade_links ORDER BY child_id",
+                vec![20],
+            ),
+            (
+                "SELECT tenant FROM e2e_cascade_parents ORDER BY tenant",
+                vec![2],
+            ),
+        ] {
+            let rows = expect_outcome(session.connection().query(cx, sql, &[]).await, d);
+            let ids: Vec<_> = rows
+                .iter()
+                .map(|row| row.get_as::<i64>(0).unwrap())
+                .collect();
+            assert_eq!(ids, expected, "{d}: {sql}");
+        }
+        expect_outcome(session.rollback(cx).await, d);
+        for (table, expected) in [
+            ("e2e_cascade_by_code", 3),
+            ("e2e_cascade_by_tuple", 2),
+            ("e2e_cascade_links", 2),
+            ("e2e_cascade_parents", 2),
+        ] {
+            assert_eq!(
+                count(cx, session.connection(), table, d).await,
+                expected,
+                "{d}: rollback {table}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mapped_cascade_deletes_respect_the_database_relationship_on_every_available_driver() {
+    let ran = run_owned_on_every_driver(&Cx::for_testing(), &MappedCascades);
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+}
+
 impl OwnedScenario for SessionScenario {
     async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
         let d = driver.name();

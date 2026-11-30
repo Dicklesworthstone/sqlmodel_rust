@@ -1770,6 +1770,181 @@ impl<C: Connection> Session<C> {
         }
     }
 
+    /// Resolve the parent side in relationship declaration order. An alternate
+    /// key can change independently of the Session's clone. Read it from the
+    /// actual row in the deleting transaction, locking it until finalization.
+    async fn cascade_source(
+        connection: &C,
+        in_transaction: bool,
+        cx: &Cx,
+        parent: &TrackedObject,
+        relationship: &'static sqlmodel_core::RelationshipInfo,
+        target_columns: &[&str],
+    ) -> Outcome<Option<Vec<Value>>, Error> {
+        let invalid = |reason: &str| {
+            Error::Custom(format!(
+                "invalid cascade mapping for {}.{}: {reason}",
+                parent.table_name, relationship.name
+            ))
+        };
+        let local = if relationship.local_key.is_some() || relationship.local_keys.is_some() {
+            relationship.local_key_cols()
+        } else {
+            &parent.pk_columns
+        };
+        let dialect = connection.dialect();
+        let has_invalid_columns = |columns: &[&str]| {
+            columns.iter().enumerate().any(|(index, column)| {
+                column.is_empty()
+                    || columns[..index].iter().any(|previous| {
+                        if dialect == sqlmodel_core::Dialect::Postgres {
+                            previous == column
+                        } else {
+                            previous.eq_ignore_ascii_case(column)
+                        }
+                    })
+            })
+        };
+        if local.is_empty()
+            || local.len() != target_columns.len()
+            || has_invalid_columns(local)
+            || has_invalid_columns(target_columns)
+        {
+            return Outcome::Err(invalid(
+                "source and target require equally sized tuples of distinct named columns",
+            ));
+        }
+        if parent.pk_columns.is_empty()
+            || parent.pk_columns.len() != parent.pk_values.len()
+            || parent
+                .pk_values
+                .iter()
+                .any(|v| matches!(v, Value::Null | Value::Default))
+        {
+            return Outcome::Err(invalid("the parent requires a complete primary key"));
+        }
+        let primary_values: Option<Vec<_>> = local
+            .iter()
+            .map(|column| {
+                parent
+                    .pk_columns
+                    .iter()
+                    .position(|pk| pk == column)
+                    .map(|index| parent.pk_values[index].clone())
+            })
+            .collect();
+        if let Some(values) = primary_values {
+            return Outcome::Ok(Some(values));
+        }
+        if !in_transaction {
+            return Outcome::Err(Error::Custom(
+                "Session cascade deletes require an active transaction; call begin() or enable auto_begin".to_string()
+            ));
+        }
+        let table = dialect.quote_table(parent.table_name);
+        let projection = local
+            .iter()
+            .map(|column| format!("{table}.{}", dialect.quote_identifier(column)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let predicate = parent
+            .pk_columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                format!(
+                    "{table}.{} = {}",
+                    dialect.quote_identifier(column),
+                    dialect.placeholder(index + 1)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        // SQLite protects the read snapshot on upgrade to a writer; a stale
+        // snapshot fails its write instead of applying a stale cascade.
+        let lock = if dialect == sqlmodel_core::Dialect::Sqlite {
+            ""
+        } else {
+            " FOR UPDATE"
+        };
+        let sql = format!("SELECT {projection} FROM {table} WHERE {predicate}{lock}");
+        let rows = match connection.query(cx, &sql, &parent.pk_values).await {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        let Some(row) = rows.first() else {
+            return Outcome::Ok(None);
+        };
+        let mut values = Vec::with_capacity(local.len());
+        for column in local {
+            match row.get_named::<Value>(column) {
+                Ok(Value::Null) => return Outcome::Ok(None),
+                Ok(Value::Default) => {
+                    return Outcome::Err(invalid("database returned a DEFAULT key"));
+                }
+                Ok(value) => values.push(value),
+                Err(error) => return Outcome::Err(error),
+            }
+        }
+        Outcome::Ok(Some(values))
+    }
+
+    fn detach_cascaded_children(
+        &mut self,
+        table: &str,
+        columns: &[&str],
+        parent_tuples: &[Vec<Value>],
+    ) {
+        let mut parents: HashMap<u64, Vec<&[Value]>> = HashMap::new();
+        for tuple in parent_tuples {
+            parents.entry(hash_values(tuple)).or_default().push(tuple);
+        }
+        let removed: std::collections::HashSet<_> = self
+            .identity_map
+            .iter()
+            .filter_map(|(key, child)| {
+                if child.table_name != table {
+                    return None;
+                }
+                // DELETE runs ahead of pending UPDATEs. Compare the FK that was in
+                // the database, even when a tracked clone already moved to another parent.
+                let snapshot = child
+                    .original_state
+                    .as_deref()
+                    .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(bytes).ok());
+                let row = snapshot.as_deref().unwrap_or(&child.values);
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                let mut components = Vec::with_capacity(columns.len());
+                for column in columns {
+                    let index = child.column_names.iter().position(|name| name == column)?;
+                    let value = row.get(index)?;
+                    hash_value(value, &mut hasher);
+                    components.push(value);
+                }
+                parents
+                    .get(&hasher.finish())?
+                    .iter()
+                    .any(|parent| {
+                        components.iter().zip(*parent).all(|(&left, right)| {
+                            match (left.as_i64(), right.as_i64()) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => left == right,
+                            }
+                        })
+                    })
+                    .then_some(*key)
+            })
+            .collect();
+        for key in &removed {
+            self.forget_deleted_object(key);
+        }
+        self.pending_new.retain(|key| !removed.contains(key));
+        self.pending_dirty.retain(|key| !removed.contains(key));
+        self.pending_delete.retain(|key| !removed.contains(key));
+    }
+
     fn rollback_required_error(&self) -> Option<Error> {
         if self.commit_outcome_unknown {
             return Some(Self::unknown_commit_error(None));
@@ -2232,7 +2407,7 @@ impl<C: Connection> Session<C> {
         // Cascade planning: use relationship metadata on each deleted parent to proactively
         // delete dependent rows (and clean up link tables) when `passive_deletes` is not set.
         //
-        // This is intentionally explicit (no hidden queries): we emit concrete DELETE statements.
+        // Only relationships sourced from non-PK columns need a parent lookup.
         let mut cascade_child_deletes_single: HashMap<(&'static str, &'static str), Vec<Value>> =
             HashMap::new();
         let mut cascade_child_deletes_composite: HashMap<CascadeChildDeleteKey, Vec<Vec<Value>>> =
@@ -2240,6 +2415,8 @@ impl<C: Connection> Session<C> {
         let mut cascade_link_deletes_single: HashMap<(&'static str, &'static str), Vec<Value>> =
             HashMap::new();
         let mut cascade_link_deletes_composite: HashMap<CascadeChildDeleteKey, Vec<Vec<Value>>> =
+            HashMap::new();
+        let mut passive_children: HashMap<ObjectKey, Vec<(CascadeChildDeleteKey, Vec<Value>)>> =
             HashMap::new();
 
         for key in &deletes {
@@ -2249,71 +2426,96 @@ impl<C: Connection> Session<C> {
             if tracked.state != ObjectState::Deleted {
                 continue;
             }
-            let parent_pk_values = tracked.pk_values.clone();
-
             for rel in tracked.relationships {
                 if !rel.cascade_delete || rel.is_passive_deletes_all() {
                     continue;
                 }
 
+                let target_columns = match rel.kind {
+                    sqlmodel_core::RelationshipKind::OneToMany
+                    | sqlmodel_core::RelationshipKind::OneToOne => rel.remote_key_cols(),
+                    sqlmodel_core::RelationshipKind::ManyToMany => {
+                        let Some(link) = rel.link_table.as_ref() else {
+                            continue;
+                        };
+                        if rel.passive_deletes == sqlmodel_core::PassiveDeletes::Passive {
+                            continue;
+                        }
+                        link.local_cols()
+                    }
+                    sqlmodel_core::RelationshipKind::ManyToOne => continue,
+                };
+                // A to-one relationship without an explicit reverse FK does
+                // not describe children for an ORM-managed cascade.
+                if target_columns.is_empty()
+                    && rel.remote_keys.is_none()
+                    && rel.link_table.is_none()
+                {
+                    continue;
+                }
+                let source = match Self::cascade_source(
+                    &self.connection,
+                    self.in_transaction,
+                    cx,
+                    tracked,
+                    rel,
+                    target_columns,
+                )
+                .await
+                {
+                    Outcome::Ok(Some(values)) => values,
+                    Outcome::Ok(None) => continue,
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                };
                 match rel.kind {
                     sqlmodel_core::RelationshipKind::OneToMany
                     | sqlmodel_core::RelationshipKind::OneToOne => {
                         // With passive_deletes, the DB will delete children when the parent is deleted.
                         // Orphan tracking for Passive is handled after the parent delete succeeds.
                         if matches!(rel.passive_deletes, sqlmodel_core::PassiveDeletes::Passive) {
+                            passive_children.entry(*key).or_default().push((
+                                CascadeChildDeleteKey {
+                                    table: rel.related_table,
+                                    fk_cols: target_columns.to_vec(),
+                                },
+                                source,
+                            ));
                             continue;
                         }
-                        let fk_cols = rel.remote_key_cols();
-                        if fk_cols.is_empty() {
-                            continue;
-                        }
-                        if fk_cols.len() == 1 && parent_pk_values.len() == 1 {
+                        if let [value] = source.as_slice() {
                             cascade_child_deletes_single
-                                .entry((rel.related_table, fk_cols[0]))
+                                .entry((rel.related_table, target_columns[0]))
                                 .or_default()
-                                .push(parent_pk_values[0].clone());
+                                .push(value.clone());
                         } else {
-                            // Composite FK: column order must match parent PK value ordering.
-                            if fk_cols.len() != parent_pk_values.len() {
-                                continue;
-                            }
                             cascade_child_deletes_composite
                                 .entry(CascadeChildDeleteKey {
                                     table: rel.related_table,
-                                    fk_cols: fk_cols.to_vec(),
+                                    fk_cols: target_columns.to_vec(),
                                 })
                                 .or_default()
-                                .push(parent_pk_values.clone());
+                                .push(source);
                         }
                     }
                     sqlmodel_core::RelationshipKind::ManyToMany => {
-                        if matches!(rel.passive_deletes, sqlmodel_core::PassiveDeletes::Passive) {
-                            continue;
-                        }
                         let Some(link) = rel.link_table else {
                             continue;
                         };
-                        let local_cols = link.local_cols();
-                        if local_cols.is_empty() {
-                            continue;
-                        }
-                        if local_cols.len() == 1 && parent_pk_values.len() == 1 {
+                        if let [value] = source.as_slice() {
                             cascade_link_deletes_single
-                                .entry((link.table_name, local_cols[0]))
+                                .entry((link.table_name, target_columns[0]))
                                 .or_default()
-                                .push(parent_pk_values[0].clone());
+                                .push(value.clone());
                         } else {
-                            if local_cols.len() != parent_pk_values.len() {
-                                continue;
-                            }
                             cascade_link_deletes_composite
                                 .entry(CascadeChildDeleteKey {
                                     table: link.table_name,
-                                    fk_cols: local_cols.to_vec(),
+                                    fk_cols: target_columns.to_vec(),
                                 })
                                 .or_default()
-                                .push(parent_pk_values.clone());
+                                .push(source);
                         }
                     }
                     sqlmodel_core::RelationshipKind::ManyToOne => {}
@@ -2336,10 +2538,10 @@ impl<C: Connection> Session<C> {
             let placeholders: Vec<String> =
                 (1..=pks.len()).map(|i| dialect.placeholder(i)).collect();
             let sql = format!(
-                "DELETE FROM {} WHERE {} IN ({})",
-                dialect.quote_identifier(child_table),
+                "DELETE FROM {table} WHERE {table}.{} IN ({})",
                 dialect.quote_identifier(fk_col),
-                placeholders.join(", ")
+                placeholders.join(", "),
+                table = dialect.quote_table(child_table)
             );
 
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
@@ -2355,30 +2557,8 @@ impl<C: Connection> Session<C> {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             }
 
-            // Remove now-deleted children from the identity map to prevent stale reads.
-            let pk_hashes: std::collections::HashSet<u64> = pks
-                .iter()
-                .map(|v| hash_values(std::slice::from_ref(v)))
-                .collect();
-            let mut to_remove: Vec<ObjectKey> = Vec::new();
-            for (k, t) in &self.identity_map {
-                if t.table_name != child_table {
-                    continue;
-                }
-                let Some(idx) = t.column_names.iter().position(|col| *col == fk_col) else {
-                    continue;
-                };
-                let fk_val = &t.values[idx];
-                if pk_hashes.contains(&hash_values(std::slice::from_ref(fk_val))) {
-                    to_remove.push(*k);
-                }
-            }
-            for k in &to_remove {
-                self.forget_deleted_object(k);
-            }
-            self.pending_new.retain(|k| !to_remove.contains(k));
-            self.pending_dirty.retain(|k| !to_remove.contains(k));
-            self.pending_delete.retain(|k| !to_remove.contains(k));
+            let tuples = pks.into_iter().map(|pk| vec![pk]).collect::<Vec<_>>();
+            self.detach_cascaded_children(child_table, &[fk_col], &tuples);
         }
 
         // (a2) Delete children for composite foreign keys using row-value IN.
@@ -2397,7 +2577,13 @@ impl<C: Connection> Session<C> {
             let col_list = key
                 .fk_cols
                 .iter()
-                .map(|c| dialect.quote_identifier(c))
+                .map(|c| {
+                    format!(
+                        "{}.{}",
+                        dialect.quote_table(key.table),
+                        dialect.quote_identifier(c)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
 
@@ -2423,7 +2609,7 @@ impl<C: Connection> Session<C> {
 
             let sql = format!(
                 "DELETE FROM {} WHERE ({}) IN ({})",
-                dialect.quote_identifier(key.table),
+                dialect.quote_table(key.table),
                 col_list,
                 tuple_sql.join(", ")
             );
@@ -2441,37 +2627,7 @@ impl<C: Connection> Session<C> {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             }
 
-            // Remove now-deleted children from the identity map to prevent stale reads.
-            let tuple_hashes: std::collections::HashSet<u64> =
-                tuples.iter().map(|t| hash_values(t)).collect();
-            let mut to_remove: Vec<ObjectKey> = Vec::new();
-            for (k, t) in &self.identity_map {
-                if t.table_name != key.table {
-                    continue;
-                }
-
-                let mut child_fk: Vec<Value> = Vec::with_capacity(key.fk_cols.len());
-                let mut missing = false;
-                for fk_col in &key.fk_cols {
-                    let Some(idx) = t.column_names.iter().position(|col| col == fk_col) else {
-                        missing = true;
-                        break;
-                    };
-                    child_fk.push(t.values[idx].clone());
-                }
-                if missing {
-                    continue;
-                }
-                if tuple_hashes.contains(&hash_values(&child_fk)) {
-                    to_remove.push(*k);
-                }
-            }
-            for k in &to_remove {
-                self.forget_deleted_object(k);
-            }
-            self.pending_new.retain(|k| !to_remove.contains(k));
-            self.pending_dirty.retain(|k| !to_remove.contains(k));
-            self.pending_delete.retain(|k| !to_remove.contains(k));
+            self.detach_cascaded_children(key.table, &key.fk_cols, &tuples);
         }
 
         // (b) Clean up link-table rows for many-to-many relationships (association rows only).
@@ -2484,10 +2640,10 @@ impl<C: Connection> Session<C> {
             let placeholders: Vec<String> =
                 (1..=pks.len()).map(|i| dialect.placeholder(i)).collect();
             let sql = format!(
-                "DELETE FROM {} WHERE {} IN ({})",
-                dialect.quote_identifier(link_table),
+                "DELETE FROM {table} WHERE {table}.{} IN ({})",
                 dialect.quote_identifier(local_col),
-                placeholders.join(", ")
+                placeholders.join(", "),
+                table = dialect.quote_table(link_table)
             );
 
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
@@ -2521,7 +2677,13 @@ impl<C: Connection> Session<C> {
             let col_list = key
                 .fk_cols
                 .iter()
-                .map(|c| dialect.quote_identifier(c))
+                .map(|c| {
+                    format!(
+                        "{}.{}",
+                        dialect.quote_table(key.table),
+                        dialect.quote_identifier(c)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
 
@@ -2547,7 +2709,7 @@ impl<C: Connection> Session<C> {
 
             let sql = format!(
                 "DELETE FROM {} WHERE ({}) IN ({})",
-                dialect.quote_identifier(key.table),
+                dialect.quote_table(key.table),
                 col_list,
                 tuple_sql.join(", ")
             );
@@ -2586,7 +2748,6 @@ impl<C: Connection> Session<C> {
                 let pk_columns = tracked.pk_columns.clone();
                 let pk_values = tracked.pk_values.clone();
                 let table_name = tracked.table_name;
-                let relationships = tracked.relationships;
 
                 // Build WHERE clause from primary key columns and values
                 let where_parts: Vec<String> = pk_columns
@@ -2603,7 +2764,7 @@ impl<C: Connection> Session<C> {
 
                 let sql = format!(
                     "DELETE FROM {} WHERE {}",
-                    dialect.quote_identifier(table_name),
+                    dialect.quote_table(table_name),
                     where_parts.join(" AND ")
                 );
 
@@ -2625,59 +2786,14 @@ impl<C: Connection> Session<C> {
 
                         // PassiveDeletes::Passive orphan tracking: the DB will delete children,
                         // so eagerly detach them from the identity map after the parent delete succeeds.
-                        if !pk_values.is_empty() {
-                            let mut to_remove: Vec<ObjectKey> = Vec::new();
-                            for rel in relationships {
-                                if !rel.cascade_delete
-                                    || !matches!(
-                                        rel.passive_deletes,
-                                        sqlmodel_core::PassiveDeletes::Passive
-                                    )
-                                {
-                                    continue;
-                                }
-                                if !matches!(
-                                    rel.kind,
-                                    sqlmodel_core::RelationshipKind::OneToMany
-                                        | sqlmodel_core::RelationshipKind::OneToOne
-                                ) {
-                                    continue;
-                                }
-
-                                let fk_cols = rel.remote_key_cols();
-                                if fk_cols.is_empty() || fk_cols.len() != pk_values.len() {
-                                    continue;
-                                }
-
-                                for (k, t) in &self.identity_map {
-                                    if t.table_name != rel.related_table {
-                                        continue;
-                                    }
-                                    let mut matches_parent = true;
-                                    for (fk_col, parent_val) in fk_cols.iter().zip(&pk_values) {
-                                        let Some(idx) =
-                                            t.column_names.iter().position(|col| col == fk_col)
-                                        else {
-                                            matches_parent = false;
-                                            break;
-                                        };
-                                        if &t.values[idx] != parent_val {
-                                            matches_parent = false;
-                                            break;
-                                        }
-                                    }
-                                    if matches_parent {
-                                        to_remove.push(*k);
-                                    }
-                                }
+                        if let Some(groups) = passive_children.remove(key) {
+                            for (target, tuple) in groups {
+                                self.detach_cascaded_children(
+                                    target.table,
+                                    &target.fk_cols,
+                                    std::slice::from_ref(&tuple),
+                                );
                             }
-
-                            for k in &to_remove {
-                                self.forget_deleted_object(k);
-                            }
-                            self.pending_new.retain(|k| !to_remove.contains(k));
-                            self.pending_dirty.retain(|k| !to_remove.contains(k));
-                            self.pending_delete.retain(|k| !to_remove.contains(k));
                         }
                     }
                     Outcome::Err(e) => return Outcome::Err(e),
