@@ -42,3 +42,4 @@ libsqlite3-sys = { workspace = true, features = ["bundled"] }
 [build-dependencies]
 
 [dev-dependencies]
+asupersync = { workspace = true, features = ["test-internals"] }

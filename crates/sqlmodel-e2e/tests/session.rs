@@ -21,6 +21,7 @@ use sqlmodel_e2e::{
     parse_postgres_url, run_owned_on_every_driver,
 };
 use sqlmodel_postgres::{PgConfig, SharedPgConnection};
+use sqlmodel_session::{IdentityMap, ObjectKey, UnitOfWork};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -160,6 +161,57 @@ impl GeneratedRecord {
 struct GeneratedOnly {
     #[sqlmodel(primary_key, auto_increment)]
     id: Option<i64>,
+}
+
+/// A hand-written model lets individual rows request a database DEFAULT while
+/// retaining ordinary Rust field names for automatic dirty detection.
+#[derive(Debug, Clone, Serialize)]
+struct PlannedRecord {
+    id: i64,
+    display_name: String,
+    annotation: Value,
+    audit_tag: String,
+}
+
+impl Model for PlannedRecord {
+    const TABLE_NAME: &'static str = "e2e_standalone_uow";
+    const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+    fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+        use sqlmodel_core::{FieldInfo, SqlType};
+        static FIELDS: &[FieldInfo] = &[
+            FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+            FieldInfo::new("display_name", "label", SqlType::Text),
+            FieldInfo::new("annotation", "annotation", SqlType::Text).default("'db note'"),
+            FieldInfo::new("audit_tag", "audit_tag", SqlType::Text)
+                .default("'database'")
+                .skip_insert(true)
+                .skip_update(true),
+        ];
+        FIELDS
+    }
+
+    fn to_row(&self) -> Vec<(&'static str, Value)> {
+        vec![
+            ("id", Value::BigInt(self.id)),
+            ("label", Value::Text(self.display_name.clone())),
+            ("annotation", self.annotation.clone()),
+            ("audit_tag", Value::Text(self.audit_tag.clone())),
+        ]
+    }
+
+    fn from_row(row: &sqlmodel_core::Row) -> sqlmodel_core::Result<Self> {
+        Ok(Self {
+            id: row.get_named("id")?,
+            display_name: row.get_named("label")?,
+            annotation: Value::Text(row.get_named("annotation")?),
+            audit_tag: row.get_named("audit_tag")?,
+        })
+    }
+
+    fn primary_key_value(&self) -> Vec<Value> {
+        vec![Value::BigInt(self.id)]
+    }
 }
 
 /// One author's `name` and `email`, read with raw SQL.
@@ -732,6 +784,10 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
     let ran = run_owned_on_every_driver(&cx, &GeneratedKeys);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
+    let ran = run_owned_on_every_driver(&cx, &StandaloneUnitOfWork);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 }
@@ -1562,7 +1618,11 @@ impl OwnedScenario for GeneratedKeys {
         session.expunge_tracked(&detached);
         assert!(session.tracked::<GeneratedRecord>(&withdrawn).is_none());
         assert!(session.tracked::<GeneratedRecord>(&detached).is_none());
-        assert_eq!(session.pending_new_count(), 2, "{d}: tokens remove exact pending clones");
+        assert_eq!(
+            session.pending_new_count(),
+            2,
+            "{d}: tokens remove exact pending clones"
+        );
         expect_outcome(session.flush(cx).await, "flush generated keys");
 
         let mut inserted_first = session
@@ -1660,7 +1720,8 @@ impl OwnedScenario for GeneratedKeys {
         // A model containing only a generated key has no bound INSERT columns.
         let only_table = dialect.quote_identifier(<GeneratedOnly as Model>::TABLE_NAME);
         expect_outcome(
-            session.connection()
+            session
+                .connection()
                 .execute(cx, &format!("DROP TABLE IF EXISTS {only_table}"), &[])
                 .await,
             "drop stale generated-only table",
@@ -1680,7 +1741,10 @@ impl OwnedScenario for GeneratedKeys {
         expect_outcome(session.flush(cx).await, "flush default-only inserts");
         let one_id = session.tracked::<GeneratedOnly>(&one).unwrap().id.unwrap();
         let two_id = session.tracked::<GeneratedOnly>(&two).unwrap().id.unwrap();
-        assert_ne!(one_id, two_id, "{d}: default-only inserts generate distinct keys");
+        assert_ne!(
+            one_id, two_id,
+            "{d}: default-only inserts generate distinct keys"
+        );
         expect_outcome(session.commit(cx).await, "commit default-only inserts");
         assert_eq!(
             count(cx, session.connection(), &only_table, "default-only rows").await,
@@ -1688,10 +1752,210 @@ impl OwnedScenario for GeneratedKeys {
             "{d}"
         );
         expect_outcome(
-            session.connection()
+            session
+                .connection()
                 .execute(cx, &format!("DROP TABLE {only_table}"), &[])
                 .await,
             "drop generated-only table",
+        );
+    }
+}
+
+/// Standalone plans must retain known identity and field metadata through SQL
+/// execution, including inserts with different defaulted columns in one table.
+struct StandaloneUnitOfWork;
+
+impl OwnedScenario for StandaloneUnitOfWork {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let table = driver.dialect().quote_identifier(PlannedRecord::TABLE_NAME);
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await,
+            d,
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!(
+                    "CREATE TABLE {table} (id BIGINT PRIMARY KEY, label VARCHAR(80) NOT NULL, \
+                     annotation VARCHAR(80) NOT NULL DEFAULT 'db note', \
+                     audit_tag VARCHAR(80) NOT NULL DEFAULT 'database')"
+                ),
+                &[],
+            )
+            .await,
+            d,
+        );
+
+        let mut first = PlannedRecord {
+            id: 1,
+            display_name: "first".into(),
+            annotation: Value::Default,
+            audit_tag: "must not be inserted".into(),
+        };
+        let second = PlannedRecord {
+            id: 2,
+            display_name: "second".into(),
+            annotation: Value::Text("explicit note".into()),
+            audit_tag: "also omitted".into(),
+        };
+        let first_key = ObjectKey::try_from_model(&first).expect("complete first key");
+        let second_key = ObjectKey::try_from_model(&second).expect("complete second key");
+        let mut identities = IdentityMap::new();
+        let first_ref = identities.insert(first.clone()).expect("known identity");
+        assert!(Arc::ptr_eq(
+            &first_ref,
+            &identities.get::<PlannedRecord>(&[Value::Int(1)]).unwrap(),
+        ));
+
+        let mut uow = UnitOfWork::new();
+        assert!(
+            uow.track_new(&second, first_key).is_err(),
+            "{d}: mismatched identity"
+        );
+        assert!(
+            uow.compute_flush_plan().unwrap().is_empty(),
+            "{d}: rejection queues nothing"
+        );
+        uow.track_new(&first, first_key)
+            .expect("track defaulted insert");
+        uow.track_new(&second, second_key)
+            .expect("track explicit insert");
+        let plan = uow.compute_flush_plan().expect("valid insert plan");
+        let tx = expect_outcome(conn.begin(cx).await, d);
+        assert_eq!(
+            expect_outcome(
+                plan.execute_in_transaction(cx, driver.dialect(), &tx).await,
+                d,
+            )
+            .inserted,
+            2,
+            "{d}"
+        );
+        expect_outcome(tx.commit(cx).await, d);
+        uow.clear();
+
+        let rows = expect_outcome(
+            conn.query(cx, &format!("SELECT * FROM {table} ORDER BY id"), &[])
+                .await,
+            d,
+        );
+        assert_eq!(rows.len(), 2, "{d}");
+        assert_eq!(
+            rows[0].get_named::<String>("annotation").unwrap(),
+            "db note",
+            "{d}"
+        );
+        assert_eq!(
+            rows[1].get_named::<String>("annotation").unwrap(),
+            "explicit note",
+            "{d}"
+        );
+        for row in &rows {
+            assert_eq!(
+                row.get_named::<String>("audit_tag").unwrap(),
+                "database",
+                "{d}"
+            );
+        }
+
+        // Different INSERT shapes force separate statements. The first write
+        // succeeds, the second conflicts, and the typed transaction rolls both
+        // back without reacquiring the connection held by a network driver.
+        let pending = PlannedRecord {
+            id: 3,
+            ..first.clone()
+        };
+        let duplicate = PlannedRecord {
+            annotation: Value::Text("conflicting insert".into()),
+            ..first.clone()
+        };
+        uow.track_new(&pending, ObjectKey::try_from_model(&pending).unwrap())
+            .expect("track rollback witness");
+        uow.track_new(&duplicate, first_key)
+            .expect("track database conflict");
+        let plan = uow.compute_flush_plan().expect("valid failing plan");
+        let tx = expect_outcome(conn.begin(cx).await, d);
+        assert!(
+            matches!(
+                plan.execute_in_transaction(cx, driver.dialect(), &tx).await,
+                Outcome::Err(_)
+            ),
+            "{d}: expected duplicate primary key"
+        );
+        expect_outcome(tx.rollback(cx).await, d);
+        uow.clear();
+        assert_eq!(
+            count(cx, &conn, &table, "rolled back standalone plan").await,
+            2,
+            "{d}: successful first statement must roll back with failed second statement"
+        );
+
+        first = PlannedRecord::from_row(&rows[0]).expect("read persisted defaults");
+        uow.snapshot(first_key, &first)
+            .expect("snapshot persistent object");
+        first.display_name = "changed".into();
+        first.audit_tag = "must not be updated".into();
+        uow.track_dirty_auto(&first, first_key)
+            .expect("track alias update");
+        let plan = uow.compute_flush_plan().expect("valid update plan");
+        let tx = expect_outcome(conn.begin(cx).await, d);
+        assert_eq!(
+            expect_outcome(
+                plan.execute_in_transaction(cx, driver.dialect(), &tx).await,
+                d,
+            )
+            .updated,
+            1,
+            "{d}"
+        );
+        expect_outcome(tx.commit(cx).await, d);
+        uow.clear();
+        let rows = expect_outcome(
+            conn.query(cx, &format!("SELECT * FROM {table} WHERE id = 1"), &[])
+                .await,
+            d,
+        );
+        assert_eq!(
+            rows[0].get_named::<String>("label").unwrap(),
+            "changed",
+            "{d}"
+        );
+        assert_eq!(
+            rows[0].get_named::<String>("annotation").unwrap(),
+            "db note",
+            "{d}"
+        );
+        assert_eq!(
+            rows[0].get_named::<String>("audit_tag").unwrap(),
+            "database",
+            "{d}"
+        );
+
+        uow.track_deleted(&first, first_key).expect("delete first");
+        uow.track_deleted(&second, second_key)
+            .expect("delete second");
+        let plan = uow.compute_flush_plan().expect("valid delete plan");
+        let tx = expect_outcome(conn.begin(cx).await, d);
+        assert_eq!(
+            expect_outcome(
+                plan.execute_in_transaction(cx, driver.dialect(), &tx).await,
+                d,
+            )
+            .deleted,
+            2,
+            "{d}"
+        );
+        expect_outcome(tx.commit(cx).await, d);
+        assert_eq!(
+            count(cx, &conn, &table, "standalone deletion").await,
+            0,
+            "{d}"
+        );
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+            d,
         );
     }
 }

@@ -9,8 +9,56 @@
 
 use crate::ObjectKey;
 use asupersync::{Cx, Outcome};
-use sqlmodel_core::{Connection, Error, Model, Value, quote_ident};
+use sqlmodel_core::{Connection, Dialect, Error, Model, TransactionOps, Value, quote_ident};
 use std::collections::HashMap;
+
+/// The statement operations shared by a connection and an acquired transaction.
+trait FlushExecutor {
+    fn dialect(&self) -> Dialect;
+    fn execute(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl std::future::Future<Output = Outcome<u64, Error>> + Send;
+}
+
+struct ConnectionExecutor<'a, C>(&'a C);
+
+impl<C: Connection> FlushExecutor for ConnectionExecutor<'_, C> {
+    fn dialect(&self) -> Dialect {
+        self.0.dialect()
+    }
+
+    fn execute(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl std::future::Future<Output = Outcome<u64, Error>> + Send {
+        self.0.execute(cx, sql, params)
+    }
+}
+
+struct TransactionExecutor<'a, T> {
+    transaction: &'a T,
+    dialect: Dialect,
+}
+
+impl<T: TransactionOps> FlushExecutor for TransactionExecutor<'_, T> {
+    fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    fn execute(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl std::future::Future<Output = Outcome<u64, Error>> + Send {
+        self.transaction.execute(cx, sql, params)
+    }
+}
 
 /// A pending database operation.
 #[derive(Debug, Clone)]
@@ -506,18 +554,19 @@ impl FlushOrderer {
         self.dependencies.insert(table, depends_on);
     }
 
-    /// Get the dependency count for a table.
-    fn dependency_count(&self, table: &str) -> usize {
-        self.dependencies.get(table).map_or(0, Vec::len)
-    }
-
     /// Order operations into a flush plan.
     ///
     /// Returns operations grouped and sorted:
-    /// - Deletes: child-first (more dependencies = delete first)
-    /// - Inserts: parent-first (fewer dependencies = insert first)
-    /// - Updates: any order
-    pub fn order(&self, ops: Vec<PendingOp>) -> FlushPlan {
+    /// - Deletes: child-first, following the complete dependency graph
+    /// - Inserts: parent-first, following the complete dependency graph
+    /// - Updates: in their original order
+    ///
+    /// Independent tables keep their first-seen priority. Rows for the same
+    /// table retain their order and remain adjacent for batching. Dependencies
+    /// on tables without operations in that group do not require ordering.
+    /// A cycle among active tables returns an error before any SQL is executed.
+    #[allow(clippy::result_large_err)]
+    pub fn order(&self, ops: Vec<PendingOp>) -> Result<FlushPlan, Error> {
         let mut deletes = Vec::new();
         let mut inserts = Vec::new();
         let mut updates = Vec::new();
@@ -530,29 +579,91 @@ impl FlushOrderer {
             }
         }
 
-        // Sort deletes: children first (more deps = delete first)
-        deletes.sort_by(|a, b| {
-            let a_deps = self.dependency_count(a.table());
-            let b_deps = self.dependency_count(b.table());
-            b_deps.cmp(&a_deps)
-        });
+        self.order_by_dependencies(&mut deletes, true)?;
+        self.order_by_dependencies(&mut inserts, false)?;
 
-        // Sort inserts: parents first (fewer deps = insert first)
-        inserts.sort_by(|a, b| {
-            let a_deps = self.dependency_count(a.table());
-            let b_deps = self.dependency_count(b.table());
-            a_deps.cmp(&b_deps)
-        });
-
-        FlushPlan {
+        Ok(FlushPlan {
             deletes,
             inserts,
             updates,
+        })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn order_by_dependencies(
+        &self,
+        ops: &mut [PendingOp],
+        children_first: bool,
+    ) -> Result<(), Error> {
+        let mut tables = Vec::new();
+        let mut positions = HashMap::new();
+        for op in ops.iter() {
+            let table = op.table();
+            if !positions.contains_key(table) {
+                positions.insert(table, tables.len());
+                tables.push(table);
+            }
         }
+
+        let mut outgoing = vec![Vec::new(); tables.len()];
+        let mut incoming = vec![0usize; tables.len()];
+        for (child, &table) in tables.iter().enumerate() {
+            if let Some(parents) = self.dependencies.get(table) {
+                for &parent in parents {
+                    let Some(&parent_index) = positions.get(parent) else {
+                        continue;
+                    };
+                    let (before, after) = if children_first {
+                        (child, parent_index)
+                    } else {
+                        (parent_index, child)
+                    };
+                    // Several FK columns can point at the same parent table.
+                    // They represent one ordering edge, not several blockers.
+                    if !outgoing[before].contains(&after) {
+                        outgoing[before].push(after);
+                        incoming[after] += 1;
+                    }
+                }
+            }
+        }
+
+        let mut emitted = vec![false; tables.len()];
+        let mut ranks = vec![0usize; tables.len()];
+        for rank in 0..tables.len() {
+            // Kahn's algorithm with a deterministic first-seen tie-break.
+            let Some(next) =
+                (0..tables.len()).find(|&index| !emitted[index] && incoming[index] == 0)
+            else {
+                let blocked: Vec<_> = tables
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &table)| (!emitted[index]).then_some(table))
+                    .collect();
+                return Err(Error::Custom(format!(
+                    "dependency cycle prevents flush ordering for tables: {}",
+                    blocked.join(", ")
+                )));
+            };
+            emitted[next] = true;
+            ranks[next] = rank;
+            for &after in &outgoing[next] {
+                incoming[after] -= 1;
+            }
+        }
+
+        // Stable sorting preserves row order within each table, including
+        // heterogeneous INSERT column shapes that will form separate batches.
+        ops.sort_by_key(|op| ranks[positions[op.table()]]);
+        Ok(())
     }
 }
 
-/// A plan for executing flush operations.
+/// A plan for executing writes whose primary keys are already known.
+///
+/// The caller owns the transaction and must roll it back after an execution
+/// error or cancellation. This low-level plan does not hydrate generated keys;
+/// use [`crate::Session`] for generated identities and automatic recovery.
 #[derive(Debug, Default)]
 pub struct FlushPlan {
     /// Delete operations (ordered child-first).
@@ -579,9 +690,127 @@ impl FlushPlan {
         self.deletes.len() + self.inserts.len() + self.updates.len()
     }
 
-    /// Execute the flush plan against the database.
+    /// Validate every operation before any database statement is executed.
+    ///
+    /// Rejects transient identities, incomplete WHERE keys, inconsistent column
+    /// shapes, and DEFAULT values that must be represented by omitted INSERT
+    /// columns instead of bound parameters.
+    #[allow(clippy::result_large_err)]
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.deletes.iter().any(|op| !op.is_delete())
+            || self.inserts.iter().any(|op| !op.is_insert())
+            || self.updates.iter().any(|op| !op.is_update())
+        {
+            return Err(Error::Custom(
+                "operation is in the wrong flush-plan group".to_string(),
+            ));
+        }
+        for op in self
+            .deletes
+            .iter()
+            .chain(&self.inserts)
+            .chain(&self.updates)
+        {
+            op.key().require_persistent()?;
+            if let PendingOp::Delete {
+                pk_columns,
+                pk_values,
+                ..
+            }
+            | PendingOp::Update {
+                pk_columns,
+                pk_values,
+                ..
+            } = op
+            {
+                if pk_columns.is_empty()
+                    || pk_columns.len() != pk_values.len()
+                    || pk_values
+                        .iter()
+                        .any(|value| matches!(value, Value::Null | Value::Default))
+                {
+                    return Err(Error::Custom(format!(
+                        "flush operation on {} requires a complete primary key",
+                        op.table()
+                    )));
+                }
+            }
+            if let PendingOp::Insert {
+                columns, values, ..
+            }
+            | PendingOp::Update {
+                set_columns: columns,
+                set_values: values,
+                ..
+            } = op
+            {
+                if columns.is_empty() || columns.len() != values.len() {
+                    return Err(Error::Custom(format!(
+                        "flush operation on {} has an invalid column/value shape",
+                        op.table()
+                    )));
+                }
+                if values.iter().any(|value| matches!(value, Value::Default)) {
+                    return Err(Error::Custom(format!(
+                        "DEFAULT cannot be bound in a flush operation on {}; omit defaulted INSERT columns",
+                        op.table()
+                    )));
+                }
+            }
+            if let PendingOp::Update {
+                pk_columns,
+                set_columns,
+                ..
+            } = op
+                && set_columns.iter().any(|column| pk_columns.contains(column))
+            {
+                return Err(Error::Custom(format!(
+                    "flush UPDATE cannot change the primary key of {}",
+                    op.table()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute the flush plan directly on a connection.
+    ///
+    /// Validation completes before the first statement. For an acquired
+    /// transaction, use [`Self::execute_in_transaction`] so statements use its
+    /// guard instead of trying to reacquire the underlying connection lock.
     #[tracing::instrument(level = "info", skip(self, cx, conn))]
     pub async fn execute<C: Connection>(&self, cx: &Cx, conn: &C) -> Outcome<FlushResult, Error> {
+        let executor = ConnectionExecutor(conn);
+        self.execute_with(cx, &executor).await
+    }
+
+    /// Execute a plan through an existing transaction's statement interface.
+    ///
+    /// Obtain `dialect` from the connection before beginning the transaction.
+    /// The caller commits after success or rolls back after any error or
+    /// cancellation; this method never commits or releases the transaction.
+    #[tracing::instrument(level = "info", skip(self, cx, transaction))]
+    pub async fn execute_in_transaction<T: TransactionOps>(
+        &self,
+        cx: &Cx,
+        dialect: Dialect,
+        transaction: &T,
+    ) -> Outcome<FlushResult, Error> {
+        let executor = TransactionExecutor {
+            transaction,
+            dialect,
+        };
+        self.execute_with(cx, &executor).await
+    }
+
+    async fn execute_with<C: FlushExecutor>(
+        &self,
+        cx: &Cx,
+        conn: &C,
+    ) -> Outcome<FlushResult, Error> {
+        if let Err(error) = self.validate() {
+            return Outcome::Err(error);
+        }
         tracing::info!(
             deletes = self.deletes.len(),
             inserts = self.inserts.len(),
@@ -633,7 +862,8 @@ impl FlushPlan {
         Outcome::Ok(result)
     }
 
-    /// Group operations by table name.
+    /// Group adjacent operations with the same table and writable column shape.
+    /// Defaulted INSERT columns can differ between rows in the same table.
     fn batch_by_table(ops: &[PendingOp]) -> Vec<Vec<&PendingOp>> {
         if ops.is_empty() {
             return Vec::new();
@@ -645,7 +875,21 @@ impl FlushPlan {
 
         for op in ops {
             let table = op.table();
-            if current_table == Some(table) {
+            let same_shape = match (current_batch.last().copied(), op) {
+                (
+                    Some(PendingOp::Insert { columns, .. }),
+                    PendingOp::Insert { columns: next, .. },
+                ) => columns == next,
+                (
+                    Some(PendingOp::Delete { pk_columns, .. }),
+                    PendingOp::Delete {
+                        pk_columns: next, ..
+                    },
+                ) => pk_columns == next,
+                (Some(PendingOp::Update { .. }), PendingOp::Update { .. }) => true,
+                _ => false,
+            };
+            if current_table == Some(table) && same_shape {
                 current_batch.push(op);
             } else {
                 if !current_batch.is_empty() {
@@ -883,7 +1127,7 @@ impl FlushPlan {
 
     /// Execute a batch of insert operations.
     #[tracing::instrument(level = "debug", skip(cx, conn, ops))]
-    async fn execute_insert_batch<C: Connection>(
+    async fn execute_insert_batch<C: FlushExecutor>(
         cx: &Cx,
         conn: &C,
         ops: &[&PendingOp],
@@ -914,7 +1158,7 @@ impl FlushPlan {
 
     /// Execute a batch of delete operations.
     #[tracing::instrument(level = "debug", skip(cx, conn, ops))]
-    async fn execute_delete_batch<C: Connection>(
+    async fn execute_delete_batch<C: FlushExecutor>(
         cx: &Cx,
         conn: &C,
         ops: &[&PendingOp],
@@ -1017,7 +1261,7 @@ impl FlushPlan {
 
     /// Execute a single update operation.
     #[tracing::instrument(level = "debug", skip(cx, conn, op))]
-    async fn execute_update<C: Connection>(
+    async fn execute_update<C: FlushExecutor>(
         cx: &Cx,
         conn: &C,
         op: &PendingOp,
@@ -1218,7 +1462,7 @@ mod tests {
             make_delete("teams", 3),
         ];
 
-        let plan = orderer.order(ops);
+        let plan = orderer.order(ops).unwrap();
         assert_eq!(plan.inserts.len(), 2);
         assert_eq!(plan.deletes.len(), 1);
         assert_eq!(plan.updates.len(), 0);
@@ -1236,9 +1480,9 @@ mod tests {
             make_insert("teams", 1),  // No FK
         ];
 
-        let plan = orderer.order(ops);
+        let plan = orderer.order(ops).unwrap();
 
-        // Teams should be first (fewer deps)
+        // Teams must precede the referencing heroes.
         assert_eq!(plan.inserts[0].table(), "teams");
         assert_eq!(plan.inserts[1].table(), "heroes");
     }
@@ -1255,11 +1499,153 @@ mod tests {
             make_delete("heroes", 1), // Has FK to teams
         ];
 
-        let plan = orderer.order(ops);
+        let plan = orderer.order(ops).unwrap();
 
-        // Heroes should be first (more deps = delete first)
+        // Referencing heroes must be deleted before teams.
         assert_eq!(plan.deletes[0].table(), "heroes");
         assert_eq!(plan.deletes[1].table(), "teams");
+    }
+
+    #[test]
+    fn topological_order_handles_reversed_three_level_dependencies() {
+        let mut orderer = FlushOrderer::new();
+        orderer.register_table("roots", vec![]);
+        orderer.register_table("branches", vec!["roots"]);
+        orderer.register_table("leaves", vec!["branches"]);
+        let plan = orderer
+            .order(vec![
+                make_insert("leaves", 3),
+                make_insert("branches", 2),
+                make_insert("roots", 1),
+                make_delete("roots", 4),
+                make_delete("branches", 5),
+                make_delete("leaves", 6),
+                make_update("leaves", 7),
+                make_update("roots", 8),
+            ])
+            .unwrap();
+        assert_eq!(
+            plan.inserts
+                .iter()
+                .map(PendingOp::table)
+                .collect::<Vec<_>>(),
+            ["roots", "branches", "leaves"]
+        );
+        assert_eq!(
+            plan.deletes
+                .iter()
+                .map(PendingOp::table)
+                .collect::<Vec<_>>(),
+            ["leaves", "branches", "roots"]
+        );
+        assert_eq!(
+            plan.updates
+                .iter()
+                .map(PendingOp::table)
+                .collect::<Vec<_>>(),
+            ["leaves", "roots"]
+        );
+    }
+
+    #[test]
+    fn diamond_dependencies_preserve_same_table_rows_and_stable_ready_priority() {
+        let mut orderer = FlushOrderer::new();
+        orderer.register_table("roots", vec![]);
+        orderer.register_table("left", vec!["roots"]);
+        orderer.register_table("right", vec!["roots"]);
+        orderer.register_table("leaves", vec!["left", "right", "left"]);
+        let ops = vec![
+            make_insert("leaves", 11),
+            make_insert("left", 12),
+            make_insert("roots", 13),
+            make_insert("right", 14),
+            make_insert("leaves", 21),
+            make_insert("left", 22),
+            make_insert("roots", 23),
+            make_insert("right", 24),
+            make_delete("roots", 31),
+            make_delete("right", 32),
+            make_delete("left", 33),
+            make_delete("leaves", 34),
+            make_delete("roots", 41),
+            make_delete("right", 42),
+            make_delete("left", 43),
+            make_delete("leaves", 44),
+        ];
+        let plan = orderer.order(ops).unwrap();
+        assert_eq!(
+            plan.inserts
+                .iter()
+                .map(|op| (op.table(), op.key().pk_hash()))
+                .collect::<Vec<_>>(),
+            [
+                ("roots", 13),
+                ("roots", 23),
+                ("left", 12),
+                ("left", 22),
+                ("right", 14),
+                ("right", 24),
+                ("leaves", 11),
+                ("leaves", 21),
+            ]
+        );
+        assert_eq!(
+            plan.deletes
+                .iter()
+                .map(|op| (op.table(), op.key().pk_hash()))
+                .collect::<Vec<_>>(),
+            [
+                ("leaves", 34),
+                ("leaves", 44),
+                ("right", 32),
+                ("right", 42),
+                ("left", 33),
+                ("left", 43),
+                ("roots", 31),
+                ("roots", 41),
+            ]
+        );
+        assert_eq!(FlushPlan::batch_by_table(&plan.inserts).len(), 4);
+        assert_eq!(FlushPlan::batch_by_table(&plan.deletes).len(), 4);
+    }
+
+    #[test]
+    fn active_dependency_cycles_fail_before_producing_a_flush_plan() {
+        let mut orderer = FlushOrderer::new();
+        orderer.register_table("a", vec!["b"]);
+        orderer.register_table("b", vec!["a"]);
+        for ops in [
+            vec![make_insert("b", 1), make_insert("a", 2)],
+            vec![make_delete("a", 1), make_delete("b", 2)],
+        ] {
+            let error = orderer.order(ops).unwrap_err().to_string();
+            assert!(error.contains("cycle"), "{error}");
+            assert!(
+                error.ends_with("a, b") || error.ends_with("b, a"),
+                "{error}"
+            );
+        }
+        orderer.register_table("self_ref", vec!["self_ref"]);
+        assert!(orderer.order(vec![make_insert("self_ref", 3)]).is_err());
+
+        // Existing referenced rows need no pending INSERT. Registered cycles
+        // outside the active group and update-only work do not block this plan.
+        let plan = orderer
+            .order(vec![
+                make_insert("independent", 4),
+                make_insert("a", 5),
+                make_update("a", 6),
+                make_update("b", 7),
+            ])
+            .unwrap();
+        assert_eq!(
+            plan.inserts
+                .iter()
+                .map(PendingOp::table)
+                .collect::<Vec<_>>(),
+            ["independent", "a"]
+        );
+        assert_eq!(plan.updates.len(), 2);
     }
 
     #[test]
@@ -1286,6 +1672,221 @@ mod tests {
         let ops: Vec<PendingOp> = vec![];
         let batches = FlushPlan::batch_by_table(&ops);
         assert!(batches.is_empty());
+    }
+
+    #[test]
+    fn insert_batches_split_when_database_default_columns_differ() {
+        let first = make_insert("teams", 1);
+        let mut defaulted = make_insert("teams", 2);
+        if let PendingOp::Insert {
+            columns, values, ..
+        } = &mut defaulted
+        {
+            columns.pop();
+            values.pop();
+        }
+        let third = make_insert("teams", 3);
+        let ops = vec![first, defaulted, third];
+        let batches = FlushPlan::batch_by_table(&ops);
+        assert_eq!(batches.len(), 3);
+        for dialect in [
+            sqlmodel_core::Dialect::Postgres,
+            sqlmodel_core::Dialect::Sqlite,
+            sqlmodel_core::Dialect::Mysql,
+        ] {
+            let statements: Vec<_> = batches
+                .iter()
+                .map(|batch| FlushPlan::build_insert_batch_sql(dialect, batch).unwrap())
+                .collect();
+            assert_eq!(statements[0].1.len(), 2);
+            assert_eq!(statements[1].1, vec![Value::BigInt(2)]);
+            assert!(!statements[1].0.contains("name"));
+            assert_eq!(statements[2].1.len(), 2);
+        }
+    }
+
+    #[test]
+    fn plan_validation_rejects_incomplete_and_generated_identities() {
+        let valid_delete = make_delete("teams", 1);
+        let mut unsaved = make_insert("teams", 2);
+        if let PendingOp::Insert { key, .. } = &mut unsaved {
+            *key = ObjectKey::from_pk::<Team>(&[Value::Null]);
+        }
+        let plan = FlushPlan {
+            deletes: vec![valid_delete.clone()],
+            inserts: vec![unsaved],
+            updates: vec![],
+        };
+        assert!(plan.validate().is_err());
+
+        for value in [Value::Null, Value::Default] {
+            let mut invalid = make_delete("teams", 2);
+            if let PendingOp::Delete { pk_values, .. } = &mut invalid {
+                pk_values[0] = value;
+            }
+            assert!(
+                FlushPlan {
+                    deletes: vec![valid_delete.clone(), invalid],
+                    inserts: vec![],
+                    updates: vec![]
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        let mut invalid = make_insert("teams", 2);
+        if let PendingOp::Insert { values, .. } = &mut invalid {
+            values[1] = Value::Default;
+        }
+        assert!(
+            FlushPlan {
+                deletes: vec![],
+                inserts: vec![invalid],
+                updates: vec![]
+            }
+            .validate()
+            .is_err()
+        );
+        let mut invalid = make_update("teams", 2);
+        if let PendingOp::Update { set_columns, .. } = &mut invalid {
+            set_columns[0] = "id";
+        }
+        assert!(
+            FlushPlan {
+                deletes: vec![],
+                inserts: vec![],
+                updates: vec![invalid]
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            FlushPlan {
+                deletes: vec![valid_delete],
+                inserts: vec![make_insert("teams", 2)],
+                updates: vec![make_update("teams", 3)]
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingTransaction {
+        statements: std::sync::Mutex<Vec<(String, Vec<Value>)>>,
+    }
+
+    impl TransactionOps for RecordingTransaction {
+        async fn query(&self, _cx: &Cx, _sql: &str, _params: &[Value]) -> Outcome<Vec<Row>, Error> {
+            Outcome::Err(Error::Custom("unexpected transaction query".to_string()))
+        }
+        async fn query_one(
+            &self,
+            _cx: &Cx,
+            _sql: &str,
+            _params: &[Value],
+        ) -> Outcome<Option<Row>, Error> {
+            Outcome::Err(Error::Custom(
+                "unexpected transaction query_one".to_string(),
+            ))
+        }
+        async fn execute(&self, _cx: &Cx, sql: &str, params: &[Value]) -> Outcome<u64, Error> {
+            self.statements
+                .lock()
+                .unwrap()
+                .push((sql.to_string(), params.to_vec()));
+            Outcome::Ok(1)
+        }
+        async fn savepoint(&self, _cx: &Cx, _name: &str) -> Outcome<(), Error> {
+            Outcome::Err(Error::Custom(
+                "unexpected transaction savepoint".to_string(),
+            ))
+        }
+        async fn rollback_to(&self, _cx: &Cx, _name: &str) -> Outcome<(), Error> {
+            Outcome::Err(Error::Custom(
+                "unexpected transaction rollback_to".to_string(),
+            ))
+        }
+        async fn release(&self, _cx: &Cx, _name: &str) -> Outcome<(), Error> {
+            Outcome::Err(Error::Custom("unexpected transaction release".to_string()))
+        }
+        async fn commit(self, _cx: &Cx) -> Outcome<(), Error> {
+            Outcome::Err(Error::Custom(
+                "flush must not commit its caller's transaction".to_string(),
+            ))
+        }
+        async fn rollback(self, _cx: &Cx) -> Outcome<(), Error> {
+            Outcome::Err(Error::Custom(
+                "flush must not roll back its caller's transaction".to_string(),
+            ))
+        }
+    }
+
+    #[test]
+    fn transaction_execution_uses_guard_and_validates_before_writing() {
+        fn complete<F: std::future::Future + Send>(future: F) -> F::Output {
+            let mut future = std::pin::pin!(future);
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::future::Future::poll(future.as_mut(), &mut context) {
+                std::task::Poll::Ready(value) => value,
+                std::task::Poll::Pending => {
+                    panic!("recording transaction should complete immediately")
+                }
+            }
+        }
+
+        let cx = Cx::for_testing();
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            // This type implements TransactionOps only: no connection API can
+            // be reacquired while the caller's transaction guard is held.
+            let tx = RecordingTransaction::default();
+            let mut defaulted = make_insert("teams", 2);
+            if let PendingOp::Insert {
+                columns, values, ..
+            } = &mut defaulted
+            {
+                columns.pop();
+                values.pop();
+            }
+            let plan = FlushPlan {
+                deletes: vec![make_delete("teams", 10)],
+                inserts: vec![make_insert("teams", 1), defaulted],
+                updates: vec![make_update("teams", 3)],
+            };
+            let Outcome::Ok(result) = complete(plan.execute_in_transaction(&cx, dialect, &tx))
+            else {
+                panic!("valid transaction plan failed");
+            };
+            assert_eq!((result.deleted, result.inserted, result.updated), (1, 2, 1));
+            {
+                let statements = tx.statements.lock().unwrap();
+                assert_eq!(statements.len(), 4);
+                assert!(statements[0].0.starts_with("DELETE"));
+                assert!(statements[1].0.starts_with("INSERT"));
+                assert_eq!(statements[2].1, vec![Value::BigInt(2)]);
+                assert!(statements[3].0.starts_with("UPDATE"));
+                assert!(
+                    statements
+                        .iter()
+                        .all(|(sql, _)| sql.contains(&dialect.placeholder(1)))
+                );
+            }
+            tx.statements.lock().unwrap().clear();
+            let mut invalid = make_insert("teams", 4);
+            if let PendingOp::Insert { key, .. } = &mut invalid {
+                *key = ObjectKey::from_pk::<Team>(&[Value::Null]);
+            }
+            let invalid = FlushPlan {
+                deletes: vec![make_delete("teams", 10)],
+                inserts: vec![invalid],
+                updates: vec![],
+            };
+            assert!(matches!(
+                complete(invalid.execute_in_transaction(&cx, dialect, &tx)),
+                Outcome::Err(_)
+            ));
+            assert!(tx.statements.lock().unwrap().is_empty());
+        }
     }
 
     #[test]

@@ -438,6 +438,9 @@ pub trait Connection: Send + Sync {
     /// Other dialects use a normal transaction. The default refuses SQLite so
     /// an adapter cannot accidentally bypass the driver's cleanup guard;
     /// connection wrappers must forward this method to their inner driver.
+    /// If restoration fails after a successful commit, the changes can already
+    /// be durable even though finalization returns an error. A driver must
+    /// prevent reuse of a connection whose cleanup failed.
     fn begin_schema_change(
         &self,
         cx: &Cx,

@@ -1,7 +1,10 @@
 //! Unit of Work pattern implementation for SQLModel Session.
 //!
 //! The Unit of Work pattern tracks all changes made during a session and
-//! flushes them atomically in the correct dependency order.
+//! builds a dependency-ordered plan for changes with known primary keys.
+//! The caller executes the plan inside its own transaction. Use [`crate::Session`]
+//! for unsaved objects that need generated keys, automatic transaction handling,
+//! and cancellation recovery.
 //!
 //! # Overview
 //!
@@ -11,7 +14,7 @@
 //! - Tracks deleted objects to DELETE
 //! - Determines flush order based on foreign key dependencies
 //! - Detects dependency cycles and reports errors
-//! - Executes all changes in a single atomic transaction
+//! - Rejects incomplete or mismatched object identities before queuing writes
 //!
 //! # Example
 //!
@@ -23,16 +26,19 @@
 //! uow.register_model::<Hero>();
 //!
 //! // Track changes
-//! uow.track_new(&team, &team_key);
-//! uow.track_new(&hero, &hero_key);
-//! uow.track_dirty(&existing_hero, &hero_key);
-//! uow.track_deleted(&old_team, &old_team_key);
+//! uow.track_new(&team, team_key)?;
+//! uow.track_new(&hero, hero_key)?;
+//! uow.track_dirty(&existing_hero, existing_hero_key, vec!["name"])?;
+//! uow.track_deleted(&old_team, old_team_key)?;
 //!
 //! // Compute flush plan (checks for cycles)
 //! let plan = uow.compute_flush_plan()?;
 //!
-//! // Execute (in a transaction)
-//! plan.execute(&cx, &conn).await?;
+//! // Execute through the acquired transaction's guard
+//! let dialect = conn.dialect();
+//! let tx = conn.begin(&cx).await?;
+//! plan.execute_in_transaction(&cx, dialect, &tx).await?;
+//! tx.commit(&cx).await?;
 //! ```
 
 use crate::ObjectKey;
@@ -113,6 +119,11 @@ pub enum UowError {
         /// The tracking state (new, dirty, deleted).
         state: &'static str,
     },
+    /// A model identity or requested write is invalid for a standalone plan.
+    InvalidOperation {
+        /// Why the operation was rejected.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for UowError {
@@ -124,11 +135,20 @@ impl std::fmt::Display for UowError {
             UowError::AlreadyTracked { key, state } => {
                 write!(f, "Object {:?} already tracked as {}", key, state)
             }
+            UowError::InvalidOperation { reason } => f.write_str(reason),
         }
     }
 }
 
 impl std::error::Error for UowError {}
+
+impl From<Error> for UowError {
+    fn from(error: Error) -> Self {
+        Self::InvalidOperation {
+            reason: error.to_string(),
+        }
+    }
+}
 
 impl From<UowError> for Error {
     fn from(e: UowError) -> Self {
@@ -165,31 +185,71 @@ impl UnitOfWork {
 
     /// Track a new object for insertion.
     ///
-    /// The object will be INSERTed during flush.
-    pub fn track_new<T: Model + Serialize>(&mut self, model: &T, key: ObjectKey) {
-        let row = model.to_row();
+    /// The object will be INSERTed during flush. Its primary key must be known
+    /// and included in the INSERT; generated keys require [`crate::Session`].
+    /// Database-maintained fields and `Value::Default` columns are omitted.
+    pub fn track_new<T: Model + 'static>(
+        &mut self,
+        model: &T,
+        key: ObjectKey,
+    ) -> Result<(), UowError> {
+        key.validate_model(model)?;
+        let row: Vec<_> = model
+            .to_row()
+            .into_iter()
+            .filter(|(column, value)| {
+                !matches!(value, Value::Default)
+                    && !T::fields().iter().any(|field| {
+                        field.column_name == *column && (field.skip_insert || field.computed)
+                    })
+            })
+            .collect();
+        let inserted_pk: Vec<Value> = T::PRIMARY_KEY
+            .iter()
+            .map(|column| {
+                row.iter()
+                    .find(|(name, _)| name == column)
+                    .map_or(Value::Null, |(_, value)| value.clone())
+            })
+            .collect();
+        if ObjectKey::try_from_pk::<T>(&inserted_pk).ok() != Some(key) {
+            return Err(UowError::InvalidOperation {
+                reason: format!(
+                    "{} INSERT must retain its complete primary key; use Session::add for database-generated keys",
+                    T::TABLE_NAME
+                ),
+            });
+        }
+        if self.new_objects.iter().any(|insert| insert.key == key) {
+            return Err(UowError::AlreadyTracked { key, state: "new" });
+        }
         let columns: Vec<&'static str> = row.iter().map(|(col, _)| *col).collect();
         let values: Vec<Value> = row.into_iter().map(|(_, val)| val).collect();
 
+        self.register_model::<T>();
         self.new_objects.push(TrackedInsert {
             key,
             table: T::TABLE_NAME,
             columns,
             values,
         });
+        Ok(())
     }
 
     /// Track a dirty object for update.
     ///
-    /// The object will be UPDATEd during flush (only changed columns).
-    pub fn track_dirty<T: Model + Serialize>(
+    /// The object will be UPDATEd during flush (only changed database column
+    /// names). Primary keys and fields marked `skip_update` are never assigned.
+    /// Unknown or missing columns are errors, not partially queued updates.
+    pub fn track_dirty<T: Model + 'static>(
         &mut self,
         model: &T,
         key: ObjectKey,
         changed_columns: Vec<&'static str>,
-    ) {
+    ) -> Result<(), UowError> {
+        key.validate_model(model)?;
         if changed_columns.is_empty() {
-            return;
+            return Ok(());
         }
 
         let row = model.to_row();
@@ -198,12 +258,49 @@ impl UnitOfWork {
         let pk_columns: Vec<&'static str> = T::PRIMARY_KEY.to_vec();
         let pk_values = model.primary_key_value();
 
-        let set_columns = changed_columns;
-        let set_values: Vec<Value> = set_columns
-            .iter()
-            .filter_map(|col| row_map.get(*col).cloned())
-            .collect();
+        let mut set_columns = Vec::new();
+        let mut set_values = Vec::new();
+        for column in changed_columns {
+            let field = T::fields()
+                .iter()
+                .find(|field| field.column_name == column)
+                .ok_or_else(|| UowError::InvalidOperation {
+                    reason: format!("unknown UPDATE column {column} for {}", T::TABLE_NAME),
+                })?;
+            if field.primary_key
+                || T::PRIMARY_KEY.contains(&column)
+                || field.skip_update
+                || field.computed
+            {
+                continue;
+            }
+            if set_columns.contains(&column) {
+                continue;
+            }
+            let value = row_map
+                .get(column)
+                .ok_or_else(|| UowError::InvalidOperation {
+                    reason: format!(
+                        "UPDATE column {column} is absent from {}::to_row",
+                        T::TABLE_NAME
+                    ),
+                })?;
+            if matches!(value, Value::Default) {
+                return Err(UowError::InvalidOperation {
+                    reason: format!(
+                        "DEFAULT cannot be bound as an UPDATE value for {}.{column}",
+                        T::TABLE_NAME
+                    ),
+                });
+            }
+            set_columns.push(column);
+            set_values.push(value.clone());
+        }
+        if set_columns.is_empty() {
+            return Ok(());
+        }
 
+        self.register_model::<T>();
         self.dirty_objects.push(TrackedUpdate {
             key,
             table: T::TABLE_NAME,
@@ -212,45 +309,65 @@ impl UnitOfWork {
             set_columns,
             set_values,
         });
+        Ok(())
     }
 
     /// Track a dirty object for update (auto-detect changed fields).
     ///
     /// Uses the change tracker to determine which fields changed.
-    pub fn track_dirty_auto<T: Model + Serialize>(&mut self, model: &T, key: ObjectKey) {
+    pub fn track_dirty_auto<T: Model + Serialize + 'static>(
+        &mut self,
+        model: &T,
+        key: ObjectKey,
+    ) -> Result<(), UowError> {
+        key.validate_model(model)?;
         let changed = self.change_tracker.changed_fields(&key, model);
-        if !changed.is_empty() {
-            self.track_dirty(model, key, changed);
-        }
+        let columns = T::fields()
+            .iter()
+            .filter(|field| changed.contains(&field.name))
+            .map(|field| field.column_name)
+            .collect();
+        self.track_dirty(model, key, columns)
     }
 
     /// Track an object for deletion.
     ///
     /// The object will be DELETEd during flush.
-    pub fn track_deleted<T: Model>(&mut self, model: &T, key: ObjectKey) {
+    pub fn track_deleted<T: Model + 'static>(
+        &mut self,
+        model: &T,
+        key: ObjectKey,
+    ) -> Result<(), UowError> {
+        key.validate_model(model)?;
         let pk_columns: Vec<&'static str> = T::PRIMARY_KEY.to_vec();
         let pk_values = model.primary_key_value();
 
+        self.register_model::<T>();
         self.deleted_objects.push(TrackedDelete {
             key,
             table: T::TABLE_NAME,
             pk_columns,
             pk_values,
         });
+        Ok(())
     }
 
     /// Take a snapshot of an object for later dirty detection.
-    pub fn snapshot<T: Model + Serialize>(&mut self, key: ObjectKey, model: &T) {
-        self.change_tracker.snapshot(key, model);
+    pub fn snapshot<T: Model + Serialize + 'static>(
+        &mut self,
+        key: ObjectKey,
+        model: &T,
+    ) -> Result<(), UowError> {
+        self.change_tracker.snapshot(key, model).map_err(Into::into)
     }
 
     /// Check if an object is dirty (has changed since snapshot).
-    pub fn is_dirty<T: Model + Serialize>(&self, key: &ObjectKey, model: &T) -> bool {
+    pub fn is_dirty<T: Model + Serialize + 'static>(&self, key: &ObjectKey, model: &T) -> bool {
         self.change_tracker.is_dirty(key, model)
     }
 
     /// Get the changed fields for an object.
-    pub fn changed_fields<T: Model + Serialize>(
+    pub fn changed_fields<T: Model + Serialize + 'static>(
         &self,
         key: &ObjectKey,
         model: &T,
@@ -316,15 +433,14 @@ impl UnitOfWork {
 
     /// Compute the flush plan.
     ///
-    /// This checks for cycles and orders operations by dependencies.
+    /// This checks for cycles among pending INSERTs and DELETEs and orders those
+    /// operations by dependencies. Unrelated registered tables do not block the
+    /// plan; [`Self::check_cycles`] can inspect the entire registered graph.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if a dependency cycle is detected.
+    /// Returns `Err` for an active dependency cycle or an invalid operation.
     pub fn compute_flush_plan(&self) -> Result<FlushPlan, UowError> {
-        // Check for cycles first
-        self.check_cycles()?;
-
         // Build pending ops
         let mut ops = Vec::new();
 
@@ -361,7 +477,9 @@ impl UnitOfWork {
         }
 
         // Order by dependencies
-        Ok(self.orderer.order(ops))
+        let plan = self.orderer.order(ops)?;
+        plan.validate()?;
+        Ok(plan)
     }
 
     /// Clear all tracked changes.
@@ -537,7 +655,7 @@ mod tests {
         };
         let key = make_key::<Team>(1);
 
-        uow.track_new(&team, key);
+        uow.track_new(&team, key).unwrap();
 
         assert!(uow.has_changes());
         assert_eq!(uow.pending_count().new, 1);
@@ -556,7 +674,7 @@ mod tests {
         };
         let key = make_key::<Hero>(1);
 
-        uow.track_dirty(&hero, key, vec!["name"]);
+        uow.track_dirty(&hero, key, vec!["name"]).unwrap();
 
         assert!(uow.has_changes());
         assert_eq!(uow.pending_count().dirty, 1);
@@ -572,7 +690,7 @@ mod tests {
         };
         let key = make_key::<Team>(1);
 
-        uow.track_deleted(&team, key);
+        uow.track_deleted(&team, key).unwrap();
 
         assert!(uow.has_changes());
         assert_eq!(uow.pending_count().deleted, 1);
@@ -595,8 +713,8 @@ mod tests {
             name: "Avengers".to_string(),
         };
 
-        uow.track_new(&hero, make_key::<Hero>(1));
-        uow.track_new(&team, make_key::<Team>(1));
+        uow.track_new(&hero, make_key::<Hero>(1)).unwrap();
+        uow.track_new(&team, make_key::<Team>(1)).unwrap();
 
         let plan = uow.compute_flush_plan().unwrap();
 
@@ -613,8 +731,12 @@ mod tests {
             id: Some(1),
             name: "Avengers".to_string(),
         };
-        uow.track_new(&team, make_key::<Team>(1));
-        uow.track_deleted(&team, make_key::<Team>(2));
+        uow.track_new(&team, make_key::<Team>(1)).unwrap();
+        let old_team = Team {
+            id: Some(2),
+            name: "Old team".to_string(),
+        };
+        uow.track_deleted(&old_team, make_key::<Team>(2)).unwrap();
 
         assert!(uow.has_changes());
 
@@ -636,7 +758,7 @@ mod tests {
         let key = make_key::<Hero>(1);
 
         // Take snapshot
-        uow.snapshot(key, &hero);
+        uow.snapshot(key, &hero).unwrap();
 
         // Not dirty yet
         assert!(!uow.is_dirty(&key, &hero));
@@ -668,7 +790,7 @@ mod tests {
         let key = make_key::<Hero>(1);
 
         // Snapshot original
-        uow.snapshot(key, &hero);
+        uow.snapshot(key, &hero).unwrap();
 
         // Modify
         let modified = Hero {
@@ -678,7 +800,7 @@ mod tests {
         };
 
         // Auto-track dirty
-        uow.track_dirty_auto(&modified, key);
+        uow.track_dirty_auto(&modified, key).unwrap();
 
         assert_eq!(uow.pending_count().dirty, 1);
     }
@@ -721,8 +843,241 @@ mod tests {
         let key = make_key::<Hero>(1);
 
         // Empty changed columns - should not track
-        uow.track_dirty(&hero, key, vec![]);
+        uow.track_dirty(&hero, key, vec![]).unwrap();
 
         assert!(!uow.has_changes());
+    }
+
+    #[test]
+    fn incomplete_and_mismatched_identities_never_queue_writes() {
+        let mut uow = UnitOfWork::new();
+        let unsaved = Team {
+            id: None,
+            name: "New team".to_string(),
+        };
+        let first = ObjectKey::from_model(&unsaved);
+        let second = ObjectKey::from_model(&unsaved);
+        assert_ne!(first, second);
+        assert!(uow.track_new(&unsaved, first).is_err());
+        assert!(uow.track_new(&unsaved, second).is_err());
+        assert!(uow.track_dirty(&unsaved, first, vec!["name"]).is_err());
+        assert!(uow.track_dirty_auto(&unsaved, first).is_err());
+        assert!(uow.track_deleted(&unsaved, first).is_err());
+        assert!(uow.snapshot(first, &unsaved).is_err());
+
+        let saved = Team {
+            id: Some(1),
+            name: "Existing".to_string(),
+        };
+        let wrong_pk = make_key::<Team>(2);
+        let wrong_type = make_key::<Hero>(1);
+        for key in [wrong_pk, wrong_type] {
+            assert!(uow.track_new(&saved, key).is_err());
+            assert!(uow.track_dirty(&saved, key, vec!["name"]).is_err());
+            assert!(uow.track_deleted(&saved, key).is_err());
+            assert!(uow.snapshot(key, &saved).is_err());
+        }
+        assert!(!uow.has_changes());
+        assert!(uow.change_tracker().is_empty());
+        let key = ObjectKey::try_from_pk::<Team>(&[Value::Int(1)]).unwrap();
+        uow.track_new(&saved, key).unwrap();
+        assert!(matches!(
+            uow.track_new(&saved, key),
+            Err(UowError::AlreadyTracked { .. })
+        ));
+        assert_eq!(uow.compute_flush_plan().unwrap().inserts.len(), 1);
+    }
+
+    #[derive(Clone, Serialize)]
+    struct StoredRecord {
+        id: i64,
+        #[serde(rename = "displayName")]
+        display_name: String,
+        managed: String,
+        immutable: String,
+        #[serde(skip_serializing)]
+        defaulted: Option<String>,
+        computed: String,
+    }
+
+    impl Model for StoredRecord {
+        const TABLE_NAME: &'static str = "stored_records";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+        fn fields() -> &'static [FieldInfo] {
+            static FIELDS: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("display_name", "full_name", SqlType::Text),
+                FieldInfo::new("managed", "managed", SqlType::Text)
+                    .skip_insert(true)
+                    .skip_update(true),
+                FieldInfo::new("immutable", "immutable", SqlType::Text).skip_update(true),
+                FieldInfo::new("defaulted", "defaulted", SqlType::Text),
+                FieldInfo::new("computed", "computed", SqlType::Text).computed(true),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("id", Value::BigInt(self.id)),
+                ("full_name", Value::Text(self.display_name.clone())),
+                ("managed", Value::Text(self.managed.clone())),
+                ("immutable", Value::Text(self.immutable.clone())),
+                (
+                    "defaulted",
+                    self.defaulted.clone().map_or(Value::Default, Value::Text),
+                ),
+                ("computed", Value::Text(self.computed.clone())),
+            ]
+        }
+
+        fn from_row(_row: &Row) -> sqlmodel_core::Result<Self> {
+            Err(Error::Custom(
+                "unused in metadata planning tests".to_string(),
+            ))
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![Value::BigInt(self.id)]
+        }
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn write_metadata_and_column_aliases_survive_planning() {
+        let mut uow = UnitOfWork::new();
+        let original = StoredRecord {
+            id: 1,
+            display_name: "Original".to_string(),
+            managed: "server supplied".to_string(),
+            immutable: "created once".to_string(),
+            defaulted: None,
+            computed: "derived".to_string(),
+        };
+        let key = ObjectKey::try_from_model(&original).unwrap();
+        uow.track_new(&original, key).unwrap();
+        let plan = uow.compute_flush_plan().unwrap();
+        let PendingOp::Insert {
+            columns, values, ..
+        } = &plan.inserts[0]
+        else {
+            panic!("expected INSERT");
+        };
+        assert_eq!(columns, &["id", "full_name", "immutable"]);
+        assert_eq!(
+            values,
+            &[
+                Value::BigInt(1),
+                Value::Text("Original".to_string()),
+                Value::Text("created once".to_string())
+            ]
+        );
+
+        uow.clear();
+        uow.snapshot(key, &original).unwrap();
+        let mut modified = original.clone();
+        modified.display_name = "Renamed".to_string();
+        modified.managed = "must not write".to_string();
+        modified.immutable = "must not change".to_string();
+        modified.computed = "derived again".to_string();
+        uow.track_dirty_auto(&modified, key).unwrap();
+        let plan = uow.compute_flush_plan().unwrap();
+        let PendingOp::Update {
+            set_columns,
+            set_values,
+            ..
+        } = &plan.updates[0]
+        else {
+            panic!("expected UPDATE");
+        };
+        assert_eq!(set_columns, &["full_name"]);
+        assert_eq!(set_values, &[Value::Text("Renamed".to_string())]);
+        assert!(
+            uow.track_dirty(&modified, key, vec!["full_name", "unknown"])
+                .is_err()
+        );
+        assert!(uow.track_dirty(&modified, key, vec!["defaulted"]).is_err());
+        assert_eq!(uow.pending_count().dirty, 1);
+
+        uow.clear();
+        uow.track_dirty(
+            &modified,
+            key,
+            vec!["id", "immutable", "managed", "computed"],
+        )
+        .unwrap();
+        assert!(!uow.has_changes());
+        modified.id = 2;
+        modified.defaulted = Some("explicit".to_string());
+        let second_key = ObjectKey::try_from_model(&modified).unwrap();
+        uow.track_new(&original, key).unwrap();
+        uow.track_new(&modified, second_key).unwrap();
+        let plan = uow.compute_flush_plan().unwrap();
+        let PendingOp::Insert { columns, .. } = &plan.inserts[1] else {
+            panic!("expected INSERT")
+        };
+        assert_eq!(columns, &["id", "full_name", "immutable", "defaulted"]);
+
+        uow.clear();
+        let mut serde_hidden = original.clone();
+        serde_hidden.defaulted = Some("before".to_string());
+        uow.snapshot(key, &serde_hidden).unwrap();
+        serde_hidden.defaulted = Some("after".to_string());
+        assert!(uow.is_dirty(&key, &serde_hidden));
+        uow.track_dirty_auto(&serde_hidden, key).unwrap();
+        let plan = uow.compute_flush_plan().unwrap();
+        let PendingOp::Update {
+            set_columns,
+            set_values,
+            ..
+        } = &plan.updates[0]
+        else {
+            panic!("expected UPDATE")
+        };
+        assert_eq!(set_columns, &["defaulted"]);
+        assert_eq!(set_values, &[Value::Text("after".to_string())]);
+    }
+
+    #[derive(Serialize)]
+    struct RegeneratedKey {
+        id: i64,
+    }
+
+    impl Model for RegeneratedKey {
+        const TABLE_NAME: &'static str = "regenerated_keys";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        fn fields() -> &'static [FieldInfo] {
+            static FIELDS: &[FieldInfo] = &[FieldInfo::new("id", "id", SqlType::BigInt)
+                .primary_key(true)
+                .auto_increment(true)
+                .skip_insert(true)];
+            FIELDS
+        }
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![("id", Value::BigInt(self.id))]
+        }
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![Value::BigInt(self.id)]
+        }
+        fn from_row(_row: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self { id: 0 })
+        }
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn omitted_primary_key_cannot_alias_a_generated_database_identity() {
+        let mut uow = UnitOfWork::new();
+        let object = RegeneratedKey { id: 100 };
+        let key = ObjectKey::try_from_model(&object).unwrap();
+        let error = uow.track_new(&object, key).unwrap_err();
+        assert!(error.to_string().contains("Session::add"));
+        assert!(!uow.has_changes());
+        assert!(uow.compute_flush_plan().unwrap().is_empty());
     }
 }

@@ -5,7 +5,7 @@
 
 use crate::ObjectKey;
 use serde::Serialize;
-use sqlmodel_core::Model;
+use sqlmodel_core::{Error, Model, Result};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -14,6 +14,8 @@ use std::time::Instant;
 pub struct ObjectSnapshot {
     /// Serialized original state (JSON bytes).
     data: Vec<u8>,
+    /// Canonical database columns for typed snapshots, independent of serde names.
+    row: Option<Vec<(&'static str, sqlmodel_core::Value)>>,
     /// Timestamp when snapshot was taken.
     taken_at: Instant,
 }
@@ -23,6 +25,7 @@ impl ObjectSnapshot {
     pub fn new(data: Vec<u8>) -> Self {
         Self {
             data,
+            row: None,
             taken_at: Instant::now(),
         }
     }
@@ -46,6 +49,7 @@ pub struct ChangeTracker {
     snapshots: HashMap<ObjectKey, ObjectSnapshot>,
 }
 
+#[allow(clippy::result_large_err)] // Snapshot validation uses the public unboxed Error type.
 impl ChangeTracker {
     /// Create a new empty change tracker.
     pub fn new() -> Self {
@@ -57,31 +61,33 @@ impl ChangeTracker {
     /// Take a snapshot of an object.
     ///
     /// This stores the serialized state of the object for later comparison.
+    /// The key must match the model's complete persistent primary key. Invalid
+    /// identities and serialization failures leave previous snapshots unchanged.
     #[tracing::instrument(level = "trace", skip(self, obj))]
-    pub fn snapshot<T: Model + Serialize>(&mut self, key: ObjectKey, obj: &T) {
-        let data = match serde_json::to_vec(obj) {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::warn!(
-                    model = std::any::type_name::<T>(),
-                    error = %e,
-                    "Snapshot serialization failed, storing empty snapshot"
-                );
-                Vec::new()
-            }
-        };
+    pub fn snapshot<T: Model + Serialize + 'static>(
+        &mut self,
+        key: ObjectKey,
+        obj: &T,
+    ) -> Result<()> {
+        key.validate_model(obj)?;
+        let data = serde_json::to_vec(obj).map_err(|error| Error::Serde(error.to_string()))?;
         tracing::trace!(
             model = std::any::type_name::<T>(),
             pk_hash = key.pk_hash(),
             snapshot_bytes = data.len(),
             "Taking object snapshot"
         );
-        self.snapshots.insert(key, ObjectSnapshot::new(data));
+        let mut snapshot = ObjectSnapshot::new(data);
+        snapshot.row = Some(obj.to_row());
+        self.snapshots.insert(key, snapshot);
+        Ok(())
     }
 
-    /// Take a snapshot from raw bytes.
-    pub fn snapshot_raw(&mut self, key: ObjectKey, data: Vec<u8>) {
+    /// Take a snapshot from raw bytes using a complete persistent identity.
+    pub fn snapshot_raw(&mut self, key: ObjectKey, data: Vec<u8>) -> Result<()> {
+        key.require_persistent()?;
         self.snapshots.insert(key, ObjectSnapshot::new(data));
+        Ok(())
     }
 
     /// Check if an object has changed since its snapshot.
@@ -90,7 +96,10 @@ impl ChangeTracker {
     /// - The object has no snapshot (treated as dirty)
     /// - The current state differs from the snapshot
     #[tracing::instrument(level = "trace", skip(self, obj))]
-    pub fn is_dirty<T: Model + Serialize>(&self, key: &ObjectKey, obj: &T) -> bool {
+    pub fn is_dirty<T: Model + Serialize + 'static>(&self, key: &ObjectKey, obj: &T) -> bool {
+        if key.validate_model(obj).is_err() {
+            return true;
+        }
         let Some(snapshot) = self.snapshots.get(key) else {
             tracing::trace!(
                 pk_hash = key.pk_hash(),
@@ -99,6 +108,16 @@ impl ChangeTracker {
             );
             return true;
         };
+
+        // Persisted values can be excluded from serde output. Their canonical
+        // database row still participates in dirty detection.
+        if snapshot
+            .row
+            .as_ref()
+            .is_some_and(|row| row != &obj.to_row())
+        {
+            return true;
+        }
 
         let current = match serde_json::to_vec(obj) {
             Ok(d) => d,
@@ -126,13 +145,18 @@ impl ChangeTracker {
 
     /// Get changed fields between snapshot and current state.
     ///
-    /// Returns a list of field names that have different values.
+    /// Returns Rust field names whose database values changed. Typed snapshots
+    /// compare `Model::to_row` columns, so serde renames do not hide changes.
+    /// Raw snapshots use serialized field names instead.
     #[tracing::instrument(level = "debug", skip(self, obj))]
-    pub fn changed_fields<T: Model + Serialize>(
+    pub fn changed_fields<T: Model + Serialize + 'static>(
         &self,
         key: &ObjectKey,
         obj: &T,
     ) -> Vec<&'static str> {
+        if key.validate_model(obj).is_err() {
+            return T::fields().iter().map(|field| field.name).collect();
+        }
         let Some(snapshot) = self.snapshots.get(key) else {
             // No snapshot = all fields are "changed"
             let fields: Vec<&'static str> = T::fields().iter().map(|f| f.name).collect();
@@ -143,6 +167,23 @@ impl ChangeTracker {
             );
             return fields;
         };
+
+        if let Some(original_row) = &snapshot.row {
+            let current_row = obj.to_row();
+            let original: HashMap<_, _> = original_row
+                .iter()
+                .map(|(name, value)| (*name, value))
+                .collect();
+            let current: HashMap<_, _> = current_row
+                .iter()
+                .map(|(name, value)| (*name, value))
+                .collect();
+            return T::fields()
+                .iter()
+                .filter(|field| original.get(field.column_name) != current.get(field.column_name))
+                .map(|field| field.name)
+                .collect();
+        }
 
         // Parse both as JSON objects and compare fields
         let original: serde_json::Value = match serde_json::from_slice(&snapshot.data) {
@@ -232,11 +273,14 @@ impl ChangeTracker {
     /// Get detailed attribute changes between snapshot and current state.
     ///
     /// Returns `AttributeChange` structs with field name, old value, and new value.
-    pub fn attribute_changes<T: Model + Serialize>(
+    pub fn attribute_changes<T: Model + Serialize + 'static>(
         &self,
         key: &ObjectKey,
         obj: &T,
     ) -> Vec<sqlmodel_core::AttributeChange> {
+        if key.validate_model(obj).is_err() {
+            return Vec::new();
+        }
         let Some(snapshot) = self.snapshots.get(key) else {
             return Vec::new();
         };
@@ -313,9 +357,13 @@ impl ChangeTracker {
     ///
     /// Call this after a successful flush to set the current state as the new baseline.
     #[tracing::instrument(level = "trace", skip(self, obj))]
-    pub fn refresh<T: Model + Serialize>(&mut self, key: ObjectKey, obj: &T) {
+    pub fn refresh<T: Model + Serialize + 'static>(
+        &mut self,
+        key: ObjectKey,
+        obj: &T,
+    ) -> Result<()> {
         tracing::trace!(pk_hash = key.pk_hash(), "Refreshing snapshot");
-        self.snapshot(key, obj);
+        self.snapshot(key, obj)
     }
 
     /// Number of tracked snapshots.
@@ -368,7 +416,7 @@ mod tests {
             vec![Value::BigInt(self.id)]
         }
 
-        fn from_row(row: &Row) -> Result<Self, sqlmodel_core::Error> {
+        fn from_row(row: &Row) -> Result<Self> {
             Ok(Self {
                 id: row.get_named("id")?,
                 name: row.get_named("name")?,
@@ -403,7 +451,7 @@ mod tests {
         };
         let key = make_key(1);
 
-        tracker.snapshot(key, &hero);
+        tracker.snapshot(key, &hero).unwrap();
 
         assert!(tracker.has_snapshot(&key));
         let snapshot = tracker.get_snapshot(&key).unwrap();
@@ -420,7 +468,7 @@ mod tests {
             name: "Spider-Man".to_string(),
             age: Some(25),
         };
-        tracker.snapshot(key, &hero1);
+        tracker.snapshot(key, &hero1).unwrap();
         let first_data = tracker.get_snapshot(&key).unwrap().data().to_vec();
 
         let hero2 = TestHero {
@@ -428,7 +476,7 @@ mod tests {
             name: "Peter Parker".to_string(),
             age: Some(26),
         };
-        tracker.snapshot(key, &hero2);
+        tracker.snapshot(key, &hero2).unwrap();
         let second_data = tracker.get_snapshot(&key).unwrap().data().to_vec();
 
         assert_ne!(first_data, second_data);
@@ -444,7 +492,7 @@ mod tests {
         };
         let key = make_key(1);
 
-        tracker.snapshot(key, &hero);
+        tracker.snapshot(key, &hero).unwrap();
 
         // Same object = not dirty
         assert!(!tracker.is_dirty(&key, &hero));
@@ -460,7 +508,7 @@ mod tests {
         };
         let key = make_key(1);
 
-        tracker.snapshot(key, &hero);
+        tracker.snapshot(key, &hero).unwrap();
 
         // Modify the hero
         let modified_hero = TestHero {
@@ -496,7 +544,7 @@ mod tests {
         };
         let key = make_key(1);
 
-        tracker.snapshot(key, &hero);
+        tracker.snapshot(key, &hero).unwrap();
 
         let changed = tracker.changed_fields(&key, &hero);
         assert!(changed.is_empty());
@@ -512,7 +560,7 @@ mod tests {
         };
         let key = make_key(1);
 
-        tracker.snapshot(key, &hero);
+        tracker.snapshot(key, &hero).unwrap();
 
         let modified_hero = TestHero {
             id: 1,
@@ -534,7 +582,7 @@ mod tests {
         };
         let key = make_key(1);
 
-        tracker.snapshot(key, &hero);
+        tracker.snapshot(key, &hero).unwrap();
 
         let modified_hero = TestHero {
             id: 1,
@@ -558,7 +606,7 @@ mod tests {
         };
         let key = make_key(1);
 
-        tracker.snapshot(key, &hero);
+        tracker.snapshot(key, &hero).unwrap();
         assert!(tracker.has_snapshot(&key));
 
         tracker.clear(&key);
@@ -580,8 +628,8 @@ mod tests {
             age: Some(40),
         };
 
-        tracker.snapshot(make_key(1), &hero1);
-        tracker.snapshot(make_key(2), &hero2);
+        tracker.snapshot(make_key(1), &hero1).unwrap();
+        tracker.snapshot(make_key(2), &hero2).unwrap();
 
         assert_eq!(tracker.len(), 2);
 
@@ -600,7 +648,7 @@ mod tests {
         };
         let key = make_key(1);
 
-        tracker.snapshot(key, &hero);
+        tracker.snapshot(key, &hero).unwrap();
 
         let modified_hero = TestHero {
             id: 1,
@@ -612,7 +660,7 @@ mod tests {
         assert!(tracker.is_dirty(&key, &modified_hero));
 
         // Refresh the baseline
-        tracker.refresh(key, &modified_hero);
+        tracker.refresh(key, &modified_hero).unwrap();
 
         // No longer dirty
         assert!(!tracker.is_dirty(&key, &modified_hero));
@@ -627,7 +675,7 @@ mod tests {
             age: Some(25),
         };
         let key = ObjectKey::from_model(&hero);
-        tracker.snapshot(key, &hero);
+        tracker.snapshot(key, &hero).unwrap();
 
         let changes = tracker.attribute_changes(&key, &hero);
         assert!(changes.is_empty());
@@ -642,7 +690,7 @@ mod tests {
             age: Some(25),
         };
         let key = ObjectKey::from_model(&hero);
-        tracker.snapshot(key, &hero);
+        tracker.snapshot(key, &hero).unwrap();
 
         let modified = TestHero {
             id: 1,
@@ -673,5 +721,37 @@ mod tests {
         // No snapshot → empty changes (not all fields)
         let changes = tracker.attribute_changes(&key, &hero);
         assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn invalid_identities_cannot_replace_existing_snapshots() {
+        let mut tracker = ChangeTracker::new();
+        let hero = TestHero {
+            id: 1,
+            name: "Original".to_string(),
+            age: Some(25),
+        };
+        let key = ObjectKey::try_from_pk::<TestHero>(&[Value::Int(1)]).unwrap();
+        tracker.snapshot(key, &hero).unwrap();
+        let original = tracker.get_snapshot(&key).unwrap().data().to_vec();
+        let other = TestHero {
+            id: 2,
+            name: "Other row".to_string(),
+            age: Some(30),
+        };
+        assert!(tracker.snapshot(key, &other).is_err());
+        assert!(tracker.refresh(key, &other).is_err());
+        assert!(tracker.is_dirty(&key, &other));
+        assert!(tracker.attribute_changes(&key, &other).is_empty());
+        assert_eq!(tracker.get_snapshot(&key).unwrap().data(), original);
+
+        let first = ObjectKey::from_pk::<TestHero>(&[Value::Null]);
+        let second = ObjectKey::from_pk::<TestHero>(&[Value::Null]);
+        assert_ne!(first, second);
+        assert!(tracker.snapshot(first, &hero).is_err());
+        assert!(tracker.snapshot_raw(first, b"{}".to_vec()).is_err());
+        assert!(tracker.snapshot_raw(second, b"{}".to_vec()).is_err());
+        assert_eq!(tracker.len(), 1);
+        assert!(!tracker.is_dirty(&make_key(1), &hero));
     }
 }

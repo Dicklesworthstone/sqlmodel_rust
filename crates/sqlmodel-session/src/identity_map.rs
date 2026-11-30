@@ -13,124 +13,33 @@
 //! to provide true shared references. When you get an object twice with the same PK,
 //! you get references to the same underlying object.
 //!
+//! These maps require complete, persistent primary keys. Use [`crate::Session`]
+//! to track unsaved objects and receive generated keys after insertion.
+//!
 //! # Example
 //!
 //! ```ignore
 //! let mut map = IdentityMap::new();
 //!
 //! // Insert a new object
-//! let user_ref = map.insert(user);
+//! let user_ref = map.insert(user)?;
 //!
 //! // Get the same object by PK
-//! let user_ref2 = map.get::<User>(&pk_values);
+//! let user_ref2 = map.get::<User>(&pk_values).unwrap();
 //!
 //! // Both references point to the same object
-//! assert!(Arc::ptr_eq(&user_ref.unwrap(), &user_ref2.unwrap()));
+//! assert!(Arc::ptr_eq(&user_ref, &user_ref2));
 //!
 //! // Modifications are visible through both references
 //! user_ref.write().unwrap().name = "Changed".to_string();
 //! assert_eq!(user_ref2.read().unwrap().name, "Changed");
 //! ```
 
-use sqlmodel_core::{Model, Value};
-use std::any::{Any, TypeId};
+use crate::ObjectKey;
+use sqlmodel_core::{Error, Model, Result, Value};
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, Weak};
-
-/// Hash a slice of values for use as a primary key identifier.
-fn hash_pk_values(values: &[Value]) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::Hasher;
-
-    let mut hasher = DefaultHasher::new();
-    for v in values {
-        hash_single_value(v, &mut hasher);
-    }
-    hasher.finish()
-}
-
-/// Hash a single Value into the hasher.
-fn hash_single_value(v: &Value, hasher: &mut impl std::hash::Hasher) {
-    use std::hash::Hash;
-
-    match v {
-        Value::Null => 0u8.hash(hasher),
-        Value::Bool(b) => {
-            1u8.hash(hasher);
-            b.hash(hasher);
-        }
-        Value::TinyInt(i) => {
-            2u8.hash(hasher);
-            i.hash(hasher);
-        }
-        Value::SmallInt(i) => {
-            3u8.hash(hasher);
-            i.hash(hasher);
-        }
-        Value::Int(i) => {
-            4u8.hash(hasher);
-            i.hash(hasher);
-        }
-        Value::BigInt(i) => {
-            5u8.hash(hasher);
-            i.hash(hasher);
-        }
-        Value::Float(f) => {
-            6u8.hash(hasher);
-            f.to_bits().hash(hasher);
-        }
-        Value::Double(f) => {
-            7u8.hash(hasher);
-            f.to_bits().hash(hasher);
-        }
-        Value::Decimal(s) => {
-            8u8.hash(hasher);
-            s.hash(hasher);
-        }
-        Value::Text(s) => {
-            9u8.hash(hasher);
-            s.hash(hasher);
-        }
-        Value::Bytes(b) => {
-            10u8.hash(hasher);
-            b.hash(hasher);
-        }
-        Value::Date(d) => {
-            11u8.hash(hasher);
-            d.hash(hasher);
-        }
-        Value::Time(t) => {
-            12u8.hash(hasher);
-            t.hash(hasher);
-        }
-        Value::Timestamp(ts) => {
-            13u8.hash(hasher);
-            ts.hash(hasher);
-        }
-        Value::TimestampTz(ts) => {
-            14u8.hash(hasher);
-            ts.hash(hasher);
-        }
-        Value::Uuid(u) => {
-            15u8.hash(hasher);
-            u.hash(hasher);
-        }
-        Value::Json(j) => {
-            16u8.hash(hasher);
-            j.to_string().hash(hasher);
-        }
-        Value::Array(arr) => {
-            17u8.hash(hasher);
-            arr.len().hash(hasher);
-            for item in arr {
-                hash_single_value(item, hasher);
-            }
-        }
-        Value::Default => {
-            18u8.hash(hasher);
-        }
-    }
-}
 
 /// A type-erased entry in the identity map.
 ///
@@ -147,14 +56,15 @@ struct IdentityEntry {
 
 /// Identity Map for tracking unique object instances.
 ///
-/// The map is keyed by (TypeId, pk_hash) to ensure each model type has its own
+/// The map uses [`ObjectKey`] to ensure each model type has its own
 /// namespace, and objects with the same PK return the same reference.
 #[derive(Default)]
 pub struct IdentityMap {
-    /// Map from (TypeId, pk_hash) to the entry.
-    entries: HashMap<(TypeId, u64), IdentityEntry>,
+    /// Map from persistent identity to the entry.
+    entries: HashMap<ObjectKey, IdentityEntry>,
 }
 
+#[allow(clippy::result_large_err)] // Identity validation uses the public unboxed Error type.
 impl IdentityMap {
     /// Create a new empty identity map.
     #[must_use]
@@ -172,19 +82,18 @@ impl IdentityMap {
     ///
     /// # Returns
     ///
-    /// An `Arc<RwLock<M>>` pointing to the object in the map.
-    pub fn insert<M: Model + Send + Sync + 'static>(&mut self, model: M) -> Arc<RwLock<M>> {
+    /// An `Arc<RwLock<M>>` pointing to the object in the map, or an error if the
+    /// primary key is incomplete. Rejection leaves the map unchanged.
+    pub fn insert<M: Model + Send + Sync + 'static>(&mut self, model: M) -> Result<Arc<RwLock<M>>> {
         let pk_values = model.primary_key_value();
-        let pk_hash = hash_pk_values(&pk_values);
-        let type_id = TypeId::of::<M>();
-        let key = (type_id, pk_hash);
+        let key = ObjectKey::try_from_pk::<M>(&pk_values)?;
 
         // Check if already exists - return clone of the existing Arc
         if let Some(entry) = self.entries.get(&key)
             && let Some(existing_arc) = entry.arc.downcast_ref::<Arc<RwLock<M>>>()
         {
             // Return clone of the same Arc (not a new Arc with cloned value)
-            return Arc::clone(existing_arc);
+            return Ok(Arc::clone(existing_arc));
         }
 
         // Insert new entry - store the Arc itself in type-erased form
@@ -199,7 +108,7 @@ impl IdentityMap {
             },
         );
 
-        arc
+        Ok(arc)
     }
 
     /// Get an object from the identity map by primary key.
@@ -208,13 +117,12 @@ impl IdentityMap {
     ///
     /// `Some(Arc<RwLock<M>>)` if found, `None` otherwise.
     /// The returned Arc is a clone of the stored Arc, so modifications are shared.
+    /// Incomplete primary keys never match an entry.
     pub fn get<M: Model + Send + Sync + 'static>(
         &self,
         pk_values: &[Value],
     ) -> Option<Arc<RwLock<M>>> {
-        let pk_hash = hash_pk_values(pk_values);
-        let type_id = TypeId::of::<M>();
-        let key = (type_id, pk_hash);
+        let key = ObjectKey::try_from_pk::<M>(pk_values).ok()?;
 
         let entry = self.entries.get(&key)?;
 
@@ -225,9 +133,7 @@ impl IdentityMap {
 
     /// Check if an object with the given PK exists in the map.
     pub fn contains<M: Model + 'static>(&self, pk_values: &[Value]) -> bool {
-        let pk_hash = hash_pk_values(pk_values);
-        let type_id = TypeId::of::<M>();
-        self.entries.contains_key(&(type_id, pk_hash))
+        ObjectKey::try_from_pk::<M>(pk_values).is_ok_and(|key| self.entries.contains_key(&key))
     }
 
     /// Check if a model instance exists in the map.
@@ -242,9 +148,7 @@ impl IdentityMap {
     ///
     /// `true` if the object was removed, `false` if it wasn't in the map.
     pub fn remove<M: Model + 'static>(&mut self, pk_values: &[Value]) -> bool {
-        let pk_hash = hash_pk_values(pk_values);
-        let type_id = TypeId::of::<M>();
-        self.entries.remove(&(type_id, pk_hash)).is_some()
+        ObjectKey::try_from_pk::<M>(pk_values).is_ok_and(|key| self.entries.remove(&key).is_some())
     }
 
     /// Remove a model instance from the identity map.
@@ -280,15 +184,7 @@ impl IdentityMap {
     pub fn get_or_insert<M: Model + Clone + Send + Sync + 'static>(
         &mut self,
         model: M,
-    ) -> Arc<RwLock<M>> {
-        let pk_values = model.primary_key_value();
-
-        // Check if exists first
-        if let Some(existing) = self.get::<M>(&pk_values) {
-            return existing;
-        }
-
-        // Insert and return
+    ) -> Result<Arc<RwLock<M>>> {
         self.insert(model)
     }
 
@@ -296,22 +192,22 @@ impl IdentityMap {
     ///
     /// If the object exists, updates it with the new values and returns true.
     /// If it doesn't exist, returns false.
-    pub fn update<M: Model + Clone + Send + Sync + 'static>(&mut self, model: &M) -> bool {
-        let pk_values = model.primary_key_value();
-        let pk_hash = hash_pk_values(&pk_values);
-        let type_id = TypeId::of::<M>();
-        let key = (type_id, pk_hash);
+    /// Incomplete keys and poisoned object locks return an error.
+    pub fn update<M: Model + Clone + Send + Sync + 'static>(&mut self, model: &M) -> Result<bool> {
+        let key = ObjectKey::try_from_model(model)?;
 
         if let Some(entry) = self.entries.get(&key) {
             // Downcast the Box to get the Arc<RwLock<M>>, then write to the RwLock
             if let Some(arc) = entry.arc.downcast_ref::<Arc<RwLock<M>>>() {
-                let mut guard = arc.write().expect("lock poisoned");
+                let mut guard = arc
+                    .write()
+                    .map_err(|_| Error::Custom("identity map object lock poisoned".to_string()))?;
                 *guard = model.clone();
-                return true;
+                return Ok(true);
             }
         }
 
-        false
+        Ok(false)
     }
 }
 
@@ -322,13 +218,14 @@ type WeakEntryValue = Weak<RwLock<Box<dyn Any + Send + Sync>>>;
 ///
 /// This variant uses `Weak<RwLock<>>` instead of `Arc<RwLock<>>`, allowing
 /// objects to be dropped when no external references remain. The map
-/// automatically cleans up stale entries on access.
+/// returns no object for stale entries; call [`Self::prune`] to remove them.
 #[derive(Default)]
 pub struct WeakIdentityMap {
-    /// Map from (TypeId, pk_hash) to weak reference.
-    entries: HashMap<(TypeId, u64), WeakEntryValue>,
+    /// Map from persistent identity to weak reference.
+    entries: HashMap<ObjectKey, WeakEntryValue>,
 }
 
+#[allow(clippy::result_large_err)] // Identity validation uses the public unboxed Error type.
 impl WeakIdentityMap {
     /// Create a new empty weak identity map.
     #[must_use]
@@ -342,15 +239,35 @@ impl WeakIdentityMap {
     ///
     /// The map holds a weak reference; when all strong references are dropped,
     /// the object can be garbage collected.
+    ///
+    /// The boxed model must match `M` and the supplied complete primary key.
+    /// Registering a different live object for an existing identity is an error.
     pub fn register<M: Model + 'static>(
         &mut self,
         arc: &Arc<RwLock<Box<dyn Any + Send + Sync>>>,
         pk_values: &[Value],
-    ) {
-        let pk_hash = hash_pk_values(pk_values);
-        let type_id = TypeId::of::<M>();
-        let key = (type_id, pk_hash);
+    ) -> Result<()> {
+        let key = ObjectKey::try_from_pk::<M>(pk_values)?;
+        {
+            let guard = arc
+                .read()
+                .map_err(|_| Error::Custom("weak identity map object lock poisoned".to_string()))?;
+            let model = guard.downcast_ref::<M>().ok_or_else(|| {
+                Error::Custom(
+                    "weak identity map model type does not match registration".to_string(),
+                )
+            })?;
+            key.validate_model(model)?;
+        }
+        if let Some(existing) = self.entries.get(&key).and_then(Weak::upgrade)
+            && !Arc::ptr_eq(&existing, arc)
+        {
+            return Err(Error::Custom(
+                "another live object is already registered for this identity".to_string(),
+            ));
+        }
         self.entries.insert(key, Arc::downgrade(arc));
+        Ok(())
     }
 
     /// Try to get an object from the weak map.
@@ -360,9 +277,7 @@ impl WeakIdentityMap {
         &self,
         pk_values: &[Value],
     ) -> Option<Arc<RwLock<Box<dyn Any + Send + Sync>>>> {
-        let pk_hash = hash_pk_values(pk_values);
-        let type_id = TypeId::of::<M>();
-        let key = (type_id, pk_hash);
+        let key = ObjectKey::try_from_pk::<M>(pk_values).ok()?;
 
         self.entries.get(&key)?.upgrade()
     }
@@ -464,7 +379,7 @@ mod tests {
             name: "Alice".to_string(),
         };
 
-        let ref1 = map.insert(user.clone());
+        let ref1 = map.insert(user.clone()).unwrap();
         assert_eq!(ref1.read().unwrap().name, "Alice");
 
         // Getting by PK should return the same data
@@ -482,16 +397,19 @@ mod tests {
             name: "Alice".to_string(),
         };
 
-        let ref1 = map.insert(user);
+        let ref1 = map.insert(user).unwrap();
 
         // Modify through ref1
         ref1.write().unwrap().name = "Bob".to_string();
 
         // The modification should be visible via update
-        assert!(map.update(&TestUser {
-            id: Some(1),
-            name: "Charlie".to_string(),
-        }));
+        assert!(
+            map.update(&TestUser {
+                id: Some(1),
+                name: "Charlie".to_string(),
+            })
+            .unwrap()
+        );
 
         // Get again and verify
         let ref2 = map.get::<TestUser>(&[Value::BigInt(1)]).unwrap();
@@ -509,7 +427,7 @@ mod tests {
 
         assert!(!map.contains::<TestUser>(&[Value::BigInt(1)]));
 
-        map.insert(user.clone());
+        map.insert(user.clone()).unwrap();
 
         assert!(map.contains::<TestUser>(&[Value::BigInt(1)]));
         assert!(map.contains_model(&user));
@@ -525,7 +443,7 @@ mod tests {
             name: "Alice".to_string(),
         };
 
-        map.insert(user.clone());
+        map.insert(user.clone()).unwrap();
         assert!(map.contains::<TestUser>(&[Value::BigInt(1)]));
 
         assert!(map.remove::<TestUser>(&[Value::BigInt(1)]));
@@ -542,11 +460,13 @@ mod tests {
         map.insert(TestUser {
             id: Some(1),
             name: "Alice".to_string(),
-        });
+        })
+        .unwrap();
         map.insert(TestUser {
             id: Some(2),
             name: "Bob".to_string(),
-        });
+        })
+        .unwrap();
 
         assert_eq!(map.len(), 2);
 
@@ -566,7 +486,7 @@ mod tests {
         };
 
         // First call inserts
-        let ref1 = map.get_or_insert(user1.clone());
+        let ref1 = map.get_or_insert(user1.clone()).unwrap();
         assert_eq!(ref1.read().unwrap().name, "Alice");
 
         // Second call with same PK returns existing (doesn't update)
@@ -574,7 +494,7 @@ mod tests {
             id: Some(1),
             name: "Bob".to_string(),
         };
-        let ref2 = map.get_or_insert(user2);
+        let ref2 = map.get_or_insert(user2).unwrap();
         // Should still be Alice since it was already inserted
         assert_eq!(ref2.read().unwrap().name, "Alice");
     }
@@ -586,22 +506,182 @@ mod tests {
         let pk2 = vec![Value::BigInt(1), Value::Text("a".to_string())];
         let pk3 = vec![Value::BigInt(1), Value::Text("b".to_string())];
 
-        assert_eq!(hash_pk_values(&pk1), hash_pk_values(&pk2));
-        assert_ne!(hash_pk_values(&pk1), hash_pk_values(&pk3));
+        assert_eq!(crate::hash_values(&pk1), crate::hash_values(&pk2));
+        assert_ne!(crate::hash_values(&pk1), crate::hash_values(&pk3));
     }
 
     #[test]
-    fn test_null_pk_handling() {
+    fn incomplete_keys_are_rejected_without_aliasing_unsaved_models() {
         let mut map = IdentityMap::new();
-
-        // Objects with null PKs should still be insertable
         let user = TestUser {
             id: None,
             name: "Anonymous".to_string(),
         };
+        let other = TestUser {
+            id: None,
+            name: "Someone else".to_string(),
+        };
+        let first = ObjectKey::from_model(&user);
+        let second = ObjectKey::from_model(&other);
+        assert!(first.is_transient());
+        assert_ne!(first, second);
+        assert!(ObjectKey::try_from_model(&user).is_err());
+        assert!(map.insert(user.clone()).is_err());
+        assert!(map.insert(other).is_err());
+        assert!(map.get_or_insert(user.clone()).is_err());
+        assert!(map.update(&user).is_err());
+        for values in [
+            vec![],
+            vec![Value::Null],
+            vec![Value::Default],
+            vec![Value::Int(1), Value::Int(2)],
+        ] {
+            assert!(ObjectKey::try_from_pk::<TestUser>(&values).is_err());
+            assert!(map.get::<TestUser>(&values).is_none());
+            assert!(!map.contains::<TestUser>(&values));
+            assert!(!map.remove::<TestUser>(&values));
+        }
+        assert!(map.is_empty());
+    }
 
-        let _ = map.insert(user.clone());
-        assert!(map.contains::<TestUser>(&[Value::Null]));
+    #[test]
+    fn integer_widths_share_persistent_identity() {
+        let mut map = IdentityMap::new();
+        let user = TestUser {
+            id: Some(7),
+            name: "Alice".to_string(),
+        };
+        let original = map.insert(user.clone()).unwrap();
+        let key = ObjectKey::try_from_model(&user).unwrap();
+        for value in [
+            Value::TinyInt(7),
+            Value::SmallInt(7),
+            Value::Int(7),
+            Value::BigInt(7),
+        ] {
+            assert_eq!(
+                key,
+                ObjectKey::try_from_pk::<TestUser>(&[value.clone()]).unwrap()
+            );
+            let found = map.get::<TestUser>(&[value.clone()]).unwrap();
+            assert!(Arc::ptr_eq(&original, &found));
+            assert!(map.contains::<TestUser>(&[value]));
+        }
+        assert_eq!(
+            crate::hash_values(&[Value::Array(vec![Value::Int(7)])]),
+            crate::hash_values(&[Value::Array(vec![Value::BigInt(7)])]),
+        );
+        assert!(map.remove::<TestUser>(&[Value::SmallInt(7)]));
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn weak_map_validates_identity_and_preserves_live_reference() {
+        let mut map = WeakIdentityMap::new();
+        let original: Arc<RwLock<Box<dyn Any + Send + Sync>>> =
+            Arc::new(RwLock::new(Box::new(TestUser {
+                id: Some(7),
+                name: "Alice".to_string(),
+            })));
+        map.register::<TestUser>(&original, &[Value::Int(7)])
+            .unwrap();
+        let found = map.get::<TestUser>(&[Value::BigInt(7)]).unwrap();
+        assert!(Arc::ptr_eq(&original, &found));
+        map.register::<TestUser>(&original, &[Value::TinyInt(7)])
+            .unwrap();
+        let duplicate: Arc<RwLock<Box<dyn Any + Send + Sync>>> =
+            Arc::new(RwLock::new(Box::new(TestUser {
+                id: Some(7),
+                name: "Replacement".to_string(),
+            })));
+        assert!(
+            map.register::<TestUser>(&duplicate, &[Value::BigInt(7)])
+                .is_err()
+        );
+        assert!(map.register::<TestUser>(&original, &[Value::Null]).is_err());
+        assert!(
+            map.register::<TestUser>(&original, &[Value::Int(8)])
+                .is_err()
+        );
+        assert_eq!(map.len(), 1);
+        drop(found);
+        drop(original);
+        assert!(map.get::<TestUser>(&[Value::Int(7)]).is_none());
+        map.prune();
+        assert!(map.is_empty());
+        map.register::<TestUser>(&duplicate, &[Value::Int(7)])
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &duplicate,
+            &map.get::<TestUser>(&[Value::Int(7)]).unwrap()
+        ));
+    }
+
+    #[derive(Clone)]
+    struct Membership {
+        tenant: i64,
+        user: Option<i64>,
+    }
+
+    impl Model for Membership {
+        const TABLE_NAME: &'static str = "memberships";
+        const PRIMARY_KEY: &'static [&'static str] = &["tenant", "user"];
+        fn fields() -> &'static [FieldInfo] {
+            &[]
+        }
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("tenant", Value::BigInt(self.tenant)),
+                ("user", self.user.map_or(Value::Null, Value::BigInt)),
+            ]
+        }
+        fn from_row(row: &Row) -> Result<Self> {
+            Ok(Self {
+                tenant: row.get_named("tenant")?,
+                user: row.get_named("user")?,
+            })
+        }
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![
+                Value::BigInt(self.tenant),
+                self.user.map_or(Value::Null, Value::BigInt),
+            ]
+        }
+        fn is_new(&self) -> bool {
+            self.user.is_none()
+        }
+    }
+
+    #[test]
+    fn every_composite_key_component_is_required() {
+        let mut map = IdentityMap::new();
+        assert!(
+            map.insert(Membership {
+                tenant: 1,
+                user: None
+            })
+            .is_err()
+        );
+        let member = map
+            .insert(Membership {
+                tenant: 1,
+                user: Some(2),
+            })
+            .unwrap();
+        let found = map
+            .get::<Membership>(&[Value::TinyInt(1), Value::Int(2)])
+            .unwrap();
+        assert!(Arc::ptr_eq(&member, &found));
+        for values in [
+            vec![Value::Int(1)],
+            vec![Value::Int(1), Value::Null],
+            vec![Value::Default, Value::Int(2)],
+        ] {
+            assert!(ObjectKey::try_from_pk::<Membership>(&values).is_err());
+            assert!(map.get::<Membership>(&values).is_none());
+            assert!(!map.remove::<Membership>(&values));
+        }
+        assert_eq!(map.len(), 1);
     }
 
     #[test]
@@ -647,13 +727,15 @@ mod tests {
         map.insert(TestUser {
             id: Some(1),
             name: "Alice".to_string(),
-        });
+        })
+        .unwrap();
 
         // Insert team with id=1 (same PK value, different type)
         map.insert(TestTeam {
             id: Some(1),
             name: "Engineering".to_string(),
-        });
+        })
+        .unwrap();
 
         // Both should exist independently
         assert!(map.contains::<TestUser>(&[Value::BigInt(1)]));

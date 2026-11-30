@@ -259,24 +259,77 @@ pub struct ObjectKey {
     transient: bool,
 }
 
+#[allow(clippy::result_large_err)] // Checked identities use the public unboxed Error type.
 impl ObjectKey {
     /// Create an object key from a model instance.
+    ///
+    /// An incomplete primary key produces a fresh transient token on each call.
+    /// Keep that token to refer to the same unsaved object. Persistent-only APIs
+    /// should use [`Self::try_from_model`] to reject incomplete keys instead.
     pub fn from_model<M: Model + 'static>(obj: &M) -> Self {
-        let pk_values = obj.primary_key_value();
-        Self {
-            type_id: TypeId::of::<M>(),
-            pk_hash: hash_values(&pk_values),
-            transient: false,
-        }
+        Self::from_pk::<M>(&obj.primary_key_value())
     }
 
     /// Create an object key from type and primary key.
+    ///
+    /// Empty, incomplete, or incorrectly sized keys produce fresh transient
+    /// tokens. Use [`Self::try_from_pk`] when a database identity is required.
     pub fn from_pk<M: Model + 'static>(pk: &[Value]) -> Self {
-        Self {
+        Self::try_from_pk::<M>(pk).unwrap_or_else(|_| Self::transient::<M>())
+    }
+
+    /// Create a persistent identity, rejecting an incomplete primary key.
+    pub fn try_from_model<M: Model + 'static>(obj: &M) -> Result<Self, Error> {
+        Self::try_from_pk::<M>(&obj.primary_key_value())
+    }
+
+    /// Create a persistent identity from a complete primary key.
+    ///
+    /// The number of values must match the model's nonempty primary key, and no
+    /// component may be `NULL` or `DEFAULT`. Integer widths share one identity.
+    pub fn try_from_pk<M: Model + 'static>(pk: &[Value]) -> Result<Self, Error> {
+        if M::PRIMARY_KEY.is_empty()
+            || pk.len() != M::PRIMARY_KEY.len()
+            || pk
+                .iter()
+                .any(|value| matches!(value, Value::Null | Value::Default))
+        {
+            return Err(Error::Custom(format!(
+                "{} requires a complete primary key with {} value(s); use Session::add for generated keys",
+                M::TABLE_NAME,
+                M::PRIMARY_KEY.len()
+            )));
+        }
+        Ok(Self {
             type_id: TypeId::of::<M>(),
             pk_hash: hash_values(pk),
             transient: false,
+        })
+    }
+
+    /// Whether this token identifies an unsaved object instead of a database row.
+    pub fn is_transient(&self) -> bool {
+        self.transient
+    }
+
+    fn require_persistent(&self) -> Result<(), Error> {
+        if self.transient {
+            return Err(Error::Custom(
+                "a complete persistent identity is required; use Session for unsaved objects"
+                    .to_string(),
+            ));
         }
+        Ok(())
+    }
+
+    fn validate_model<M: Model + 'static>(&self, model: &M) -> Result<(), Error> {
+        if *self != Self::try_from_model(model)? {
+            return Err(Error::Custom(format!(
+                "object key does not match the {} model's primary key",
+                M::TABLE_NAME
+            )));
+        }
+        Ok(())
     }
 
     fn transient<M: Model + 'static>() -> Self {
@@ -308,92 +361,7 @@ fn hash_values(values: &[Value]) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     let mut hasher = DefaultHasher::new();
     for v in values {
-        // Hash based on value variant and content
-        match v {
-            Value::Null => 0u8.hash(&mut hasher),
-            Value::Bool(b) => {
-                1u8.hash(&mut hasher);
-                b.hash(&mut hasher);
-            }
-            // Every integer width hashes as the same i64: drivers report the
-            // same column as `Int` or `BigInt` depending on the value or the
-            // declared type (C SQLite returns `Int` for anything that fits i32),
-            // and a key built from `BigInt(2)` must still find the row whose
-            // `__parent_pk` came back as `Int(2)`. Distinguishing the widths made
-            // `load_one_to_many` return zero children on C SQLite.
-            Value::TinyInt(i) => {
-                5u8.hash(&mut hasher);
-                i64::from(*i).hash(&mut hasher);
-            }
-            Value::SmallInt(i) => {
-                5u8.hash(&mut hasher);
-                i64::from(*i).hash(&mut hasher);
-            }
-            Value::Int(i) => {
-                5u8.hash(&mut hasher);
-                i64::from(*i).hash(&mut hasher);
-            }
-            Value::BigInt(i) => {
-                5u8.hash(&mut hasher);
-                i.hash(&mut hasher);
-            }
-            Value::Float(f) => {
-                6u8.hash(&mut hasher);
-                f.to_bits().hash(&mut hasher);
-            }
-            Value::Double(f) => {
-                7u8.hash(&mut hasher);
-                f.to_bits().hash(&mut hasher);
-            }
-            Value::Decimal(s) => {
-                8u8.hash(&mut hasher);
-                s.hash(&mut hasher);
-            }
-            Value::Text(s) => {
-                9u8.hash(&mut hasher);
-                s.hash(&mut hasher);
-            }
-            Value::Bytes(b) => {
-                10u8.hash(&mut hasher);
-                b.hash(&mut hasher);
-            }
-            Value::Date(d) => {
-                11u8.hash(&mut hasher);
-                d.hash(&mut hasher);
-            }
-            Value::Time(t) => {
-                12u8.hash(&mut hasher);
-                t.hash(&mut hasher);
-            }
-            Value::Timestamp(ts) => {
-                13u8.hash(&mut hasher);
-                ts.hash(&mut hasher);
-            }
-            Value::TimestampTz(ts) => {
-                14u8.hash(&mut hasher);
-                ts.hash(&mut hasher);
-            }
-            Value::Uuid(u) => {
-                15u8.hash(&mut hasher);
-                u.hash(&mut hasher);
-            }
-            Value::Json(j) => {
-                16u8.hash(&mut hasher);
-                // Hash the JSON string representation
-                j.to_string().hash(&mut hasher);
-            }
-            Value::Array(arr) => {
-                17u8.hash(&mut hasher);
-                // Recursively hash array elements
-                arr.len().hash(&mut hasher);
-                for item in arr {
-                    hash_value(item, &mut hasher);
-                }
-            }
-            Value::Default => {
-                18u8.hash(&mut hasher);
-            }
-        }
+        hash_value(v, &mut hasher);
     }
     hasher.finish()
 }
@@ -406,17 +374,19 @@ fn hash_value(v: &Value, hasher: &mut impl Hasher) {
             1u8.hash(hasher);
             b.hash(hasher);
         }
+        // Drivers can decode the same database integer using different widths.
+        // Normalize recursively so composite and array keys agree everywhere.
         Value::TinyInt(i) => {
-            2u8.hash(hasher);
-            i.hash(hasher);
+            5u8.hash(hasher);
+            i64::from(*i).hash(hasher);
         }
         Value::SmallInt(i) => {
-            3u8.hash(hasher);
-            i.hash(hasher);
+            5u8.hash(hasher);
+            i64::from(*i).hash(hasher);
         }
         Value::Int(i) => {
-            4u8.hash(hasher);
-            i.hash(hasher);
+            5u8.hash(hasher);
+            i64::from(*i).hash(hasher);
         }
         Value::BigInt(i) => {
             5u8.hash(hasher);
@@ -560,7 +530,10 @@ impl TrackedObject {
         let mut columns = Vec::new();
         let mut values = Vec::new();
         for (column, value) in self.column_names.iter().zip(&self.values) {
-            let field = self.fields.iter().find(|field| field.column_name == *column);
+            let field = self
+                .fields
+                .iter()
+                .find(|field| field.column_name == *column);
             let generated = field.is_some_and(|field| {
                 field.primary_key
                     && field.auto_increment
@@ -590,8 +563,9 @@ impl TrackedObject {
                 format!("INSERT INTO {table} DEFAULT VALUES")
             }
         } else {
-            let placeholders: Vec<String> =
-                (1..=values.len()).map(|index| dialect.placeholder(index)).collect();
+            let placeholders: Vec<String> = (1..=values.len())
+                .map(|index| dialect.placeholder(index))
+                .collect();
             format!(
                 "INSERT INTO {table} ({}) VALUES ({})",
                 columns.join(", "),
@@ -778,10 +752,12 @@ impl<C: Connection> Session<C> {
     ) -> ObjectKey {
         let pk_values = obj.primary_key_value();
         let key = if pk_values.is_empty()
-            || pk_values.iter().any(|v| matches!(v, Value::Null | Value::Default))
-            || M::fields().iter().any(|field| {
-                field.primary_key && field.auto_increment && field.skip_insert
-            })
+            || pk_values
+                .iter()
+                .any(|v| matches!(v, Value::Null | Value::Default))
+            || M::fields()
+                .iter()
+                .any(|field| field.primary_key && field.auto_increment && field.skip_insert)
         {
             ObjectKey::transient::<M>()
         } else {
@@ -1118,7 +1094,8 @@ impl<C: Connection> Session<C> {
         pk_values: &[Value],
         options: &GetOptions,
     ) -> Outcome<Option<M>, Error> {
-        self.get_with_options_impl(cx, pk_values, options, false).await
+        self.get_with_options_impl(cx, pk_values, options, false)
+            .await
     }
 
     async fn get_with_options_impl<
@@ -2206,7 +2183,11 @@ impl<C: Connection> Session<C> {
                     // Until both its ID and the identity-map transition are known,
                     // require rollback instead of risking a duplicate on retry.
                     self.rollback_required = true;
-                    let id = match self.connection.insert(cx, &insert.sql, &insert.values).await {
+                    let id = match self
+                        .connection
+                        .insert(cx, &insert.sql, &insert.values)
+                        .await
+                    {
                         Outcome::Ok(id) => id,
                         Outcome::Err(error) => return Outcome::Err(error),
                         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -2224,7 +2205,11 @@ impl<C: Connection> Session<C> {
                         transient: false,
                     };
                 } else {
-                    match self.connection.execute(cx, &insert.sql, &insert.values).await {
+                    match self
+                        .connection
+                        .execute(cx, &insert.sql, &insert.values)
+                        .await
+                    {
                         Outcome::Ok(_) => {}
                         Outcome::Err(error) => return Outcome::Err(error),
                         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -2892,7 +2877,10 @@ impl<C: Connection> Session<C> {
 
                     let tracked = TrackedObject {
                         object: Box::new(obj.clone()),
-                        insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
+                        insert_tracking: self
+                            .identity_map
+                            .get(&key)
+                            .and_then(|t| t.insert_tracking),
                         original_state: serialized,
                         state: ObjectState::Persistent,
                         table_name: T::TABLE_NAME,
@@ -4660,7 +4648,10 @@ mod tests {
         let bulk = session.add_all([&team, &team]);
         assert_eq!(bulk.len(), 2);
         assert_ne!(bulk[0], bulk[1]);
-        assert_eq!(session.tracked::<GeneratedTeam>(&bulk[0]), Some(team.clone()));
+        assert_eq!(
+            session.tracked::<GeneratedTeam>(&bulk[0]),
+            Some(team.clone())
+        );
         assert_eq!(session.tracked::<GeneratedTeam>(&bulk[1]), Some(team));
         assert_eq!(session.pending_new_count(), 3);
     }
@@ -4694,8 +4685,12 @@ mod tests {
 
             rt.block_on(async {
                 unwrap_outcome(session.flush(&cx).await);
-                let saved = session.tracked::<GeneratedTeam>(&first).expect("first model");
-                let other = session.tracked::<GeneratedTeam>(&second).expect("second model");
+                let saved = session
+                    .tracked::<GeneratedTeam>(&first)
+                    .expect("first model");
+                let other = session
+                    .tracked::<GeneratedTeam>(&second)
+                    .expect("second model");
                 assert_eq!(saved.id, Some(1));
                 assert_eq!(other.id, Some(2));
                 assert_eq!(saved.cached, original.cached);
@@ -4729,10 +4724,19 @@ mod tests {
                 assert_eq!(sql, expected_sql);
                 assert_eq!(params, &[Value::Text("Original".to_string())]);
             }
-            let update = guard.executed.iter().find(|(sql, _)| sql.starts_with("UPDATE"))
+            let update = guard
+                .executed
+                .iter()
+                .find(|(sql, _)| sql.starts_with("UPDATE"))
                 .expect("generated model UPDATE");
-            assert_eq!(update.1, vec![Value::Text("Changed".to_string()), Value::Int(1)]);
-            let delete = guard.executed.iter().find(|(sql, _)| sql.starts_with("DELETE"))
+            assert_eq!(
+                update.1,
+                vec![Value::Text("Changed".to_string()), Value::Int(1)]
+            );
+            let delete = guard
+                .executed
+                .iter()
+                .find(|(sql, _)| sql.starts_with("DELETE"))
                 .expect("generated model DELETE");
             assert_eq!(delete.1, vec![Value::Int(2)]);
         }
@@ -4745,7 +4749,10 @@ mod tests {
         let state = Arc::new(Mutex::new(MockState::default()));
         let mut session = Session::with_config(
             MockConnection::new(Arc::clone(&state)),
-            SessionConfig { auto_begin: false, ..SessionConfig::default() },
+            SessionConfig {
+                auto_begin: false,
+                ..SessionConfig::default()
+            },
         );
         let mut explicit = GeneratedTeam::new("Explicit ID");
         explicit.id = Some(77);
@@ -4765,7 +4772,10 @@ mod tests {
             }
             unwrap_outcome(session.begin(&cx).await);
             unwrap_outcome(session.flush(&cx).await);
-            assert_eq!(session.tracked::<GeneratedTeam>(&generated).unwrap().id, Some(1));
+            assert_eq!(
+                session.tracked::<GeneratedTeam>(&generated).unwrap().id,
+                Some(1)
+            );
         });
     }
 
@@ -4777,7 +4787,8 @@ mod tests {
             insert_outcomes: [
                 Outcome::Ok(1),
                 Outcome::Err(Error::Custom("second INSERT failed".to_string())),
-            ].into(),
+            ]
+            .into(),
             ..MockState::default()
         }));
         let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
@@ -4785,7 +4796,10 @@ mod tests {
         let second = session.add(&GeneratedTeam::new("Second"));
         rt.block_on(async {
             assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
-            assert_eq!(session.tracked::<GeneratedTeam>(&first).unwrap().id, Some(1));
+            assert_eq!(
+                session.tracked::<GeneratedTeam>(&first).unwrap().id,
+                Some(1)
+            );
             assert_eq!(session.tracked::<GeneratedTeam>(&second).unwrap().id, None);
             assert_eq!(session.pending_new_count(), 1);
             assert!(session.rollback_required);
@@ -4814,7 +4828,10 @@ mod tests {
         let original = GeneratedTeam::new("Overflow");
         let key = session.add(&original);
         rt.block_on(async {
-            assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Type(_))));
+            assert!(matches!(
+                session.flush(&cx).await,
+                Outcome::Err(Error::Type(_))
+            ));
             assert_eq!(session.tracked::<GeneratedTeam>(&key), Some(original));
             assert!(session.rollback_required);
             assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
@@ -4836,7 +4853,10 @@ mod tests {
         let first = session.add(&GeneratedTeam::new("First"));
         let second = session.add(&GeneratedTeam::new("Second"));
         drop_pending_flush(&mut session, &cx);
-        assert_eq!(session.tracked::<GeneratedTeam>(&first).unwrap().id, Some(1));
+        assert_eq!(
+            session.tracked::<GeneratedTeam>(&first).unwrap().id,
+            Some(1)
+        );
         assert_eq!(session.tracked::<GeneratedTeam>(&second).unwrap().id, None);
         assert!(session.rollback_required);
         assert_eq!(session.pending_new_count(), 1);
@@ -4889,7 +4909,10 @@ mod tests {
             unwrap_outcome(session.refresh(&cx, &edited).await).expect("refreshed model")
         });
         assert_eq!(refreshed.name, "Avengers");
-        assert_eq!(session.tracked::<GeneratedTeam>(&key), Some(refreshed.clone()));
+        assert_eq!(
+            session.tracked::<GeneratedTeam>(&key),
+            Some(refreshed.clone())
+        );
         assert_eq!(session.pending_dirty_count(), 0);
 
         state.lock().unwrap().query_outcome = Some(Outcome::Ok(Vec::new()));
