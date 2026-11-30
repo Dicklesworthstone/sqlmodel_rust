@@ -647,6 +647,9 @@ pub struct Session<C: Connection> {
     in_transaction: bool,
     /// An interrupted attempt or rollback must finish before more writes run.
     rollback_required: bool,
+    /// COMMIT may be durable even if a later cleanup ROLLBACK succeeds. Keep
+    /// this uncertainty separate from transaction ownership and forbid replay.
+    commit_outcome_unknown: bool,
     /// Acknowledged commits, used to detect durable effects within a retry attempt.
     commit_generation: u64,
     /// Identity map: ObjectKey -> TrackedObject.
@@ -703,6 +706,7 @@ impl<C: Connection> Session<C> {
             connection,
             in_transaction: false,
             rollback_required: false,
+            commit_outcome_unknown: false,
             commit_generation: 0,
             identity_map: HashMap::new(),
             pending_new: Vec::new(),
@@ -1573,6 +1577,9 @@ impl<C: Connection> Session<C> {
     // ========================================================================
 
     fn rollback_required_error(&self) -> Option<Error> {
+        if self.commit_outcome_unknown {
+            return Some(Self::unknown_commit_error(None));
+        }
         self.rollback_required.then(|| {
             Error::Transaction(sqlmodel_core::error::TransactionError {
                 kind: TransactionErrorKind::RollbackRequired,
@@ -1601,6 +1608,34 @@ impl<C: Connection> Session<C> {
             ));
         }
         self.begin(cx).await
+    }
+
+    fn unknown_commit_error(cause: Option<&Error>) -> Error {
+        let mut message = "COMMIT was dispatched without an authoritative acknowledgement; durability is unknown. A later ROLLBACK cannot prove that the transaction did not commit. Inspect durable state before replaying work in a new Session"
+            .to_string();
+        if let Some(cause) = cause {
+            message.push_str(&format!("; original error: {cause}"));
+        }
+        Error::Transaction(sqlmodel_core::error::TransactionError {
+            kind: TransactionErrorKind::CommitOutcomeUnknown,
+            message,
+        })
+    }
+
+    /// Network drivers attach SQLSTATE only to a parsed server error. Local
+    /// SQLite constraint/locking failures also definitively reject a command;
+    /// generic engine/I/O errors and client-generated errors remain uncertain.
+    fn transaction_command_was_rejected(&self, error: &Error) -> bool {
+        matches!(error, Error::Query(query) if query.sqlstate.is_some()
+            || (self.connection.dialect() == sqlmodel_core::Dialect::Sqlite
+                && matches!(query.kind,
+                    sqlmodel_core::error::QueryErrorKind::Constraint
+                    | sqlmodel_core::error::QueryErrorKind::Syntax
+                    | sqlmodel_core::error::QueryErrorKind::NotFound
+                    | sqlmodel_core::error::QueryErrorKind::Permission
+                    | sqlmodel_core::error::QueryErrorKind::Deadlock
+                    | sqlmodel_core::error::QueryErrorKind::Serialization
+                    | sqlmodel_core::error::QueryErrorKind::Timeout)))
     }
 
     /// Order actual pending rows, rather than rejecting every schema-level
@@ -1793,6 +1828,9 @@ impl<C: Connection> Session<C> {
         if let Some(error) = self.rollback_required_error() {
             return Outcome::Err(error);
         }
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome;
+        }
         if self.in_transaction {
             return Outcome::Ok(());
         }
@@ -1806,12 +1844,21 @@ impl<C: Connection> Session<C> {
             return Outcome::Err(Error::unsupported_transaction_mode(mode, dialect));
         };
 
+        // BEGIN may reach the database before its future returns. Retain the
+        // need for rollback if that future is dropped or its response is lost.
+        self.rollback_required = true;
         match self.connection.execute(cx, begin_sql, &[]).await {
             Outcome::Ok(_) => {
                 self.in_transaction = true;
+                self.rollback_required = false;
                 Outcome::Ok(())
             }
-            Outcome::Err(e) => Outcome::Err(e),
+            Outcome::Err(e) => {
+                if self.transaction_command_was_rejected(&e) {
+                    self.rollback_required = false;
+                }
+                Outcome::Err(e)
+            }
             Outcome::Cancelled(r) => Outcome::Cancelled(r),
             Outcome::Panicked(p) => Outcome::Panicked(p),
         }
@@ -2554,6 +2601,9 @@ impl<C: Connection> Session<C> {
     /// objects and firing `AfterRollback`. It never fires `AfterCommit`. If the
     /// rollback notification fails, that failure is logged while the original
     /// transaction error remains the result.
+    /// A dispatched COMMIT without an authoritative acknowledgement leaves
+    /// durability unknown. Subsequent writes and retries are blocked even if
+    /// a cleanup rollback succeeds; inspect durable state using a new Session.
     pub async fn commit(&mut self, cx: &Cx) -> Outcome<(), Error> {
         if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
             return Outcome::Cancelled(reason);
@@ -2578,9 +2628,13 @@ impl<C: Connection> Session<C> {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
+            self.rollback_required = true;
+            self.commit_outcome_unknown = true;
             match self.connection.commit_transaction(cx).await {
                 Outcome::Ok(()) => {
                     self.in_transaction = false;
+                    self.rollback_required = false;
+                    self.commit_outcome_unknown = false;
                     // Record durability before user callbacks can fail or panic.
                     self.commit_generation = self.commit_generation.wrapping_add(1);
                 }
@@ -2592,6 +2646,7 @@ impl<C: Connection> Session<C> {
                     ) {
                         self.in_transaction = false;
                         self.rollback_required = false;
+                        self.commit_outcome_unknown = false;
                         self.reconcile_after_rollback();
                         if let Err(callback_error) =
                             self.event_callbacks.fire(SessionEvent::AfterRollback)
@@ -2601,6 +2656,13 @@ impl<C: Connection> Session<C> {
                                 "after_rollback callback failed after confirmed transaction rollback"
                             );
                         }
+                    } else if self.transaction_command_was_rejected(&error) {
+                        // For example, a deferred FK violation may leave the
+                        // transaction active so the caller can fix and commit.
+                        self.rollback_required = false;
+                        self.commit_outcome_unknown = false;
+                    } else {
+                        return Outcome::Err(Self::unknown_commit_error(Some(&error)));
                     }
                     return Outcome::Err(error);
                 }
@@ -2643,6 +2705,8 @@ impl<C: Connection> Session<C> {
     /// requires explicit rollback. Recovery failures stop before retry policy
     /// evaluation. Original cancellation and panic outcomes remain authoritative
     /// when their cleanup fails.
+    /// An uncertain COMMIT acknowledgement is never retried, including after
+    /// a successful cleanup rollback, because the original writes may be durable.
     ///
     /// An acknowledged commit during the attempt prevents replay, including
     /// when an `AfterCommit` callback fails or `work` commits and then begins a
@@ -2697,10 +2761,20 @@ impl<C: Connection> Session<C> {
             if !self.in_transaction {
                 match self.begin(cx).await {
                     Outcome::Ok(()) => {}
-                    Outcome::Err(e) => match policy.after_failure(cx, attempt, e).await {
-                        RetryDecision::Retry => continue,
-                        RetryDecision::GiveUp(e) => return Outcome::Err(e),
-                    },
+                    Outcome::Err(e) => {
+                        // No work has run yet, but a lost BEGIN response may
+                        // still own a transaction. Recover before another try.
+                        match self.rollback_transaction_state(cx).await {
+                            Outcome::Ok(()) => {}
+                            Outcome::Err(error) => return Outcome::Err(error),
+                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                        }
+                        match policy.after_failure(cx, attempt, e).await {
+                            RetryDecision::Retry => continue,
+                            RetryDecision::GiveUp(e) => return Outcome::Err(e),
+                        }
+                    }
                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                     Outcome::Panicked(p) => return Outcome::Panicked(p),
                 }
@@ -2729,7 +2803,7 @@ impl<C: Connection> Session<C> {
                     Outcome::Panicked(payload) => Outcome::Panicked(payload),
                 };
                 let committed = session.commit_generation != generation;
-                if committed && !session.in_transaction {
+                if committed && !session.in_transaction && !session.commit_outcome_unknown {
                     // Preserve committed tracking even when a notification or
                     // the body returns a cancellation/panic after committing.
                     return outcome;
@@ -2804,10 +2878,20 @@ impl<C: Connection> Session<C> {
     /// cannot replay, so preserve its durable objects using normal rollback
     /// reconciliation instead of clearing the entire identity map.
     async fn reset_after_failed_attempt(&mut self, cx: &Cx, committed: bool) -> Outcome<(), Error> {
-        if committed && !self.in_transaction {
+        if committed && !self.in_transaction && !self.commit_outcome_unknown {
             return Outcome::Ok(());
         }
-        match self.rollback_transaction_state(cx).await {
+        let cleanup = self.rollback_transaction_state(cx).await;
+        if self.commit_outcome_unknown {
+            if !cleanup.is_ok() {
+                tracing::warn!(
+                    ?cleanup,
+                    "cleanup could not establish the outcome of the earlier COMMIT"
+                );
+            }
+            return Outcome::Err(Self::unknown_commit_error(None));
+        }
+        match cleanup {
             Outcome::Ok(()) => {}
             failure => return failure,
         }
@@ -2845,10 +2929,16 @@ impl<C: Connection> Session<C> {
     /// Roll back the current transaction, including unfinished retry recovery.
     /// Tracking changes only after the database acknowledges rollback. A failed
     /// or dropped rollback keeps writes blocked until a later rollback succeeds.
+    /// After an uncertain COMMIT, this can release a remaining transaction but
+    /// still returns [`TransactionErrorKind::CommitOutcomeUnknown`]. It does not
+    /// report the earlier writes as rolled back or make them safe to replay.
     pub async fn rollback(&mut self, cx: &Cx) -> Outcome<(), Error> {
         match self.rollback_transaction_state(cx).await {
             Outcome::Ok(()) => {}
             failure => return failure,
+        }
+        if self.commit_outcome_unknown {
+            return Outcome::Err(Self::unknown_commit_error(None));
         }
 
         self.reconcile_after_rollback();
@@ -4730,6 +4820,12 @@ mod tests {
         stall_query: bool,
         /// Suspend this call before recording any database effect.
         stall_execute_at: Option<usize>,
+        /// Suspend after recording the command, simulating a lost acknowledgement.
+        stall_after_execute_at: Option<usize>,
+        /// Return this outcome once after recording the next BEGIN attempt.
+        begin_outcome: Option<Outcome<u64, Error>>,
+        /// Return this outcome once after recording the next COMMIT attempt.
+        commit_outcome: Option<Outcome<u64, Error>>,
         /// Return this error once, after recording the next COMMIT attempt.
         commit_error: Option<Error>,
         /// Return this outcome once, after recording the next ROLLBACK attempt.
@@ -4862,10 +4958,17 @@ mod tests {
                 if stall {
                     std::future::pending::<()>().await;
                 }
-                let (scripted_outcome, advance_on_begin) = {
+                let (scripted_outcome, advance_on_begin, stall_after) = {
                     let mut guard = state.lock().expect("lock poisoned");
                     let outcome = match sql.as_str() {
-                        "COMMIT" => guard.commit_error.take().map(Outcome::Err),
+                        "BEGIN" => guard
+                            .begin_outcome
+                            .take()
+                            .or_else(|| guard.execute_outcomes.pop_front()),
+                        "COMMIT" => guard
+                            .commit_outcome
+                            .take()
+                            .or_else(|| guard.commit_error.take().map(Outcome::Err)),
                         "ROLLBACK" => guard.rollback_outcome.take(),
                         _ => guard.execute_outcomes.pop_front(),
                     };
@@ -4875,10 +4978,14 @@ mod tests {
                         None
                     };
                     guard.executed.push((sql, params));
-                    (outcome, advance_on_begin)
+                    let stall_after = guard.stall_after_execute_at == Some(guard.execute_calls);
+                    (outcome, advance_on_begin, stall_after)
                 };
                 if let Some((clock, deadline)) = advance_on_begin {
                     clock.advance_to(deadline);
+                }
+                if stall_after {
+                    std::future::pending::<()>().await;
                 }
                 scripted_outcome.unwrap_or(Outcome::Ok(0))
             }
@@ -8064,6 +8171,283 @@ mod tests {
             session.object_state(&retry_team(5)),
             Some(ObjectState::Expired)
         );
+    }
+
+    fn assert_commit_outcome_unknown<T: std::fmt::Debug>(outcome: Outcome<T, Error>) {
+        let Outcome::Err(error) = outcome else {
+            panic!("expected unknown COMMIT outcome, got {outcome:?}");
+        };
+        assert!(matches!(
+            &error,
+            Error::Transaction(transaction)
+                if transaction.kind == TransactionErrorKind::CommitOutcomeUnknown
+        ));
+        assert!(
+            !error.is_retryable(),
+            "uncertain durability is not replay-safe"
+        );
+    }
+
+    fn commit_rejection(sqlstate: Option<&str>) -> Error {
+        Error::Query(sqlmodel_core::error::QueryError {
+            kind: sqlmodel_core::error::QueryErrorKind::Serialization,
+            sql: Some("COMMIT".into()),
+            sqlstate: sqlstate.map(str::to_owned),
+            message: "transaction rejected".into(),
+            detail: None,
+            hint: None,
+            position: None,
+            source: None,
+        })
+    }
+
+    #[test]
+    fn dropped_begin_requires_recovery_before_writes_or_retry() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState {
+            stall_after_execute_at: Some(1),
+            ..MockState::default()
+        }));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        session.add(&retry_team(3));
+        drop(session.begin(&cx));
+        assert!(
+            !session.rollback_required,
+            "an unpolled BEGIN did not dispatch"
+        );
+        {
+            let mut begin = Box::pin(session.begin(&cx));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(begin.as_mut().poll(&mut context).is_pending());
+        }
+        assert!(session.rollback_required);
+        assert!(!session.in_transaction(), "BEGIN was not acknowledged");
+        assert_eq!(session.pending_new_count(), 1);
+        assert_eq!(state.lock().unwrap().executed[0].0, "BEGIN");
+
+        let bodies = AtomicUsize::new(0);
+        rt.block_on(async {
+            assert!(matches!(
+                session.flush(&cx).await,
+                Outcome::Err(Error::Transaction(error))
+                    if error.kind == TransactionErrorKind::RollbackRequired
+            ));
+            let result: Outcome<(), Error> = session
+                .with_retry(
+                    &cx,
+                    &RetryPolicy::immediate().max_attempts(2),
+                    async |_, _| {
+                        bodies.fetch_add(1, Ordering::Relaxed);
+                        Outcome::Ok(())
+                    },
+                )
+                .await;
+            assert!(matches!(result, Outcome::Err(_)));
+            assert_eq!(bodies.load(Ordering::Relaxed), 0);
+            assert_eq!(state.lock().unwrap().execute_calls, 1);
+            state.lock().unwrap().stall_after_execute_at = None;
+            unwrap_outcome(session.rollback(&cx).await);
+            session.add(&retry_team(3));
+            unwrap_outcome(session.commit(&cx).await);
+        });
+        let sql: Vec<_> = state
+            .lock()
+            .unwrap()
+            .executed
+            .iter()
+            .map(|(sql, _)| sql.split_whitespace().next().unwrap().to_string())
+            .collect();
+        assert_eq!(sql, ["BEGIN", "ROLLBACK", "BEGIN", "INSERT", "COMMIT"]);
+    }
+
+    #[test]
+    fn with_retry_recovers_an_unacknowledged_begin_before_running_work() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = rt.request_cx_with_budget(asupersync::Budget::INFINITE);
+        let state = Arc::new(Mutex::new(MockState {
+            begin_outcome: Some(Outcome::Err(Error::Timeout)),
+            ..MockState::default()
+        }));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let bodies = AtomicUsize::new(0);
+        unwrap_outcome(rt.block_on(session.with_retry(
+            &cx,
+            &RetryPolicy::immediate().max_attempts(2),
+            async |_, _| {
+                bodies.fetch_add(1, Ordering::Relaxed);
+                let sql: Vec<_> = state
+                    .lock()
+                    .unwrap()
+                    .executed
+                    .iter()
+                    .map(|(sql, _)| sql.clone())
+                    .collect();
+                assert_eq!(sql, ["BEGIN", "ROLLBACK", "BEGIN"]);
+                Outcome::Ok(())
+            },
+        )));
+        assert_eq!(bodies.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn preflight_cancellation_does_not_make_boundaries_uncertain() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let cancelled = Cx::for_testing();
+        cancelled.cancel_with(asupersync::CancelKind::User, Some("before dispatch"));
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        rt.block_on(async {
+            assert!(matches!(
+                session.begin(&cancelled).await,
+                Outcome::Cancelled(_)
+            ));
+            assert!(!session.rollback_required);
+            assert_eq!(state.lock().unwrap().execute_calls, 0);
+            session.add(&retry_team(3));
+            unwrap_outcome(session.flush(&cx).await);
+            assert!(matches!(
+                session.commit(&cancelled).await,
+                Outcome::Cancelled(_)
+            ));
+            assert!(!session.rollback_required);
+            assert!(!session.commit_outcome_unknown);
+            unwrap_outcome(session.commit(&cx).await);
+        });
+    }
+
+    #[test]
+    fn dropped_commit_remains_unknown_after_successful_cleanup() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        session.add(&retry_team(3));
+        rt.block_on(async {
+            unwrap_outcome(session.flush(&cx).await);
+            {
+                let mut guard = state.lock().unwrap();
+                guard.stall_after_execute_at = Some(guard.execute_calls + 1);
+            }
+            {
+                let mut commit = Box::pin(session.commit(&cx));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(commit.as_mut().poll(&mut context).is_pending());
+            }
+            assert!(session.commit_outcome_unknown);
+            state.lock().unwrap().stall_after_execute_at = None;
+            assert_commit_outcome_unknown(session.rollback(&cx).await);
+            assert!(!session.in_transaction());
+            assert_eq!(
+                session.object_state(&retry_team(3)),
+                Some(ObjectState::Persistent)
+            );
+            let calls = state.lock().unwrap().execute_calls;
+            assert_commit_outcome_unknown(session.begin(&cx).await);
+            assert_commit_outcome_unknown(session.flush(&cx).await);
+            assert_commit_outcome_unknown(session.commit(&cx).await);
+            assert_eq!(state.lock().unwrap().execute_calls, calls);
+        });
+    }
+
+    #[test]
+    fn cancelled_or_panicked_begin_retains_recovery_state() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for terminal in [RetryTerminal::Cancelled, RetryTerminal::Panicked] {
+            let state = Arc::new(Mutex::new(MockState {
+                begin_outcome: Some(retry_terminal(terminal, "BEGIN response lost")),
+                ..MockState::default()
+            }));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            assert_retry_terminal(
+                rt.block_on(session.begin(&cx)),
+                terminal,
+                "BEGIN response lost",
+            );
+            assert!(session.rollback_required);
+            unwrap_outcome(rt.block_on(session.rollback(&cx)));
+            assert!(!session.rollback_required);
+            assert_eq!(state.lock().unwrap().executed[1].0, "ROLLBACK");
+        }
+    }
+
+    #[test]
+    fn with_retry_never_replays_unknown_commit_outcomes() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = rt.request_cx_with_budget(asupersync::Budget::INFINITE);
+        for terminal in [
+            RetryTerminal::Error,
+            RetryTerminal::Cancelled,
+            RetryTerminal::Panicked,
+        ] {
+            let state = Arc::new(Mutex::new(MockState {
+                commit_outcome: Some(match terminal {
+                    RetryTerminal::Error => Outcome::Err(Error::Timeout),
+                    _ => retry_terminal(terminal, "COMMIT response lost"),
+                }),
+                ..MockState::default()
+            }));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let bodies = AtomicUsize::new(0);
+            let outcome = rt.block_on(session.with_retry(
+                &cx,
+                &RetryPolicy::immediate().max_attempts(2),
+                async |_, session| {
+                    bodies.fetch_add(1, Ordering::Relaxed);
+                    session.add(&retry_team(3));
+                    Outcome::Ok(())
+                },
+            ));
+            match terminal {
+                RetryTerminal::Error => assert_commit_outcome_unknown(outcome),
+                _ => assert_retry_terminal(outcome, terminal, "COMMIT response lost"),
+            }
+            assert_eq!(bodies.load(Ordering::Relaxed), 1);
+            assert!(!session.in_transaction(), "cleanup ROLLBACK succeeded");
+            assert!(session.commit_outcome_unknown);
+            assert_commit_outcome_unknown(rt.block_on(session.with_retry(
+                &cx,
+                &RetryPolicy::immediate(),
+                async |_, _| {
+                    bodies.fetch_add(1, Ordering::Relaxed);
+                    Outcome::Ok(())
+                },
+            )));
+            assert_eq!(bodies.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn with_retry_distinguishes_server_rejection_from_client_query_errors() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = rt.request_cx_with_budget(asupersync::Budget::INFINITE);
+        for sqlstate in [Some("40001"), None] {
+            let state = Arc::new(Mutex::new(MockState {
+                commit_error: Some(commit_rejection(sqlstate)),
+                ..MockState::default()
+            }));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let bodies = AtomicUsize::new(0);
+            let outcome = rt.block_on(session.with_retry(
+                &cx,
+                &RetryPolicy::immediate().max_attempts(2),
+                async |_, session| {
+                    bodies.fetch_add(1, Ordering::Relaxed);
+                    session.add(&retry_team(3));
+                    Outcome::Ok(())
+                },
+            ));
+            if sqlstate.is_some() {
+                unwrap_outcome(outcome);
+                assert_eq!(bodies.load(Ordering::Relaxed), 2);
+                assert!(!session.commit_outcome_unknown);
+            } else {
+                assert_commit_outcome_unknown(outcome);
+                assert_eq!(bodies.load(Ordering::Relaxed), 1);
+            }
+        }
     }
 
     fn exercise_retry_cleanup_failure(

@@ -1839,7 +1839,325 @@ fn session_preserves_database_managed_deferred_foreign_key_cycles() {
             .await,
             0
         );
+
+        // A definitive constraint rejection is different from a lost COMMIT
+        // acknowledgement. SQLite keeps this transaction open for repair.
+        session.add(&OrderedNode {
+            id: 10,
+            parent_id: Some(11),
+        });
+        assert!(matches!(
+            session.commit(&cx).await,
+            Outcome::Err(Error::Query(error))
+                if error.kind == sqlmodel_core::error::QueryErrorKind::Constraint
+        ));
+        session.add(&OrderedNode {
+            id: 11,
+            parent_id: None,
+        });
+        expect_outcome(session.commit(&cx).await, "repair rejected deferred COMMIT");
+        assert_eq!(
+            count(
+                &cx,
+                session.connection(),
+                "e2e_session_order_nodes",
+                "count repaired deferred transaction",
+            )
+            .await,
+            2
+        );
     });
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LostBoundary {
+    Begin,
+    Commit,
+}
+
+/// Apply a real transaction boundary, then withhold its acknowledgement once.
+/// This exercises Session bookkeeping after database effects already happened.
+#[derive(Debug)]
+struct LoseBoundaryAck<C> {
+    inner: C,
+    boundary: LostBoundary,
+    suspend: bool,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl<C> LoseBoundaryAck<C> {
+    fn new(inner: C, boundary: LostBoundary, suspend: bool) -> Self {
+        Self {
+            inner,
+            boundary,
+            suspend,
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+}
+
+impl<C: Connection> Connection for LoseBoundaryAck<C> {
+    type Tx<'conn>
+        = C::Tx<'conn>
+    where
+        Self: 'conn;
+
+    fn dialect(&self) -> Dialect {
+        self.inner.dialect()
+    }
+
+    async fn query(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<Vec<Row>, Error> {
+        self.inner.query(cx, sql, params).await
+    }
+
+    async fn query_one(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<Option<Row>, Error> {
+        self.inner.query_one(cx, sql, params).await
+    }
+
+    async fn execute(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<u64, Error> {
+        let outcome = self.inner.execute(cx, sql, params).await;
+        if outcome.is_ok()
+            && sql == "BEGIN"
+            && matches!(self.boundary, LostBoundary::Begin)
+            && self.armed.swap(false, Ordering::Relaxed)
+        {
+            return std::future::pending().await;
+        }
+        outcome
+    }
+
+    async fn insert(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<i64, Error> {
+        self.inner.insert(cx, sql, params).await
+    }
+
+    async fn batch(
+        &self,
+        cx: &Cx,
+        statements: &[(String, Vec<Value>)],
+    ) -> Outcome<Vec<u64>, Error> {
+        self.inner.batch(cx, statements).await
+    }
+
+    async fn begin(&self, cx: &Cx) -> Outcome<Self::Tx<'_>, Error> {
+        self.inner.begin(cx).await
+    }
+
+    async fn begin_with(
+        &self,
+        cx: &Cx,
+        isolation: sqlmodel_core::IsolationLevel,
+    ) -> Outcome<Self::Tx<'_>, Error> {
+        self.inner.begin_with(cx, isolation).await
+    }
+
+    fn supports_transaction_mode(&self, mode: sqlmodel_core::TransactionMode) -> bool {
+        self.inner.supports_transaction_mode(mode)
+    }
+
+    async fn commit_transaction(&self, cx: &Cx) -> Outcome<(), Error> {
+        let outcome = self.inner.commit_transaction(cx).await;
+        if outcome.is_ok()
+            && matches!(self.boundary, LostBoundary::Commit)
+            && self.armed.swap(false, Ordering::Relaxed)
+        {
+            if self.suspend {
+                return std::future::pending().await;
+            }
+            return Outcome::Err(Error::Timeout);
+        }
+        outcome
+    }
+
+    async fn rollback_transaction(&self, cx: &Cx) -> Outcome<(), Error> {
+        self.inner.rollback_transaction(cx).await
+    }
+
+    async fn prepare(
+        &self,
+        cx: &Cx,
+        sql: &str,
+    ) -> Outcome<sqlmodel_core::PreparedStatement, Error> {
+        self.inner.prepare(cx, sql).await
+    }
+
+    async fn query_prepared(
+        &self,
+        cx: &Cx,
+        statement: &sqlmodel_core::PreparedStatement,
+        params: &[Value],
+    ) -> Outcome<Vec<Row>, Error> {
+        self.inner.query_prepared(cx, statement, params).await
+    }
+
+    async fn execute_prepared(
+        &self,
+        cx: &Cx,
+        statement: &sqlmodel_core::PreparedStatement,
+        params: &[Value],
+    ) -> Outcome<u64, Error> {
+        self.inner.execute_prepared(cx, statement, params).await
+    }
+
+    async fn ping(&self, cx: &Cx) -> Outcome<(), Error> {
+        self.inner.ping(cx).await
+    }
+
+    async fn close(self, cx: &Cx) -> sqlmodel_core::Result<()> {
+        self.inner.close(cx).await
+    }
+}
+
+fn expect_unknown_commit<T: std::fmt::Debug>(outcome: Outcome<T, Error>) {
+    assert!(
+        matches!(outcome, Outcome::Err(Error::Transaction(ref error))
+            if error.kind == TransactionErrorKind::CommitOutcomeUnknown),
+        "expected uncertain COMMIT durability, got {outcome:?}"
+    );
+}
+
+#[test]
+fn sqlite_session_recovers_a_dispatched_begin_after_its_future_is_dropped() {
+    use std::future::Future;
+
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = sqlmodel_sqlite::SqliteConnection::open_memory().expect("open SQLite");
+        expect_outcome(
+            conn.execute(&cx, "CREATE TABLE e2e_session_order_roots (id BIGINT PRIMARY KEY)", &[]).await,
+            "create boundary table",
+        );
+        let mut session = Session::new(LoseBoundaryAck::new(conn, LostBoundary::Begin, true));
+        {
+            let mut begin = Box::pin(session.begin(&cx));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(begin.as_mut().poll(&mut context).is_pending());
+        }
+        assert!(matches!(
+            session.connection().execute(&cx, "BEGIN", &[]).await,
+            Outcome::Err(_)
+        ), "SQLite still owns the first transaction");
+        assert!(matches!(
+            session.flush(&cx).await,
+            Outcome::Err(Error::Transaction(error)) if error.kind == TransactionErrorKind::RollbackRequired
+        ));
+        expect_outcome(session.rollback(&cx).await, "recover unacknowledged BEGIN");
+        session.add(&OrderedRoot { id: 1 });
+        expect_outcome(session.commit(&cx).await, "commit after BEGIN recovery");
+        assert_eq!(count(&cx, session.connection(), "e2e_session_order_roots", "recovered row").await, 1);
+    });
+}
+
+#[test]
+fn sqlite_session_never_replays_a_durable_but_unacknowledged_commit() {
+    use std::future::Future;
+
+    let _watchdog = SessionWatchdog::start("SQLite Session lost COMMIT acknowledgement");
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = rt.request_cx_with_budget(Budget::INFINITE);
+    for suspend in [false, true] {
+        let path = sqlmodel_e2e::temp_db_path("session_lost_commit");
+        rt.block_on(async {
+            let filename = path.to_string_lossy().into_owned();
+            let conn = sqlmodel_sqlite::SqliteConnection::open_file(filename.clone())
+                .expect("open writer");
+            expect_outcome(
+                conn.execute(
+                    &cx,
+                    "CREATE TABLE e2e_session_order_roots (id BIGINT PRIMARY KEY)",
+                    &[],
+                )
+                .await,
+                "create durable boundary table",
+            );
+            let observer =
+                sqlmodel_sqlite::SqliteConnection::open_file(filename).expect("open observer");
+            let mut session =
+                Session::new(LoseBoundaryAck::new(conn, LostBoundary::Commit, suspend));
+            let bodies = AtomicUsize::new(0);
+            if suspend {
+                session.add(&OrderedRoot { id: 1 });
+                let mut commit = Box::pin(session.commit(&cx));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(commit.as_mut().poll(&mut context).is_pending());
+                drop(commit);
+            } else {
+                expect_unknown_commit(
+                    session
+                        .with_retry(
+                            &cx,
+                            &sqlmodel_core::RetryPolicy::immediate().max_attempts(2),
+                            async |_, session| {
+                                bodies.fetch_add(1, Ordering::Relaxed);
+                                session.add(&OrderedRoot { id: 1 });
+                                Outcome::Ok(())
+                            },
+                        )
+                        .await,
+                );
+                assert_eq!(bodies.load(Ordering::Relaxed), 1);
+            }
+            assert_eq!(
+                count(
+                    &cx,
+                    &observer,
+                    "e2e_session_order_roots",
+                    "independent durability witness"
+                )
+                .await,
+                1,
+                "the first COMMIT was durable even though its acknowledgement was lost"
+            );
+
+            // A later empty transaction can roll back successfully. That says
+            // nothing about the previous COMMIT, so the Session must stay blocked.
+            expect_outcome(
+                session.connection().execute(&cx, "BEGIN", &[]).await,
+                "begin later empty transaction",
+            );
+            expect_unknown_commit(session.rollback(&cx).await);
+            let before = bodies.load(Ordering::Relaxed);
+            expect_unknown_commit(
+                session
+                    .with_retry(
+                        &cx,
+                        &sqlmodel_core::RetryPolicy::immediate().max_attempts(2),
+                        async |_, _| {
+                            bodies.fetch_add(1, Ordering::Relaxed);
+                            Outcome::Ok(())
+                        },
+                    )
+                    .await,
+            );
+            assert_eq!(bodies.load(Ordering::Relaxed), before);
+            assert_eq!(
+                count(
+                    &cx,
+                    &observer,
+                    "e2e_session_order_roots",
+                    "durable row after cleanup"
+                )
+                .await,
+                1
+            );
+            expect_outcome(
+                session
+                    .into_connection()
+                    .close(&cx)
+                    .await
+                    .map_or_else(Outcome::Err, Outcome::Ok),
+                "close writer",
+            );
+            expect_outcome(
+                observer
+                    .close(&cx)
+                    .await
+                    .map_or_else(Outcome::Err, Outcome::Ok),
+                "close observer",
+            );
+        });
+        sqlmodel_e2e::remove_db_family(&path);
+    }
 }
 
 /// Independent of the async runtime's deadline machinery. Completing a case

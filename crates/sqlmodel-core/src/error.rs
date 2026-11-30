@@ -123,6 +123,10 @@ pub enum TransactionErrorKind {
     /// An interrupted or failed Session attempt still owns transaction state.
     /// Explicit rollback must succeed before the Session can write again.
     RollbackRequired,
+    /// COMMIT was dispatched without an authoritative durability acknowledgement.
+    /// A later ROLLBACK cannot prove that the earlier transaction did not commit.
+    /// Inspect durable state before replaying work in a new Session.
+    CommitOutcomeUnknown,
     /// The connection cannot start a transaction in the requested
     /// [`crate::TransactionMode`] (for example `BEGIN CONCURRENT` on C SQLite).
     UnsupportedMode,
