@@ -182,13 +182,14 @@ impl TransactionOptions {
 /// SQL injection since parameters are handled separately from the SQL text.
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
-    /// Unique identifier for this prepared statement (driver-specific)
     id: u64,
-    /// The original SQL text
-    sql: String,
-    /// Number of expected parameters
     param_count: usize,
-    /// Column information for result rows (if available)
+    metadata: std::sync::Arc<PreparedStatementMetadata>,
+}
+
+#[derive(Debug)]
+struct PreparedStatementMetadata {
+    sql: String,
     columns: Option<Vec<String>>,
 }
 
@@ -200,9 +201,8 @@ impl PreparedStatement {
     pub fn new(id: u64, sql: String, param_count: usize) -> Self {
         Self {
             id,
-            sql,
             param_count,
-            columns: None,
+            metadata: std::sync::Arc::new(PreparedStatementMetadata { sql, columns: None }),
         }
     }
 
@@ -211,10 +211,20 @@ impl PreparedStatement {
     pub fn with_columns(id: u64, sql: String, param_count: usize, columns: Vec<String>) -> Self {
         Self {
             id,
-            sql,
             param_count,
-            columns: Some(columns),
+            metadata: std::sync::Arc::new(PreparedStatementMetadata {
+                sql,
+                columns: Some(columns),
+            }),
         }
+    }
+
+    /// Whether these handles refer to the same preparation. Cloning a handle
+    /// preserves its identity. Server statement IDs can repeat across connections
+    /// or after a statement has been closed.
+    #[must_use]
+    pub fn same_preparation(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.metadata, &other.metadata)
     }
 
     /// Get the statement ID.
@@ -226,7 +236,7 @@ impl PreparedStatement {
     /// Get the original SQL text.
     #[must_use]
     pub fn sql(&self) -> &str {
-        &self.sql
+        &self.metadata.sql
     }
 
     /// Get the expected number of parameters.
@@ -238,7 +248,7 @@ impl PreparedStatement {
     /// Get the column information, if available.
     #[must_use]
     pub fn columns(&self) -> Option<&[String]> {
-        self.columns.as_deref()
+        self.metadata.columns.as_deref()
     }
 
     /// Check if the provided parameters match the expected count.

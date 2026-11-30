@@ -94,8 +94,8 @@ pub const STATEMENT_CACHE_CAPACITY: usize = 64;
 #[derive(Debug, Clone)]
 struct PreparedStmtMeta {
     /// Server-assigned statement ID (stored for potential future use in close/reset)
-    #[allow(dead_code)]
     statement_id: u32,
+    handle: PreparedStatement,
     /// Parameter column definitions (for type encoding)
     params: Vec<ColumnDef>,
     /// Result column definitions (for binary decoding)
@@ -1562,7 +1562,11 @@ impl MySqlAsyncConnection {
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-        self.query_prepared_exchange(cx, &stmt, params).await
+        let meta = match self.prepared_meta(&stmt, params) {
+            Ok(meta) => meta,
+            Err(error) => return Outcome::Err(error),
+        };
+        self.query_prepared_exchange(&meta, params).await
     }
 
     /// Prepare `sql` once per connection. `Ok(None)` means the server refuses
@@ -1974,22 +1978,23 @@ impl MySqlAsyncConnection {
             }
         }
 
-        // Store metadata
-        let meta = PreparedStmtMeta {
-            statement_id: prep_ok.statement_id,
-            params: param_defs,
-            columns: column_defs.clone(),
-        };
-        self.prepared_stmts.insert(prep_ok.statement_id, meta);
-
-        // Return core PreparedStatement
-        let column_names: Vec<String> = column_defs.iter().map(|c| c.name.clone()).collect();
-        Outcome::Ok(PreparedStatement::with_columns(
+        let column_names = column_defs.iter().map(|c| c.name.clone()).collect();
+        let handle = PreparedStatement::with_columns(
             u64::from(prep_ok.statement_id),
             sql.to_string(),
-            prep_ok.num_params as usize,
+            param_defs.len(),
             column_names,
-        ))
+        );
+        self.prepared_stmts.insert(
+            prep_ok.statement_id,
+            PreparedStmtMeta {
+                statement_id: prep_ok.statement_id,
+                handle: handle.clone(),
+                params: param_defs,
+                columns: column_defs,
+            },
+        );
+        Outcome::Ok(handle)
     }
 
     /// Execute a prepared statement and return result rows (binary protocol).
@@ -2000,42 +2005,53 @@ impl MySqlAsyncConnection {
         params: &[Value],
     ) -> Outcome<Vec<Row>, Error> {
         await_cancellable(cx, async {
+            let meta = match self.prepared_meta(stmt, params) {
+                Ok(meta) => meta,
+                Err(error) => return Outcome::Err(error),
+            };
             let mut exchange = match MySqlExchangeGuard::new(self) {
                 Ok(exchange) => exchange,
                 Err(error) => return Outcome::Err(error),
             };
             let outcome = exchange
                 .connection
-                .query_prepared_exchange(cx, stmt, params)
+                .query_prepared_exchange(&meta, params)
                 .await;
             exchange.finish(outcome)
         })
         .await
     }
 
-    async fn query_prepared_exchange(
-        &mut self,
-        _cx: &Cx,
+    fn registered_statement(&self, stmt: &PreparedStatement) -> Option<&PreparedStmtMeta> {
+        let id = u32::try_from(stmt.id()).ok()?;
+        self.prepared_stmts
+            .get(&id)
+            .filter(|m| m.handle.same_preparation(stmt))
+    }
+
+    fn prepared_meta(
+        &self,
         stmt: &PreparedStatement,
         params: &[Value],
-    ) -> Outcome<Vec<Row>, Error> {
-        #[allow(clippy::cast_possible_truncation)] // Statement IDs are u32 in MySQL
-        let stmt_id = stmt.id() as u32;
-
-        // Look up metadata
-        let Some(meta) = self.prepared_stmts.get(&stmt_id).cloned() else {
-            return Outcome::Err(connection_error("Unknown prepared statement"));
-        };
-
-        // Verify param count
+    ) -> Result<PreparedStmtMeta, Error> {
+        let meta = self
+            .registered_statement(stmt)
+            .ok_or_else(|| connection_error("Unknown prepared statement"))?;
         if params.len() != meta.params.len() {
-            return Outcome::Err(connection_error(format!(
+            return Err(connection_error(format!(
                 "Expected {} parameters, got {}",
                 meta.params.len(),
                 params.len()
             )));
         }
+        Ok(meta.clone())
+    }
 
+    async fn query_prepared_exchange(
+        &mut self,
+        meta: &PreparedStmtMeta,
+        params: &[Value],
+    ) -> Outcome<Vec<Row>, Error> {
         if !self.is_ready() && self.state != ConnectionState::InTransaction {
             return Outcome::Err(connection_error("Connection not ready for query"));
         }
@@ -2044,7 +2060,8 @@ impl MySqlAsyncConnection {
         self.sequence_id = 0;
 
         // Build and send COM_STMT_EXECUTE (parameter types follow the values).
-        let packet = prepared::build_stmt_execute_packet(stmt_id, params, self.sequence_id);
+        let packet =
+            prepared::build_stmt_execute_packet(meta.statement_id, params, self.sequence_id);
         if let Outcome::Err(e) = self.write_packet_raw_async(&packet).await {
             return Outcome::Err(e);
         }
@@ -2107,9 +2124,7 @@ impl MySqlAsyncConnection {
     /// The server sends no acknowledgement. A complete write makes the
     /// connection reusable; dropping this operation during its write closes it.
     pub async fn close_prepared_async(&mut self, stmt: &PreparedStatement) {
-        #[allow(clippy::cast_possible_truncation)] // Statement IDs are u32 in MySQL
-        let stmt_id = stmt.id() as u32;
-        if !self.prepared_stmts.contains_key(&stmt_id) {
+        if self.registered_statement(stmt).is_none() {
             return;
         }
         let mut exchange = match MySqlExchangeGuard::new(self) {
@@ -2121,8 +2136,10 @@ impl MySqlAsyncConnection {
     }
 
     async fn close_prepared_exchange(&mut self, stmt: &PreparedStatement) -> Outcome<(), Error> {
-        #[allow(clippy::cast_possible_truncation)] // Statement IDs are u32 in MySQL
-        let stmt_id = stmt.id() as u32;
+        let Some(meta) = self.registered_statement(stmt) else {
+            return Outcome::Err(connection_error("Unknown prepared statement"));
+        };
+        let stmt_id = meta.statement_id;
         self.prepared_stmts.remove(&stmt_id);
         self.statement_cache
             .retain(|_, cached| cached.id() != stmt.id());
@@ -3924,18 +3941,17 @@ mod tests {
         let column = connection
             .parse_column_def(&column_payload())
             .expect("valid scripted column definition");
+        let handle = PreparedStatement::new(1, sql.to_string(), 1);
         connection.prepared_stmts.insert(
             1,
             PreparedStmtMeta {
                 statement_id: 1,
+                handle: handle.clone(),
                 params: vec![column.clone()],
                 columns: vec![column],
             },
         );
-        connection.statement_cache.insert(
-            sql.to_string(),
-            PreparedStatement::new(1, sql.to_string(), 1),
-        );
+        connection.statement_cache.insert(sql.to_string(), handle);
         connection.statement_order.push_back(sql.to_string());
     }
 
@@ -3984,7 +4000,7 @@ mod tests {
         cx: &Cx,
         action: &str,
     ) -> Outcome<(), Error> {
-        let stmt = PreparedStatement::new(1, "SELECT ?".to_string(), 1);
+        let prepared = conn.statement_cache.get("SELECT ?").cloned();
         match action {
             "query" => conn
                 .query_async(cx, "SELECT waiting", &[])
@@ -3996,11 +4012,11 @@ mod tests {
                 .map(|_| ()),
             "prepare" => conn.prepare_async(cx, "SELECT ?").await.map(|_| ()),
             "query_prepared" => conn
-                .query_prepared_async(cx, &stmt, &[Value::Int(1)])
+                .query_prepared_async(cx, prepared.as_ref().unwrap(), &[Value::Int(1)])
                 .await
                 .map(|_| ()),
             "execute_prepared" => conn
-                .execute_prepared_async(cx, &stmt, &[Value::Int(1)])
+                .execute_prepared_async(cx, prepared.as_ref().unwrap(), &[Value::Int(1)])
                 .await
                 .map(|_| ()),
             "parameterized" | "cached" => conn
@@ -4216,7 +4232,22 @@ mod tests {
             let cx = Cx::for_testing();
             let mut conn = server.connect_raw().await;
             seed_raw_prepared(&mut conn, "SELECT ?");
-            let stmt = PreparedStatement::new(1, "SELECT ?".to_string(), 1);
+            let stmt = conn.statement_cache["SELECT ?"].clone();
+            // A different preparation can have identical SQL, parameter count, and server ID.
+            // All three operations must leave this socket and its local registration untouched.
+            let other =
+                PreparedStatement::new(stmt.id(), stmt.sql().to_string(), stmt.param_count());
+            let params = [Value::Int(1)];
+            assert!(matches!(
+                conn.query_prepared_async(&cx, &other, &params).await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                conn.execute_prepared_async(&cx, &other, &params).await,
+                Outcome::Err(_)
+            ));
+            conn.close_prepared_async(&other).await;
+            assert!(conn.registered_statement(&stmt).is_some());
             // An unpolled borrowed operation has not touched the protocol.
             drop(conn.close_prepared_async(&stmt));
             assert!(conn.prepared_stmts.contains_key(&1));
@@ -4258,7 +4289,7 @@ mod tests {
                         Outcome::Err(Error::Connection(_))
                     ));
                 } else {
-                    let stmt = PreparedStatement::new(1, "SELECT ?".to_string(), 1);
+                    let stmt = conn.statement_cache["SELECT ?"].clone();
                     conn.close_prepared_async(&stmt).await;
                 }
                 assert_raw_closed(&conn);
@@ -4405,10 +4436,12 @@ mod tests {
                 run(async {
                     let cx = Cx::for_testing();
                     let conn = server.connect().await;
-                    if matches!(action, "query_prepared" | "execute_prepared") {
+                    let stmt = if matches!(action, "query_prepared" | "execute_prepared") {
                         seed_prepared(&conn, &cx, "SELECT ?").await;
-                    }
-                    let stmt = PreparedStatement::new(1, "SELECT ?".to_string(), 1);
+                        ok(lock_owned(Arc::clone(&conn.inner), &cx).await).statement_cache["SELECT ?"].clone()
+                    } else {
+                        PreparedStatement::new(1, "SELECT ?".to_string(), 1)
+                    };
                     let mut operation = Box::pin(async {
                         match action {
                             "query" => conn.query(&cx, "SELECT waiting", &[]).await.map(|_| ()),

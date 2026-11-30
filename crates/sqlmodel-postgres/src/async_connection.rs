@@ -322,6 +322,7 @@ pub struct PgAsyncConnection {
 
 #[derive(Debug, Clone)]
 struct PgPreparedMeta {
+    handle: PreparedStatement,
     name: String,
     param_type_oids: Vec<u32>,
 }
@@ -881,27 +882,24 @@ impl PgAsyncConnection {
         }
 
         let param_type_oids = param_type_oids.unwrap_or_default();
-        self.prepared.insert(
-            stmt_id,
-            PgPreparedMeta {
-                name: stmt_name,
-                param_type_oids: param_type_oids.clone(),
-            },
-        );
-
-        match columns {
-            Some(cols) => Outcome::Ok(PreparedStatement::with_columns(
+        let handle = match columns {
+            Some(cols) => PreparedStatement::with_columns(
                 stmt_id,
                 sql.to_string(),
                 param_type_oids.len(),
                 cols,
-            )),
-            None => Outcome::Ok(PreparedStatement::new(
-                stmt_id,
-                sql.to_string(),
-                param_type_oids.len(),
-            )),
-        }
+            ),
+            None => PreparedStatement::new(stmt_id, sql.to_string(), param_type_oids.len()),
+        };
+        self.prepared.insert(
+            stmt_id,
+            PgPreparedMeta {
+                handle: handle.clone(),
+                name: stmt_name,
+                param_type_oids,
+            },
+        );
+        Outcome::Ok(handle)
     }
 
     pub async fn query_prepared_async(
@@ -910,7 +908,11 @@ impl PgAsyncConnection {
         stmt: &PreparedStatement,
         params: &[Value],
     ) -> Outcome<Vec<Row>, Error> {
-        let meta = match self.prepared.get(&stmt.id()) {
+        let meta = match self
+            .prepared
+            .get(&stmt.id())
+            .filter(|m| m.handle.same_preparation(stmt))
+        {
             Some(m) => m.clone(),
             None => {
                 return Outcome::Err(query_error_msg(
@@ -945,7 +947,11 @@ impl PgAsyncConnection {
         stmt: &PreparedStatement,
         params: &[Value],
     ) -> Outcome<u64, Error> {
-        let meta = match self.prepared.get(&stmt.id()) {
+        let meta = match self
+            .prepared
+            .get(&stmt.id())
+            .filter(|m| m.handle.same_preparation(stmt))
+        {
             Some(m) => m.clone(),
             None => {
                 return Outcome::Err(query_error_msg(
@@ -3255,6 +3261,17 @@ mod tests {
                 other => panic!("prepare: {other:?}"),
             };
             assert_eq!(statement.param_count(), 2);
+            let unrelated = PreparedStatement::new(statement.id(), SQL.to_string(), 2);
+            let two = [Value::Null, Value::Null];
+            assert!(matches!(
+                connection.query_prepared(&cx, &unrelated, &two).await,
+                Outcome::Err(Error::Query(error)) if error.message.contains("Unknown prepared")
+            ));
+            assert!(matches!(
+                connection.execute_prepared(&cx, &unrelated, &two).await,
+                Outcome::Err(Error::Query(error)) if error.message.contains("Unknown prepared")
+            ));
+            let statement = statement.clone();
             assert!(matches!(
                 connection.query_prepared(&cx, &statement, &[Value::Null]).await,
                 Outcome::Err(Error::Query(error)) if error.message.contains("expects 2 params")
