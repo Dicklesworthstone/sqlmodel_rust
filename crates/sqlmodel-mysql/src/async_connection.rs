@@ -218,8 +218,13 @@ async fn await_cancellable<T>(
         }
         if cancelled.as_mut().poll(task_cx).is_ready() {
             return Poll::Ready(Outcome::Cancelled(
-                cx.cancel_reason()
-                    .unwrap_or_else(|| CancelReason::user("MySQL operation cancelled")),
+                cx.cancel_reason().unwrap_or_else(|| {
+                    if deadline.is_some_and(|deadline| cx.now() >= deadline) {
+                        CancelReason::deadline()
+                    } else {
+                        CancelReason::user("MySQL operation cancelled")
+                    }
+                }),
             ));
         }
         Poll::Pending
@@ -239,6 +244,25 @@ async fn lock_owned<T>(mutex: Arc<Mutex<T>>, cx: &Cx) -> Outcome<OwnedMutexGuard
             Err(error) => Outcome::Err(disconnected_error(format!(
                 "Failed to acquire MySQL connection lock: {error}"
             ))),
+        }
+    })
+    .await
+}
+
+/// Apply one timeout to the complete startup, including DNS, TLS, and auth.
+/// The owned startup future drops its socket before returning an interruption.
+async fn await_connect<T>(
+    cx: &Cx,
+    timeout: std::time::Duration,
+    future: impl Future<Output = Outcome<T, Error>>,
+) -> Outcome<T, Error> {
+    await_cancellable(cx, async {
+        if timeout.is_zero() {
+            return Outcome::Err(Error::Timeout);
+        }
+        match asupersync::time::timeout(cx.now(), timeout, future).await {
+            Ok(outcome) => outcome,
+            Err(_) => Outcome::Err(Error::Timeout),
         }
     })
     .await
@@ -444,38 +468,18 @@ impl MySqlAsyncConnection {
     /// 2. Receive server handshake
     /// 3. Send handshake response with authentication
     /// 4. Handle auth result (possibly auth switch)
-    pub async fn connect(_cx: &Cx, config: MySqlConfig) -> Outcome<Self, Error> {
-        // Use async TCP connect
+    ///
+    /// The caller's cancellation and budget cover the whole startup, as does
+    /// the configured timeout, including DNS, TCP, TLS, and authentication.
+    pub async fn connect(cx: &Cx, config: MySqlConfig) -> Outcome<Self, Error> {
+        await_connect(cx, config.connect_timeout, Self::connect_inner(config)).await
+    }
+
+    async fn connect_inner(config: MySqlConfig) -> Outcome<Self, Error> {
         let addr = config.socket_addr();
-        // `host` may be a hostname ("localhost") or a literal IP; resolve
-        // through the OS resolver so both work. The first resolved address
-        // wins, matching the blocking driver's behavior.
-        let socket_addr: std::net::SocketAddr = if let Ok(a) = addr.parse() {
-            a
-        } else {
-            use std::net::ToSocketAddrs;
-            let mut candidates = match addr.to_socket_addrs() {
-                Ok(candidates) => candidates,
-                Err(e) => {
-                    return Outcome::Err(Error::Connection(ConnectionError {
-                        kind: ConnectionErrorKind::Connect,
-                        message: format!("Failed to resolve {}: {}", addr, e),
-                        source: Some(Box::new(e)),
-                    }));
-                }
-            };
-            match candidates.next() {
-                Some(a) => a,
-                None => {
-                    return Outcome::Err(Error::Connection(ConnectionError {
-                        kind: ConnectionErrorKind::Connect,
-                        message: format!("host {} resolved to no addresses", addr),
-                        source: None,
-                    }));
-                }
-            }
-        };
-        let stream = match TcpStream::connect_timeout(socket_addr, config.connect_timeout).await {
+        // Runtime DNS does not block the executor and tries every resolved
+        // address. The tuple also handles IPv6 literals without ambiguity.
+        let stream = match TcpStream::connect((config.host.clone(), config.port)).await {
             Ok(s) => s,
             Err(e) => {
                 let kind = if e.kind() == io::ErrorKind::ConnectionRefused {
@@ -1368,17 +1372,17 @@ impl MySqlAsyncConnection {
                 return Outcome::Err(protocol_error("Empty authentication response"));
             }
 
-            #[allow(clippy::cast_possible_truncation)] // MySQL packets are max 16MB
-            match PacketType::from_first_byte(payload[0], payload.len() as u32) {
-                PacketType::Ok => {
-                    let mut reader = PacketReader::new(&payload);
-                    if let Some(ok) = reader.parse_ok_packet() {
-                        self.status_flags = ok.status_flags;
-                        self.affected_rows = ok.affected_rows;
-                    }
-                    return Outcome::Ok(());
+            // During authentication 0xFE is AuthSwitchRequest, regardless of
+            // payload length. Result-set EOF classification would reject real
+            // plugin names and nonces because those packets exceed nine bytes.
+            match payload[0] {
+                0x00 => {
+                    return match self.apply_ok_packet(&payload) {
+                        Ok(()) => Outcome::Ok(()),
+                        Err(error) => Outcome::Err(error),
+                    };
                 }
-                PacketType::Error => {
+                0xff => {
                     let mut reader = PacketReader::new(&payload);
                     let Some(err) = reader.parse_err_packet() else {
                         return Outcome::Err(protocol_error("Invalid error packet"));
@@ -1388,7 +1392,7 @@ impl MySqlAsyncConnection {
                         err.error_message, err.error_code
                     )));
                 }
-                PacketType::Eof => {
+                0xfe => {
                     // Auth switch request - handle inline to avoid recursion
                     let data = &payload[1..];
                     let mut reader = PacketReader::new(data);
@@ -1398,7 +1402,20 @@ impl MySqlAsyncConnection {
                     };
 
                     let auth_data = reader.read_rest();
+                    // Preserve a 20-byte binary nonce, including a final zero;
+                    // only discard the optional 21st protocol terminator.
+                    let auth_data = if auth_data.len() == 21 && auth_data.last() == Some(&0) {
+                        &auth_data[..20]
+                    } else {
+                        auth_data
+                    };
                     let response = self.compute_auth_response(&plugin, auth_data);
+                    if let Some(server_caps) = self.server_caps.as_mut() {
+                        // Full caching_sha2 authentication must encrypt using
+                        // the switched nonce, not the original greeting nonce.
+                        server_caps.auth_plugin = plugin;
+                        server_caps.auth_data = auth_data.to_vec();
+                    }
 
                     if let Outcome::Err(e) = self.write_packet_async(&response).await {
                         return Outcome::Err(e);
@@ -3089,8 +3106,10 @@ impl TransactionOps for SharedMySqlTransaction<'_> {
 mod tests {
     use super::*;
     use asupersync::runtime::RuntimeBuilder;
+    use asupersync::{Budget, CancelKind, LabConfig, LabRuntime, Time};
     use std::net::{SocketAddr, TcpListener};
     use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{self, Receiver};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
@@ -3101,6 +3120,480 @@ mod tests {
 
     const IDLE_STATUS: u16 = SERVER_STATUS_AUTOCOMMIT;
     const ACTIVE_STATUS: u16 = SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_IN_TRANS;
+
+    struct Dropped(Arc<AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn run_connect_lab<F, Fut>(budget: Budget, test: F)
+    where
+        F: FnOnce(Cx) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut runtime = LabRuntime::new(LabConfig::new(0x4d79).max_steps(100_000));
+        let region = runtime.state.create_root_region(Budget::INFINITE);
+        let completed = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&completed);
+        let (task, _) = runtime
+            .state
+            .create_task(region, budget, async move {
+                test(Cx::current().expect("lab task has a context")).await;
+                observed.store(true, Ordering::Release);
+            })
+            .expect("spawn connection deadline regression");
+        runtime.scheduler.lock().schedule(task, 0);
+        runtime.run_with_auto_advance();
+        assert!(
+            completed.load(Ordering::Acquire),
+            "connection deadline regression must reach every assertion"
+        );
+    }
+
+    #[test]
+    fn lab_connect_timeout_is_shared_across_startup_phases() {
+        run_connect_lab(Budget::INFINITE, |cx| async move {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let resource = Dropped(Arc::clone(&dropped));
+            let phases = AtomicUsize::new(0);
+            let startup = async {
+                let _resource = resource;
+                for _ in 0..3 {
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(40)).await;
+                    phases.fetch_add(1, Ordering::Relaxed);
+                }
+                Outcome::<(), Error>::Ok(())
+            };
+            let mut connect = Box::pin(await_connect(&cx, Duration::from_millis(100), startup));
+            assert!(matches!(
+                connect.as_mut().await,
+                Outcome::Err(Error::Timeout)
+            ));
+            assert_eq!(cx.now(), Time::from_millis(100));
+            assert_eq!(phases.load(Ordering::Relaxed), 2);
+            assert!(
+                dropped.load(Ordering::Acquire),
+                "startup resources must drop while the completed future is retained"
+            );
+        });
+    }
+
+    #[test]
+    fn lab_connect_request_deadline_precedes_configured_timeout() {
+        run_connect_lab(
+            Budget::new().with_deadline(Time::from_millis(60)),
+            |cx| async move {
+                let dropped = Arc::new(AtomicBool::new(false));
+                let resource = Dropped(Arc::clone(&dropped));
+                let startup = async {
+                    let _resource = resource;
+                    std::future::pending::<Outcome<(), Error>>().await
+                };
+                let mut connect = Box::pin(await_connect(&cx, Duration::from_millis(100), startup));
+                assert!(matches!(
+                    connect.as_mut().await,
+                    Outcome::Cancelled(reason) if reason.kind == CancelKind::Deadline
+                ));
+                assert_eq!(cx.now(), Time::from_millis(60));
+                assert!(dropped.load(Ordering::Acquire));
+            },
+        );
+    }
+
+    #[test]
+    fn lab_connect_zero_timeout_drops_unpolled_startup() {
+        run_connect_lab(Budget::INFINITE, |cx| async move {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let resource = Dropped(Arc::clone(&dropped));
+            let polled = AtomicBool::new(false);
+            let startup = async {
+                let _resource = resource;
+                polled.store(true, Ordering::Release);
+                Outcome::<(), Error>::Ok(())
+            };
+            let mut connect = Box::pin(await_connect(&cx, Duration::ZERO, startup));
+            assert!(matches!(
+                connect.as_mut().await,
+                Outcome::Err(Error::Timeout)
+            ));
+            assert!(!polled.load(Ordering::Acquire));
+            assert!(dropped.load(Ordering::Acquire));
+            assert_eq!(cx.now(), Time::ZERO);
+        });
+    }
+
+    const GREETING_NONCE: &[u8; 20] = b"12345678abcdefgh1234";
+    const SWITCH_NONCE: &[u8; 20] = b"switched-nonce-1234\0";
+
+    fn greeting_payload(tls: bool) -> Vec<u8> {
+        let flags = capabilities::CLIENT_PROTOCOL_41
+            | capabilities::CLIENT_SECURE_CONNECTION
+            | capabilities::CLIENT_PLUGIN_AUTH
+            | if tls { capabilities::CLIENT_SSL } else { 0 };
+        let capability_bytes = flags.to_le_bytes();
+        let mut writer = PacketWriter::new();
+        writer.write_u8(10);
+        writer.write_null_string("8.4.0-scripted");
+        writer.write_u32_le(42);
+        writer.write_bytes(&GREETING_NONCE[..8]);
+        writer.write_u8(0);
+        writer.write_bytes(&capability_bytes[..2]);
+        writer.write_u8(charset::UTF8MB4_0900_AI_CI);
+        writer.write_bytes(&IDLE_STATUS.to_le_bytes());
+        writer.write_bytes(&capability_bytes[2..]);
+        writer.write_u8(21);
+        writer.write_zeros(10);
+        writer.write_bytes(&GREETING_NONCE[8..]);
+        writer.write_u8(0);
+        writer.write_null_string(auth::plugins::MYSQL_NATIVE_PASSWORD);
+        writer.into_bytes()
+    }
+
+    fn auth_switch_payload(terminated: bool) -> Vec<u8> {
+        let mut writer = PacketWriter::new();
+        writer.write_u8(0xfe);
+        writer.write_null_string(auth::plugins::CACHING_SHA2_PASSWORD);
+        writer.write_bytes(SWITCH_NONCE);
+        if terminated {
+            writer.write_u8(0);
+        }
+        writer.into_bytes()
+    }
+
+    fn write_startup_packet(stream: &mut StdTcpStream, sequence: u8, payload: &[u8]) {
+        let writer = PacketWriter::new();
+        stream
+            .write_all(&writer.build_packet_from_payload(payload, sequence))
+            .expect("write scripted startup packet");
+    }
+
+    fn read_startup_packet(stream: &mut StdTcpStream, sequence: u8) -> Vec<u8> {
+        let mut header = [0; 4];
+        stream.read_exact(&mut header).expect("startup packet header");
+        assert_eq!(header[3], sequence, "startup packet sequence");
+        let length = usize::from(header[0])
+            | (usize::from(header[1]) << 8)
+            | (usize::from(header[2]) << 16);
+        assert!(length <= 65_536, "bounded scripted packet");
+        let mut payload = vec![0; length];
+        stream
+            .read_exact(&mut payload)
+            .expect("startup packet payload");
+        payload
+    }
+
+    fn startup_peer(
+        script: impl FnOnce(&mut StdTcpStream) + Send + 'static,
+    ) -> (MySqlConfig, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind startup peer");
+        let config = MySqlConfig::new()
+            .host("127.0.0.1")
+            .port(listener.local_addr().expect("startup peer address").port())
+            .user("test")
+            .password("test-password")
+            .connect_timeout(Duration::from_secs(2));
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept startup connection");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("startup read watchdog");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .expect("startup write watchdog");
+            script(&mut stream);
+            let mut byte = [0];
+            match stream.read(&mut byte) {
+                Ok(0) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ) => {}
+                other => panic!("startup must release its socket: {other:?}"),
+            }
+        });
+        (config, server)
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum StartupPause {
+        Greeting,
+        HandshakeResponse,
+        AuthSwitch,
+        PublicKey,
+        #[cfg(feature = "tls")]
+        TlsHandshake,
+    }
+
+    fn startup_pauses() -> Vec<StartupPause> {
+        vec![
+            StartupPause::Greeting,
+            StartupPause::HandshakeResponse,
+            StartupPause::AuthSwitch,
+            StartupPause::PublicKey,
+            #[cfg(feature = "tls")]
+            StartupPause::TlsHandshake,
+        ]
+    }
+
+    fn stalled_startup(pause: StartupPause, cancel: Option<Cx>) -> (MySqlConfig, JoinHandle<()>) {
+        #[cfg(feature = "tls")]
+        let tls = matches!(pause, StartupPause::TlsHandshake);
+        #[cfg(not(feature = "tls"))]
+        let tls = false;
+        let (config, server) = startup_peer(move |stream| {
+            if !matches!(pause, StartupPause::Greeting) {
+                write_startup_packet(stream, 0, &greeting_payload(tls));
+                let response = read_startup_packet(stream, 1);
+                if tls {
+                    assert_eq!(response.len(), 32, "client sent SSLRequest");
+                    let flags = u32::from_le_bytes(response[..4].try_into().expect("capabilities"));
+                    assert_ne!(flags & capabilities::CLIENT_SSL, 0);
+                    let mut record = [0; 5];
+                    stream.read_exact(&mut record).expect("TLS record header");
+                    assert_eq!(record[0], 22, "client sent a handshake record");
+                    let length = usize::from(u16::from_be_bytes([record[3], record[4]]));
+                    assert!(length > 0);
+                    let mut hello = vec![0; length];
+                    stream.read_exact(&mut hello).expect("TLS ClientHello");
+                    assert_eq!(hello[0], 1, "client sent ClientHello");
+                } else if matches!(pause, StartupPause::AuthSwitch | StartupPause::PublicKey) {
+                    write_startup_packet(stream, 2, &auth_switch_payload(true));
+                    let response = read_startup_packet(stream, 3);
+                    assert_eq!(
+                        response,
+                        auth::caching_sha2_password("test-password", SWITCH_NONCE)
+                    );
+                    if matches!(pause, StartupPause::PublicKey) {
+                        write_startup_packet(
+                            stream,
+                            4,
+                            &[0x01, auth::caching_sha2::PERFORM_FULL_AUTH],
+                        );
+                        assert_eq!(
+                            read_startup_packet(stream, 5),
+                            [auth::caching_sha2::REQUEST_PUBLIC_KEY]
+                        );
+                    }
+                } else {
+                    assert!(response.len() > 32, "client sent HandshakeResponse");
+                }
+            }
+            if let Some(cx) = cancel {
+                cx.cancel_with(CancelKind::User, Some("cancel MySQL startup"));
+            }
+        });
+        let config = if tls {
+            config.ssl_mode(crate::config::SslMode::Required)
+        } else {
+            config
+        };
+        (config, server)
+    }
+
+    #[test]
+    fn connect_cancelled_context_never_opens_a_socket() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        cx.cancel_with(CancelKind::User, Some("cancel before connect"));
+        let config = MySqlConfig::new()
+            .host("127.0.0.1")
+            .port(listener.local_addr().expect("listener address").port());
+        let result = runtime.block_on(asupersync::time::timeout(
+            asupersync::time::wall_now(),
+            Duration::from_secs(2),
+            MySqlAsyncConnection::connect(&cx, config),
+        ));
+        assert!(matches!(
+            result.expect("pre-cancelled connect must complete promptly"),
+            Outcome::Cancelled(reason) if Some(&reason) == cx.cancel_reason().as_ref()
+        ));
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn connect_cancellation_closes_sockets_in_every_startup_phase() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for pause in startup_pauses() {
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            let (config, server) = stalled_startup(pause, Some(cx.clone()));
+            runtime.block_on(async {
+                let mut connect = Box::pin(MySqlAsyncConnection::connect(&cx, config));
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(2),
+                    connect.as_mut(),
+                )
+                .await
+                .expect("startup cancellation must wake pending wire I/O");
+                assert!(
+                    matches!(result, Outcome::Cancelled(reason) if Some(&reason) == cx.cancel_reason().as_ref()),
+                    "phase {pause:?} must preserve request cancellation"
+                );
+                server.join().expect("server observed cancellation cleanup");
+            });
+        }
+    }
+
+    #[test]
+    fn connect_timeout_closes_sockets_in_every_startup_phase() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for pause in startup_pauses() {
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            let (config, server) = stalled_startup(pause, None);
+            let config = config.connect_timeout(Duration::from_millis(250));
+            runtime.block_on(async {
+                let mut connect = Box::pin(MySqlAsyncConnection::connect(&cx, config));
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(2),
+                    connect.as_mut(),
+                )
+                .await
+                .expect("configured timeout must cover every startup phase");
+                assert!(
+                    matches!(result, Outcome::Err(Error::Timeout)),
+                    "phase {pause:?} must expire the configured timeout"
+                );
+                server.join().expect("server observed timeout cleanup");
+            });
+        }
+    }
+
+    #[test]
+    fn connect_handles_auth_switch_and_keeps_the_new_nonce() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for terminated in [false, true] {
+            let (config, server) = startup_peer(move |stream| {
+                write_startup_packet(stream, 0, &greeting_payload(false));
+                assert!(read_startup_packet(stream, 1).len() > 32);
+                write_startup_packet(stream, 2, &auth_switch_payload(terminated));
+                assert_eq!(
+                    read_startup_packet(stream, 3),
+                    auth::caching_sha2_password("test-password", SWITCH_NONCE)
+                );
+                write_startup_packet(
+                    stream,
+                    4,
+                    &[0x01, auth::caching_sha2::FAST_AUTH_SUCCESS],
+                );
+                write_startup_packet(stream, 5, &ok_payload(IDLE_STATUS));
+                assert_eq!(read_startup_packet(stream, 0), [Command::Quit as u8]);
+            });
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            runtime.block_on(async {
+                // localhost may resolve to IPv6 first; this peer is IPv4 only.
+                let connection = ok(MySqlAsyncConnection::connect(&cx, config.host("localhost")).await);
+                assert_eq!(connection.state, ConnectionState::Ready);
+                let capabilities = connection.server_caps.as_ref().expect("server capabilities");
+                assert_eq!(capabilities.auth_plugin, auth::plugins::CACHING_SHA2_PASSWORD);
+                assert_eq!(capabilities.auth_data, SWITCH_NONCE);
+                connection.close_async(&cx).await.expect("close connection");
+                server.join().expect("server observed successful authentication");
+            });
+        }
+    }
+
+    #[test]
+    fn connect_rejects_malformed_ok_and_preserves_authentication_errors() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for malformed in [false, true] {
+            let (config, server) = startup_peer(move |stream| {
+                write_startup_packet(stream, 0, &greeting_payload(false));
+                assert!(read_startup_packet(stream, 1).len() > 32);
+                let reply = if malformed { vec![0x00] } else { error_payload() };
+                write_startup_packet(stream, 2, &reply);
+            });
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            runtime.block_on(async {
+                match MySqlAsyncConnection::connect(&cx, config).await {
+                    Outcome::Err(Error::Protocol(_)) if malformed => {}
+                    Outcome::Err(Error::Connection(error)) if !malformed => {
+                        assert_eq!(error.kind, ConnectionErrorKind::Authentication);
+                        assert!(error.message.contains("scripted statement error"));
+                    }
+                    other => panic!("malformed={malformed}: unexpected connect result {other:?}"),
+                }
+                server.join().expect("server observed rejected startup cleanup");
+            });
+        }
+    }
+
+    #[test]
+    fn sync_connect_handles_auth_switch() {
+        for terminated in [false, true] {
+            let (config, server) = startup_peer(move |stream| {
+                write_startup_packet(stream, 0, &greeting_payload(false));
+                assert!(read_startup_packet(stream, 1).len() > 32);
+                write_startup_packet(stream, 2, &auth_switch_payload(terminated));
+                assert_eq!(
+                    read_startup_packet(stream, 3),
+                    auth::caching_sha2_password("test-password", SWITCH_NONCE)
+                );
+                write_startup_packet(stream, 4, &[0x01, auth::caching_sha2::FAST_AUTH_SUCCESS]);
+                write_startup_packet(stream, 5, &ok_payload(IDLE_STATUS));
+                assert_eq!(read_startup_packet(stream, 0), [Command::Quit as u8]);
+            });
+            let connection =
+                crate::connection::MySqlConnection::connect(config).expect("authenticate sync client");
+            assert!(connection.is_ready());
+            assert_eq!(connection.affected_rows(), 1);
+            connection.close().expect("close sync connection");
+            server.join().expect("server observed sync authentication");
+        }
+    }
+
+    #[test]
+    fn sync_connect_rejects_invalid_authentication_acknowledgements() {
+        for after_fast_auth in [false, true] {
+            for (reply, authentication_error) in [
+                (vec![0x00], false),
+                // Unknown AuthMoreData status that happens to parse as an OK
+                // body must never authorize a connection.
+                (vec![0x01, 0x05, 0, 2, 0, 0, 0], false),
+                (error_payload(), true),
+            ] {
+                let (config, server) = startup_peer(move |stream| {
+                    write_startup_packet(stream, 0, &greeting_payload(false));
+                    assert!(read_startup_packet(stream, 1).len() > 32);
+                    let sequence = if after_fast_auth {
+                        write_startup_packet(stream, 2, &auth_switch_payload(true));
+                        assert_eq!(
+                            read_startup_packet(stream, 3),
+                            auth::caching_sha2_password("test-password", SWITCH_NONCE)
+                        );
+                        write_startup_packet(
+                            stream,
+                            4,
+                            &[0x01, auth::caching_sha2::FAST_AUTH_SUCCESS],
+                        );
+                        5
+                    } else {
+                        2
+                    };
+                    write_startup_packet(stream, sequence, &reply);
+                });
+                match crate::connection::MySqlConnection::connect(config) {
+                    Err(Error::Connection(error)) if authentication_error => {
+                        assert_eq!(error.kind, ConnectionErrorKind::Authentication);
+                        assert!(error.message.contains("scripted statement error"));
+                    }
+                    Err(Error::Protocol(_)) if !authentication_error => {}
+                    other => panic!(
+                        "after_fast_auth={after_fast_auth}: invalid auth result {other:?}"
+                    ),
+                }
+                server.join().expect("server observed rejected sync startup");
+            }
+        }
+    }
 
     enum ScriptReply {
         Packets(Vec<Vec<u8>>),

@@ -53,7 +53,8 @@ pub struct PgConfig {
     pub database: String,
     /// Application name (visible in pg_stat_activity)
     pub application_name: Option<String>,
-    /// Connection timeout
+    /// Connection timeout. Async connections share this budget across DNS,
+    /// TCP, TLS negotiation, authentication, and startup messages.
     pub connect_timeout: Duration,
     /// SSL mode
     pub ssl_mode: SslMode,
@@ -113,7 +114,7 @@ impl PgConfig {
         self
     }
 
-    /// Set the connection timeout.
+    /// Set the connection timeout, including all async startup phases.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
         self

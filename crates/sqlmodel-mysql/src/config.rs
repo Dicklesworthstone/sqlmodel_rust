@@ -126,7 +126,8 @@ pub struct MySqlConfig {
     pub database: Option<String>,
     /// Character set (default: utf8mb4)
     pub charset: u8,
-    /// Connection timeout
+    /// Connection timeout. For async connections this bounds the complete
+    /// startup, including DNS, TCP, TLS, and authentication.
     pub connect_timeout: Duration,
     /// SSL mode
     pub ssl_mode: SslMode,

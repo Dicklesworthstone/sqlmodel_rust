@@ -443,17 +443,21 @@ impl MySqlConnection {
             return Err(protocol_error("Empty authentication response"));
         }
 
-        match PacketType::from_first_byte(payload[0], payload.len() as u32) {
-            PacketType::Ok => {
-                // Auth successful
+        // AuthSwitchRequest uses 0xFE regardless of packet length. The
+        // result-set EOF classifier is not valid during authentication.
+        match payload[0] {
+            0x00 => {
                 let mut reader = PacketReader::new(&payload);
-                if let Some(ok) = reader.parse_ok_packet() {
-                    self.status_flags = ok.status_flags;
-                    self.affected_rows = ok.affected_rows;
-                }
+                let ok = reader
+                    .parse_ok_packet()
+                    .ok_or_else(|| protocol_error("Invalid MySQL OK response"))?;
+                self.status_flags = ok.status_flags;
+                self.affected_rows = ok.affected_rows;
+                self.last_insert_id = ok.last_insert_id;
+                self.warnings = ok.warnings;
                 Ok(())
             }
-            PacketType::Error => {
+            0xff => {
                 let mut reader = PacketReader::new(&payload);
                 let err = reader
                     .parse_err_packet()
@@ -463,7 +467,7 @@ impl MySqlConnection {
                     err.error_message, err.error_code
                 )))
             }
-            PacketType::Eof => {
+            0xfe => {
                 // Auth switch request - need to re-authenticate with different plugin
                 self.handle_auth_switch(&payload[1..])
             }
@@ -486,9 +490,20 @@ impl MySqlConnection {
 
         // Auth data
         let auth_data = reader.read_rest();
+        // A binary nonce can itself end in zero; only remove an optional
+        // terminator beyond the complete 20-byte nonce.
+        let auth_data = if auth_data.len() == 21 && auth_data.last() == Some(&0) {
+            &auth_data[..20]
+        } else {
+            auth_data
+        };
 
         // Compute new auth response
         let response = self.compute_auth_response(&plugin, auth_data);
+        if let Some(server_caps) = self.server_caps.as_mut() {
+            server_caps.auth_plugin = plugin;
+            server_caps.auth_data = auth_data.to_vec();
+        }
 
         // Send auth response
         self.write_packet(&response)?;
@@ -511,13 +526,9 @@ impl MySqlConnection {
 
         match data[0] {
             auth::caching_sha2::FAST_AUTH_SUCCESS => {
-                // Fast auth succeeded, read final OK
-                let (payload, _) = self.read_packet()?;
-                let mut reader = PacketReader::new(&payload);
-                if let Some(ok) = reader.parse_ok_packet() {
-                    self.status_flags = ok.status_flags;
-                }
-                Ok(())
+                // Fast auth is not the final acknowledgement. Validate the
+                // following packet and preserve a server authentication error.
+                self.handle_auth_result()
             }
             auth::caching_sha2::PERFORM_FULL_AUTH => {
                 // Full auth needed - in the sync driver we don't support TLS, so we must use RSA.
@@ -546,19 +557,10 @@ impl MySqlConnection {
                 self.write_packet(&encrypted)?;
                 self.handle_auth_result()
             }
-            _ => {
-                // Unknown - try to parse as OK packet
-                let mut reader = PacketReader::new(data);
-                if let Some(ok) = reader.parse_ok_packet() {
-                    self.status_flags = ok.status_flags;
-                    Ok(())
-                } else {
-                    Err(protocol_error(format!(
-                        "Unknown auth response: {:02X}",
-                        data[0]
-                    )))
-                }
-            }
+            _ => Err(protocol_error(format!(
+                "Unknown auth response: {:02X}",
+                data[0]
+            ))),
         }
     }
 
