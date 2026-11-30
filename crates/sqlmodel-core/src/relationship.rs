@@ -979,6 +979,12 @@ impl<T: Model> RelatedMany<T> {
         self.loaded.get().map_or([].iter(), |v| v.iter())
     }
 
+    /// Mark this collection as unloaded while retaining its key metadata and pending operations.
+    /// The next batch load reads current membership from the database.
+    pub fn reset(&mut self) {
+        self.loaded.take();
+    }
+
     /// Get the FK column name.
     #[must_use]
     pub fn fk_column(&self) -> &'static str {

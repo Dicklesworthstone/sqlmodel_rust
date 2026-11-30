@@ -623,12 +623,6 @@ fn build_relationship_batch_select(
     keys: &[Value],
     aliases: &[String],
 ) -> Result<(String, Vec<Value>), Error> {
-    if pk_columns.is_empty() || keys.is_empty() {
-        return Err(Error::Custom(format!(
-            "batch relationship lookup on {table_name} requires primary-key columns and values"
-        )));
-    }
-
     let table = dialect.quote_table(table_name);
     let columns: Vec<_> = pk_columns
         .iter()
@@ -641,51 +635,7 @@ fn build_relationship_batch_select(
             }
         })
         .collect();
-    let mut params = Vec::new();
-    let mut predicates = Vec::with_capacity(keys.len());
-    for key in keys {
-        let values = if pk_columns.len() == 1 {
-            std::slice::from_ref(key)
-        } else if let Value::Array(values) = key {
-            values.as_slice()
-        } else {
-            return Err(Error::Custom(format!(
-                "batch relationship lookup on {table_name} requires complete composite key tuples"
-            )));
-        };
-        if values.len() != pk_columns.len()
-            || values
-                .iter()
-                .any(|value| matches!(value, Value::Null | Value::Default))
-        {
-            return Err(Error::Custom(format!(
-                "batch relationship lookup on {table_name} requires {} concrete primary-key values per tuple",
-                pk_columns.len()
-            )));
-        }
-
-        let mut components = Vec::with_capacity(pk_columns.len());
-        for (column, value) in columns.iter().zip(values) {
-            params.push(value.clone());
-            let placeholder = dialect.placeholder(params.len());
-            if pk_columns.len() == 1 {
-                components.push(placeholder);
-            } else {
-                components.push(format!("{column} = {placeholder}"));
-            }
-        }
-        predicates.push(if pk_columns.len() == 1 {
-            components.join("")
-        } else {
-            format!("({})", components.join(" AND "))
-        });
-    }
-
-    let predicate = if let [column] = columns.as_slice() {
-        format!("{column} IN ({})", predicates.join(", "))
-    } else {
-        predicates.join(" OR ")
-    };
+    let (predicate, params) = relationship_batch_predicate(dialect, table_name, &columns, keys)?;
     let mut projection = "*".to_string();
     for (column, alias) in columns.iter().zip(aliases) {
         projection.push_str(&format!(
@@ -697,6 +647,77 @@ fn build_relationship_batch_select(
         format!("SELECT {projection} FROM {table} WHERE {predicate}"),
         params,
     ))
+}
+
+#[allow(clippy::result_large_err)]
+fn relationship_batch_predicate(
+    dialect: sqlmodel_core::Dialect,
+    table_name: &str,
+    columns: &[String],
+    keys: &[Value],
+) -> Result<(String, Vec<Value>), Error> {
+    if columns.is_empty() || keys.is_empty() {
+        return Err(Error::Custom(format!(
+            "batch relationship lookup on {table_name} requires primary-key columns and values"
+        )));
+    }
+
+    let mut params = Vec::new();
+    let mut predicates = Vec::with_capacity(keys.len());
+    for key in keys {
+        let values = if columns.len() == 1 {
+            std::slice::from_ref(key)
+        } else if let Value::Array(values) = key {
+            values.as_slice()
+        } else {
+            return Err(Error::Custom(format!(
+                "batch relationship lookup on {table_name} requires complete composite key tuples"
+            )));
+        };
+        if values.len() != columns.len()
+            || values
+                .iter()
+                .any(|value| matches!(value, Value::Null | Value::Default))
+        {
+            return Err(Error::Custom(format!(
+                "batch relationship lookup on {table_name} requires {} concrete primary-key values per tuple",
+                columns.len()
+            )));
+        }
+
+        let mut components = Vec::with_capacity(columns.len());
+        for (column, value) in columns.iter().zip(values) {
+            params.push(value.clone());
+            let placeholder = dialect.placeholder(params.len());
+            if columns.len() == 1 {
+                components.push(placeholder);
+            } else {
+                components.push(format!("{column} = {placeholder}"));
+            }
+        }
+        predicates.push(if columns.len() == 1 {
+            components.join("")
+        } else {
+            format!("({})", components.join(" AND "))
+        });
+    }
+
+    let predicate = if let [column] = columns {
+        format!("{column} IN ({})", predicates.join(", "))
+    } else {
+        predicates.join(" OR ")
+    };
+    Ok((predicate, params))
+}
+
+fn collection_parent_alias<M: Model>(mut alias: String) -> String {
+    while M::fields()
+        .iter()
+        .any(|field| field.column_name.eq_ignore_ascii_case(&alias))
+    {
+        alias.push('_');
+    }
+    alias
 }
 
 /// Resolve repeated parents by exact tuple identity after numeric-width normalization.
@@ -1375,7 +1396,10 @@ impl<C: Connection> Session<C> {
                     "flush a pending INSERT before refreshing its row".to_string(),
                 ));
             }
-            if tracked.state == ObjectState::New && options.with_for_update && !self.config.auto_flush {
+            if tracked.state == ObjectState::New
+                && options.with_for_update
+                && !self.config.auto_flush
+            {
                 return Outcome::Err(Error::Custom(
                     "flush a pending INSERT before locking its row".to_string(),
                 ));
@@ -2118,7 +2142,10 @@ impl<C: Connection> Session<C> {
         if let Some(error) = self.rollback_required_error() {
             return Outcome::Err(error);
         }
-        if !self.pending_new.is_empty() || !self.pending_dirty.is_empty() || !self.pending_delete.is_empty() {
+        if !self.pending_new.is_empty()
+            || !self.pending_dirty.is_empty()
+            || !self.pending_delete.is_empty()
+        {
             match self.flush(cx).await {
                 Outcome::Ok(()) => {}
                 failure => return failure,
@@ -3907,7 +3934,8 @@ impl<C: Connection> Session<C> {
     /// child primary keys via `LinkTableInfo::composite(...)`.
     /// Parent tuples must match the link table's local-column count. Invalid tuples,
     /// missing parent aliases, and child decoding failures return an error before
-    /// any collection or parent-key metadata is updated.
+    /// any collection or parent-key metadata is updated. Loaded collections are skipped.
+    /// A NULL component has no matching links and resolves to an empty collection.
     #[tracing::instrument(level = "debug", skip(self, cx, objects, accessor, parent_pk))]
     pub async fn load_many_to_many_pk<P, Child, FA, FP>(
         &mut self,
@@ -3923,40 +3951,15 @@ impl<C: Connection> Session<C> {
         FA: Fn(&mut P) -> &mut sqlmodel_core::RelatedMany<Child>,
         FP: Fn(&P) -> Vec<Value>,
     {
-        // A batch load is one load however many parents it covers.
-        self.record_lazy_load(P::TABLE_NAME, Child::TABLE_NAME);
-        // Collect all parent PK tuples.
-        let mut pk_tuples: Vec<Vec<Value>> = Vec::with_capacity(objects.len());
-        let mut pk_by_index: Vec<(usize, Vec<Value>)> = Vec::new();
-        for (idx, obj) in objects.iter().enumerate() {
-            let pk = parent_pk(obj);
-            pk_tuples.push(pk.clone());
-            pk_by_index.push((idx, pk));
-        }
-
-        tracing::info!(
-            parent_model = std::any::type_name::<P>(),
-            related_model = std::any::type_name::<Child>(),
-            parent_count = pk_tuples.len(),
-            link_table = link_table.table_name,
-            "Batch loading many-to-many relationships"
-        );
-
-        if pk_tuples.is_empty() {
+        if objects.is_empty() {
             return Outcome::Ok(0);
         }
-
-        // Build query with JOIN through link table (dialect-correct placeholders/quoting):
-        // SELECT child.*, link.<local_cols...> as __parent_pk{N}
-        // FROM child
-        // JOIN link ON child.<pk_cols...> = link.<remote_cols...>
-        // WHERE link.<local_cols...> IN (...)
         let dialect = self.connection.dialect();
         let local_cols = link_table.local_cols();
         let remote_cols = link_table.remote_cols();
         if local_cols.is_empty() || remote_cols.is_empty() {
             return Outcome::Err(Error::Custom(
-                "link_table must specify local/remote columns".to_string(),
+                "link_table must specify local/remote columns".into(),
             ));
         }
         if remote_cols.len() != Child::PRIMARY_KEY.len() {
@@ -3966,163 +3969,131 @@ impl<C: Connection> Session<C> {
                 Child::PRIMARY_KEY.len()
             )));
         }
-        for pk in &pk_tuples {
-            if pk.len() != local_cols.len() {
+
+        let mut keys = CollectionBatchKeys::default();
+        let mut pending = Vec::new();
+        for (index, obj) in objects.iter_mut().enumerate() {
+            if accessor(obj).is_loaded() {
+                continue;
+            }
+            let mut tuple = parent_pk(obj);
+            if tuple.len() != local_cols.len() {
                 return Outcome::Err(Error::Custom(format!(
                     "parent_pk len ({}) must match link_table local cols len ({})",
-                    pk.len(),
+                    tuple.len(),
                     local_cols.len()
                 )));
             }
+            if tuple.iter().any(|value| matches!(value, Value::Default)) {
+                return Outcome::Err(Error::Custom(
+                    "link-table lookup requires concrete key values".into(),
+                ));
+            }
+            let missing = tuple.iter().any(Value::is_null);
+            let key = if tuple.len() == 1 {
+                tuple.remove(0)
+            } else {
+                Value::Array(tuple)
+            };
+            let group = if missing {
+                None
+            } else {
+                Some(keys.insert(key.clone()))
+            };
+            pending.push((index, key, group));
         }
 
-        let child_table = dialect.quote_identifier(Child::TABLE_NAME);
-        let link_table_q = dialect.quote_identifier(link_table.table_name);
-
-        // Explicit child columns rather than `child.*`: a star over a JOIN has
-        // no schema-derived names on FrankenSQLite, which made every row
-        // unreadable and the loader resolve zero links (e2e Session scenario,
-        // 2026-09). Explicit columns are named identically on every driver.
-        let child_select_parts: String = Child::fields()
-            .iter()
-            .map(|f| format!("{child_table}.{}", dialect.quote_identifier(f.column_name)))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let parent_select_parts: String = local_cols
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                format!(
-                    "{link_table_q}.{} AS __parent_pk{}",
-                    dialect.quote_identifier(col),
-                    i
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let join_parts: String = remote_cols
-            .iter()
-            .zip(Child::PRIMARY_KEY.iter().copied())
-            .map(|(link_col, child_col)| {
-                format!(
-                    "{child_table}.{} = {link_table_q}.{}",
-                    dialect.quote_identifier(child_col),
-                    dialect.quote_identifier(link_col)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" AND ");
-
-        let (where_sql, params) = if local_cols.len() == 1 {
-            let mut params: Vec<Value> = Vec::with_capacity(pk_tuples.len());
-            for t in &pk_tuples {
-                params.push(t[0].clone());
-            }
-            let placeholders: Vec<String> =
-                (1..=params.len()).map(|i| dialect.placeholder(i)).collect();
-            let where_sql = format!(
-                "{link_table_q}.{} IN ({})",
-                dialect.quote_identifier(local_cols[0]),
-                placeholders.join(", ")
-            );
-            (where_sql, params)
-        } else {
-            let mut params: Vec<Value> = Vec::with_capacity(pk_tuples.len() * local_cols.len());
-            let mut idx = 1;
-            let tuple_sql: Vec<String> = pk_tuples
+        let aliases: Vec<_> = (0..local_cols.len())
+            .map(|index| collection_parent_alias::<Child>(format!("__parent_pk{index}")))
+            .collect();
+        let mut by_parent = vec![Vec::new(); keys.values.len()];
+        if !keys.values.is_empty() {
+            self.record_lazy_load(P::TABLE_NAME, Child::TABLE_NAME);
+            let child = dialect.quote_table(Child::TABLE_NAME);
+            let link = dialect.quote_table(link_table.table_name);
+            let link_columns: Vec<_> = local_cols
                 .iter()
-                .map(|t| {
-                    for v in t {
-                        params.push(v.clone());
-                    }
-                    let inner = (0..local_cols.len())
-                        .map(|_| {
-                            let ph = dialect.placeholder(idx);
-                            idx += 1;
-                            ph
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("({})", inner)
-                })
+                .map(|name| format!("{link}.{}", dialect.quote_identifier(name)))
                 .collect();
-
-            let col_list = local_cols
-                .iter()
-                .map(|c| format!("{link_table_q}.{}", dialect.quote_identifier(c)))
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            let where_sql = format!("({}) IN ({})", col_list, tuple_sql.join(", "));
-            (where_sql, params)
-        };
-
-        let sql = format!(
-            "SELECT {child_select_parts}, {parent_select_parts} FROM {child_table} \
-             JOIN {link_table_q} ON {join_parts} \
-             WHERE {where_sql}"
-        );
-
-        tracing::trace!(sql = %sql, "Many-to-many batch SQL");
-
-        match self.flush_before_query(cx).await {
-            Outcome::Ok(()) => {}
-            failure => return failure.map(|()| 0),
-        }
-        let rows = match self.connection.query(cx, &sql, &params).await {
-            Outcome::Ok(rows) => rows,
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
-        };
-
-        // Validate and group the entire result before populating any collection.
-        let mut by_parent: HashMap<u64, Vec<Child>> = HashMap::new();
-        for row in &rows {
-            // Every component is required to map a child back to its parent.
-            let mut parent_tuple: Vec<Value> = Vec::with_capacity(local_cols.len());
-            for i in 0..local_cols.len() {
-                let col = format!("__parent_pk{}", i);
-                let value = match row.get_named::<Value>(&col) {
-                    Ok(value) => value,
-                    Err(error) => return Outcome::Err(error),
-                };
-                parent_tuple.push(value);
-            }
-            let parent_pk_hash = hash_values(&parent_tuple);
-            let child = match Child::from_row(row) {
-                Ok(child) => child,
+            let (predicate, params) = match relationship_batch_predicate(
+                dialect,
+                link_table.table_name,
+                &link_columns,
+                &keys.values,
+            ) {
+                Ok(result) => result,
                 Err(error) => return Outcome::Err(error),
             };
-            by_parent.entry(parent_pk_hash).or_default().push(child);
-        }
-
-        // Populate each RelatedMany field
-        let mut loaded_count = 0;
-        for (idx, pk_tuple) in pk_by_index {
-            let pk_hash = hash_values(&pk_tuple);
-            // Don't `remove()` here: callers might pass the same parent more than once.
-            let children = by_parent.get(&pk_hash).cloned().unwrap_or_default();
-            let child_count = children.len();
-
-            let related = accessor(&mut objects[idx]);
-            if pk_tuple.len() == 1 {
-                related.set_parent_pk(pk_tuple[0].clone());
-            } else {
-                related.set_parent_pk(Value::Array(pk_tuple.clone()));
+            // A JOIN needs explicit child projection names on FrankenSQLite.
+            let projection = Child::fields()
+                .iter()
+                .map(|field| format!("{child}.{}", dialect.quote_identifier(field.column_name)))
+                .chain(link_columns.iter().zip(&aliases).map(|(column, alias)| {
+                    format!("{column} AS {}", dialect.quote_identifier(alias))
+                }))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let join = remote_cols
+                .iter()
+                .zip(Child::PRIMARY_KEY.iter())
+                .map(|(link_col, pk_col)| {
+                    format!(
+                        "{child}.{} = {link}.{}",
+                        dialect.quote_identifier(pk_col),
+                        dialect.quote_identifier(link_col)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let sql =
+                format!("SELECT {projection} FROM {child} JOIN {link} ON {join} WHERE {predicate}");
+            tracing::trace!(sql = %sql, "Many-to-many batch SQL");
+            match self.flush_before_query(cx).await {
+                Outcome::Ok(()) => {}
+                failure => return failure.map(|()| 0),
             }
-            let _ = related.set_loaded(children);
-            loaded_count += child_count;
+            let rows = match self.connection.query(cx, &sql, &params).await {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(panic) => return Outcome::Panicked(panic),
+            };
+            for row in &rows {
+                let mut tuple = Vec::with_capacity(aliases.len());
+                for alias in &aliases {
+                    match row.get_named::<Value>(alias) {
+                        Ok(value) => tuple.push(value),
+                        Err(error) => return Outcome::Err(error),
+                    }
+                }
+                let key = if tuple.len() == 1 {
+                    tuple.remove(0)
+                } else {
+                    Value::Array(tuple)
+                };
+                let Some(group) = keys.lookup(&key) else {
+                    return Outcome::Err(Error::Custom(
+                        "link-table result does not match a requested parent tuple".into(),
+                    ));
+                };
+                match Child::from_row(row) {
+                    Ok(child) => by_parent[group].push(child),
+                    Err(error) => return Outcome::Err(error),
+                }
+            }
         }
 
-        tracing::debug!(
-            query_count = 1,
-            total_children = loaded_count,
-            "Many-to-many batch load complete"
-        );
-
+        // Only publish once the entire batch has hydrated successfully.
+        let mut loaded_count = 0;
+        for (index, key, group) in pending {
+            let children = group
+                .map(|group| by_parent[group].clone())
+                .unwrap_or_default();
+            loaded_count += children.len();
+            let related = accessor(&mut objects[index]);
+            related.set_parent_pk(key);
+            let _ = related.set_loaded(children);
+        }
         Outcome::Ok(loaded_count)
     }
 
@@ -4262,18 +4233,11 @@ impl<C: Connection> Session<C> {
         let (_, columns) = mapping.expect("concrete lookup keys have a validated column mapping");
         let aliases: Vec<_> = (0..columns.len())
             .map(|i| {
-                let mut alias = if columns.len() == 1 {
+                collection_parent_alias::<Child>(if columns.len() == 1 {
                     "__parent_pk".to_string()
                 } else {
                     format!("__parent_pk{i}")
-                };
-                while Child::fields()
-                    .iter()
-                    .any(|field| field.column_name.eq_ignore_ascii_case(&alias))
-                {
-                    alias.push('_');
-                }
-                alias
+                })
             })
             .collect();
         let (sql, params) = match build_relationship_batch_select(
@@ -4599,6 +4563,7 @@ impl<C: Connection> Session<C> {
         for related in collections {
             related.take_pending_links();
             related.take_pending_unlinks();
+            related.reset();
         }
         self.rollback_required = false;
         Outcome::Ok(ops.len())
@@ -6044,7 +6009,10 @@ mod tests {
         let state = Arc::new(Mutex::new(MockState::default()));
         let mut session = Session::with_config(
             MockConnection::new(Arc::clone(&state)),
-            SessionConfig { auto_flush: true, ..SessionConfig::default() },
+            SessionConfig {
+                auto_flush: true,
+                ..SessionConfig::default()
+            },
         );
         rt.block_on(async {
             let team = retry_team(3);
@@ -6087,7 +6055,10 @@ mod tests {
         let state = Arc::new(Mutex::new(MockState::default()));
         let mut session = Session::with_config(
             MockConnection::new(Arc::clone(&state)),
-            SessionConfig { auto_flush: true, ..SessionConfig::default() },
+            SessionConfig {
+                auto_flush: true,
+                ..SessionConfig::default()
+            },
         );
         rt.block_on(async {
             session.add(&retry_team(3));
@@ -10036,6 +10007,109 @@ mod tests {
     }
 
     #[test]
+    fn many_to_many_matches_requested_tuples_and_leaves_cached_parents_alone() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let link = sqlmodel_core::LinkTableInfo::composite(
+            "mm_link",
+            &["parent_id1", "parent_id2"],
+            &["child_id1", "child_id2"],
+        );
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let mut parents: Vec<_> = [1, 1, 0, -1, 9]
+            .into_iter()
+            .map(|id1| MmParentComposite {
+                id1,
+                id2: 2,
+                children: sqlmodel_core::RelatedMany::with_link_table(link),
+            })
+            .collect();
+        parents[4].children.set_loaded(Vec::new()).unwrap();
+        let parent_key = |parent: &MmParentComposite| {
+            vec![
+                if parent.id1 < 0 {
+                    Value::Null
+                } else {
+                    Value::Bool(parent.id1 != 0)
+                },
+                Value::Float(2.5),
+            ]
+        };
+        let row = |flag, number| {
+            Row::new(
+                vec![
+                    "id1".into(),
+                    "id2".into(),
+                    "__parent_pk0".into(),
+                    "__parent_pk1".into(),
+                ],
+                vec![
+                    Value::Int(7),
+                    Value::Int(8),
+                    Value::Int(flag),
+                    Value::Double(number),
+                ],
+            )
+        };
+
+        state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![row(1, 2.5), row(1, 99.0)]));
+        let outcome = rt.block_on(session.load_many_to_many_pk(
+            &cx,
+            &mut parents,
+            |parent| &mut parent.children,
+            parent_key,
+            &link,
+        ));
+        assert!(
+            matches!(outcome, Outcome::Err(Error::Custom(message)) if message.contains("requested parent tuple"))
+        );
+        assert!(
+            parents[..4]
+                .iter()
+                .all(|p| !p.children.is_loaded() && p.children.parent_pk().is_none())
+        );
+
+        state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![row(1, 2.5)]));
+        assert_eq!(
+            unwrap_outcome(rt.block_on(session.load_many_to_many_pk(
+                &cx,
+                &mut parents,
+                |parent| &mut parent.children,
+                parent_key,
+                &link
+            ))),
+            2
+        );
+        assert_eq!(
+            parents.iter().map(|p| p.children.len()).collect::<Vec<_>>(),
+            [1, 1, 0, 0, 0]
+        );
+        assert_eq!(parents[4].children.parent_pk(), None);
+        assert_eq!(
+            unwrap_outcome(rt.block_on(session.load_many_to_many_pk(
+                &cx,
+                &mut parents,
+                |parent| &mut parent.children,
+                parent_key,
+                &link
+            ))),
+            0
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.query_calls, 2);
+        assert_eq!(
+            state.queried[1].1,
+            [
+                Value::Bool(true),
+                Value::Float(2.5),
+                Value::Bool(false),
+                Value::Float(2.5)
+            ]
+        );
+    }
+
+    #[test]
     fn test_load_many_to_many_pk_composite_builds_tuple_where_clause() {
         let rt = RuntimeBuilder::current_thread()
             .build()
@@ -10080,7 +10154,9 @@ mod tests {
         assert!(sql.contains("mm_link"));
         assert!(sql.contains("WHERE"));
         assert!(sql.contains("parent_id1") && sql.contains("parent_id2"));
-        assert!(sql.contains("IN (("), "expected tuple IN clause");
+        assert!(
+            sql.contains("\"mm_link\".\"parent_id1\" = $1 AND \"mm_link\".\"parent_id2\" = $2")
+        );
     }
 
     #[test]

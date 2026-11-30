@@ -1636,11 +1636,11 @@ impl OwnedScenario for Relations {
         );
 
         // Unrelate removes exactly one link row.
-        s.unrelate_many_to_many(&mut ann, |a| &mut a.tags, &mut sql, |t| &mut t.authors);
+        s.unrelate_many_to_many(&mut fresh[0], |a| &mut a.tags, &mut sql, |t| &mut t.authors);
         let unlinked = expect_outcome(
             s.flush_related_many(
                 cx,
-                std::slice::from_mut(&mut ann),
+                &mut fresh,
                 |a| &mut a.tags,
                 |a| Value::from(a.id),
                 &AUTHOR_TAGS,
@@ -1654,6 +1654,41 @@ impl OwnedScenario for Relations {
             2,
             "{d}"
         );
+
+        assert!(
+            !fresh[0].tags.is_loaded(),
+            "{d}: flushed membership must be reloaded"
+        );
+        assert!(
+            fresh[1].tags.is_loaded(),
+            "{d}: untouched membership stays loaded"
+        );
+        let resolved = expect_outcome(
+            s.load_many_to_many(
+                cx,
+                &mut fresh,
+                |a| &mut a.tags,
+                |a| Value::from(a.id),
+                &AUTHOR_TAGS,
+            )
+            .await,
+            &format!("{d}: reload after unlink"),
+        );
+        assert_eq!(resolved, 1, "{d}: only Ann's remaining tag was loaded");
+        assert_eq!(labels(&fresh[0]), ["rust"]);
+        assert_eq!(labels(&fresh[1]), ["rust"]);
+        let resolved = expect_outcome(
+            s.load_many_to_many(
+                cx,
+                &mut fresh,
+                |a| &mut a.tags,
+                |a| Value::from(a.id),
+                &AUTHOR_TAGS,
+            )
+            .await,
+            &format!("{d}: repeat collection load"),
+        );
+        assert_eq!(resolved, 0, "{d}: both collections are cached");
 
         // merge: a detached instance's state reaches the database on commit.
         let merged: Tag = expect_outcome(
