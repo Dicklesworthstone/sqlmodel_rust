@@ -248,6 +248,20 @@ impl SqliteConfig {
 struct SqliteInner {
     db: *mut ffi::sqlite3,
     in_transaction: bool,
+    schema_change_failed: bool,
+}
+
+impl SqliteInner {
+    fn ensure_usable(&self) -> Result<(), Error> {
+        if self.schema_change_failed {
+            return Err(Error::Connection(ConnectionError {
+                kind: ConnectionErrorKind::Disconnected,
+                message: "SQLite schema-change cleanup failed; reopen the connection".to_string(),
+                source: None,
+            }));
+        }
+        Ok(())
+    }
 }
 
 // SAFETY: SQLite handles can be safely sent between threads when using
@@ -346,6 +360,7 @@ impl SqliteConnection {
             inner: Mutex::new(SqliteInner {
                 db,
                 in_transaction: false,
+                schema_change_failed: false,
             }),
             path: config.path.clone(),
             uses_shared_cache: connection_uses_shared_cache(config),
@@ -372,52 +387,8 @@ impl SqliteConnection {
     /// Execute SQL directly without preparing (for DDL, etc.)
     pub fn execute_raw(&self, sql: &str) -> Result<(), Error> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let c_sql = CString::new(sql).map_err(|_| {
-            Error::Query(QueryError {
-                kind: QueryErrorKind::Syntax,
-                sql: Some(sql.to_string()),
-                sqlstate: None,
-                message: "SQL contains null byte".to_string(),
-                detail: None,
-                hint: None,
-                position: None,
-                source: None,
-            })
-        })?;
-
-        let mut errmsg: *mut std::ffi::c_char = ptr::null_mut();
-
-        // SAFETY: All pointers are valid
-        let rc = unsafe {
-            ffi::sqlite3_exec(inner.db, c_sql.as_ptr(), None, ptr::null_mut(), &mut errmsg)
-        };
-
-        if rc != ffi::SQLITE_OK {
-            let error_code = sqlite_error_code_from_db(inner.db, rc);
-            let msg = if !errmsg.is_null() {
-                // SAFETY: errmsg is non-null and was allocated by sqlite3_exec. We copy it before freeing.
-                unsafe {
-                    let msg = CStr::from_ptr(errmsg).to_string_lossy().into_owned();
-                    ffi::sqlite3_free(errmsg.cast());
-                    msg
-                }
-            } else {
-                ffi::error_string(rc).to_string()
-            };
-
-            return Err(Error::Query(QueryError {
-                kind: error_code_to_kind(rc),
-                sql: Some(sql.to_string()),
-                sqlstate: None,
-                message: msg,
-                detail: None,
-                hint: None,
-                position: None,
-                source: Some(Box::new(error_code)),
-            }));
-        }
-
-        Ok(())
+        inner.ensure_usable()?;
+        execute_raw_locked(inner.db, sql)
     }
 
     /// Backup the current database to a destination path using the SQLite backup API.
@@ -468,6 +439,8 @@ impl SqliteConnection {
             (source_guard, dest_guard)
         };
 
+        source_guard.ensure_usable()?;
+        dest_guard.ensure_usable()?;
         let source_db = source_guard.db;
         let dest_db = dest_guard.db;
         let source_busy_timeout_ms = sqlite_busy_timeout_ms(source_db)?;
@@ -602,6 +575,7 @@ impl SqliteConnection {
         let start = std::time::Instant::now();
 
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_usable()?;
         let stmt = prepare_stmt(inner.db, sql)?;
 
         // Bind parameters
@@ -675,6 +649,7 @@ impl SqliteConnection {
         let start = std::time::Instant::now();
 
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_usable()?;
         let stmt = prepare_stmt(inner.db, sql)?;
 
         // Bind parameters
@@ -761,6 +736,7 @@ impl SqliteConnection {
     /// Issue the given `BEGIN ...` statement and mark the connection as in a transaction.
     fn begin_statement_sync(&self, begin_sql: &str) -> Result<(), Error> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_usable()?;
         if inner.in_transaction {
             return Err(Error::Query(QueryError {
                 kind: QueryErrorKind::Database,
@@ -781,6 +757,48 @@ impl SqliteConnection {
         inner.in_transaction = true;
         self.emit_transaction_state("BEGIN");
         Ok(())
+    }
+
+    /// Capture and suppress foreign keys before BEGIN while holding one lock.
+    fn begin_schema_change_sync(&self) -> Result<bool, Error> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_usable()?;
+        // SAFETY: the connection handle is valid and protected by its mutex.
+        if inner.in_transaction || unsafe { ffi::sqlite3_get_autocommit(inner.db) } == 0 {
+            return Err(Error::Custom(
+                "cannot begin a SQLite schema change inside an active transaction".to_string(),
+            ));
+        }
+        let foreign_keys = sqlite_foreign_keys(inner.db)?;
+        let started = set_sqlite_foreign_keys(inner.db, false)
+            .and_then(|()| execute_raw_locked(inner.db, "BEGIN IMMEDIATE"));
+        if let Err(error) = started {
+            return match cleanup_sqlite_schema_change(&mut inner, foreign_keys) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(Error::Custom(format!(
+                    "SQLite schema-change begin failed ({error}); cleanup also failed: {cleanup}"
+                ))),
+            };
+        }
+        inner.in_transaction = true;
+        Ok(foreign_keys)
+    }
+
+    /// Complete and restore the connection without consulting a cancelled Cx.
+    fn finish_schema_change_sync(&self, commit: bool, foreign_keys: bool) -> Result<(), Error> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let result = if commit {
+            execute_raw_locked(inner.db, "COMMIT")
+        } else {
+            Ok(())
+        };
+        let cleanup = cleanup_sqlite_schema_change(&mut inner, foreign_keys);
+        match (result, cleanup) {
+            (Ok(()), result) | (result, Ok(())) => result,
+            (Err(error), Err(cleanup)) => Err(Error::Custom(format!(
+                "SQLite schema-change commit failed ({error}); cleanup also failed: {cleanup}"
+            ))),
+        }
     }
 
     /// Commit the current transaction.
@@ -854,6 +872,7 @@ impl Drop for SqliteConnection {
 pub struct SqliteTransaction<'conn> {
     conn: &'conn SqliteConnection,
     committed: bool,
+    schema_foreign_keys: Option<bool>,
 }
 
 impl<'conn> SqliteTransaction<'conn> {
@@ -861,7 +880,29 @@ impl<'conn> SqliteTransaction<'conn> {
         Self {
             conn,
             committed: false,
+            schema_foreign_keys: None,
         }
+    }
+
+    fn schema_change(conn: &'conn SqliteConnection, foreign_keys: bool) -> Self {
+        Self {
+            conn,
+            committed: false,
+            schema_foreign_keys: Some(foreign_keys),
+        }
+    }
+
+    fn finish(&mut self, commit: bool) -> Result<(), Error> {
+        let result = if let Some(foreign_keys) = self.schema_foreign_keys {
+            self.conn.finish_schema_change_sync(commit, foreign_keys)
+        } else if commit {
+            self.conn.commit_sync()
+        } else {
+            self.conn.rollback_sync()
+        };
+        self.committed = true;
+        self.schema_foreign_keys = None;
+        result
     }
 }
 
@@ -869,7 +910,7 @@ impl Drop for SqliteTransaction<'_> {
     fn drop(&mut self) {
         if !self.committed {
             // Auto-rollback on drop if not committed
-            let _ = self.conn.rollback_sync();
+            let _ = self.finish(false);
         }
     }
 }
@@ -982,6 +1023,20 @@ impl Connection for SqliteConnection {
         self.begin_with(cx, IsolationLevel::default())
     }
 
+    fn begin_schema_change(
+        &self,
+        cx: &Cx,
+    ) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
+        let outcome = match sqlmodel_core::cancel_requested(cx) {
+            Some(reason) => Outcome::Cancelled(reason),
+            None => self
+                .begin_schema_change_sync()
+                .map(|foreign_keys| SqliteTransaction::schema_change(self, foreign_keys))
+                .map_or_else(Outcome::Err, Outcome::Ok),
+        };
+        async move { outcome }
+    }
+
     fn begin_with(
         &self,
         cx: &Cx,
@@ -1026,6 +1081,9 @@ impl Connection for SqliteConnection {
             return std::future::ready(Outcome::Cancelled(reason));
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = inner.ensure_usable() {
+            return std::future::ready(Outcome::Err(error));
+        }
         let result = prepare_stmt(inner.db, sql).map(|stmt| {
             // SAFETY: stmt is valid
             let param_count = unsafe { ffi::sqlite3_bind_parameter_count(stmt) } as usize;
@@ -1191,10 +1249,7 @@ impl TransactionOps for SqliteTransaction<'_> {
         let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
             Outcome::Cancelled(reason)
         } else {
-            self.committed = true;
-            self.conn
-                .commit_sync()
-                .map_or_else(Outcome::Err, Outcome::Ok)
+            self.finish(true).map_or_else(Outcome::Err, Outcome::Ok)
         };
         std::future::ready(result)
     }
@@ -1203,16 +1258,133 @@ impl TransactionOps for SqliteTransaction<'_> {
         let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
             Outcome::Cancelled(reason)
         } else {
-            self.committed = true; // Prevent double rollback in drop
-            self.conn
-                .rollback_sync()
-                .map_or_else(Outcome::Err, Outcome::Ok)
+            self.finish(false).map_or_else(Outcome::Err, Outcome::Ok)
         };
         std::future::ready(result)
     }
 }
 
 // Helper functions
+
+/// Execute SQL while the caller holds the connection mutex.
+fn execute_raw_locked(db: *mut ffi::sqlite3, sql: &str) -> Result<(), Error> {
+    let c_sql = CString::new(sql).map_err(|_| {
+        Error::Query(QueryError {
+            kind: QueryErrorKind::Syntax,
+            sql: Some(sql.to_string()),
+            sqlstate: None,
+            message: "SQL contains null byte".to_string(),
+            detail: None,
+            hint: None,
+            position: None,
+            source: None,
+        })
+    })?;
+    let mut errmsg: *mut std::ffi::c_char = ptr::null_mut();
+    // SAFETY: the caller holds the live connection's mutex; all pointers are valid.
+    let rc = unsafe { ffi::sqlite3_exec(db, c_sql.as_ptr(), None, ptr::null_mut(), &mut errmsg) };
+    if rc != ffi::SQLITE_OK {
+        let error_code = sqlite_error_code_from_db(db, rc);
+        let message = if errmsg.is_null() {
+            ffi::error_string(rc).to_string()
+        } else {
+            // SAFETY: sqlite3_exec allocated errmsg; copy it before freeing it.
+            unsafe {
+                let message = CStr::from_ptr(errmsg).to_string_lossy().into_owned();
+                ffi::sqlite3_free(errmsg.cast());
+                message
+            }
+        };
+        return Err(Error::Query(QueryError {
+            kind: error_code_to_kind(rc),
+            sql: Some(sql.to_string()),
+            sqlstate: None,
+            message,
+            detail: None,
+            hint: None,
+            position: None,
+            source: Some(Box::new(error_code)),
+        }));
+    }
+    Ok(())
+}
+
+fn sqlite_foreign_keys(db: *mut ffi::sqlite3) -> Result<bool, Error> {
+    const SQL: &str = "PRAGMA foreign_keys";
+    let stmt = prepare_stmt(db, SQL)?;
+    // SAFETY: stmt is valid and its connection remains locked.
+    let row_rc = unsafe { ffi::sqlite3_step(stmt) };
+    if row_rc != ffi::SQLITE_ROW {
+        let error = if row_rc == ffi::SQLITE_DONE {
+            Error::Custom("SQLite does not expose PRAGMA foreign_keys".to_string())
+        } else {
+            step_error(db, SQL, row_rc)
+        };
+        // SAFETY: stmt is valid and must be finalized.
+        unsafe { ffi::sqlite3_finalize(stmt) };
+        return Err(error);
+    }
+    // SAFETY: stmt is on the PRAGMA's single integer-valued row.
+    let value = unsafe { ffi::sqlite3_column_int(stmt, 0) };
+    // SAFETY: stmt is valid and stepping completes the PRAGMA query.
+    let done_rc = unsafe { ffi::sqlite3_step(stmt) };
+    let result = if done_rc == ffi::SQLITE_DONE {
+        match value {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::Custom(format!(
+                "unexpected SQLite foreign_keys setting: {value}"
+            ))),
+        }
+    } else {
+        Err(step_error(db, SQL, done_rc))
+    };
+    // SAFETY: stmt is valid and must be finalized.
+    unsafe { ffi::sqlite3_finalize(stmt) };
+    result
+}
+
+fn set_sqlite_foreign_keys(db: *mut ffi::sqlite3, enabled: bool) -> Result<(), Error> {
+    let sql = if enabled {
+        "PRAGMA foreign_keys = ON"
+    } else {
+        "PRAGMA foreign_keys = OFF"
+    };
+    execute_raw_locked(db, sql)?;
+    if sqlite_foreign_keys(db)? != enabled {
+        return Err(Error::Custom(format!(
+            "SQLite did not apply {sql} outside the transaction"
+        )));
+    }
+    Ok(())
+}
+
+fn cleanup_sqlite_schema_change(inner: &mut SqliteInner, foreign_keys: bool) -> Result<(), Error> {
+    // SAFETY: the caller holds the live connection's mutex.
+    let rollback = if unsafe { ffi::sqlite3_get_autocommit(inner.db) } == 0 {
+        execute_raw_locked(inner.db, "ROLLBACK")
+    } else {
+        Ok(())
+    };
+    // SAFETY: the connection is still live and locked after the rollback attempt.
+    inner.in_transaction = unsafe { ffi::sqlite3_get_autocommit(inner.db) } == 0;
+    // Attempt restoration even when rollback failed, then quarantine any
+    // connection whose transaction or foreign-key state cannot be established.
+    let restored = set_sqlite_foreign_keys(inner.db, foreign_keys);
+    if rollback.is_err() || restored.is_err() || inner.in_transaction {
+        inner.schema_change_failed = true;
+    }
+    match (rollback, restored) {
+        (Err(error), Err(restore)) => Err(Error::Custom(format!(
+            "SQLite schema-change rollback failed ({error}); foreign-key restoration failed: {restore}"
+        ))),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        (Ok(()), Ok(())) if inner.in_transaction => Err(Error::Custom(
+            "SQLite schema-change cleanup left an active transaction".to_string(),
+        )),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
 
 fn connection_uses_shared_cache(config: &SqliteConfig) -> bool {
     // A plain :memory: database is always private even if SHAREDCACHE was
@@ -1897,6 +2069,238 @@ mod tests {
             std::process::id(),
             nonce
         ))
+    }
+
+    #[test]
+    fn schema_change_commit_restores_original_foreign_keys() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        for enabled in [false, true] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            conn.execute_raw(if enabled {
+                "PRAGMA foreign_keys = ON"
+            } else {
+                "PRAGMA foreign_keys = OFF"
+            })
+            .unwrap();
+            conn.execute_raw(
+                "CREATE TABLE parent (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id)); \
+                 INSERT INTO parent VALUES (1)",
+            )
+            .unwrap();
+            rt.block_on(async {
+                let tx = conn.begin_schema_change(&cx).await.into_result().unwrap();
+                assert_eq!(
+                    conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+                    Some(&Value::BigInt(0))
+                );
+                tx.execute(&cx, "INSERT INTO child VALUES (1, 1)", &[])
+                    .await
+                    .into_result()
+                    .unwrap();
+                tx.commit(&cx).await.into_result().unwrap();
+            });
+            assert_eq!(
+                conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+                Some(&Value::BigInt(i64::from(enabled)))
+            );
+            assert_eq!(
+                conn.query_sync("SELECT * FROM child", &[]).unwrap().len(),
+                1
+            );
+            assert_eq!(
+                conn.execute_raw("INSERT INTO child VALUES (2, 999)")
+                    .is_err(),
+                enabled,
+                "foreign-key enforcement must match the caller's original setting"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_change_rollback_drop_and_cancel_restore_original_state() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        for enabled in [false, true] {
+            for completion in [
+                "rollback",
+                "drop",
+                "cancel_commit",
+                "cancel_rollback",
+                "cancel_drop",
+            ] {
+                let conn = SqliteConnection::open_memory().unwrap();
+                conn.execute_raw(if enabled {
+                    "PRAGMA foreign_keys = ON"
+                } else {
+                    "PRAGMA foreign_keys = OFF"
+                })
+                .unwrap();
+                let cx = Cx::for_testing();
+                rt.block_on(async {
+                    let tx = conn.begin_schema_change(&cx).await.into_result().unwrap();
+                    tx.execute(&cx, "CREATE TABLE unfinished (id INTEGER)", &[])
+                        .await
+                        .into_result()
+                        .unwrap();
+                    if completion.starts_with("cancel_") {
+                        cx.set_cancel_requested(true);
+                    }
+                    match completion {
+                        "rollback" => tx.rollback(&cx).await.into_result().unwrap(),
+                        "cancel_commit" => {
+                            assert!(matches!(tx.commit(&cx).await, Outcome::Cancelled(_)))
+                        }
+                        "cancel_rollback" => {
+                            assert!(matches!(tx.rollback(&cx).await, Outcome::Cancelled(_)))
+                        }
+                        _ => drop(tx),
+                    }
+                });
+                assert_eq!(
+                    conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+                    Some(&Value::BigInt(i64::from(enabled))),
+                    "{completion}"
+                );
+                assert!(
+                    conn.query_sync(
+                        "SELECT name FROM sqlite_master WHERE name = 'unfinished'",
+                        &[]
+                    )
+                    .unwrap()
+                    .is_empty(),
+                    "{completion} must roll back schema changes"
+                );
+                conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+                conn.rollback_sync().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn schema_change_unpolled_begin_and_cancelled_begin_do_not_leak_state() {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = ON").unwrap();
+        let cx = Cx::for_testing();
+        let pending = conn.begin_schema_change(&cx);
+        assert_eq!(
+            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+            Some(&Value::BigInt(0))
+        );
+        drop(pending);
+        assert_eq!(
+            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+            Some(&Value::BigInt(1))
+        );
+        cx.set_cancel_requested(true);
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            rt.block_on(conn.begin_schema_change(&cx)),
+            Outcome::Cancelled(_)
+        ));
+        assert_eq!(
+            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+            Some(&Value::BigInt(1))
+        );
+        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+        conn.rollback_sync().unwrap();
+    }
+
+    #[test]
+    fn schema_change_rejects_raw_and_guarded_transactions_without_ending_them() {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = ON; CREATE TABLE t (id INTEGER)")
+            .unwrap();
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        conn.execute_raw("BEGIN; INSERT INTO t VALUES (1)").unwrap();
+        assert!(matches!(
+            rt.block_on(conn.begin_schema_change(&cx)),
+            Outcome::Err(_)
+        ));
+        assert_eq!(conn.query_sync("SELECT * FROM t", &[]).unwrap().len(), 1);
+        assert_eq!(
+            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+            Some(&Value::BigInt(1))
+        );
+        conn.execute_raw("ROLLBACK").unwrap();
+        rt.block_on(async {
+            let tx = conn.begin(&cx).await.into_result().unwrap();
+            tx.execute(&cx, "INSERT INTO t VALUES (2)", &[])
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                conn.begin_schema_change(&cx).await,
+                Outcome::Err(_)
+            ));
+            tx.commit(&cx).await.into_result().unwrap();
+        });
+        let rows = conn.query_sync("SELECT id FROM t", &[]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get(0), Some(&Value::BigInt(2)));
+    }
+
+    #[test]
+    fn schema_change_failed_begin_restores_foreign_keys() {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = ON; PRAGMA query_only = ON")
+            .unwrap();
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        assert!(matches!(
+            rt.block_on(conn.begin_schema_change(&cx)),
+            Outcome::Err(_)
+        ));
+        assert_eq!(
+            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+            Some(&Value::BigInt(1))
+        );
+        conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+        conn.rollback_sync().unwrap();
+    }
+
+    #[test]
+    fn schema_change_commit_after_automatic_rollback_restores_foreign_keys() {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw(
+            "PRAGMA foreign_keys = ON; CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)",
+        ).unwrap();
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        rt.block_on(async {
+            let tx = conn.begin_schema_change(&cx).await.into_result().unwrap();
+            tx.execute(&cx, "INSERT INTO t VALUES (2)", &[])
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                tx.execute(&cx, "INSERT OR ROLLBACK INTO t VALUES (1)", &[])
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(tx.commit(&cx).await, Outcome::Err(_)));
+        });
+        assert_eq!(
+            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+            Some(&Value::BigInt(1))
+        );
+        assert_eq!(conn.query_sync("SELECT * FROM t", &[]).unwrap().len(), 1);
+        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+        conn.rollback_sync().unwrap();
     }
 
     #[test]

@@ -84,6 +84,10 @@ impl Connection for SleepingConnection {
         self.inner.begin(cx).await
     }
 
+    async fn begin_schema_change(&self, cx: &Cx) -> Outcome<Self::Tx<'_>, Error> {
+        self.inner.begin_schema_change(cx).await
+    }
+
     async fn begin_with(&self, cx: &Cx, isolation: IsolationLevel) -> Outcome<Self::Tx<'_>, Error> {
         self.inner.begin_with(cx, isolation).await
     }

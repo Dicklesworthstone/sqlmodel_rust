@@ -42,8 +42,24 @@ struct FrankenInner {
     conn: fsqlite::AsyncConnection,
     /// Whether we are currently inside a transaction.
     in_transaction: bool,
+    /// Failed schema cleanup makes the connection unsafe to reuse.
+    schema_change_failed: bool,
     /// The last inserted rowid (tracked manually since frankensqlite stubs it).
     last_insert_rowid: i64,
+}
+
+impl FrankenInner {
+    fn ensure_usable(&self) -> Result<(), Error> {
+        if self.schema_change_failed {
+            return Err(Error::Connection(ConnectionError {
+                kind: ConnectionErrorKind::Disconnected,
+                message: "FrankenSQLite schema-change cleanup failed; reopen the connection"
+                    .to_string(),
+                source: None,
+            }));
+        }
+        Ok(())
+    }
 }
 
 /// A SQLite connection backed by FrankenSQLite (pure Rust).
@@ -258,6 +274,7 @@ impl FrankenConnection {
             inner: Arc::new(Mutex::new(FrankenInner {
                 conn,
                 in_transaction: false,
+                schema_change_failed: false,
                 last_insert_rowid: 0,
             })),
             path,
@@ -473,6 +490,7 @@ impl FrankenConnection {
     pub fn execute_raw(&self, sql: &str) -> Result<(), Error> {
         enforce_profile_sql(self.profile, sql)?;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_usable()?;
         inner
             .conn
             .execute_sync(sql)
@@ -484,6 +502,7 @@ impl FrankenConnection {
     pub fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, Error> {
         enforce_profile_sql(self.profile, sql)?;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_usable()?;
         let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
         let schema_columns = star_columns_from_schema(sql, &inner);
 
@@ -505,6 +524,7 @@ impl FrankenConnection {
     pub fn execute_sync(&self, sql: &str, params: &[Value]) -> Result<u64, Error> {
         enforce_profile_sql(self.profile, sql)?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_usable()?;
         let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
 
         let count = if sqlite_params.is_empty() {
@@ -589,6 +609,7 @@ impl FrankenConnection {
     /// Issue the given `BEGIN ...` statement and mark the connection as in a transaction.
     fn begin_statement_sync(&self, begin_sql: &str) -> Result<(), Error> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_usable()?;
         if inner.in_transaction {
             return Err(Error::Query(QueryError {
                 kind: QueryErrorKind::Database,
@@ -609,6 +630,58 @@ impl FrankenConnection {
 
         inner.in_transaction = true;
         Ok(())
+    }
+
+    /// Capture and suppress foreign keys before BEGIN while holding one lock.
+    fn begin_schema_change_sync(&self) -> Result<bool, Error> {
+        enforce_profile_sql(self.profile, "PRAGMA foreign_keys = OFF")?;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_usable()?;
+        if inner.in_transaction || inner.conn.in_transaction() {
+            return Err(Error::Custom(
+                "cannot begin a FrankenSQLite schema change inside an active transaction"
+                    .to_string(),
+            ));
+        }
+        let foreign_keys = franken_foreign_keys(&inner.conn)?;
+        let started = set_franken_foreign_keys(&inner.conn, false).and_then(|()| {
+            inner
+                .conn
+                .execute_sync("BEGIN IMMEDIATE")
+                .map(|_| ())
+                .map_err(|error| franken_to_query_error(&error, "BEGIN IMMEDIATE"))
+        });
+        if let Err(error) = started {
+            return match cleanup_franken_schema_change(&mut inner, foreign_keys) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(Error::Custom(format!(
+                    "FrankenSQLite schema-change begin failed ({error}); cleanup also failed: {cleanup}"
+                ))),
+            };
+        }
+        inner.in_transaction = true;
+        Ok(foreign_keys)
+    }
+
+    /// Complete and restore the connection without consulting a cancelled Cx.
+    fn finish_schema_change_sync(&self, commit: bool, foreign_keys: bool) -> Result<(), Error> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let result = if commit {
+            inner
+                .conn
+                .execute_sync("COMMIT")
+                .map(|_| ())
+                .map_err(|error| franken_to_query_error(&error, "COMMIT"))
+        } else {
+            Ok(())
+        };
+        let cleanup = cleanup_franken_schema_change(&mut inner, foreign_keys);
+        match (result, cleanup) {
+            (Ok(()), result) | (result, Ok(())) => result,
+            (Err(error), Err(cleanup)) => Err(Error::Custom(format!(
+                "FrankenSQLite schema-change commit failed ({error}); cleanup also failed: {cleanup}"
+            ))),
+        }
     }
 
     /// Commit the current transaction.
@@ -702,6 +775,9 @@ impl FrankenConnection {
         operation: impl FnOnce(&mut FrankenExclusiveTransaction<'_>) -> Result<T, E>,
     ) -> Result<T, FrankenExclusiveTransactionError<E>> {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        inner
+            .ensure_usable()
+            .map_err(|error| FrankenExclusiveTransactionError::Database(Box::new(error)))?;
         if inner.in_transaction {
             return Err(FrankenExclusiveTransactionError::Database(Box::new(
                 Error::Custom(
@@ -1004,6 +1080,20 @@ impl Connection for FrankenConnection {
         self.begin_with(cx, IsolationLevel::default())
     }
 
+    fn begin_schema_change(
+        &self,
+        cx: &Cx,
+    ) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
+        let outcome = match sqlmodel_core::cancel_requested(cx) {
+            Some(reason) => Outcome::Cancelled(reason),
+            None => self
+                .begin_schema_change_sync()
+                .map(|foreign_keys| FrankenTransaction::schema_change(self, foreign_keys))
+                .map_or_else(Outcome::Err, Outcome::Ok),
+        };
+        async move { outcome }
+    }
+
     fn begin_with(
         &self,
         cx: &Cx,
@@ -1060,7 +1150,13 @@ impl Connection for FrankenConnection {
 
         let outcome = match sqlmodel_core::cancel_requested(cx) {
             Some(reason) => Outcome::Cancelled(reason),
-            None => Outcome::Ok(stmt),
+            None => self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ensure_usable()
+                .map(|()| stmt)
+                .map_or_else(Outcome::Err, Outcome::Ok),
         };
         async move { outcome }
     }
@@ -1113,6 +1209,7 @@ impl Connection for FrankenConnection {
 pub struct FrankenTransaction<'conn> {
     conn: &'conn FrankenConnection,
     committed: bool,
+    schema_foreign_keys: Option<bool>,
 }
 
 impl<'conn> FrankenTransaction<'conn> {
@@ -1120,14 +1217,36 @@ impl<'conn> FrankenTransaction<'conn> {
         Self {
             conn,
             committed: false,
+            schema_foreign_keys: None,
         }
+    }
+
+    fn schema_change(conn: &'conn FrankenConnection, foreign_keys: bool) -> Self {
+        Self {
+            conn,
+            committed: false,
+            schema_foreign_keys: Some(foreign_keys),
+        }
+    }
+
+    fn finish(&mut self, commit: bool) -> Result<(), Error> {
+        let result = if let Some(foreign_keys) = self.schema_foreign_keys {
+            self.conn.finish_schema_change_sync(commit, foreign_keys)
+        } else if commit {
+            self.conn.commit_sync()
+        } else {
+            self.conn.rollback_sync()
+        };
+        self.committed = true;
+        self.schema_foreign_keys = None;
+        result
     }
 }
 
 impl Drop for FrankenTransaction<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = self.conn.rollback_sync();
+            let _ = self.finish(false);
         }
     }
 }
@@ -1231,10 +1350,7 @@ impl TransactionOps for FrankenTransaction<'_> {
         let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
             Outcome::Cancelled(reason)
         } else {
-            self.committed = true;
-            self.conn
-                .commit_sync()
-                .map_or_else(Outcome::Err, Outcome::Ok)
+            self.finish(true).map_or_else(Outcome::Err, Outcome::Ok)
         };
         std::future::ready(result)
     }
@@ -1243,16 +1359,69 @@ impl TransactionOps for FrankenTransaction<'_> {
         let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
             Outcome::Cancelled(reason)
         } else {
-            self.committed = true; // Prevent double rollback in drop
-            self.conn
-                .rollback_sync()
-                .map_or_else(Outcome::Err, Outcome::Ok)
+            self.finish(false).map_or_else(Outcome::Err, Outcome::Ok)
         };
         std::future::ready(result)
     }
 }
 
 // ── Helper functions ──────────────────────────────────────────────────────
+
+fn franken_foreign_keys(conn: &fsqlite::AsyncConnection) -> Result<bool, Error> {
+    match raw_pragma_value(conn, "PRAGMA foreign_keys")? {
+        SqliteValue::Integer(0) => Ok(false),
+        SqliteValue::Integer(1) => Ok(true),
+        value => Err(Error::Custom(format!(
+            "unexpected FrankenSQLite foreign_keys setting: {value:?}"
+        ))),
+    }
+}
+
+fn set_franken_foreign_keys(conn: &fsqlite::AsyncConnection, enabled: bool) -> Result<(), Error> {
+    let sql = if enabled {
+        "PRAGMA foreign_keys = ON"
+    } else {
+        "PRAGMA foreign_keys = OFF"
+    };
+    conn.execute_sync(sql)
+        .map_err(|error| franken_to_query_error(&error, sql))?;
+    if franken_foreign_keys(conn)? != enabled {
+        return Err(Error::Custom(format!(
+            "FrankenSQLite did not apply {sql} outside the transaction"
+        )));
+    }
+    Ok(())
+}
+
+fn cleanup_franken_schema_change(
+    inner: &mut FrankenInner,
+    foreign_keys: bool,
+) -> Result<(), Error> {
+    let rollback = if inner.conn.in_transaction() {
+        inner
+            .conn
+            .execute_sync("ROLLBACK")
+            .map(|_| ())
+            .map_err(|error| franken_to_query_error(&error, "ROLLBACK"))
+    } else {
+        Ok(())
+    };
+    inner.in_transaction = inner.conn.in_transaction();
+    let restored = set_franken_foreign_keys(&inner.conn, foreign_keys);
+    if rollback.is_err() || restored.is_err() || inner.in_transaction {
+        inner.schema_change_failed = true;
+    }
+    match (rollback, restored) {
+        (Err(error), Err(restore)) => Err(Error::Custom(format!(
+            "FrankenSQLite schema-change rollback failed ({error}); foreign-key restoration failed: {restore}"
+        ))),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        (Ok(()), Ok(())) if inner.in_transaction => Err(Error::Custom(
+            "FrankenSQLite schema-change cleanup left an active transaction".to_string(),
+        )),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
 
 /// Convert frankensqlite rows to sqlmodel-core rows.
 ///
@@ -1938,6 +2107,239 @@ fn franken_to_query_error(e: &fsqlite_error::FrankenError, sql: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_change_commit_restores_original_foreign_keys() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        for enabled in [false, true] {
+            let conn = FrankenConnection::open_memory().unwrap();
+            conn.execute_raw(if enabled {
+                "PRAGMA foreign_keys = ON"
+            } else {
+                "PRAGMA foreign_keys = OFF"
+            })
+            .unwrap();
+            conn.execute_raw("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute_raw(
+                "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id))",
+            ).unwrap();
+            conn.execute_raw("INSERT INTO parent VALUES (1)").unwrap();
+            rt.block_on(async {
+                let tx = conn.begin_schema_change(&cx).await.into_result().unwrap();
+                assert_eq!(
+                    conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+                    Some(&Value::BigInt(0))
+                );
+                tx.execute(&cx, "INSERT INTO child VALUES (1, 1)", &[])
+                    .await
+                    .into_result()
+                    .unwrap();
+                tx.commit(&cx).await.into_result().unwrap();
+            });
+            assert_eq!(
+                conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+                Some(&Value::BigInt(i64::from(enabled)))
+            );
+            assert_eq!(
+                conn.query_sync("SELECT * FROM child", &[]).unwrap().len(),
+                1
+            );
+            assert_eq!(
+                conn.execute_raw("INSERT INTO child VALUES (2, 999)")
+                    .is_err(),
+                enabled,
+                "foreign-key enforcement must match the caller's original setting"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_change_rollback_drop_and_cancel_restore_original_state() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        for enabled in [false, true] {
+            for completion in [
+                "rollback",
+                "drop",
+                "cancel_commit",
+                "cancel_rollback",
+                "cancel_drop",
+            ] {
+                let conn = FrankenConnection::open_memory().unwrap();
+                conn.execute_raw(if enabled {
+                    "PRAGMA foreign_keys = ON"
+                } else {
+                    "PRAGMA foreign_keys = OFF"
+                })
+                .unwrap();
+                let cx = Cx::for_testing();
+                rt.block_on(async {
+                    let tx = conn.begin_schema_change(&cx).await.into_result().unwrap();
+                    tx.execute(&cx, "CREATE TABLE unfinished (id INTEGER)", &[])
+                        .await
+                        .into_result()
+                        .unwrap();
+                    if completion.starts_with("cancel_") {
+                        cx.set_cancel_requested(true);
+                    }
+                    match completion {
+                        "rollback" => tx.rollback(&cx).await.into_result().unwrap(),
+                        "cancel_commit" => {
+                            assert!(matches!(tx.commit(&cx).await, Outcome::Cancelled(_)))
+                        }
+                        "cancel_rollback" => {
+                            assert!(matches!(tx.rollback(&cx).await, Outcome::Cancelled(_)))
+                        }
+                        _ => drop(tx),
+                    }
+                });
+                assert_eq!(
+                    conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+                    Some(&Value::BigInt(i64::from(enabled))),
+                    "{completion}"
+                );
+                assert!(
+                    conn.query_sync(
+                        "SELECT name FROM sqlite_master WHERE name = 'unfinished'",
+                        &[]
+                    )
+                    .unwrap()
+                    .is_empty(),
+                    "{completion} must roll back schema changes"
+                );
+                conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+                conn.rollback_sync().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn schema_change_unpolled_begin_and_cancelled_begin_do_not_leak_state() {
+        let conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = ON").unwrap();
+        let cx = Cx::for_testing();
+        let pending = conn.begin_schema_change(&cx);
+        assert_eq!(
+            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+            Some(&Value::BigInt(0))
+        );
+        drop(pending);
+        assert_eq!(
+            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+            Some(&Value::BigInt(1))
+        );
+        cx.set_cancel_requested(true);
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            rt.block_on(conn.begin_schema_change(&cx)),
+            Outcome::Cancelled(_)
+        ));
+        assert_eq!(
+            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+            Some(&Value::BigInt(1))
+        );
+        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+        conn.rollback_sync().unwrap();
+    }
+
+    #[test]
+    fn schema_change_rejects_raw_and_guarded_transactions_without_ending_them() {
+        let conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = ON").unwrap();
+        conn.execute_raw("CREATE TABLE t (id INTEGER)").unwrap();
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        conn.execute_raw("BEGIN").unwrap();
+        conn.execute_raw("INSERT INTO t VALUES (1)").unwrap();
+        assert!(matches!(
+            rt.block_on(conn.begin_schema_change(&cx)),
+            Outcome::Err(_)
+        ));
+        assert_eq!(conn.query_sync("SELECT * FROM t", &[]).unwrap().len(), 1);
+        assert_eq!(
+            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+            Some(&Value::BigInt(1))
+        );
+        conn.execute_raw("ROLLBACK").unwrap();
+        rt.block_on(async {
+            let tx = conn.begin(&cx).await.into_result().unwrap();
+            tx.execute(&cx, "INSERT INTO t VALUES (2)", &[])
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                conn.begin_schema_change(&cx).await,
+                Outcome::Err(_)
+            ));
+            tx.commit(&cx).await.into_result().unwrap();
+        });
+        let rows = conn.query_sync("SELECT id FROM t", &[]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get(0), Some(&Value::BigInt(2)));
+    }
+
+    #[test]
+    fn schema_change_commit_after_automatic_rollback_restores_foreign_keys() {
+        let conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = ON").unwrap();
+        conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        conn.execute_raw("INSERT INTO t VALUES (1)").unwrap();
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        rt.block_on(async {
+            let tx = conn.begin_schema_change(&cx).await.into_result().unwrap();
+            tx.execute(&cx, "INSERT INTO t VALUES (2)", &[])
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                tx.execute(&cx, "INSERT OR ROLLBACK INTO t VALUES (1)", &[])
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(tx.commit(&cx).await, Outcome::Err(_)));
+        });
+        assert_eq!(
+            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+            Some(&Value::BigInt(1))
+        );
+        assert_eq!(conn.query_sync("SELECT * FROM t", &[]).unwrap().len(), 1);
+        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+        conn.rollback_sync().unwrap();
+    }
+
+    #[test]
+    fn schema_change_respects_strict_profile_without_altering_foreign_keys() {
+        let mut conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = ON").unwrap();
+        conn.profile = ConnectionProfile::StrictDurableControlPlane;
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        assert!(matches!(
+            rt.block_on(conn.begin_schema_change(&cx)),
+            Outcome::Err(_)
+        ));
+        let inner = conn.inner.lock().unwrap();
+        assert!(!inner.conn.in_transaction());
+        assert_eq!(
+            raw_pragma_value(&inner.conn, "PRAGMA foreign_keys").unwrap(),
+            SqliteValue::Integer(1)
+        );
+    }
 
     /// Remove a database file and every engine sidecar the fsqlite 0.3.x
     /// family can leave behind (`-wal`/`-shm`/`-journal`, the ns gate/use

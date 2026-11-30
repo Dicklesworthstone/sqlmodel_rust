@@ -177,6 +177,15 @@ where
         self.inner.begin(cx).await.map(|tx| self.tx_wrapper(tx))
     }
 
+    async fn begin_schema_change(&self, cx: &Cx) -> Outcome<Self::Tx<'_>, Error> {
+        self.state
+            .arm(cx, "begin_schema_change", None, self.cancel_from_call);
+        self.inner
+            .begin_schema_change(cx)
+            .await
+            .map(|tx| self.tx_wrapper(tx))
+    }
+
     async fn begin_with(&self, cx: &Cx, isolation: IsolationLevel) -> Outcome<Self::Tx<'_>, Error> {
         self.state
             .arm(cx, "begin_with", None, self.cancel_from_call);

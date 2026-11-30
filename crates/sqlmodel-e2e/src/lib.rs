@@ -407,6 +407,11 @@ impl<C: Connection> Connection for CapturingConnection<C> {
         self.inner.begin(cx).await
     }
 
+    async fn begin_schema_change(&self, cx: &Cx) -> Outcome<Self::Tx<'_>, Error> {
+        self.record("BEGIN SCHEMA CHANGE", &[]);
+        self.inner.begin_schema_change(cx).await
+    }
+
     async fn begin_with(
         &self,
         cx: &Cx,

@@ -426,6 +426,35 @@ pub trait Connection: Send + Sync {
     /// Begin a transaction with default isolation level (ReadCommitted).
     fn begin(&self, cx: &Cx) -> impl Future<Output = Outcome<Self::Tx<'_>, crate::Error>> + Send;
 
+    /// Begin a transaction for a schema change that may rebuild SQLite tables.
+    ///
+    /// SQLite drivers must save the connection's `foreign_keys` setting, disable
+    /// it outside the transaction, and restore it after commit, rollback, or
+    /// drop, including cancellation. The returned transaction must also roll
+    /// back on drop. Callers must validate `PRAGMA foreign_key_check` before
+    /// committing a rebuild and must not execute transaction-control statements
+    /// inside this transaction.
+    ///
+    /// Other dialects use a normal transaction. The default refuses SQLite so
+    /// an adapter cannot accidentally bypass the driver's cleanup guard;
+    /// connection wrappers must forward this method to their inner driver.
+    fn begin_schema_change(
+        &self,
+        cx: &Cx,
+    ) -> impl Future<Output = Outcome<Self::Tx<'_>, crate::Error>> + Send {
+        async move {
+            if let Some(reason) = crate::cancel_requested(cx) {
+                return Outcome::Cancelled(reason);
+            }
+            if self.dialect() == crate::Dialect::Sqlite {
+                return Outcome::Err(crate::Error::Custom(
+                    "SQLite schema changes require a driver-owned cleanup guard".to_string(),
+                ));
+            }
+            self.begin(cx).await
+        }
+    }
+
     /// Begin a transaction with a specific isolation level.
     fn begin_with(
         &self,
