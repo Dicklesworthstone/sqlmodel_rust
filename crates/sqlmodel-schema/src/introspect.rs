@@ -60,6 +60,22 @@ pub struct ParsedSqlType {
     pub array: bool,
 }
 
+/// Separate a type modifier from its name, including qualifiers after the modifier
+/// such as the time zone in PostgreSQL's `timestamp(3) with time zone`.
+pub(crate) fn split_type_modifier(sql_type: &str) -> Option<(String, &str)> {
+    let (base, rest) = sql_type.split_once('(')?;
+    if base.contains('"') {
+        return None;
+    }
+    let (modifier, qualifier) = rest.rsplit_once(')')?;
+    let mut name = base.trim().to_owned();
+    if !qualifier.trim().is_empty() {
+        name.push(' ');
+        name.push_str(qualifier.trim());
+    }
+    Some((name, modifier))
+}
+
 impl ParsedSqlType {
     /// Parse a SQL type string into structured metadata.
     ///
@@ -86,9 +102,7 @@ impl ParsedSqlType {
         };
 
         // Parse base type and parameters
-        if let Some(paren_start) = type_str.find('(') {
-            let base_type = type_str[..paren_start].trim().to_string();
-            let params = &type_str[paren_start + 1..type_str.len() - 1]; // Remove ()
+        if let Some((base_type, params)) = split_type_modifier(type_str) {
 
             // Check if it's precision,scale or just length
             if params.contains(',') {
@@ -683,8 +697,9 @@ impl Introspector {
         // Use a more comprehensive query to get full type info
         let sql = "SELECT
                        c.column_name,
-                       c.data_type,
-                       c.udt_name,
+                       CASE WHEN c.data_type = 'ARRAY'
+                            THEN pg_catalog.format_type(a.atttypid, a.atttypmod)
+                            ELSE c.data_type END AS data_type,
                        c.character_maximum_length,
                        c.numeric_precision,
                        c.numeric_scale,
@@ -693,10 +708,11 @@ impl Introspector {
                        c.is_identity,
                        COALESCE(d.description, '') as column_comment
                    FROM information_schema.columns c
-                   LEFT JOIN pg_catalog.pg_statio_all_tables st
-                       ON c.table_schema = st.schemaname AND c.table_name = st.relname
-                   LEFT JOIN pg_catalog.pg_description d
-                       ON d.objoid = st.relid AND d.objsubid = c.ordinal_position
+                   JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema
+                   JOIN pg_catalog.pg_class t ON t.relnamespace = n.oid AND t.relname = c.table_name
+                   JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = c.ordinal_position
+                   LEFT JOIN pg_catalog.pg_description d ON d.classoid = 'pg_catalog.pg_class'::regclass
+                       AND d.objoid = t.oid AND d.objsubid = a.attnum
                    WHERE c.table_name = $1 AND c.table_schema = current_schema()
                    ORDER BY c.ordinal_position";
 
@@ -719,7 +735,6 @@ impl Introspector {
             .filter_map(|row| {
                 let name = row.get_named::<String>("column_name").ok()?;
                 let data_type = row.get_named::<String>("data_type").ok()?;
-                let udt_name = row.get_named::<String>("udt_name").ok().unwrap_or_default();
                 let char_len = row.get_named::<i64>("character_maximum_length").ok();
                 let precision = row.get_named::<i64>("numeric_precision").ok();
                 let scale = row.get_named::<i64>("numeric_scale").ok();
@@ -728,8 +743,7 @@ impl Introspector {
                 let comment = row.get_named::<String>("column_comment").ok();
 
                 // Build a complete SQL type string
-                let sql_type =
-                    build_postgres_type(&data_type, &udt_name, char_len, precision, scale);
+                let sql_type = build_postgres_type(&data_type, char_len, precision, scale);
                 let parsed_type = ParsedSqlType::parse(&sql_type);
 
                 // Check if auto-increment by looking at default (nextval)
@@ -1525,17 +1539,16 @@ fn quote_mysql_identifier(name: &str) -> String {
     format!("`{escaped}`")
 }
 
-/// Build a complete PostgreSQL type string from information_schema data.
+/// Build a complete PostgreSQL type from the column catalog data.
 fn build_postgres_type(
     data_type: &str,
-    udt_name: &str,
     char_len: Option<i64>,
     precision: Option<i64>,
     scale: Option<i64>,
 ) -> String {
-    // Handle array types
-    if data_type == "ARRAY" {
-        return format!("{}[]", udt_name.trim_start_matches('_'));
+    // format_type already supplied the element's modifiers and quoted identifiers.
+    if data_type.ends_with("[]") {
+        return data_type.to_owned();
     }
 
     // For character types with length
@@ -1898,6 +1911,12 @@ mod tests {
     }
 
     #[test]
+    fn mysql_enum_labels_can_contain_type_punctuation() {
+        let parsed = ParsedSqlType::parse(r#"ENUM('x)y','a"b')"#);
+        assert_eq!(parsed.base_type, "ENUM");
+    }
+
+    #[test]
     fn test_parsed_sql_type_array() {
         let t = ParsedSqlType::parse("TEXT[]");
         assert_eq!(t.base_type, "TEXT");
@@ -2028,19 +2047,25 @@ mod tests {
 
     #[test]
     fn test_build_postgres_type_array() {
-        let result = build_postgres_type("ARRAY", "_text", None, None, None);
-        assert_eq!(result, "text[]");
+        for formatted in ["integer[]", "character varying(7)[]", "numeric(12,3)[]", r#""Mood"[]"#] {
+            assert_eq!(build_postgres_type(formatted, None, None, None), formatted);
+        }
+
+        let parsed = ParsedSqlType::parse("timestamp(3) with time zone[]");
+        assert!(parsed.array);
+        assert_eq!(parsed.base_type, "TIMESTAMP WITH TIME ZONE");
+        assert_eq!(parsed.length, Some(3));
     }
 
     #[test]
     fn test_build_postgres_type_varchar() {
-        let result = build_postgres_type("character varying", "", Some(100), None, None);
+        let result = build_postgres_type("character varying", Some(100), None, None);
         assert_eq!(result, "CHARACTER VARYING(100)");
     }
 
     #[test]
     fn test_build_postgres_type_numeric() {
-        let result = build_postgres_type("numeric", "", None, Some(10), Some(2));
+        let result = build_postgres_type("numeric", None, Some(10), Some(2));
         assert_eq!(result, "NUMERIC(10,2)");
     }
 
