@@ -663,9 +663,13 @@ pub struct Session<C: Connection> {
     /// Objects whose INSERT ran inside the current transaction. A rollback
     /// makes them transient again (their rows are gone); a commit forgets them.
     inserted_in_transaction: std::collections::HashSet<ObjectKey>,
-    /// First database snapshot displaced by an acknowledged UPDATE in this
-    /// transaction. Subsequent flushes compare against the latest write.
-    pre_update_snapshots: HashMap<ObjectKey, Vec<u8>>,
+    /// First database snapshot displaced by an UPDATE or reload in this
+    /// transaction. Subsequent flushes compare against the latest write/read.
+    rollback_snapshots: HashMap<ObjectKey, Vec<u8>>,
+    /// Previously persistent objects removed by acknowledged DELETEs. Keep
+    /// their identities out of normal reads until commit or rollback decides
+    /// whether the rows are gone. A replacement INSERT may reuse the same key.
+    deleted_in_transaction: HashMap<ObjectKey, TrackedObject>,
     /// Configuration.
     config: SessionConfig,
     /// N+1 query detection tracker (optional).
@@ -713,7 +717,8 @@ impl<C: Connection> Session<C> {
             pending_delete: Vec::new(),
             pending_dirty: Vec::new(),
             inserted_in_transaction: std::collections::HashSet::new(),
-            pre_update_snapshots: HashMap::new(),
+            rollback_snapshots: HashMap::new(),
+            deleted_in_transaction: HashMap::new(),
             config,
             n1_tracker: None,
             event_callbacks: SessionEventCallbacks::default(),
@@ -1194,6 +1199,10 @@ impl<C: Connection> Session<C> {
             expired_attributes: None,
         };
 
+        // A refresh can observe a raw/bulk UPDATE performed in the current
+        // transaction. Preserve the prior snapshot just as a normal flush
+        // does, so rollback cannot retain that uncommitted foreign-key state.
+        self.remember_rollback_snapshot(&key);
         self.identity_map.insert(key, tracked);
 
         Outcome::Ok(Some(obj))
@@ -1212,8 +1221,26 @@ impl<C: Connection> Session<C> {
     }
 
     /// Detach the exact object identified by an insertion token, including a
-    /// queued clone that has not yet received its generated key.
+    /// queued clone that has not yet received its generated key. A flushed
+    /// deletion also stays detached if a later rollback restores its row.
     pub fn expunge_tracked(&mut self, key: &ObjectKey) {
+        let deleted_key = if self.deleted_in_transaction.contains_key(key) {
+            Some(*key)
+        } else {
+            self.deleted_in_transaction
+                .iter()
+                .find_map(|(current, tracked)| {
+                    tracked
+                        .insert_tracking
+                        .is_some_and(|insert| insert.key == *key)
+                        .then_some(*current)
+                })
+        };
+        if let Some(deleted_key) = deleted_key
+            && let Some(tracked) = self.deleted_in_transaction.get_mut(&deleted_key)
+        {
+            tracked.state = ObjectState::Detached;
+        }
         let Some(key) = self.resolve_tracked_key(key) else {
             return;
         };
@@ -1228,6 +1255,9 @@ impl<C: Connection> Session<C> {
     /// Detach all objects from the session.
     pub fn expunge_all(&mut self) {
         for tracked in self.identity_map.values_mut() {
+            tracked.state = ObjectState::Detached;
+        }
+        for tracked in self.deleted_in_transaction.values_mut() {
             tracked.state = ObjectState::Detached;
         }
         self.pending_new.clear();
@@ -1562,7 +1592,7 @@ impl<C: Connection> Session<C> {
                 tracing::debug!("Object refreshed successfully");
             }
             Outcome::Ok(None) => {
-                self.identity_map.remove(&key);
+                self.forget_deleted_object(&key);
                 self.pending_dirty.retain(|pending| pending != &key);
                 tracing::debug!("Object no longer exists in database");
             }
@@ -1575,6 +1605,33 @@ impl<C: Connection> Session<C> {
     // ========================================================================
     // Transaction Management
     // ========================================================================
+
+    fn remember_rollback_snapshot(&mut self, key: &ObjectKey) {
+        if self.in_transaction
+            && !self.inserted_in_transaction.contains(key)
+            && !self.deleted_in_transaction.contains_key(key)
+            && let Some(snapshot) = self
+                .identity_map
+                .get(key)
+                .and_then(|tracked| tracked.original_state.as_ref())
+        {
+            self.rollback_snapshots
+                .entry(*key)
+                .or_insert_with(|| snapshot.clone());
+        }
+    }
+
+    /// Hide an acknowledged deletion without throwing away the row's identity
+    /// before the transaction is durable. Never restore a rolled-back INSERT.
+    fn forget_deleted_object(&mut self, key: &ObjectKey) {
+        if let Some(tracked) = self.identity_map.remove(key)
+            && self.in_transaction
+            && !self.inserted_in_transaction.contains(key)
+            && tracked.original_state.is_some()
+        {
+            self.deleted_in_transaction.entry(*key).or_insert(tracked);
+        }
+    }
 
     fn rollback_required_error(&self) -> Option<Error> {
         if self.commit_outcome_unknown {
@@ -1871,6 +1928,9 @@ impl<C: Connection> Session<C> {
     /// configuration begins one automatically; with `auto_begin = false`, call
     /// [`Self::begin`] first. This allows recovery when an INSERT is interrupted
     /// before its generated ID is acknowledged.
+    /// Any failed or interrupted write in an active transaction requires an
+    /// acknowledged [`Self::rollback`] before another flush or commit. A write
+    /// may have executed even when its acknowledgement never reaches the caller.
     ///
     /// Pending INSERTs and DELETEs are ordered by their concrete foreign-key
     /// values declared in model field metadata, including self-referential
@@ -2062,6 +2122,7 @@ impl<C: Connection> Session<C> {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
+            self.rollback_required = self.in_transaction;
             match self.connection.execute(cx, &sql, &pks).await {
                 Outcome::Ok(_) => {}
                 Outcome::Err(e) => return Outcome::Err(e),
@@ -2088,11 +2149,12 @@ impl<C: Connection> Session<C> {
                 }
             }
             for k in &to_remove {
-                self.identity_map.remove(k);
+                self.forget_deleted_object(k);
             }
             self.pending_new.retain(|k| !to_remove.contains(k));
             self.pending_dirty.retain(|k| !to_remove.contains(k));
             self.pending_delete.retain(|k| !to_remove.contains(k));
+            self.rollback_required = false;
         }
 
         // (a2) Delete children for composite foreign keys using row-value IN.
@@ -2145,6 +2207,7 @@ impl<C: Connection> Session<C> {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
+            self.rollback_required = self.in_transaction;
             match self.connection.execute(cx, &sql, &params).await {
                 Outcome::Ok(_) => {}
                 Outcome::Err(e) => return Outcome::Err(e),
@@ -2178,11 +2241,12 @@ impl<C: Connection> Session<C> {
                 }
             }
             for k in &to_remove {
-                self.identity_map.remove(k);
+                self.forget_deleted_object(k);
             }
             self.pending_new.retain(|k| !to_remove.contains(k));
             self.pending_dirty.retain(|k| !to_remove.contains(k));
             self.pending_delete.retain(|k| !to_remove.contains(k));
+            self.rollback_required = false;
         }
 
         // (b) Clean up link-table rows for many-to-many relationships (association rows only).
@@ -2205,12 +2269,14 @@ impl<C: Connection> Session<C> {
                 return outcome;
             }
 
+            self.rollback_required = self.in_transaction;
             match self.connection.execute(cx, &sql, &pks).await {
                 Outcome::Ok(_) => {}
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             }
+            self.rollback_required = false;
         }
 
         // (b2) Clean up link-table rows for composite parent keys using row-value IN.
@@ -2263,12 +2329,14 @@ impl<C: Connection> Session<C> {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
+            self.rollback_required = self.in_transaction;
             match self.connection.execute(cx, &sql, &params).await {
                 Outcome::Ok(_) => {}
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             }
+            self.rollback_required = false;
         }
 
         for key in &deletes {
@@ -2315,13 +2383,14 @@ impl<C: Connection> Session<C> {
                 if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                     return outcome;
                 }
+                self.rollback_required = self.in_transaction;
                 match self.connection.execute(cx, &sql, &pk_values).await {
                     Outcome::Ok(_) => {
                         // Record acknowledged progress before any later work
                         // can suspend or unwind. A resumed flush must not issue
                         // this parent DELETE again.
                         self.pending_delete.retain(|pending| pending != key);
-                        self.identity_map.remove(key);
+                        self.forget_deleted_object(key);
 
                         // PassiveDeletes::Passive orphan tracking: the DB will delete children,
                         // so eagerly detach them from the identity map after the parent delete succeeds.
@@ -2373,7 +2442,7 @@ impl<C: Connection> Session<C> {
                             }
 
                             for k in &to_remove {
-                                self.identity_map.remove(k);
+                                self.forget_deleted_object(k);
                             }
                             self.pending_new.retain(|k| !to_remove.contains(k));
                             self.pending_dirty.retain(|k| !to_remove.contains(k));
@@ -2384,6 +2453,7 @@ impl<C: Connection> Session<C> {
                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                     Outcome::Panicked(p) => return Outcome::Panicked(p),
                 }
+                self.rollback_required = false;
             }
         }
         self.pending_delete.clear();
@@ -2439,6 +2509,7 @@ impl<C: Connection> Session<C> {
                         transient: false,
                     };
                 } else {
+                    self.rollback_required = self.in_transaction;
                     match self
                         .connection
                         .execute(cx, &insert.sql, &insert.values)
@@ -2450,7 +2521,9 @@ impl<C: Connection> Session<C> {
                         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
                     }
                     tracked.state = ObjectState::Persistent;
-                    self.inserted_in_transaction.insert(*key);
+                    if self.in_transaction {
+                        self.inserted_in_transaction.insert(*key);
+                    }
                 }
                 tracked.original_state = serde_json::to_vec(&tracked.values).ok();
             }
@@ -2568,20 +2641,23 @@ impl<C: Connection> Session<C> {
                     return outcome;
                 }
 
+                self.rollback_required = self.in_transaction;
                 match self.connection.execute(cx, &sql, &params).await {
                     Outcome::Ok(_) => {
                         let previous = tracked.original_state.replace(current_state);
                         if self.in_transaction
                             && !self.inserted_in_transaction.contains(key)
+                            && !self.deleted_in_transaction.contains_key(key)
                             && let Some(snapshot) = previous
                         {
-                            self.pre_update_snapshots.entry(*key).or_insert(snapshot);
+                            self.rollback_snapshots.entry(*key).or_insert(snapshot);
                         }
                     }
                     Outcome::Err(e) => return Outcome::Err(e),
                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                     Outcome::Panicked(p) => return Outcome::Panicked(p),
                 }
+                self.rollback_required = false;
             }
         }
         self.pending_dirty.clear();
@@ -2673,7 +2749,8 @@ impl<C: Connection> Session<C> {
 
         // The database has acknowledged these writes.
         self.inserted_in_transaction.clear();
-        self.pre_update_snapshots.clear();
+        self.rollback_snapshots.clear();
+        self.deleted_in_transaction.clear();
 
         // Expire objects if configured
         if self.config.expire_on_commit {
@@ -2900,7 +2977,8 @@ impl<C: Connection> Session<C> {
         } else {
             self.identity_map.clear();
             self.inserted_in_transaction.clear();
-            self.pre_update_snapshots.clear();
+            self.rollback_snapshots.clear();
+            self.deleted_in_transaction.clear();
             self.pending_new.clear();
             self.pending_delete.clear();
             self.pending_dirty.clear();
@@ -2959,14 +3037,6 @@ impl<C: Connection> Session<C> {
         self.pending_delete.clear();
         self.pending_dirty.clear();
 
-        // Keep expired clones available to callers with insertion tokens, but
-        // compare any re-submitted edits to the state before the first UPDATE.
-        for (key, snapshot) in self.pre_update_snapshots.drain() {
-            if let Some(tracked) = self.identity_map.get_mut(&key) {
-                tracked.original_state = Some(snapshot);
-            }
-        }
-
         // Objects inserted inside the rolled-back transaction have no row any
         // more: they become transient again (dropped from the map), so adding
         // them again inserts again. Until 2026-09 they stayed `Persistent`
@@ -2974,23 +3044,32 @@ impl<C: Connection> Session<C> {
         // is expired, because its in-memory state may reflect rolled-back
         // changes; the next `get` reloads it.
         let inserted = std::mem::take(&mut self.inserted_in_transaction);
-        let mut to_remove = Vec::new();
-        for (key, tracked) in &mut self.identity_map {
-            if tracked.state == ObjectState::New || inserted.contains(key) {
-                to_remove.push(*key);
-                continue;
+        self.identity_map
+            .retain(|key, tracked| tracked.state != ObjectState::New && !inserted.contains(key));
+
+        // Restore original rows after discarding replacement INSERTs with the
+        // same keys. A flushed DELETE must not destroy insertion tokens or make
+        // reattaching the rolled-back row attempt a duplicate INSERT.
+        self.identity_map
+            .extend(self.deleted_in_transaction.drain());
+
+        // Keep expired clones available to callers with insertion tokens, but
+        // compare re-submitted edits and order deletes against the state before
+        // the first UPDATE or refresh in the rolled-back transaction.
+        for (key, snapshot) in self.rollback_snapshots.drain() {
+            if let Some(tracked) = self.identity_map.get_mut(&key) {
+                tracked.original_state = Some(snapshot);
             }
+        }
+
+        for tracked in self.identity_map.values_mut() {
             if matches!(
                 tracked.state,
-                ObjectState::Persistent | ObjectState::Deleted
+                ObjectState::Persistent | ObjectState::Deleted | ObjectState::Expired
             ) {
                 tracked.state = ObjectState::Expired;
                 tracked.expired_attributes = None;
             }
-        }
-
-        for key in to_remove {
-            self.identity_map.remove(&key);
         }
     }
 
@@ -5595,21 +5674,31 @@ mod tests {
             ..MockState::default()
         }));
         let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
-        session.add(&DependencyRow::<2> {
+        let leaf = DependencyRow::<2> {
             id: 3,
             parent_id: Some(2),
-        });
-        session.add(&DependencyRow::<1> {
+        };
+        let branch = DependencyRow::<1> {
             id: 2,
             parent_id: Some(1),
-        });
-        session.add(&DependencyRow::<0> {
+        };
+        let root = DependencyRow::<0> {
             id: 1,
             parent_id: None,
-        });
+        };
+        session.add(&leaf);
+        session.add(&branch);
+        session.add(&root);
         drop_pending_flush(&mut session, &cx);
         assert_eq!(session.pending_new_count(), 2);
         state.lock().unwrap().stall_execute_at = None;
+        assert_retry_recovery_error(&rt.block_on(session.flush(&cx)));
+        rt.block_on(async { unwrap_outcome(session.rollback(&cx).await) });
+        assert_eq!(session.tracked_count(), 0);
+        state.lock().unwrap().executed.clear();
+        session.add(&leaf);
+        session.add(&branch);
+        session.add(&root);
         rt.block_on(async { unwrap_outcome(session.flush(&cx).await) });
         let inserts: Vec<_> = state
             .lock()
@@ -5792,7 +5881,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_flush_keeps_unfinished_inserts_and_completed_prefix() {
+    fn dropped_flush_keeps_insert_progress_until_rollback_before_replay() {
         let rt = RuntimeBuilder::current_thread()
             .build()
             .expect("create asupersync runtime");
@@ -5828,6 +5917,12 @@ mod tests {
             }
 
             state.lock().unwrap().stall_execute_at = None;
+            assert_retry_recovery_error(&rt.block_on(session.flush(&cx)));
+            rt.block_on(async { unwrap_outcome(session.rollback(&cx).await) });
+            assert_eq!(session.tracked_count(), 0);
+            session.add_all(&teams);
+            rt.block_on(async { unwrap_outcome(session.begin(&cx).await) });
+            state.lock().unwrap().executed.clear();
             rt.block_on(async { unwrap_outcome(session.flush(&cx).await) });
             assert_eq!(session.pending_new_count(), 0);
             assert_eq!(*flushes.lock().unwrap(), 1);
@@ -5835,7 +5930,7 @@ mod tests {
             assert_eq!(
                 recorded.len(),
                 teams.len(),
-                "acknowledged INSERTs must not repeat"
+                "replay after rollback inserts the complete original batch once"
             );
             for (index, (sql, params)) in recorded.iter().enumerate() {
                 assert!(sql.starts_with("INSERT INTO"));
@@ -5857,7 +5952,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_flush_keeps_unfinished_updates_and_completed_snapshots() {
+    fn dropped_flush_keeps_update_progress_until_rollback_restores_snapshots() {
         let rt = RuntimeBuilder::current_thread()
             .build()
             .expect("create asupersync runtime");
@@ -5898,6 +5993,14 @@ mod tests {
             }
 
             state.lock().unwrap().stall_execute_at = None;
+            assert_retry_recovery_error(&rt.block_on(session.flush(&cx)));
+            rt.block_on(async { unwrap_outcome(session.rollback(&cx).await) });
+            for team in &teams {
+                assert_eq!(session.object_state(team), Some(ObjectState::Expired));
+                session.mark_dirty(team);
+            }
+            rt.block_on(async { unwrap_outcome(session.begin(&cx).await) });
+            state.lock().unwrap().executed.clear();
             rt.block_on(async { unwrap_outcome(session.flush(&cx).await) });
             assert_eq!(session.pending_dirty_count(), 0);
             assert_eq!(*flushes.lock().unwrap(), 1);
@@ -5905,7 +6008,7 @@ mod tests {
             assert_eq!(
                 recorded.len(),
                 teams.len(),
-                "acknowledged UPDATEs must not repeat"
+                "rollback restores every snapshot so each requested UPDATE can run once"
             );
             for (index, (sql, params)) in recorded.iter().enumerate() {
                 assert!(sql.starts_with("UPDATE"));
@@ -5922,7 +6025,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_flush_keeps_unfinished_deletes_without_replaying_completed_rows() {
+    fn dropped_flush_keeps_delete_progress_until_rollback_restores_identities() {
         let rt = RuntimeBuilder::current_thread()
             .build()
             .expect("create asupersync runtime");
@@ -5961,6 +6064,14 @@ mod tests {
             }
 
             state.lock().unwrap().stall_execute_at = None;
+            assert_retry_recovery_error(&rt.block_on(session.flush(&cx)));
+            rt.block_on(async { unwrap_outcome(session.rollback(&cx).await) });
+            for team in &teams {
+                assert_eq!(session.object_state(team), Some(ObjectState::Expired));
+                session.delete(team);
+            }
+            rt.block_on(async { unwrap_outcome(session.begin(&cx).await) });
+            state.lock().unwrap().executed.clear();
             rt.block_on(async { unwrap_outcome(session.flush(&cx).await) });
             assert_eq!(session.pending_delete_count(), 0);
             assert_eq!(session.tracked_count(), 0);
@@ -5969,7 +6080,7 @@ mod tests {
             assert_eq!(
                 recorded.len(),
                 teams.len(),
-                "acknowledged DELETEs must not repeat"
+                "rollback restores deleted identities before replaying the complete batch"
             );
             for (index, (sql, params)) in recorded.iter().enumerate() {
                 assert!(sql.starts_with("DELETE FROM"));
@@ -6037,14 +6148,23 @@ mod tests {
         assert_eq!(session.pending_dirty_count(), 0);
 
         state.lock().unwrap().stall_execute_at = None;
+        assert_retry_recovery_error(&rt.block_on(session.flush(&cx)));
+        rt.block_on(async { unwrap_outcome(session.rollback(&cx).await) });
+        assert_eq!(session.object_state(&parent), Some(ObjectState::Expired));
+        for child in &children[..2] {
+            assert_eq!(session.object_state(child), Some(ObjectState::Expired));
+        }
+        assert_eq!(session.object_state(&children[2]), None);
+        session.delete(&parent);
+        rt.block_on(async { unwrap_outcome(session.begin(&cx).await) });
+        state.lock().unwrap().executed.clear();
         rt.block_on(async { unwrap_outcome(session.flush(&cx).await) });
         assert_eq!(session.pending_delete_count(), 0);
         assert_eq!(session.tracked_count(), 0);
         assert_eq!(*flushes.lock().unwrap(), 1);
         let recorded = state.lock().unwrap().executed.clone();
-        // An unfinished parent's cascade may be replanned on retry. Detached
-        // children must not be reinserted or updated, and the parent must
-        // finally be deleted; this does not promise once-only cascade SQL.
+        // After acknowledged rollback, replan the parent's cascade from its
+        // restored identity. The previously pending child must not be inserted.
         assert!(recorded[0].0.starts_with("DELETE FROM \"heroes\""));
         assert!(
             recorded
@@ -6058,6 +6178,67 @@ mod tests {
                 .iter()
                 .all(|(sql, _)| sql.starts_with("DELETE FROM \"heroes\""))
         );
+    }
+
+    #[test]
+    fn failed_ordinary_flush_writes_require_recovery_for_every_outcome() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for operation in ["insert", "update", "delete"] {
+            for terminal in [
+                RetryTerminal::Error,
+                RetryTerminal::Cancelled,
+                RetryTerminal::Panicked,
+            ] {
+                let state = Arc::new(Mutex::new(MockState::default()));
+                let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+                rt.block_on(async {
+                    let durable = Team {
+                        id: Some(1),
+                        name: "Durable".into(),
+                    };
+                    session.add(&durable);
+                    unwrap_outcome(session.commit(&cx).await);
+                    let changed = Team {
+                        id: Some(1),
+                        name: "Updated".into(),
+                    };
+                    match operation {
+                        "insert" => {
+                            session.add(&Team {
+                                id: Some(2),
+                                name: "New".into(),
+                            });
+                        }
+                        "update" => session.mark_dirty(&changed),
+                        _ => session.delete(&durable),
+                    }
+                    unwrap_outcome(session.begin(&cx).await);
+                    state
+                        .lock()
+                        .unwrap()
+                        .execute_outcomes
+                        .push_back(retry_terminal(terminal, "flush write interrupted"));
+                    assert_retry_terminal(
+                        session.flush(&cx).await,
+                        terminal,
+                        "flush write interrupted",
+                    );
+                    let calls = state.lock().unwrap().execute_calls;
+                    assert_retry_recovery_error(&session.flush(&cx).await);
+                    assert_retry_recovery_error(&session.commit(&cx).await);
+                    assert_eq!(state.lock().unwrap().execute_calls, calls);
+                    unwrap_outcome(session.rollback(&cx).await);
+                    session.add(&durable);
+                    assert_eq!(session.pending_new_count(), 0, "{operation}: {terminal:?}");
+                    assert_eq!(
+                        session.pending_dirty_count(),
+                        0,
+                        "{operation}: {terminal:?}"
+                    );
+                });
+            }
+        }
     }
 
     #[test]
@@ -7759,6 +7940,175 @@ mod tests {
                 ["Committed", "First flush", "Last flush", "Last flush"].map(Value::from)
             );
         }
+    }
+
+    #[test]
+    fn rollback_restores_snapshots_displaced_by_refresh_expiration_and_locking_reads() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for reload in ["refresh", "expire", "lock"] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                let durable = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+                unwrap_outcome(session.begin(&cx).await);
+                let mut latest = durable.clone();
+                for name in ["First uncommitted read", "Last uncommitted read"] {
+                    state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+                        vec!["id".into(), "name".into()],
+                        vec![Value::BigInt(1), Value::Text(name.into())],
+                    )]));
+                    latest = match reload {
+                        "refresh" => unwrap_outcome(session.refresh(&cx, &latest).await),
+                        "expire" => {
+                            session.expire(&latest, None);
+                            unwrap_outcome(session.get::<Team>(&cx, 1_i64).await)
+                        }
+                        _ => unwrap_outcome(
+                            session
+                                .get_with_options::<Team>(
+                                    &cx,
+                                    &[Value::BigInt(1)],
+                                    &GetOptions::new().with_for_update(true),
+                                )
+                                .await,
+                        ),
+                    }
+                    .unwrap();
+                    assert_eq!(latest.name, name);
+                }
+                unwrap_outcome(session.rollback(&cx).await);
+                session.add(&durable);
+                assert_eq!(
+                    session.pending_dirty_count(),
+                    0,
+                    "{reload}: committed snapshot"
+                );
+                session.add(&latest);
+                assert_eq!(
+                    session.pending_dirty_count(),
+                    1,
+                    "{reload}: rolled-back edit"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn rollback_restores_deleted_identity_before_a_same_key_replacement() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for replacement in ["none", "session", "raw"] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                let token = session.add(&GeneratedTeam::new("Durable"));
+                unwrap_outcome(session.commit(&cx).await);
+                let durable = session.tracked::<GeneratedTeam>(&token).unwrap();
+                session.delete_tracked(&token);
+                unwrap_outcome(session.flush(&cx).await);
+                assert!(session.tracked::<GeneratedTeam>(&token).is_none());
+                if replacement == "session" {
+                    let mut replacement = durable.clone();
+                    replacement.name = "Replacement".into();
+                    session.add(&replacement);
+                    unwrap_outcome(session.flush(&cx).await);
+                } else if replacement == "raw" {
+                    // A raw INSERT followed by a load is not in the Session's
+                    // INSERT queue. Its later UPDATE must not overwrite the
+                    // original row's rollback snapshot under the reused key.
+                    state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+                        vec!["id".into(), "name".into()],
+                        vec![Value::Int(1), Value::Text("Raw replacement".into())],
+                    )]));
+                    let mut replacement =
+                        unwrap_outcome(session.get::<GeneratedTeam>(&cx, 1_i64).await).unwrap();
+                    replacement.name = "Updated raw replacement".into();
+                    session.mark_dirty(&replacement);
+                    unwrap_outcome(session.flush(&cx).await);
+                }
+
+                state.lock().unwrap().rollback_outcome =
+                    Some(Outcome::Err(Error::Custom("rollback failed".into())));
+                assert!(matches!(session.rollback(&cx).await, Outcome::Err(_)));
+                assert!(session.tracked::<GeneratedTeam>(&token).is_none());
+                unwrap_outcome(session.rollback(&cx).await);
+                assert_eq!(session.object_state(&durable), Some(ObjectState::Expired));
+                assert_eq!(
+                    session.tracked::<GeneratedTeam>(&token),
+                    Some(durable.clone())
+                );
+                session.add(&durable);
+                assert_eq!(session.pending_new_count(), 0);
+                assert_eq!(session.pending_dirty_count(), 0);
+
+                // A later committed deletion must release the journal instead
+                // of letting an unrelated rollback resurrect the old identity.
+                session.delete_tracked(&token);
+                unwrap_outcome(session.commit(&cx).await);
+                unwrap_outcome(session.rollback(&cx).await);
+                assert!(session.tracked::<GeneratedTeam>(&token).is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn explicitly_detached_deletions_stay_detached_after_rollback() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for detach_all in [false, true] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(state));
+            rt.block_on(async {
+                let token = session.add(&GeneratedTeam::new("Durable"));
+                unwrap_outcome(session.commit(&cx).await);
+                let durable = session.tracked::<GeneratedTeam>(&token).unwrap();
+                session.delete_tracked(&token);
+                unwrap_outcome(session.flush(&cx).await);
+                if detach_all {
+                    session.expunge_all();
+                } else {
+                    session.expunge_tracked(&token);
+                }
+                unwrap_outcome(session.rollback(&cx).await);
+                assert_eq!(session.object_state(&durable), Some(ObjectState::Detached));
+                assert!(session.tracked::<GeneratedTeam>(&token).is_none());
+                session.add(&durable);
+                assert_eq!(
+                    session.object_state(&durable),
+                    Some(ObjectState::Persistent)
+                );
+                assert_eq!(session.pending_new_count(), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn rollback_does_not_forget_an_acknowledged_autocommit_insert() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::with_config(
+            MockConnection::new(Arc::clone(&state)),
+            SessionConfig {
+                auto_begin: false,
+                ..SessionConfig::default()
+            },
+        );
+        let durable = Team {
+            id: Some(7),
+            name: "Autocommitted".into(),
+        };
+        rt.block_on(async {
+            session.add(&durable);
+            unwrap_outcome(session.flush(&cx).await);
+            unwrap_outcome(session.rollback(&cx).await);
+            session.add(&durable);
+            assert_eq!(session.pending_new_count(), 0);
+            assert_eq!(session.pending_dirty_count(), 0);
+            unwrap_outcome(session.flush(&cx).await);
+        });
+        assert_eq!(state.lock().unwrap().executed.len(), 1);
     }
 
     /// An object inserted inside a transaction that is rolled back has no row

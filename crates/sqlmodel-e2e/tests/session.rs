@@ -1510,6 +1510,169 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     let ran = run_owned_on_every_driver(&cx, &ForeignKeyOrdering);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
+    let ran = run_owned_on_every_driver(&cx, &RollbackSnapshots);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+}
+
+/// Refreshes may observe transactional writes issued outside normal dirty
+/// tracking. Rolling back must restore the prior dependency snapshot, as well
+/// as identities removed by DELETEs that the database subsequently rolls back.
+struct RollbackSnapshots;
+
+impl OwnedScenario for RollbackSnapshots {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let roots = dialect.quote_table(OrderedRoot::TABLE_NAME);
+        let branches = dialect.quote_table(OrderedBranch::TABLE_NAME);
+        for table in [&branches, &roots] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                    .await,
+                d,
+            );
+        }
+        if dialect == Dialect::Sqlite {
+            expect_outcome(conn.execute(cx, "PRAGMA foreign_keys = ON", &[]).await, d);
+        }
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<OrderedRoot>()
+            .create_table::<OrderedBranch>()
+            .build()
+        {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let root = OrderedRoot { id: 1 };
+        let other_root = OrderedRoot { id: 2 };
+        let committed = OrderedBranch { id: 10, root_id: 1 };
+        let changed = OrderedBranch { id: 10, root_id: 2 };
+        let mut session = Session::new(conn);
+        let root_token = session.add(&root);
+        session.add(&other_root);
+        let branch_token = session.add(&committed);
+        expect_outcome(session.commit(cx).await, &format!("{d}: rollback seeds"));
+
+        for reload in ["refresh", "expire", "lock"] {
+            if reload == "lock" && dialect == Dialect::Sqlite {
+                continue; // SQLite has no SELECT FOR UPDATE.
+            }
+            let old = expect_outcome(session.get::<OrderedBranch>(cx, 10_i64).await, d)
+                .expect("committed branch");
+            assert_eq!(old.root_id, 1, "{d}: {reload} baseline");
+            if reload == "expire" {
+                expect_outcome(
+                    session
+                        .bulk_update(cx, std::slice::from_ref(&changed))
+                        .await,
+                    &format!("{d}: transactional bulk update"),
+                );
+            } else {
+                expect_outcome(session.begin(cx).await, d);
+                expect_outcome(
+                    session
+                        .connection()
+                        .execute(
+                            cx,
+                            &format!("UPDATE {branches} SET root_id = 2 WHERE id = 10"),
+                            &[],
+                        )
+                        .await,
+                    &format!("{d}: transactional raw update"),
+                );
+            }
+            let observed = match reload {
+                "refresh" => expect_outcome(session.refresh(cx, &old).await, d),
+                "expire" => {
+                    session.expire(&old, None);
+                    expect_outcome(session.get::<OrderedBranch>(cx, 10_i64).await, d)
+                }
+                _ => expect_outcome(
+                    session
+                        .get_with_options::<OrderedBranch>(
+                            cx,
+                            &[Value::BigInt(10)],
+                            &sqlmodel_session::GetOptions::new().with_for_update(true),
+                        )
+                        .await,
+                    d,
+                ),
+            }
+            .expect("updated branch");
+            assert_eq!(observed.root_id, 2, "{d}: {reload} observes the write");
+            expect_outcome(session.rollback(cx).await, d);
+            let stored = expect_outcome(
+                session
+                    .connection()
+                    .query(
+                        cx,
+                        &format!("SELECT root_id FROM {branches} WHERE id = 10"),
+                        &[],
+                    )
+                    .await,
+                d,
+            );
+            assert_eq!(
+                stored[0].get_as::<i64>(0).unwrap(),
+                1,
+                "{d}: rollback witness"
+            );
+
+            // Do not reload the branch: delete ordering must use its restored
+            // snapshot, even though its cached clone still contains root_id=2.
+            session.delete(&root);
+            session.delete(&observed);
+            expect_outcome(
+                session.flush(cx).await,
+                &format!("{d}: {reload} rollback restores FK ordering"),
+            );
+            assert!(session.tracked::<OrderedRoot>(&root_token).is_none());
+            assert!(session.tracked::<OrderedBranch>(&branch_token).is_none());
+            expect_outcome(session.rollback(cx).await, d);
+            assert!(session.tracked::<OrderedRoot>(&root_token).is_some());
+            assert!(session.tracked::<OrderedBranch>(&branch_token).is_some());
+            session.add(&committed);
+            assert_eq!(
+                session.pending_new_count(),
+                0,
+                "{d}: restored deletion identity"
+            );
+            assert_eq!(
+                session.pending_dirty_count(),
+                0,
+                "{d}: restored committed snapshot"
+            );
+        }
+
+        // Reuse the primary key after a flushed DELETE, then roll everything
+        // back. The pre-transaction row must win over the replacement INSERT.
+        session.delete(&committed);
+        expect_outcome(session.flush(cx).await, d);
+        session.add(&changed);
+        expect_outcome(session.flush(cx).await, d);
+        expect_outcome(session.rollback(cx).await, d);
+        assert!(session.tracked::<OrderedBranch>(&branch_token).is_some());
+        session.add(&committed);
+        assert_eq!(session.pending_new_count(), 0, "{d}: replacement is gone");
+        assert_eq!(
+            session.pending_dirty_count(),
+            0,
+            "{d}: original snapshot returned"
+        );
+        expect_outcome(session.commit(cx).await, d);
+
+        for table in [&branches, &roots] {
+            expect_outcome(
+                session
+                    .connection()
+                    .execute(cx, &format!("DROP TABLE {table}"), &[])
+                    .await,
+                d,
+            );
+        }
+    }
 }
 
 /// Exercise the primary Session path with immediate FK constraints and queues
@@ -1873,9 +2036,10 @@ fn session_preserves_database_managed_deferred_foreign_key_cycles() {
 enum LostBoundary {
     Begin,
     Commit,
+    Write(&'static str),
 }
 
-/// Apply a real transaction boundary, then withhold its acknowledgement once.
+/// Apply a real transaction boundary or write, then withhold its acknowledgement once.
 /// This exercises Session bookkeeping after database effects already happened.
 #[derive(Debug)]
 struct LoseBoundaryAck<C> {
@@ -1916,12 +2080,18 @@ impl<C: Connection> Connection for LoseBoundaryAck<C> {
 
     async fn execute(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<u64, Error> {
         let outcome = self.inner.execute(cx, sql, params).await;
-        if outcome.is_ok()
-            && sql == "BEGIN"
-            && matches!(self.boundary, LostBoundary::Begin)
-            && self.armed.swap(false, Ordering::Relaxed)
-        {
-            return std::future::pending().await;
+        let lose_ack = match self.boundary {
+            LostBoundary::Begin => sql == "BEGIN",
+            LostBoundary::Write(prefix) => sql.starts_with(prefix),
+            LostBoundary::Commit => false,
+        };
+        if outcome.is_ok() && lose_ack && self.armed.swap(false, Ordering::Relaxed) {
+            if self.suspend {
+                return std::future::pending().await;
+            }
+            return Outcome::Cancelled(asupersync::CancelReason::user(
+                "write acknowledgement lost",
+            ));
         }
         outcome
     }
@@ -2046,6 +2216,91 @@ fn sqlite_session_recovers_a_dispatched_begin_after_its_future_is_dropped() {
         expect_outcome(session.commit(&cx).await, "commit after BEGIN recovery");
         assert_eq!(count(&cx, session.connection(), "e2e_session_order_roots", "recovered row").await, 1);
     });
+}
+
+#[test]
+fn sqlite_session_requires_rollback_after_unacknowledged_flush_writes() {
+    use std::future::Future;
+
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    for statement in ["INSERT", "UPDATE", "DELETE"] {
+        for suspend in [false, true] {
+            rt.block_on(async {
+                let conn = sqlmodel_sqlite::SqliteConnection::open_memory().expect("open SQLite");
+                for sql in [
+                    "CREATE TABLE e2e_session_order_nodes (id BIGINT PRIMARY KEY, parent_id BIGINT)",
+                    "INSERT INTO e2e_session_order_nodes VALUES (1, NULL)",
+                    "CREATE TABLE write_audit (action TEXT)",
+                    "CREATE TRIGGER log_update AFTER UPDATE ON e2e_session_order_nodes \
+                     BEGIN INSERT INTO write_audit VALUES ('update'); END",
+                ] {
+                    expect_outcome(conn.execute(&cx, sql, &[]).await, sql);
+                }
+                let mut session = Session::new(LoseBoundaryAck::new(
+                    conn,
+                    LostBoundary::Write(statement),
+                    suspend,
+                ));
+                let existing = expect_outcome(session.get::<OrderedNode>(&cx, 1_i64).await, "load")
+                    .expect("seed row");
+                let inserted = OrderedNode { id: 2, parent_id: None };
+                let changed = OrderedNode { id: 1, parent_id: Some(1) };
+                match statement {
+                    "INSERT" => { session.add(&inserted); }
+                    "UPDATE" => session.mark_dirty(&changed),
+                    _ => session.delete(&existing),
+                }
+                if suspend {
+                    let mut flush = Box::pin(session.flush(&cx));
+                    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(flush.as_mut().poll(&mut context).is_pending());
+                    drop(flush);
+                } else {
+                    assert!(matches!(session.flush(&cx).await, Outcome::Cancelled(_)));
+                }
+
+                let expected = match statement { "INSERT" => 2, "DELETE" => 0, _ => 1 };
+                assert_eq!(
+                    count(&cx, session.connection(), "e2e_session_order_nodes", "uncommitted write").await,
+                    expected,
+                    "{statement}: the statement really executed before losing its acknowledgement"
+                );
+                for outcome in [session.flush(&cx).await, session.commit(&cx).await] {
+                    assert!(matches!(
+                        outcome,
+                        Outcome::Err(Error::Transaction(error))
+                            if error.kind == TransactionErrorKind::RollbackRequired
+                    ), "{statement}: replay and commit must be blocked");
+                }
+                assert_eq!(
+                    count(&cx, session.connection(), "write_audit", "write was not replayed").await,
+                    i64::from(statement == "UPDATE"),
+                    "the trigger fires once before recovery, never once per flush attempt"
+                );
+                expect_outcome(session.rollback(&cx).await, "recover interrupted flush");
+                assert_eq!(
+                    count(&cx, session.connection(), "e2e_session_order_nodes", "rolled back write").await,
+                    1
+                );
+                assert_eq!(count(&cx, session.connection(), "write_audit", "rolled back trigger").await, 0);
+                match statement {
+                    "INSERT" => { session.add(&inserted); }
+                    "UPDATE" => session.mark_dirty(&changed),
+                    _ => session.delete(&existing),
+                }
+                expect_outcome(session.commit(&cx).await, "retry after acknowledged rollback");
+                assert_eq!(
+                    count(&cx, session.connection(), "e2e_session_order_nodes", "recovered write").await,
+                    expected
+                );
+                assert_eq!(
+                    count(&cx, session.connection(), "write_audit", "recovered trigger").await,
+                    i64::from(statement == "UPDATE")
+                );
+            });
+        }
+    }
 }
 
 #[test]
