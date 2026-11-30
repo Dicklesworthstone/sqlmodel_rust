@@ -352,9 +352,11 @@ detach it with `expunge_tracked(&token)`. After insertion the same token continu
 object, including after a reload; normal `get`, update, and delete operations use the generated
 primary key. `tracked` reads the cached snapshot without querying the database.
 
-Generated-key inserts require a session transaction. The default `auto_begin` setting provides
-one; when it is disabled, call `begin` before flushing. An interrupted generated-key insert requires
-rollback before retrying, so an uncertain insert cannot silently be issued twice.
+All writes performed by `Session::flush` require a session transaction. The default `auto_begin`
+setting provides one; when it is disabled, call `begin` before flushing. A flush that issues no
+writes can run without a transaction. Once a flush starts writing, any failure or interruption
+requires rollback before another flush or commit. This prevents uncertain writes and incomplete
+batches from being replayed or committed accidentally.
 
 ---
 

@@ -90,6 +90,20 @@ fn enforce_budget(cx: &Cx) -> Outcome<(), Error> {
     Outcome::Ok(())
 }
 
+/// Require recoverable writes and retain their uncertainty across every await.
+/// The flag belongs to the complete flush, not just the current statement: a
+/// later failure must not make an acknowledged prefix eligible for commit.
+fn arm_flush_write(in_transaction: bool, rollback_required: &mut bool) -> Option<Error> {
+    if !in_transaction {
+        return Some(Error::Custom(
+            "Session flush writes require an active transaction; call begin() or enable auto_begin"
+                .to_string(),
+        ));
+    }
+    *rollback_required = true;
+    None
+}
+
 /// Borrow the Session's open transaction without transferring its lifecycle.
 /// Query builders can issue parent/child DML through this view, while commit,
 /// rollback, and recovery remain exclusively under Session control.
@@ -193,6 +207,7 @@ pub enum SessionEvent {
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     /// Whether to auto-begin a transaction on first operation.
+    /// When disabled, call [`Session::begin`] before flushing any writes.
     pub auto_begin: bool,
     /// Whether to auto-flush before queries (not recommended for performance).
     pub auto_flush: bool,
@@ -1924,13 +1939,12 @@ impl<C: Connection> Session<C> {
     /// Flush pending changes to the database.
     ///
     /// This executes INSERT, UPDATE, and DELETE statements but does NOT commit.
-    /// Generated-key inserts require an active session transaction: the default
-    /// configuration begins one automatically; with `auto_begin = false`, call
-    /// [`Self::begin`] first. This allows recovery when an INSERT is interrupted
-    /// before its generated ID is acknowledged.
-    /// Any failed or interrupted write in an active transaction requires an
-    /// acknowledged [`Self::rollback`] before another flush or commit. A write
-    /// may have executed even when its acknowledgement never reaches the caller.
+    /// All writes require an active session transaction: the default configuration
+    /// begins one automatically; with `auto_begin = false`, call [`Self::begin`]
+    /// first. A flush that issues no writes may run without a transaction.
+    /// Once a write is dispatched, an error, cancellation, panic, or dropped
+    /// future requires [`Self::rollback`] before further writes or commit. Only
+    /// a completely successful flush releases this recovery requirement.
     ///
     /// Pending INSERTs and DELETEs are ordered by their concrete foreign-key
     /// values declared in model field metadata, including self-referential
@@ -1980,27 +1994,6 @@ impl<C: Connection> Session<C> {
         }
 
         let dialect = self.connection.dialect();
-
-        // Obtaining a generated key and attaching the clone are one unit of
-        // work. Without a transaction an interrupted INSERT could be durable
-        // while its ID is unknown, making safe recovery impossible. Reject
-        // that configuration before executing any of this flush's statements.
-        if !self.in_transaction {
-            for key in &self.pending_new {
-                if let Some(tracked) = self.identity_map.get(key) {
-                    match tracked.insert_statement(dialect) {
-                        Ok(insert) if insert.generated_column.is_some() => {
-                            return Outcome::Err(Error::Custom(
-                                "generated-key Session inserts require an active transaction; call begin() or enable auto_begin"
-                                    .to_string(),
-                            ));
-                        }
-                        Err(error) => return Outcome::Err(error),
-                        Ok(_) => {}
-                    }
-                }
-            }
-        }
 
         // 1. Execute DELETEs first (to respect FK constraints), including explicit cascades.
         // Keep the queue owned by the session across every await. Dropping this
@@ -2122,7 +2115,9 @@ impl<C: Connection> Session<C> {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
-            self.rollback_required = self.in_transaction;
+            if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
+                return Outcome::Err(error);
+            }
             match self.connection.execute(cx, &sql, &pks).await {
                 Outcome::Ok(_) => {}
                 Outcome::Err(e) => return Outcome::Err(e),
@@ -2154,7 +2149,6 @@ impl<C: Connection> Session<C> {
             self.pending_new.retain(|k| !to_remove.contains(k));
             self.pending_dirty.retain(|k| !to_remove.contains(k));
             self.pending_delete.retain(|k| !to_remove.contains(k));
-            self.rollback_required = false;
         }
 
         // (a2) Delete children for composite foreign keys using row-value IN.
@@ -2207,7 +2201,9 @@ impl<C: Connection> Session<C> {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
-            self.rollback_required = self.in_transaction;
+            if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
+                return Outcome::Err(error);
+            }
             match self.connection.execute(cx, &sql, &params).await {
                 Outcome::Ok(_) => {}
                 Outcome::Err(e) => return Outcome::Err(e),
@@ -2246,7 +2242,6 @@ impl<C: Connection> Session<C> {
             self.pending_new.retain(|k| !to_remove.contains(k));
             self.pending_dirty.retain(|k| !to_remove.contains(k));
             self.pending_delete.retain(|k| !to_remove.contains(k));
-            self.rollback_required = false;
         }
 
         // (b) Clean up link-table rows for many-to-many relationships (association rows only).
@@ -2269,14 +2264,15 @@ impl<C: Connection> Session<C> {
                 return outcome;
             }
 
-            self.rollback_required = self.in_transaction;
+            if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
+                return Outcome::Err(error);
+            }
             match self.connection.execute(cx, &sql, &pks).await {
                 Outcome::Ok(_) => {}
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             }
-            self.rollback_required = false;
         }
 
         // (b2) Clean up link-table rows for composite parent keys using row-value IN.
@@ -2329,14 +2325,15 @@ impl<C: Connection> Session<C> {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
-            self.rollback_required = self.in_transaction;
+            if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
+                return Outcome::Err(error);
+            }
             match self.connection.execute(cx, &sql, &params).await {
                 Outcome::Ok(_) => {}
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             }
-            self.rollback_required = false;
         }
 
         for key in &deletes {
@@ -2383,7 +2380,11 @@ impl<C: Connection> Session<C> {
                 if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                     return outcome;
                 }
-                self.rollback_required = self.in_transaction;
+                if let Some(error) =
+                    arm_flush_write(self.in_transaction, &mut self.rollback_required)
+                {
+                    return Outcome::Err(error);
+                }
                 match self.connection.execute(cx, &sql, &pk_values).await {
                     Outcome::Ok(_) => {
                         // Record acknowledged progress before any later work
@@ -2453,7 +2454,6 @@ impl<C: Connection> Session<C> {
                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                     Outcome::Panicked(p) => return Outcome::Panicked(p),
                 }
-                self.rollback_required = false;
             }
         }
         self.pending_delete.clear();
@@ -2475,6 +2475,11 @@ impl<C: Connection> Session<C> {
                 if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                     return outcome;
                 }
+                if let Some(error) =
+                    arm_flush_write(self.in_transaction, &mut self.rollback_required)
+                {
+                    return Outcome::Err(error);
+                }
 
                 if let Some(column) = insert.generated_column {
                     let Some(tracking) = tracked.insert_tracking else {
@@ -2486,7 +2491,6 @@ impl<C: Connection> Session<C> {
                     // An interrupted INSERT may already have reached the database.
                     // Until both its ID and the identity-map transition are known,
                     // require rollback instead of risking a duplicate on retry.
-                    self.rollback_required = true;
                     let id = match self
                         .connection
                         .insert(cx, &insert.sql, &insert.values)
@@ -2509,7 +2513,6 @@ impl<C: Connection> Session<C> {
                         transient: false,
                     };
                 } else {
-                    self.rollback_required = self.in_transaction;
                     match self
                         .connection
                         .execute(cx, &insert.sql, &insert.values)
@@ -2529,7 +2532,6 @@ impl<C: Connection> Session<C> {
             }
             if persisted_key != *key {
                 if self.identity_map.contains_key(&persisted_key) {
-                    self.rollback_required = self.in_transaction;
                     return Outcome::Err(Error::Custom(
                         "generated primary key conflicts with another tracked model".to_string(),
                     ));
@@ -2541,7 +2543,6 @@ impl<C: Connection> Session<C> {
                 self.inserted_in_transaction.insert(persisted_key);
             }
             self.pending_new.retain(|pending| pending != key);
-            self.rollback_required = false;
         }
         self.pending_new.clear();
 
@@ -2641,7 +2642,11 @@ impl<C: Connection> Session<C> {
                     return outcome;
                 }
 
-                self.rollback_required = self.in_transaction;
+                if let Some(error) =
+                    arm_flush_write(self.in_transaction, &mut self.rollback_required)
+                {
+                    return Outcome::Err(error);
+                }
                 match self.connection.execute(cx, &sql, &params).await {
                     Outcome::Ok(_) => {
                         let previous = tracked.original_state.replace(current_state);
@@ -2657,7 +2662,6 @@ impl<C: Connection> Session<C> {
                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                     Outcome::Panicked(p) => return Outcome::Panicked(p),
                 }
-                self.rollback_required = false;
             }
         }
         self.pending_dirty.clear();
@@ -2667,6 +2671,7 @@ impl<C: Connection> Session<C> {
             return Outcome::Err(e);
         }
 
+        self.rollback_required = false;
         Outcome::Ok(())
     }
 
@@ -5472,6 +5477,214 @@ mod tests {
     }
 
     #[test]
+    fn known_key_flush_writes_require_transaction_but_noops_do_not() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for operation in ["insert", "update", "delete"] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::with_config(
+                MockConnection::new(Arc::clone(&state)),
+                SessionConfig {
+                    auto_begin: false,
+                    ..SessionConfig::default()
+                },
+            );
+            rt.block_on(async {
+                unwrap_outcome(session.flush(&cx).await);
+                let durable = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+                session.mark_dirty(&durable);
+                unwrap_outcome(session.flush(&cx).await);
+                assert_eq!(session.pending_dirty_count(), 0);
+                assert!(!session.in_transaction());
+                assert!(!session.rollback_required);
+                assert_eq!(state.lock().unwrap().execute_calls, 0);
+
+                match operation {
+                    "insert" => {
+                        session.add(&retry_team(3));
+                    }
+                    "update" => {
+                        let mut changed = durable.clone();
+                        changed.name = "Changed".into();
+                        session.mark_dirty(&changed);
+                    }
+                    _ => session.delete(&durable),
+                }
+                assert!(matches!(
+                    session.flush(&cx).await,
+                    Outcome::Err(Error::Custom(message)) if message.contains("active transaction")
+                ));
+                assert_eq!(state.lock().unwrap().execute_calls, 0);
+                assert!(!session.rollback_required, "no write was dispatched");
+                unwrap_outcome(session.begin(&cx).await);
+                unwrap_outcome(session.flush(&cx).await);
+                assert!(!session.rollback_required);
+                unwrap_outcome(session.commit(&cx).await);
+            });
+            let statements = state.lock().unwrap().executed.clone();
+            assert_eq!(statements.len(), 3, "{operation}");
+            assert_eq!(statements[0].0, "BEGIN");
+            assert!(statements[1].0.starts_with(&operation.to_uppercase()));
+            assert_eq!(statements[2].0, "COMMIT");
+        }
+    }
+
+    #[test]
+    fn dropped_flush_after_applied_write_blocks_commit_and_replay() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for operation in [
+            "insert",
+            "update",
+            "delete",
+            "child_cascade",
+            "composite_child_cascade",
+            "composite_link_cascade",
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                match operation {
+                    "insert" => {
+                        session.add(&retry_team(3));
+                    }
+                    "update" => {
+                        let mut row =
+                            unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+                        row.name = "Changed".into();
+                        session.mark_dirty(&row);
+                    }
+                    "delete" => {
+                        let row = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+                        session.delete(&row);
+                    }
+                    "child_cascade" => {
+                        let row = unwrap_outcome(session.get::<TeamWithHeroes>(&cx, 1_i64).await)
+                            .unwrap();
+                        session.delete(&row);
+                    }
+                    "composite_child_cascade" => {
+                        let row = TeamComposite {
+                            id1: Some(1),
+                            id2: Some(2),
+                        };
+                        session.add(&row);
+                        unwrap_outcome(session.commit(&cx).await);
+                        session.delete(&row);
+                    }
+                    _ => {
+                        let row = MmParentComposite {
+                            id1: 1,
+                            id2: 2,
+                            children: sqlmodel_core::RelatedMany::with_link_table(
+                                sqlmodel_core::LinkTableInfo::composite(
+                                    "mm_link",
+                                    &["parent_id1", "parent_id2"],
+                                    &["child_id1", "child_id2"],
+                                ),
+                            ),
+                        };
+                        session.add(&row);
+                        unwrap_outcome(session.commit(&cx).await);
+                        session.delete(&row);
+                    }
+                }
+                unwrap_outcome(session.begin(&cx).await);
+            });
+            {
+                let mut guard = state.lock().unwrap();
+                guard.execute_calls = 0;
+                guard.executed.clear();
+                // The command has taken effect, but the caller never receives
+                // its result. This differs from a pre-dispatch suspension.
+                guard.stall_after_execute_at = Some(1);
+            }
+            drop_pending_flush(&mut session, &cx);
+            assert!(session.rollback_required, "{operation}");
+            let attempted = state.lock().unwrap().executed.clone();
+            assert_eq!(attempted.len(), 1, "{operation}");
+            let expected = match operation {
+                "insert" => "INSERT INTO \"teams\"",
+                "update" => "UPDATE \"teams\"",
+                "delete" => "DELETE FROM \"teams\"",
+                "child_cascade" => "DELETE FROM \"heroes\"",
+                "composite_child_cascade" => "DELETE FROM \"heroes_composite\"",
+                _ => "DELETE FROM \"mm_link\"",
+            };
+            assert!(
+                attempted[0].0.starts_with(expected),
+                "{operation}: {attempted:?}"
+            );
+            state.lock().unwrap().stall_after_execute_at = None;
+            rt.block_on(async {
+                assert_retry_recovery_error(&session.flush(&cx).await);
+                assert_retry_recovery_error(&session.commit(&cx).await);
+                assert_eq!(state.lock().unwrap().execute_calls, 1, "{operation}");
+                unwrap_outcome(session.rollback(&cx).await);
+                assert!(!session.rollback_required);
+                session.add(&retry_team(99));
+                unwrap_outcome(session.commit(&cx).await);
+            });
+            let statements = state.lock().unwrap().executed.clone();
+            assert_eq!(statements.len(), 5, "{operation}");
+            assert_eq!(statements[1].0, "ROLLBACK");
+            assert_eq!(statements[2].0, "BEGIN");
+            assert!(statements[3].0.starts_with("INSERT INTO \"teams\""));
+            assert_eq!(statements[4].0, "COMMIT");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // Event callbacks use the public unboxed Error type.
+    fn after_flush_failure_keeps_acknowledged_writes_blocked_until_rollback() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&callbacks);
+        session.on_after_flush(move || {
+            if observed.fetch_add(1, Ordering::Relaxed) == 0 {
+                Err(Error::Timeout)
+            } else {
+                Ok(())
+            }
+        });
+        session.add(&retry_team(3));
+        rt.block_on(async {
+            assert!(matches!(
+                session.flush(&cx).await,
+                Outcome::Err(Error::Timeout)
+            ));
+            assert_eq!(
+                session.pending_new_count(),
+                0,
+                "the INSERT was acknowledged"
+            );
+            assert_retry_recovery_error(&session.flush(&cx).await);
+            assert_retry_recovery_error(&session.commit(&cx).await);
+            assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+            assert_eq!(state.lock().unwrap().execute_calls, 2);
+            unwrap_outcome(session.rollback(&cx).await);
+            assert_eq!(session.tracked_count(), 0);
+            session.add(&retry_team(3));
+            unwrap_outcome(session.commit(&cx).await);
+        });
+        let statements: Vec<_> = state
+            .lock()
+            .unwrap()
+            .executed
+            .iter()
+            .map(|(sql, _)| sql.split_whitespace().next().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            statements,
+            ["BEGIN", "INSERT", "ROLLBACK", "BEGIN", "INSERT", "COMMIT"]
+        );
+        assert_eq!(callbacks.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn session_flush_orders_foreign_key_rows_and_delete_snapshots() {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
@@ -6680,6 +6893,7 @@ mod tests {
         );
 
         rt.block_on(async {
+            unwrap_outcome(session.begin(&cx).await);
             // Load a parent so it's tracked as Persistent (MockConnection returns a row for id=1).
             let team = unwrap_outcome(session.get::<TeamWithHeroes>(&cx, 1_i64).await).unwrap();
 
@@ -6707,11 +6921,12 @@ mod tests {
 
         let guard = state.lock().expect("lock poisoned");
         assert!(
-            guard.execute_calls >= 2,
-            "expected at least cascade + parent delete"
+            guard.execute_calls >= 3,
+            "expected BEGIN, cascade and parent delete"
         );
-        let (sql0, _params0) = &guard.executed[0];
-        let (sql1, _params1) = &guard.executed[1];
+        assert_eq!(guard.executed[0].0, "BEGIN");
+        let (sql0, _params0) = &guard.executed[1];
+        let (sql1, _params1) = &guard.executed[2];
         assert!(
             sql0.contains("DELETE") && sql0.contains("heroes"),
             "expected first delete to target child table"
@@ -6742,6 +6957,7 @@ mod tests {
         );
 
         rt.block_on(async {
+            unwrap_outcome(session.begin(&cx).await);
             let team =
                 unwrap_outcome(session.get::<TeamWithHeroesPassive>(&cx, 1_i64).await).unwrap();
 
@@ -6766,8 +6982,12 @@ mod tests {
         });
 
         let guard = state.lock().expect("lock poisoned");
-        assert_eq!(guard.execute_calls, 1, "expected only the parent delete");
-        let (sql0, _params0) = &guard.executed[0];
+        assert_eq!(
+            guard.execute_calls, 2,
+            "expected BEGIN and the parent delete"
+        );
+        assert_eq!(guard.executed[0].0, "BEGIN");
+        let (sql0, _params0) = &guard.executed[1];
         assert!(
             sql0.contains("teams_passive"),
             "expected delete to target parent table"
@@ -6856,6 +7076,7 @@ mod tests {
         }
 
         rt.block_on(async {
+            unwrap_outcome(session.begin(&cx).await);
             session.delete(&team);
             unwrap_outcome(session.flush(&cx).await);
             assert_eq!(session.tracked_count(), 0);
@@ -6863,10 +7084,11 @@ mod tests {
 
         let guard = state.lock().expect("lock poisoned");
         assert!(
-            guard.execute_calls >= 2,
-            "expected at least composite cascade + parent delete"
+            guard.execute_calls >= 3,
+            "expected BEGIN, composite cascade and parent delete"
         );
-        let (sql0, _params0) = &guard.executed[0];
+        assert_eq!(guard.executed[0].0, "BEGIN");
+        let (sql0, _params0) = &guard.executed[1];
         assert!(sql0.contains("DELETE"), "expected DELETE SQL");
         assert!(
             sql0.contains("heroes_composite"),
@@ -6947,14 +7169,19 @@ mod tests {
         );
 
         rt.block_on(async {
+            unwrap_outcome(session.begin(&cx).await);
             session.delete(&team);
             unwrap_outcome(session.flush(&cx).await);
             assert_eq!(session.tracked_count(), 0);
         });
 
         let guard = state.lock().expect("lock poisoned");
-        assert_eq!(guard.execute_calls, 1, "expected only the parent delete");
-        let (sql0, _params0) = &guard.executed[0];
+        assert_eq!(
+            guard.execute_calls, 2,
+            "expected BEGIN and the parent delete"
+        );
+        assert_eq!(guard.executed[0].0, "BEGIN");
+        let (sql0, _params0) = &guard.executed[1];
         assert!(
             sql0.contains("teams_composite_passive"),
             "expected delete to target composite parent table"
@@ -7107,6 +7334,7 @@ mod tests {
         );
 
         rt.block_on(async {
+            unwrap_outcome(session.begin(&cx).await);
             session.delete(&parent);
             unwrap_outcome(session.flush(&cx).await);
             assert_eq!(session.tracked_count(), 0);
@@ -7114,11 +7342,12 @@ mod tests {
 
         let guard = state.lock().expect("lock poisoned");
         assert!(
-            guard.execute_calls >= 2,
-            "expected at least link-table cascade + parent delete"
+            guard.execute_calls >= 3,
+            "expected BEGIN, link-table cascade and parent delete"
         );
-        let (sql0, _params0) = &guard.executed[0];
-        let (sql1, _params1) = &guard.executed[1];
+        assert_eq!(guard.executed[0].0, "BEGIN");
+        let (sql0, _params0) = &guard.executed[1];
+        let (sql1, _params1) = &guard.executed[2];
         assert!(
             sql0.contains("DELETE") && sql0.contains("mm_link"),
             "expected first delete to target link table"
@@ -8084,7 +8313,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_does_not_forget_an_acknowledged_autocommit_insert() {
+    fn rollback_preserves_an_insert_committed_in_manual_transaction_mode() {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
         let state = Arc::new(Mutex::new(MockState::default()));
@@ -8097,18 +8326,46 @@ mod tests {
         );
         let durable = Team {
             id: Some(7),
-            name: "Autocommitted".into(),
+            name: "Committed manually".into(),
         };
         rt.block_on(async {
-            session.add(&durable);
+            let key = session.add(&durable);
+            assert!(matches!(
+                session.flush(&cx).await,
+                Outcome::Err(Error::Custom(message)) if message.contains("active transaction")
+            ));
+            assert_eq!(state.lock().unwrap().execute_calls, 0);
+            assert_eq!(session.pending_new_count(), 1);
+            assert!(!session.rollback_required);
+
+            unwrap_outcome(session.begin(&cx).await);
             unwrap_outcome(session.flush(&cx).await);
+            unwrap_outcome(session.commit(&cx).await);
+            assert!(session.inserted_in_transaction.is_empty());
+
+            // A later rollback must not forget the earlier durable INSERT or
+            // turn reattaching its unchanged clone into a second INSERT.
+            unwrap_outcome(session.begin(&cx).await);
             unwrap_outcome(session.rollback(&cx).await);
+            assert_eq!(session.tracked::<Team>(&key), Some(durable.clone()));
+            assert_eq!(session.object_state(&durable), Some(ObjectState::Expired));
             session.add(&durable);
             assert_eq!(session.pending_new_count(), 0);
             assert_eq!(session.pending_dirty_count(), 0);
             unwrap_outcome(session.flush(&cx).await);
+            assert!(!session.in_transaction());
         });
-        assert_eq!(state.lock().unwrap().executed.len(), 1);
+        let statements: Vec<_> = state
+            .lock()
+            .unwrap()
+            .executed
+            .iter()
+            .map(|(sql, _)| sql.split_whitespace().next().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            statements,
+            ["BEGIN", "INSERT", "COMMIT", "BEGIN", "ROLLBACK"]
+        );
     }
 
     /// An object inserted inside a transaction that is rolled back has no row
