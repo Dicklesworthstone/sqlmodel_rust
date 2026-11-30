@@ -880,7 +880,7 @@ mod tests {
 /// certificates generated with OpenSSL for these tests only; they secure
 /// nothing.
 #[cfg(all(test, feature = "tls"))]
-mod pem_tests {
+pub(crate) mod pem_tests {
     use super::{PemError, read_pem_certificates, read_pem_private_key};
     use rustls::pki_types::PrivateKeyDer;
     use std::io::Cursor;
@@ -957,6 +957,23 @@ G1euYZaoD1WUYYMQFMsBgnsGSrkeNSAnXGNEEWqweFLwSzZ6jUGAT95IEodL7J9j
 
     fn cursor(s: &str) -> Cursor<Vec<u8>> {
         Cursor::new(s.as_bytes().to_vec())
+    }
+
+    /// Reuse the matching throwaway EC fixture for encrypted protocol tests.
+    /// The client uses Required mode there; certificate verification has its
+    /// own tests, and this expired parsing fixture is never a production trust
+    /// anchor.
+    pub(crate) fn server_config() -> rustls::ServerConfig {
+        let certs = read_pem_certificates(&mut cursor(CERT_EC)).expect("test certificate");
+        let key = read_pem_private_key(&mut cursor(EC_PKCS8_KEY)).expect("test private key");
+        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+        .expect("supported test TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("matching test certificate and key")
     }
 
     #[test]

@@ -2217,6 +2217,11 @@ impl MySqlAsyncConnection {
                     })
                     .await
                     {
+                        Ok(0) => {
+                            return Outcome::Err(disconnected_error(
+                                "Connection closed while writing prepared-statement packet",
+                            ));
+                        }
                         Ok(n) => written += n,
                         Err(e) => {
                             return Outcome::Err(Error::Connection(ConnectionError {
@@ -2257,9 +2262,19 @@ impl MySqlAsyncConnection {
                 Outcome::Ok(())
             }
             #[cfg(feature = "tls")]
-            ConnectionStream::Tls(_) => Outcome::Err(connection_error(
-                "write_packet_raw_async called after TLS upgrade (bug)",
-            )),
+            ConnectionStream::Tls(stream) => {
+                // Prepared commands already carry their MySQL packet header.
+                // Encrypt the complete frame exactly once, just as text
+                // commands do after constructing their header.
+                match stream.write_all(packet).await {
+                    Ok(()) => Outcome::Ok(()),
+                    Err(error) => Outcome::Err(Error::Connection(ConnectionError {
+                        kind: ConnectionErrorKind::Disconnected,
+                        message: format!("Failed to write prepared-statement packet: {error}"),
+                        source: Some(Box::new(error)),
+                    })),
+                }
+            }
         }
     }
 
@@ -3632,17 +3647,34 @@ mod tests {
 
     impl ScriptServer {
         fn start(steps: Vec<ScriptStep>) -> Self {
+            Self::start_with_stream(steps, std::convert::identity)
+        }
+
+        #[cfg(feature = "tls")]
+        fn start_tls(steps: Vec<ScriptStep>) -> Self {
+            let config = Arc::new(crate::tls::pem_tests::server_config());
+            Self::start_with_stream(steps, move |stream| {
+                let tls = rustls::ServerConnection::new(config).expect("test TLS server");
+                rustls::StreamOwned::new(tls, stream)
+            })
+        }
+
+        fn start_with_stream<S: StdRead + StdWrite>(
+            steps: Vec<ScriptStep>,
+            wrap: impl FnOnce(StdTcpStream) -> S + Send + 'static,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind scripted MySQL peer");
             let address = listener.local_addr().expect("script peer address");
             let (sender, commands) = mpsc::channel();
             let worker = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().expect("accept scripted client");
+                let (stream, _) = listener.accept().expect("accept scripted client");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .expect("set peer read timeout");
                 stream
                     .set_write_timeout(Some(Duration::from_secs(5)))
                     .expect("set peer write timeout");
+                let mut stream = wrap(stream);
                 for step in steps {
                     let mut header = [0; 4];
                     stream.read_exact(&mut header).expect("read command header");
@@ -3665,6 +3697,7 @@ mod tests {
                         Some(opcode) if opcode == Command::StmtExecute as u8 => {
                             "EXECUTE".to_string()
                         }
+                        Some(opcode) if opcode == Command::StmtClose as u8 => "CLOSE".to_string(),
                         Some(opcode) if opcode == Command::Ping as u8 => "PING".to_string(),
                         other => panic!("unexpected command opcode {other:?}"),
                     };
@@ -3686,6 +3719,7 @@ mod tests {
                             stream.write_all(&prefix).expect("write partial response");
                         }
                     }
+                    stream.flush().expect("flush scripted response");
                     // Signal only after a partial reply has reached the socket,
                     // so deliberately dropping the client cannot race this write.
                     sender.send(command).expect("report command to test");
@@ -3693,7 +3727,11 @@ mod tests {
                 let mut extra = [0; 1];
                 match stream.read(&mut extra) {
                     Ok(0) => {}
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+                        ) => {}
                     other => panic!("expected socket closure without another command: {other:?}"),
                 }
             });
@@ -3708,8 +3746,28 @@ mod tests {
             let stream = TcpStream::connect(self.address)
                 .await
                 .expect("connect scripted MySQL peer");
+            Self::connection_with_stream(ConnectionStream::Async(stream))
+        }
+
+        #[cfg(feature = "tls")]
+        async fn connect_tls(&self) -> SharedMySqlConnection {
+            let tcp = TcpStream::connect(self.address)
+                .await
+                .expect("connect scripted MySQL TLS peer");
+            let tls = AsyncTlsStream::handshake(
+                tcp,
+                &crate::config::TlsConfig::new(),
+                "localhost",
+                crate::config::SslMode::Required,
+            )
+            .await
+            .expect("complete encrypted protocol test handshake");
+            Self::connection_with_stream(ConnectionStream::Tls(tls))
+        }
+
+        fn connection_with_stream(stream: ConnectionStream) -> SharedMySqlConnection {
             SharedMySqlConnection::new(MySqlAsyncConnection {
-                stream: Some(ConnectionStream::Async(stream)),
+                stream: Some(stream),
                 state: ConnectionState::Ready,
                 server_caps: None,
                 connection_id: 1,
@@ -3815,6 +3873,83 @@ mod tests {
         assert!(connection.stream.is_none());
         assert!(connection.prepared_stmts.is_empty());
         assert!(connection.statement_cache.is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "tls")]
+    fn prepared_commands_and_cached_queries_use_the_encrypted_stream() {
+        let [low, high] = IDLE_STATUS.to_le_bytes();
+        let eof = vec![0xfe, 0, 0, low, high];
+        let select_reply = |value: u8| {
+            ScriptReply::Packets(vec![
+                vec![1],
+                column_payload(),
+                eof.clone(),
+                vec![0, 0, value, 0, 0, 0],
+                eof.clone(),
+            ])
+        };
+        let server = ScriptServer::start_tls(vec![
+            ScriptStep {
+                command: "PREPARE SELECT ?",
+                reply: ScriptReply::Packets(vec![
+                    // Statement 1: one result column and one bound parameter.
+                    vec![0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0],
+                    column_payload(),
+                    eof.clone(),
+                    column_payload(),
+                    eof.clone(),
+                ]),
+            },
+            ScriptStep {
+                command: "EXECUTE",
+                reply: select_reply(42),
+            },
+            // The second query must reuse the cached server statement.
+            ScriptStep {
+                command: "EXECUTE",
+                reply: select_reply(43),
+            },
+            ScriptStep {
+                command: "PREPARE UPDATE tls_values SET v = ?",
+                reply: ScriptReply::Packets(vec![
+                    // Statement 2: no result columns and one bound parameter.
+                    vec![0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+                    column_payload(),
+                    eof,
+                ]),
+            },
+            ScriptStep::ok("EXECUTE", IDLE_STATUS),
+            ScriptStep {
+                command: "CLOSE",
+                reply: ScriptReply::Packets(vec![]),
+            },
+            ScriptStep::ok("PING", IDLE_STATUS),
+        ]);
+        run(async {
+            let cx = Cx::for_testing();
+            let conn = server.connect_tls().await;
+            for value in [42, 43] {
+                let rows = ok(conn.query(&cx, "SELECT ?", &[Value::Int(value)]).await);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get_as::<i32>(0).expect("integer result"), value);
+            }
+            let statement = ok(conn.prepare(&cx, "UPDATE tls_values SET v = ?").await);
+            assert_eq!(
+                ok(conn
+                    .execute_prepared(&cx, &statement, &[Value::Int(44)])
+                    .await),
+                1
+            );
+            {
+                let mut raw = ok(lock_owned(Arc::clone(&conn.inner), &cx).await);
+                raw.close_prepared_async(&statement).await;
+                assert!(!raw.prepared_stmts.contains_key(&2));
+            }
+            ok(conn.ping(&cx).await);
+            assert!(!conn.physically_closed.load(Ordering::Acquire));
+        });
+        server.finish();
     }
 
     #[test]

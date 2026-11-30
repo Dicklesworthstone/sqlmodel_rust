@@ -5,7 +5,7 @@ mod common;
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::{Cx, Outcome};
 
-use sqlmodel_core::{Connection, Error};
+use sqlmodel_core::{Connection, Error, Value};
 use sqlmodel_mysql::{SharedMySqlConnection, SslMode};
 
 fn unwrap_outcome<T>(outcome: Outcome<T, Error>) -> T {
@@ -62,6 +62,17 @@ fn mysql_tls_required_connect() {
         assert_eq!(rows.len(), 1);
         let val: i64 = rows[0].get_as(0).expect("row[0] as i64");
         assert_eq!(val, 1);
+
+        // Parameterized ORM operations use COM_STMT_PREPARE/EXECUTE. They
+        // must keep working after the connection has upgraded to TLS.
+        for value in [41_i64, 42_i64] {
+            let rows = unwrap_outcome(
+                conn.query(&cx, "SELECT ? AS bound_value", &[Value::BigInt(value)])
+                    .await,
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_as::<i64>(0).expect("bound integer"), value);
+        }
     });
 }
 
