@@ -524,6 +524,12 @@ impl FrankenConnection {
     pub fn execute_sync(&self, sql: &str, params: &[Value]) -> Result<u64, Error> {
         enforce_profile_sql(self.profile, sql)?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::execute_locked(&mut inner, sql, params)
+    }
+
+    /// Execute while retaining the caller's connection lock so generated-key
+    /// retrieval cannot observe another thread's statement.
+    fn execute_locked(inner: &mut FrankenInner, sql: &str, params: &[Value]) -> Result<u64, Error> {
         inner.ensure_usable()?;
         let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
 
@@ -565,8 +571,10 @@ impl FrankenConnection {
 
     /// Execute an INSERT and return the last inserted rowid.
     fn insert_sync(&self, sql: &str, params: &[Value]) -> Result<i64, Error> {
-        self.execute_sync(sql, params)?;
-        Ok(self.last_insert_rowid())
+        enforce_profile_sql(self.profile, sql)?;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::execute_locked(&mut inner, sql, params)?;
+        Ok(inner.last_insert_rowid)
     }
 
     /// Begin a transaction, mapping the isolation level onto SQLite's locking forms.
@@ -2887,6 +2895,104 @@ mod tests {
         // Verify we got a row back (auto-increment may not produce the
         // same values as C SQLite, but row should exist)
         assert!(rows[0].get(0).is_some());
+    }
+
+    #[test]
+    fn insert_rowids_belong_to_each_concurrent_caller() {
+        const WORKERS: usize = 8;
+        const INSERTS: usize = 128;
+        let conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE generated_keys (id INTEGER PRIMARY KEY, token TEXT UNIQUE)")
+            .unwrap();
+        let start = std::sync::Barrier::new(WORKERS);
+
+        let inserted = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for worker in 0..WORKERS {
+                let conn = &conn;
+                let start = &start;
+                workers.push(scope.spawn(move || {
+                    start.wait();
+                    let mut inserted = Vec::new();
+                    for sequence in 0..INSERTS {
+                        let token = format!("{worker}:{sequence}");
+                        let id = conn
+                            .insert_sync(
+                                "INSERT INTO generated_keys (token) VALUES (?1)",
+                                &[Value::Text(token.clone())],
+                            )
+                            .unwrap();
+                        inserted.push((id, token));
+                    }
+                    inserted
+                }));
+            }
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        let persisted = conn
+            .query_sync("SELECT id, token FROM generated_keys", &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get_named::<i64>("id").unwrap(),
+                    row.get_named::<String>("token").unwrap(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(persisted.len(), WORKERS * INSERTS);
+        for (id, token) in inserted {
+            assert_eq!(
+                persisted.get(&id),
+                Some(&token),
+                "INSERT returned another caller's rowid {id} for {token}"
+            );
+        }
+    }
+
+    #[test]
+    fn insert_rowid_preserves_empty_and_failed_statement_semantics() {
+        let conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE generated_keys (id INTEGER PRIMARY KEY, token TEXT UNIQUE)")
+            .unwrap();
+        let first = conn
+            .insert_sync("INSERT INTO generated_keys (token) VALUES ('first')", &[])
+            .unwrap();
+
+        let empty = conn
+            .insert_sync(
+                "INSERT INTO generated_keys (token) SELECT 'absent' WHERE 0",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(empty, first, "an empty INSERT retains the prior rowid");
+        assert_eq!(conn.changes(), 0);
+        assert!(
+            conn.insert_sync("INSERT INTO generated_keys (token) VALUES ('first')", &[])
+                .is_err()
+        );
+        assert_eq!(conn.last_insert_rowid(), first);
+
+        let second = conn
+            .insert_sync("INSERT INTO generated_keys (token) VALUES ('second')", &[])
+            .unwrap();
+        let rows = conn
+            .query_sync(
+                "SELECT token FROM generated_keys WHERE id = ?1",
+                &[Value::BigInt(second)],
+            )
+            .unwrap();
+        assert_eq!(rows[0].get_named::<String>("token").unwrap(), "second");
+        assert_eq!(
+            conn.query_sync("SELECT id FROM generated_keys", &[])
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     // ── BEGIN CONCURRENT tests ────────────────────────────────────────────

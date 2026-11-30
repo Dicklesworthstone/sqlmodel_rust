@@ -645,6 +645,13 @@ impl SqliteConnection {
     /// This is a blocking operation suitable for simple use cases.
     /// For async usage, use the `Connection` trait methods instead.
     pub fn execute_sync(&self, sql: &str, params: &[Value]) -> Result<u64, Error> {
+        self.execute_with_rowid_sync(sql, params)
+            .map(|(changes, _)| changes)
+    }
+
+    /// Capture both connection-local results before releasing the lock. A
+    /// concurrent INSERT must not replace this statement's generated rowid.
+    fn execute_with_rowid_sync(&self, sql: &str, params: &[Value]) -> Result<(u64, i64), Error> {
         #[cfg(feature = "console")]
         let start = std::time::Instant::now();
 
@@ -686,6 +693,8 @@ impl SqliteConnection {
 
         // SAFETY: db is valid
         let changes = unsafe { ffi::sqlite3_changes(inner.db) };
+        // SAFETY: the same connection lock still covers statement completion.
+        let rowid = unsafe { ffi::sqlite3_last_insert_rowid(inner.db) };
 
         #[cfg(feature = "console")]
         {
@@ -693,13 +702,13 @@ impl SqliteConnection {
             self.emit_execute_timing(sql, changes as u64, elapsed_ms);
         }
 
-        Ok(changes as u64)
+        Ok((changes as u64, rowid))
     }
 
     /// Execute an INSERT and return the last inserted rowid.
     fn insert_sync(&self, sql: &str, params: &[Value]) -> Result<i64, Error> {
-        self.execute_sync(sql, params)?;
-        Ok(self.last_insert_rowid())
+        self.execute_with_rowid_sync(sql, params)
+            .map(|(_, rowid)| rowid)
     }
 
     /// Begin a transaction, mapping the isolation level onto SQLite's locking forms.
@@ -2467,6 +2476,14 @@ mod tests {
             "late SQLITE_BUSY should map to the deadlock family: {error}"
         );
 
+        let error = writer
+            .insert_sync("INSERT INTO returning_rows VALUES (8) RETURNING rowid", &[])
+            .expect_err("generated-key retrieval must wait for the same final completion");
+        assert_eq!(
+            sqlite_error_code(&error).unwrap().primary(),
+            ffi::SQLITE_BUSY
+        );
+
         reader.execute_raw("ROLLBACK").unwrap();
         let rows = writer
             .query_sync("SELECT COUNT(*) AS row_count FROM returning_rows", &[])
@@ -2801,6 +2818,112 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rowid, 2);
+    }
+
+    #[test]
+    fn test_insert_rowids_belong_to_each_concurrent_caller() {
+        const WORKERS: usize = 8;
+        const INSERTS: usize = 128;
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE generated_keys (id INTEGER PRIMARY KEY, token TEXT UNIQUE)")
+            .unwrap();
+        let start = std::sync::Barrier::new(WORKERS);
+
+        let inserted = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for worker in 0..WORKERS {
+                let conn = &conn;
+                let start = &start;
+                workers.push(scope.spawn(move || {
+                    start.wait();
+                    let mut inserted = Vec::new();
+                    for sequence in 0..INSERTS {
+                        let token = format!("{worker}:{sequence}");
+                        let id = conn
+                            .insert_sync(
+                                "INSERT INTO generated_keys (token) VALUES (?1)",
+                                &[Value::Text(token.clone())],
+                            )
+                            .unwrap();
+                        inserted.push((id, token));
+                    }
+                    inserted
+                }));
+            }
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        let persisted = conn
+            .query_sync("SELECT id, token FROM generated_keys", &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get_named::<i64>("id").unwrap(),
+                    row.get_named::<String>("token").unwrap(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(persisted.len(), WORKERS * INSERTS);
+        for (id, token) in inserted {
+            assert_eq!(
+                persisted.get(&id),
+                Some(&token),
+                "INSERT returned another caller's rowid {id} for {token}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_insert_rowid_preserves_empty_and_failed_statement_semantics() {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE generated_keys (id INTEGER PRIMARY KEY, token TEXT UNIQUE)")
+            .unwrap();
+        let first = conn
+            .insert_sync("INSERT INTO generated_keys (token) VALUES ('first')", &[])
+            .unwrap();
+
+        let empty = conn
+            .insert_sync(
+                "INSERT INTO generated_keys (token) SELECT 'absent' WHERE 0",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(empty, first, "an empty INSERT retains SQLite's prior rowid");
+        assert_eq!(conn.changes(), 0);
+        assert!(
+            conn.insert_sync("INSERT INTO generated_keys (token) VALUES ('first')", &[])
+                .is_err()
+        );
+        assert_eq!(conn.last_insert_rowid(), first);
+        let ignored = conn
+            .insert_sync(
+                "INSERT OR IGNORE INTO generated_keys (token) VALUES ('first')",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(ignored, first);
+        assert_eq!(conn.changes(), 0);
+
+        let second = conn
+            .insert_sync("INSERT INTO generated_keys (token) VALUES ('second')", &[])
+            .unwrap();
+        let rows = conn
+            .query_sync(
+                "SELECT token FROM generated_keys WHERE id = ?1",
+                &[Value::BigInt(second)],
+            )
+            .unwrap();
+        assert_eq!(rows[0].get_named::<String>("token").unwrap(), "second");
+        assert_eq!(
+            conn.query_sync("SELECT id FROM generated_keys", &[])
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
