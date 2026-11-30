@@ -188,23 +188,40 @@ impl SetOperation {
 
         // ORDER BY on final result
         if !self.order_by.is_empty() {
+            // Compound ORDER BY is restricted to result columns on SQLite and
+            // PostgreSQL. Sort the completed result so expressions (including
+            // MySQL's NULL-order emulation) can use their own bound parameters.
+            let expression_order = self.order_by.iter().any(|order| {
+                let output_reference = match &order.expr {
+                    crate::Expr::Column { table: None, .. } => true,
+                    crate::Expr::Raw(sql) => {
+                        let ordinal = sql.trim();
+                        ordinal.bytes().all(|byte| byte.is_ascii_digit())
+                            && ordinal.parse::<usize>().is_ok_and(|n| n > 0)
+                    }
+                    _ => false,
+                };
+                let mysql_null_rank = dialect == Dialect::Mysql
+                    && matches!(
+                        (order.direction, order.nulls),
+                        (
+                            crate::clause::OrderDirection::Asc,
+                            Some(crate::clause::NullsOrder::Last)
+                        ) | (
+                            crate::clause::OrderDirection::Desc,
+                            Some(crate::clause::NullsOrder::First)
+                        )
+                    );
+                !output_reference || mysql_null_rank
+            });
+            if expression_order {
+                sql = format!("SELECT * FROM ({sql}) AS compound_rows");
+            }
             sql.push_str(" ORDER BY ");
             let order_strs: Vec<String> = self
                 .order_by
                 .iter()
-                .map(|o| {
-                    let expr_sql = o.expr.build_with_dialect(dialect, &mut params, 0);
-                    let dir = match o.direction {
-                        crate::clause::OrderDirection::Asc => "ASC",
-                        crate::clause::OrderDirection::Desc => "DESC",
-                    };
-                    let nulls = match o.nulls {
-                        Some(crate::clause::NullsOrder::First) => " NULLS FIRST",
-                        Some(crate::clause::NullsOrder::Last) => " NULLS LAST",
-                        None => "",
-                    };
-                    format!("{expr_sql} {dir}{nulls}")
-                })
+                .map(|o| o.build(dialect, &mut params, 0))
                 .collect();
             sql.push_str(&order_strs.join(", "));
         }
@@ -568,6 +585,44 @@ mod tests {
         assert_eq!(
             sql,
             "SELECT * FROM (SELECT value FROM first_values ORDER BY value LIMIT 1) UNION ALL SELECT * FROM (SELECT value FROM second_values ORDER BY value DESC LIMIT 2 OFFSET 1) ORDER BY \"value\" ASC LIMIT 2"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn compound_expression_sorting_preserves_bindings_and_null_order() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, params) = SetOperation::new(
+                format!("SELECT {} AS value", dialect.placeholder(1)),
+                vec![Value::Int(10)],
+            )
+            .union_all("SELECT NULL AS value", vec![])
+            .order_by(Expr::col("value").add(3).asc().nulls_last())
+            .build_with_dialect(dialect);
+            assert!(sql.starts_with("SELECT * FROM ("));
+            assert!(sql.contains(") AS compound_rows ORDER BY "));
+            if dialect == Dialect::Mysql {
+                assert_eq!(params, [Value::Int(10), Value::Int(3), Value::Int(3)]);
+                assert!(sql.ends_with("(`value` + ?) IS NULL ASC, `value` + ? ASC"));
+            } else {
+                assert_eq!(params, [Value::Int(10), Value::Int(3)]);
+                assert!(sql.ends_with(&format!(
+                    "\"value\" + {} ASC NULLS LAST",
+                    dialect.placeholder(2)
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn compound_ordinal_sorts_do_not_require_unique_output_names() {
+        let (sql, params) = SetOperation::new("SELECT 1 AS id, 2 AS id", vec![])
+            .union_all("SELECT 3 AS id, 4 AS id", vec![])
+            .order_by(Expr::raw("1").asc())
+            .build_with_dialect(Dialect::Mysql);
+        assert_eq!(
+            sql,
+            "(SELECT 1 AS id, 2 AS id) UNION ALL (SELECT 3 AS id, 4 AS id) ORDER BY 1 ASC"
         );
         assert!(params.is_empty());
     }

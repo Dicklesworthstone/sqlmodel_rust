@@ -102,13 +102,39 @@ impl OrderBy {
     }
 
     /// Build SQL for this ORDER BY clause.
+    ///
+    /// MySQL uses an explicit null-ranking expression when the requested
+    /// placement differs from its native ordering. Bound expressions are
+    /// rendered again for the value sort so every positional `?` has a value.
+    /// This can evaluate a volatile sort expression twice; select it under an
+    /// alias first when a single evaluation is required.
     pub fn build(&self, dialect: Dialect, params: &mut Vec<Value>, offset: usize) -> String {
         let mut sql = self.expr.build_with_dialect(dialect, params, offset);
-
-        sql.push_str(match self.direction {
+        let direction = match self.direction {
             OrderDirection::Asc => " ASC",
             OrderDirection::Desc => " DESC",
-        });
+        };
+
+        if dialect == Dialect::Mysql {
+            let native_nulls = match self.direction {
+                OrderDirection::Asc => NullsOrder::First,
+                OrderDirection::Desc => NullsOrder::Last,
+            };
+            if let Some(nulls) = self.nulls
+                && nulls != native_nulls
+            {
+                let null_direction = match nulls {
+                    NullsOrder::First => "DESC",
+                    NullsOrder::Last => "ASC",
+                };
+                let value_sql = self.expr.build_with_dialect(dialect, params, offset);
+                return format!("({sql}) IS NULL {null_direction}, {value_sql}{direction}");
+            }
+            sql.push_str(direction);
+            return sql;
+        }
+
+        sql.push_str(direction);
 
         if let Some(nulls) = self.nulls {
             sql.push_str(match nulls {
@@ -168,5 +194,53 @@ impl GroupBy {
     /// Generate SQL for this GROUP BY clause.
     pub fn to_sql(&self) -> String {
         self.columns.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mysql_null_ordering_preserves_positional_expression_bindings() {
+        for (order, expected, copies) in [
+            (
+                OrderBy::asc(Expr::col("score").add(7)).nulls_first(),
+                "`score` + ? ASC",
+                1,
+            ),
+            (
+                OrderBy::desc(Expr::col("score").add(7)).nulls_last(),
+                "`score` + ? DESC",
+                1,
+            ),
+            (
+                OrderBy::asc(Expr::col("score").add(7)).nulls_last(),
+                "(`score` + ?) IS NULL ASC, `score` + ? ASC",
+                2,
+            ),
+            (
+                OrderBy::desc(Expr::col("score").add(7)).nulls_first(),
+                "(`score` + ?) IS NULL DESC, `score` + ? DESC",
+                2,
+            ),
+        ] {
+            let mut params = vec![Value::Int(99)];
+            assert_eq!(order.build(Dialect::Mysql, &mut params, 3), expected);
+            assert_eq!(params[0], Value::Int(99));
+            assert_eq!(&params[1..], vec![Value::Int(7); copies]);
+        }
+    }
+
+    #[test]
+    fn native_null_ordering_keeps_one_numbered_binding() {
+        for (dialect, marker) in [(Dialect::Postgres, "$5"), (Dialect::Sqlite, "?5")] {
+            let mut params = vec![Value::Int(99)];
+            let sql = OrderBy::desc(Expr::col("score").add(7))
+                .nulls_first()
+                .build(dialect, &mut params, 3);
+            assert_eq!(sql, format!("\"score\" + {marker} DESC NULLS FIRST"));
+            assert_eq!(params, [Value::Int(99), Value::Int(7)]);
+        }
     }
 }

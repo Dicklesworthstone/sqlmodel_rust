@@ -400,25 +400,45 @@ impl BinaryOp {
         }
     }
 
-    /// Get the precedence of this operator (higher = binds tighter).
+    /// Get this operator's PostgreSQL precedence (higher = binds tighter).
     pub const fn precedence(self) -> u8 {
+        self.precedence_with_dialect(Dialect::Postgres)
+    }
+
+    const fn precedence_with_dialect(self, dialect: Dialect) -> u8 {
         match self {
-            BinaryOp::Or => 1,
-            BinaryOp::And => 2,
+            BinaryOp::Or => 10,
+            BinaryOp::And => 20,
             BinaryOp::Eq
             | BinaryOp::Ne
             | BinaryOp::Lt
             | BinaryOp::Le
             | BinaryOp::Gt
-            | BinaryOp::Ge
-            | BinaryOp::ArrayContains
+            | BinaryOp::Ge => match (dialect, self) {
+                (Dialect::Sqlite, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) => 45,
+                _ => 40,
+            },
+            BinaryOp::ArrayContains
             | BinaryOp::ArrayContainedBy
-            | BinaryOp::ArrayOverlap => 3,
-            BinaryOp::BitOr => 4,
-            BinaryOp::BitXor => 5,
-            BinaryOp::BitAnd => 6,
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Concat => 7,
-            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => 8,
+            | BinaryOp::ArrayOverlap
+            | BinaryOp::BitAnd => 60,
+            BinaryOp::BitOr => match dialect {
+                Dialect::Mysql => 50,
+                _ => 60,
+            },
+            BinaryOp::BitXor => match dialect {
+                Dialect::Postgres => 60,
+                Dialect::Mysql => 90,
+                // SQLite uses a scalar subquery rather than an infix operator.
+                Dialect::Sqlite => u8::MAX,
+            },
+            BinaryOp::Concat => match dialect {
+                Dialect::Postgres => 60,
+                Dialect::Sqlite => 90,
+                Dialect::Mysql => u8::MAX,
+            },
+            BinaryOp::Add | BinaryOp::Sub => 70,
+            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => 80,
         }
     }
 }
@@ -990,7 +1010,10 @@ impl Expr {
         }
     }
 
-    /// Bitwise XOR (^)
+    /// Bitwise XOR (`#` on PostgreSQL, `^` on MySQL).
+    ///
+    /// SQLite lowers this to `(left | right) & ~(left & right)`, evaluating
+    /// each operand once and retaining signed integer and NULL semantics.
     pub fn bit_xor(self, other: impl Into<Expr>) -> Self {
         Expr::Binary {
             left: Box::new(self),
@@ -1746,6 +1769,70 @@ impl Expr {
 
     // ==================== SQL Generation ====================
 
+    /// Binding strength of the SQL this expression actually emits. Raw SQL is
+    /// an escape hatch whose caller remains responsible for its own grouping.
+    fn sql_precedence(&self, dialect: Dialect) -> u8 {
+        match self {
+            Expr::Binary { op, .. } => op.precedence_with_dialect(dialect),
+            Expr::Unary {
+                op: UnaryOp::Not, ..
+            }
+            | Expr::Exists { negated: true, .. }
+            | Expr::ExistsQuery { negated: true, .. } => 25,
+            Expr::Unary {
+                op: UnaryOp::BitwiseNot,
+                ..
+            } if dialect == Dialect::Postgres => 60,
+            Expr::Unary { .. } => 100,
+            Expr::In { .. } | Expr::InQuery { .. } | Expr::Like { .. } => match dialect {
+                Dialect::Postgres => 50,
+                Dialect::Sqlite => 30,
+                Dialect::Mysql => 40,
+            },
+            Expr::Between { .. } => match dialect {
+                Dialect::Postgres => 50,
+                _ => 35,
+            },
+            Expr::IsNull { .. } | Expr::IsDistinctFrom { .. } => match dialect {
+                Dialect::Postgres => 35,
+                _ => 40,
+            },
+            Expr::JsonExtract { .. }
+            | Expr::JsonExtractText { .. }
+            | Expr::JsonExtractPath { .. }
+            | Expr::JsonExtractPathText { .. }
+            | Expr::JsonContains { .. }
+            | Expr::JsonContainedBy { .. }
+            | Expr::JsonHasKey { .. }
+            | Expr::JsonHasAnyKey { .. }
+            | Expr::JsonHasAllKeys { .. }
+                if dialect == Dialect::Postgres =>
+            {
+                60
+            }
+            Expr::JsonHasKey { .. } if dialect == Dialect::Sqlite => 40,
+            _ => u8::MAX,
+        }
+    }
+
+    fn build_operand(
+        &self,
+        dialect: Dialect,
+        params: &mut Vec<Value>,
+        offset: usize,
+        enclosing_precedence: u8,
+        allow_equal: bool,
+    ) -> String {
+        let sql = self.build_with_dialect(dialect, params, offset);
+        let precedence = self.sql_precedence(dialect);
+        if precedence < enclosing_precedence || (!allow_equal && precedence == enclosing_precedence)
+        {
+            format!("({sql})")
+        } else {
+            sql
+        }
+    }
+
     /// Build SQL string and collect parameters (default PostgreSQL dialect).
     pub fn build(&self, params: &mut Vec<Value>, offset: usize) -> String {
         self.build_with_dialect(Dialect::Postgres, params, offset)
@@ -1783,37 +1870,53 @@ impl Expr {
             Expr::Placeholder(idx) => dialect.placeholder(*idx),
 
             Expr::Binary { left, op, right } => {
-                // A child that binds looser than this operator (or as tightly,
-                // on the right of a non-associative one) must be parenthesized
-                // or the database regroups it: `a OR b AND c` is `a OR (b AND c)`.
-                let needs_parens = |child: &Expr, rhs: bool| match child {
-                    Expr::Binary { op: child_op, .. } => {
-                        child_op.precedence() < op.precedence()
-                            || (rhs
-                                && child_op.precedence() == op.precedence()
-                                && matches!(op, BinaryOp::Sub | BinaryOp::Div | BinaryOp::Mod))
-                    }
-                    _ => false,
-                };
-                let mut left_sql = left.build_with_dialect(dialect, params, offset);
-                if needs_parens(left, false) {
-                    left_sql = format!("({left_sql})");
-                }
-                let mut right_sql = right.build_with_dialect(dialect, params, offset);
-                if needs_parens(right, true) {
-                    right_sql = format!("({right_sql})");
-                }
                 if *op == BinaryOp::Concat && dialect == Dialect::Mysql {
-                    format!("CONCAT({left_sql}, {right_sql})")
-                } else {
-                    format!("{left_sql} {} {right_sql}", op.as_str())
+                    let left_sql = left.build_with_dialect(dialect, params, offset);
+                    let right_sql = right.build_with_dialect(dialect, params, offset);
+                    return format!("CONCAT({left_sql}, {right_sql})");
                 }
+                if *op == BinaryOp::BitXor && dialect == Dialect::Sqlite {
+                    let left_sql = left.build_with_dialect(dialect, params, offset);
+                    let right_sql = right.build_with_dialect(dialect, params, offset);
+                    // OFFSET prevents flattening the one-row input and keeps
+                    // volatile operands from being evaluated twice. Bitwise
+                    // operations also avoid overflow at signed-i64 boundaries.
+                    return format!(
+                        "(SELECT (xor_left | xor_right) & ~(xor_left & xor_right) FROM (SELECT {left_sql} AS xor_left, {right_sql} AS xor_right LIMIT 1 OFFSET 0) AS xor_values)"
+                    );
+                }
+
+                let precedence = op.precedence_with_dialect(dialect);
+                let comparison = matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                );
+                let left_sql = left.build_operand(dialect, params, offset, precedence, !comparison);
+                // Even multiplication/addition cannot flatten a right child:
+                // `7 * (5 / 2)` differs from `7 * 5 / 2` for integers, and
+                // floating-point addition is not associative either.
+                let associative_boolean = matches!(op, BinaryOp::And | BinaryOp::Or)
+                    && matches!(right.as_ref(), Expr::Binary { op: child, .. } if child == op);
+                let right_sql =
+                    right.build_operand(dialect, params, offset, precedence, associative_boolean);
+                let operator = if *op == BinaryOp::BitXor && dialect == Dialect::Postgres {
+                    "#"
+                } else {
+                    op.as_str()
+                };
+                format!("{left_sql} {operator} {right_sql}")
             }
 
             Expr::Unary { op, expr } => {
                 let mut expr_sql = expr.build_with_dialect(dialect, params, offset);
-                if matches!(**expr, Expr::Binary { .. }) {
-                    // `NOT a AND b` is `(NOT a) AND b`; the operand is one unit.
+                if expr.sql_precedence(dialect) != u8::MAX {
+                    // Keep predicates intact, and never emit adjacent unary
+                    // minus signs: SQL would parse `--value` as a comment.
                     expr_sql = format!("({expr_sql})");
                 }
                 match op {
@@ -1854,7 +1957,13 @@ impl Expr {
                 values,
                 negated,
             } => {
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
+                let expr_sql = expr.build_operand(
+                    dialect,
+                    params,
+                    offset,
+                    self.sql_precedence(dialect),
+                    false,
+                );
                 let not_str = if *negated { "NOT " } else { "" };
                 // `x IN (SELECT ...)`: a lone subquery is the IN list itself.
                 // Wrapping it again (`IN ((SELECT ...))`) turns it into a
@@ -1875,15 +1984,28 @@ impl Expr {
                 high,
                 negated,
             } => {
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
-                let low_sql = low.build_with_dialect(dialect, params, offset);
-                let high_sql = high.build_with_dialect(dialect, params, offset);
+                let expr_sql = expr.build_operand(
+                    dialect,
+                    params,
+                    offset,
+                    self.sql_precedence(dialect),
+                    false,
+                );
+                // BETWEEN's separating AND must not absorb a bound expression.
+                let low_sql = low.build_operand(dialect, params, offset, u8::MAX, true);
+                let high_sql = high.build_operand(dialect, params, offset, u8::MAX, true);
                 let not_str = if *negated { "NOT " } else { "" };
                 format!("{expr_sql} {not_str}BETWEEN {low_sql} AND {high_sql}")
             }
 
             Expr::IsNull { expr, negated } => {
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
+                let expr_sql = expr.build_operand(
+                    dialect,
+                    params,
+                    offset,
+                    self.sql_precedence(dialect),
+                    false,
+                );
                 let not_str = if *negated { " NOT" } else { "" };
                 format!("{expr_sql} IS{not_str} NULL")
             }
@@ -1893,12 +2015,12 @@ impl Expr {
                 right,
                 negated,
             } => {
-                let left_sql = left.build_with_dialect(dialect, params, offset);
-                let right_sql = right.build_with_dialect(dialect, params, offset);
                 if dialect == Dialect::Mysql {
                     // MySQL's NULL-safe equality is <=>. Keep each operand
                     // intact and evaluate/bind it once, including expressions
                     // whose precedence is lower than the comparison.
+                    let left_sql = left.build_with_dialect(dialect, params, offset);
+                    let right_sql = right.build_with_dialect(dialect, params, offset);
                     let equality = format!("(({left_sql}) <=> ({right_sql}))");
                     return if *negated {
                         equality
@@ -1906,6 +2028,20 @@ impl Expr {
                         format!("(NOT {equality})")
                     };
                 }
+                let left_sql = left.build_operand(
+                    dialect,
+                    params,
+                    offset,
+                    self.sql_precedence(dialect),
+                    false,
+                );
+                let right_sql = right.build_operand(
+                    dialect,
+                    params,
+                    offset,
+                    self.sql_precedence(dialect),
+                    false,
+                );
                 let not_str = if *negated { " NOT" } else { "" };
                 // PostgreSQL and SQLite support the standard SQL spelling.
                 format!("{left_sql} IS{not_str} DISTINCT FROM {right_sql}")
@@ -1922,7 +2058,13 @@ impl Expr {
                 negated,
                 case_insensitive,
             } => {
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
+                let expr_sql = expr.build_operand(
+                    dialect,
+                    params,
+                    offset,
+                    self.sql_precedence(dialect),
+                    false,
+                );
                 params.push(Value::Text(pattern.clone()));
                 let param = dialect.placeholder(offset + params.len());
                 let not_str = if *negated { "NOT " } else { "" };
@@ -1986,7 +2128,13 @@ impl Expr {
                 subquery,
                 negated,
             } => {
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
+                let expr_sql = expr.build_operand(
+                    dialect,
+                    params,
+                    offset,
+                    self.sql_precedence(dialect),
+                    false,
+                );
                 let (subquery_sql, subquery_params) = subquery.build_with_dialect(dialect);
                 let start_idx = offset + params.len();
                 let adjusted_subquery = if subquery_params.is_empty() {
@@ -2030,19 +2178,7 @@ impl Expr {
                 if !order_by.is_empty() {
                     let order_sqls: Vec<_> = order_by
                         .iter()
-                        .map(|o| {
-                            let expr_sql = o.expr.build_with_dialect(dialect, params, offset);
-                            let dir = match o.direction {
-                                OrderDirection::Asc => "ASC",
-                                OrderDirection::Desc => "DESC",
-                            };
-                            let nulls = match o.nulls {
-                                Some(crate::clause::NullsOrder::First) => " NULLS FIRST",
-                                Some(crate::clause::NullsOrder::Last) => " NULLS LAST",
-                                None => "",
-                            };
-                            format!("{expr_sql} {dir}{nulls}")
-                        })
+                        .map(|o| o.build(dialect, params, offset))
                         .collect();
                     over_parts.push(format!("ORDER BY {}", order_sqls.join(", ")));
                 }
@@ -2071,7 +2207,11 @@ impl Expr {
 
             // ==================== JSON Expressions ====================
             Expr::JsonExtract { expr, path } | Expr::JsonExtractText { expr, path } => {
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
+                let expr_sql = if dialect == Dialect::Postgres {
+                    expr.build_operand(dialect, params, offset, 60, true)
+                } else {
+                    expr.build_with_dialect(dialect, params, offset)
+                };
                 let text = matches!(self, Expr::JsonExtractText { .. });
                 if dialect == Dialect::Postgres {
                     let op = if text { "->>" } else { "->" };
@@ -2101,7 +2241,11 @@ impl Expr {
             }
 
             Expr::JsonExtractPath { expr, path } | Expr::JsonExtractPathText { expr, path } => {
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
+                let expr_sql = if dialect == Dialect::Postgres {
+                    expr.build_operand(dialect, params, offset, 60, true)
+                } else {
+                    expr.build_with_dialect(dialect, params, offset)
+                };
                 let text = matches!(self, Expr::JsonExtractPathText { .. });
                 if dialect == Dialect::Postgres {
                     let op = if text { "#>>" } else { "#>" };
@@ -2115,40 +2259,50 @@ impl Expr {
             }
 
             Expr::JsonContains { expr, other } => {
+                if dialect == Dialect::Postgres {
+                    let expr_sql = expr.build_operand(dialect, params, offset, 60, true);
+                    let other_sql = other.build_operand(dialect, params, offset, 60, false);
+                    return format!("{expr_sql} @> {other_sql}");
+                }
                 let expr_sql = expr.build_with_dialect(dialect, params, offset);
                 let other_sql = other.build_with_dialect(dialect, params, offset);
-                match dialect {
-                    Dialect::Postgres => format!("{expr_sql} @> {other_sql}"),
-                    Dialect::Mysql => format!("JSON_CONTAINS({expr_sql}, {other_sql})"),
-                    Dialect::Sqlite => {
-                        // SQLite doesn't have direct containment, fallback to expression
-                        format!(
-                            "/* JSON containment not supported in SQLite */ ({expr_sql} = {other_sql})"
-                        )
-                    }
+                if dialect == Dialect::Mysql {
+                    format!("JSON_CONTAINS({expr_sql}, {other_sql})")
+                } else {
+                    // SQLite doesn't have direct containment, fallback to expression
+                    format!(
+                        "/* JSON containment not supported in SQLite */ ({expr_sql} = {other_sql})"
+                    )
                 }
             }
 
             Expr::JsonContainedBy { expr, other } => {
+                if dialect == Dialect::Mysql {
+                    // MySQL binds '?' in textual order. The target is emitted
+                    // first even though this API is called on the candidate.
+                    let other_sql = other.build_with_dialect(dialect, params, offset);
+                    let expr_sql = expr.build_with_dialect(dialect, params, offset);
+                    return format!("JSON_CONTAINS({other_sql}, {expr_sql})");
+                }
+                if dialect == Dialect::Postgres {
+                    let expr_sql = expr.build_operand(dialect, params, offset, 60, true);
+                    let other_sql = other.build_operand(dialect, params, offset, 60, false);
+                    return format!("{expr_sql} <@ {other_sql}");
+                }
                 let expr_sql = expr.build_with_dialect(dialect, params, offset);
                 let other_sql = other.build_with_dialect(dialect, params, offset);
-                match dialect {
-                    Dialect::Postgres => format!("{expr_sql} <@ {other_sql}"),
-                    Dialect::Mysql => format!("JSON_CONTAINS({other_sql}, {expr_sql})"),
-                    Dialect::Sqlite => {
-                        format!(
-                            "/* JSON contained-by not supported in SQLite */ ({expr_sql} = {other_sql})"
-                        )
-                    }
-                }
+                format!(
+                    "/* JSON contained-by not supported in SQLite */ ({expr_sql} = {other_sql})"
+                )
             }
 
             Expr::JsonHasKey { expr, key } => {
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
                 if dialect == Dialect::Postgres {
+                    let expr_sql = expr.build_operand(dialect, params, offset, 60, true);
                     let key = bind_json_text(key.clone(), dialect, params, offset);
                     format!("{expr_sql} ? {key}::text")
                 } else {
+                    let expr_sql = expr.build_with_dialect(dialect, params, offset);
                     let path =
                         bind_json_text(json_object_path([key.as_str()]), dialect, params, offset);
                     if dialect == Dialect::Mysql {
@@ -2164,12 +2318,13 @@ impl Expr {
                 if keys.is_empty() {
                     return if all { "TRUE" } else { "FALSE" }.to_owned();
                 }
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
                 if dialect == Dialect::Postgres {
+                    let expr_sql = expr.build_operand(dialect, params, offset, 60, true);
                     let keys = bind_pg_keys(keys, params, offset);
                     let op = if all { "?&" } else { "?|" };
                     format!("{expr_sql} {op} {keys}")
                 } else {
+                    let expr_sql = expr.build_with_dialect(dialect, params, offset);
                     let paths = keys.iter().map(|key| {
                         bind_json_text(json_object_path([key.as_str()]), dialect, params, offset)
                     });
@@ -2327,6 +2482,11 @@ impl WindowBuilder {
     }
 
     /// Set frame specification: RANGE BETWEEN start AND end.
+    ///
+    /// On MySQL, a RANGE frame with a numeric or temporal offset requires one
+    /// sort expression. Explicit NULL placement that differs from MySQL's
+    /// native ordering adds a null-ranking sort key and cannot be combined
+    /// with such a frame. Use native NULL placement or a ROWS frame there.
     ///
     /// # Example
     /// ```ignore
@@ -2719,6 +2879,75 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nested_arithmetic_and_predicates_retain_their_expression_tree() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let marker = |n| dialect.placeholder(n);
+            for (expr, expected, values) in [
+                (
+                    Expr::lit(7).mul(Expr::lit(5).modulo(2)),
+                    format!("{} * ({} % {})", marker(1), marker(2), marker(3)),
+                    vec![Value::Int(7), Value::Int(5), Value::Int(2)],
+                ),
+                (
+                    Expr::lit(1).eq(2).eq(false),
+                    format!("({} = {}) = {}", marker(1), marker(2), marker(3)),
+                    vec![Value::Int(1), Value::Int(2), Value::Bool(false)],
+                ),
+                (
+                    Expr::lit(1).eq(2).or(Expr::lit(3).eq(4)).is_null(),
+                    format!(
+                        "({} = {} OR {} = {}) IS NULL",
+                        marker(1),
+                        marker(2),
+                        marker(3),
+                        marker(4)
+                    ),
+                    vec![Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4)],
+                ),
+                (
+                    Expr::lit(7).neg().neg(),
+                    format!("-(-{})", marker(1)),
+                    vec![Value::Int(7)],
+                ),
+            ] {
+                let mut params = Vec::new();
+                assert_eq!(expr.build_with_dialect(dialect, &mut params, 0), expected);
+                assert_eq!(params, values);
+            }
+        }
+    }
+
+    #[test]
+    fn bitwise_and_concatenation_grouping_obeys_each_database_parser() {
+        for (dialect, bitwise, concat) in [
+            (Dialect::Postgres, "$1 | ($2 & $3)", "$1 + $2 || $3"),
+            (Dialect::Sqlite, "?1 | (?2 & ?3)", "(?1 + ?2) || ?3"),
+            (Dialect::Mysql, "? | ? & ?", "CONCAT(? + ?, ?)"),
+        ] {
+            let mut params = Vec::new();
+            assert_eq!(
+                Expr::lit(8)
+                    .bit_or(Expr::lit(4).bit_and(2))
+                    .build_with_dialect(dialect, &mut params, 0),
+                bitwise
+            );
+            assert_eq!(params, [Value::Int(8), Value::Int(4), Value::Int(2)]);
+            params.clear();
+            assert_eq!(
+                Expr::lit(1)
+                    .add(2)
+                    .concat("x")
+                    .build_with_dialect(dialect, &mut params, 0),
+                concat
+            );
+            assert_eq!(
+                params,
+                [Value::Int(1), Value::Int(2), Value::Text("x".into())]
+            );
+        }
+    }
+
     // ==================== Null Tests ====================
 
     #[test]
@@ -2920,10 +3149,31 @@ mod tests {
         let xor_sql = Expr::col("flags")
             .bit_xor(Expr::lit(0x0F))
             .build(&mut params, 0);
-        assert_eq!(xor_sql, "\"flags\" ^ $1");
+        assert_eq!(xor_sql, "\"flags\" # $1");
 
         let bit_not = Expr::col("flags").bit_not().build(&mut params, 0);
         assert_eq!(bit_not, "~\"flags\"");
+    }
+
+    #[test]
+    fn xor_uses_native_operators_or_one_evaluation_per_sqlite_operand() {
+        for (dialect, expected) in [
+            (Dialect::Postgres, "$4 # $5"),
+            (Dialect::Mysql, "? ^ ?"),
+            (
+                Dialect::Sqlite,
+                "(SELECT (xor_left | xor_right) & ~(xor_left & xor_right) FROM (SELECT ?4 AS xor_left, ?5 AS xor_right LIMIT 1 OFFSET 0) AS xor_values)",
+            ),
+        ] {
+            let mut params = vec![Value::Int(99)];
+            assert_eq!(
+                Expr::lit(17)
+                    .bit_xor(5)
+                    .build_with_dialect(dialect, &mut params, 2),
+                expected
+            );
+            assert_eq!(params, [Value::Int(99), Value::Int(17), Value::Int(5)]);
+        }
     }
 
     // ==================== CASE Tests ====================
@@ -3911,6 +4161,61 @@ mod tests {
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Mysql, &mut params, 0);
         assert_eq!(sql, "JSON_CONTAINS(`tags`, '[\"rust\"]')");
+    }
+
+    #[test]
+    fn json_contained_by_binds_operands_in_sql_order() {
+        let candidate = r#"{"name":"Ada"}"#;
+        let target = r#"{"name":"Ada","active":true}"#;
+        for (dialect, expected, ordered) in [
+            (
+                Dialect::Postgres,
+                "$5 <@ $6 AND $7 = $8",
+                [candidate, target],
+            ),
+            (
+                Dialect::Mysql,
+                "JSON_CONTAINS(?, ?) AND ? = ?",
+                [target, candidate],
+            ),
+        ] {
+            let expression = Expr::lit(candidate)
+                .json_contained_by(Expr::lit(target))
+                .and(Expr::lit(3).eq(3));
+            let mut params = vec![Value::Int(99)];
+            assert_eq!(
+                expression.build_with_dialect(dialect, &mut params, 3),
+                expected
+            );
+            assert_eq!(
+                params,
+                [
+                    Value::Int(99),
+                    Value::Text(ordered[0].into()),
+                    Value::Text(ordered[1].into()),
+                    Value::Int(3),
+                    Value::Int(3)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn window_null_ordering_reuses_dialect_ordering_and_dense_bindings() {
+        let expression = Expr::row_number()
+            .over()
+            .partition_by(Expr::col("group_id").add(2))
+            .order_by(Expr::col("score").add(7).asc().nulls_last())
+            .build();
+        let mut params = vec![Value::Int(99)];
+        assert_eq!(
+            expression.build_with_dialect(Dialect::Mysql, &mut params, 3),
+            "ROW_NUMBER() OVER (PARTITION BY `group_id` + ? ORDER BY (`score` + ?) IS NULL ASC, `score` + ? ASC)"
+        );
+        assert_eq!(
+            params,
+            [Value::Int(99), Value::Int(2), Value::Int(7), Value::Int(7)]
+        );
     }
 
     #[test]

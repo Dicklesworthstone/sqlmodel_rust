@@ -160,6 +160,128 @@ impl Scenario for Expressions {
             assert_eq!(rows[0].get_as::<bool>(0).unwrap(), expected, "{d}: {case}");
         }
 
+        // Contained-by reverses the SQL argument order on MySQL. Both values
+        // must remain associated with their own positional placeholder.
+        if dialect != Dialect::Sqlite {
+            let json = |value: &str| {
+                let expr = Expr::lit(value);
+                if dialect == Dialect::Postgres {
+                    expr.cast("TEXT").cast("JSONB")
+                } else {
+                    expr
+                }
+            };
+            for (candidate, target, expected) in [
+                (r#"{"name":"Ada"}"#, r#"{"name":"Ada","active":true}"#, true),
+                (
+                    r#"{"name":"Ada","active":true}"#,
+                    r#"{"name":"Ada"}"#,
+                    false,
+                ),
+                (r#"["rust"]"#, r#"["rust","sql"]"#, true),
+                (r#"["rust","sql"]"#, r#"["rust"]"#, false),
+            ] {
+                let predicate = json(candidate)
+                    .json_contained_by(json(target))
+                    .and(Expr::lit(11).eq(11));
+                let mut params = Vec::new();
+                let sql = format!(
+                    "SELECT {}",
+                    predicate.build_with_dialect(dialect, &mut params, 0)
+                );
+                let rows = expect_outcome(
+                    conn.query(cx, &sql, &params).await,
+                    "JSON contained-by bindings",
+                );
+                assert_eq!(
+                    rows[0].get_as::<bool>(0).unwrap(),
+                    expected,
+                    "{d}: {candidate} contained by {target}"
+                );
+            }
+        }
+
+        // These trees used to be flattened into a different computation or
+        // an unsupported operator before any database execution occurred.
+        for (label, expression, expected) in [
+            ("nested modulo", Expr::lit(7).mul(Expr::lit(5).modulo(2)), 7),
+            (
+                "bitwise grouping",
+                Expr::lit(8).bit_or(Expr::lit(4).bit_and(2)),
+                8,
+            ),
+            ("xor", Expr::lit(17).bit_xor(5), 20),
+            (
+                "xor inside arithmetic",
+                Expr::lit(7).add(Expr::lit(2).bit_xor(1)),
+                10,
+            ),
+            ("double negation", Expr::lit(7).neg().neg(), 7),
+        ] {
+            let mut params = Vec::new();
+            let sql = format!(
+                "SELECT {}",
+                expression.build_with_dialect(dialect, &mut params, 0)
+            );
+            let rows = expect_outcome(conn.query(cx, &sql, &params).await, label);
+            assert_eq!(as_i64(rows[0].get(0).unwrap()), expected, "{d}: {label}");
+        }
+        let mut params = Vec::new();
+        let sql = format!(
+            "SELECT {}",
+            Expr::lit(1)
+                .add(2)
+                .concat("x")
+                .build_with_dialect(dialect, &mut params, 0)
+        );
+        let rows = expect_outcome(
+            conn.query(cx, &sql, &params).await,
+            "arithmetic before concatenation",
+        );
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), "3x", "{d}");
+
+        assert_eq!(
+            ids(
+                cx,
+                conn,
+                select!(Item).filter(Expr::col("price").bit_xor(5).eq(10)),
+                "XOR of an outer table column",
+            )
+            .await,
+            [3],
+            "{d}: XOR must correlate with each input row"
+        );
+        assert_eq!(
+            ids(
+                cx,
+                conn,
+                select!(Item).filter(Expr::col("weight").bit_xor(5).is_null()),
+                "XOR of a nullable column",
+            )
+            .await,
+            [2, 4],
+            "{d}: XOR must preserve SQL NULL"
+        );
+
+        if dialect == Dialect::Sqlite {
+            for (left, right) in [(i64::MIN, -1), (i64::MAX, -1), (i64::MIN, i64::MAX)] {
+                let mut params = Vec::new();
+                let sql = format!(
+                    "SELECT {}",
+                    Expr::lit(left)
+                        .bit_xor(right)
+                        .build_with_dialect(dialect, &mut params, 0)
+                );
+                let rows =
+                    expect_outcome(conn.query(cx, &sql, &params).await, "signed XOR boundary");
+                assert_eq!(
+                    rows[0].get_as::<i64>(0).unwrap(),
+                    left ^ right,
+                    "{d}: {left} ^ {right}"
+                );
+            }
+        }
+
         // Comparisons.
         let price = || Expr::col("price");
         assert_eq!(
@@ -509,6 +631,48 @@ impl Scenario for Expressions {
         .collect();
         assert_eq!(page, [2, 1], "{d}: LIMIT 2 OFFSET 1 over price DESC");
 
+        // Explicit NULL placement works in both directions. The bound value
+        // occurs twice in MySQL's emulated ordering, after the WHERE binding.
+        let weight_order = || Expr::col("weight").add(7);
+        for (order, expected) in [
+            (weight_order().asc().nulls_first(), vec![2, 4, 6, 3, 1, 5]),
+            (weight_order().asc().nulls_last(), vec![6, 3, 1, 5, 2, 4]),
+            (weight_order().desc().nulls_first(), vec![2, 4, 5, 1, 3, 6]),
+            (weight_order().desc().nulls_last(), vec![5, 1, 3, 6, 2, 4]),
+        ] {
+            let rows = expect_outcome(
+                select!(Item)
+                    .filter(Expr::col("id").gt(0))
+                    .order_by(order)
+                    .order_by(Expr::col("id").asc())
+                    .all(cx, conn)
+                    .await,
+                "explicit NULL ordering",
+            );
+            assert_eq!(
+                rows.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+                expected,
+                "{d}: NULL placement"
+            );
+        }
+        let ranking = Expr::row_number()
+            .over()
+            .order_by(weight_order().asc().nulls_last())
+            .order_by(Expr::col("id").asc())
+            .build();
+        let mut params = Vec::new();
+        let ranking_sql = ranking.build_with_dialect(dialect, &mut params, 0);
+        let position = dialect.quote_identifier("position");
+        let sql = format!("SELECT id, {ranking_sql} AS {position} FROM {table} ORDER BY id");
+        let rows = expect_outcome(conn.query(cx, &sql, &params).await, "window NULL ordering");
+        assert_eq!(
+            rows.iter()
+                .map(|row| as_i64(row.get(1).unwrap()))
+                .collect::<Vec<_>>(),
+            [3, 5, 2, 6, 4, 1],
+            "{d}: window ordering"
+        );
+
         // Result-shape helpers.
         let one: Item = expect_outcome(
             select!(Item)
@@ -703,6 +867,31 @@ impl Scenario for Expressions {
             combined,
             [2, 5],
             "{d}: branch-local ordering and limits survive"
+        );
+
+        // Compound results need an outer SELECT for general ORDER BY
+        // expressions on PostgreSQL/SQLite and NULL ranking on MySQL.
+        let (sql, params) = SetOperation::new(
+            format!("SELECT {} AS score", dialect.placeholder(1)),
+            vec![Value::Int(3)],
+        )
+        .union_all("SELECT NULL AS score", vec![])
+        .union_all(
+            format!("SELECT {} AS score", dialect.placeholder(1)),
+            vec![Value::Int(9)],
+        )
+        .order_by(Expr::col("score").mul(-1).asc().nulls_last())
+        .build_with_dialect(dialect);
+        let rows = expect_outcome(
+            conn.query(cx, &sql, &params).await,
+            "compound expression NULL ordering",
+        );
+        assert_eq!(rows.len(), 3, "{d}");
+        assert_eq!(as_i64(rows[0].get(0).unwrap()), 9, "{d}");
+        assert_eq!(as_i64(rows[1].get(0).unwrap()), 3, "{d}");
+        assert!(
+            matches!(rows[2].get(0), Some(Value::Null)),
+            "{d}: NULL must sort last"
         );
 
         // Bindings in later CTEs and the main query follow all earlier CTEs.
