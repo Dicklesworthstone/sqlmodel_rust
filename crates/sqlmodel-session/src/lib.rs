@@ -61,7 +61,6 @@ use sqlmodel_core::{
 };
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::future::Future;
 use std::hash::{Hash, Hasher};
 
 /// Budget/cancellation gate used at statement boundaries of multi-statement
@@ -574,6 +573,83 @@ fn snapshot_model_query<M: Model>(
             query.filter(sqlmodel_query::Expr::qualified(M::TABLE_NAME, *column).eq(value.clone()));
     }
     Some(query.build_with_dialect(dialect))
+}
+
+/// Build one portable relationship lookup without losing tuple correlation.
+/// Keys have already been normalized to the model's primary-key order. An
+/// array is a tuple only when the primary key contains multiple columns.
+#[allow(clippy::result_large_err)]
+fn build_lazy_batch_select(
+    dialect: sqlmodel_core::Dialect,
+    table_name: &str,
+    pk_columns: &[&str],
+    keys: &[Value],
+) -> Result<(String, Vec<Value>), Error> {
+    if pk_columns.is_empty() || keys.is_empty() {
+        return Err(Error::Custom(format!(
+            "batch relationship lookup on {table_name} requires primary-key columns and values"
+        )));
+    }
+
+    let mut params = Vec::new();
+    let mut predicates = Vec::with_capacity(keys.len());
+    for key in keys {
+        let values = if pk_columns.len() == 1 {
+            std::slice::from_ref(key)
+        } else if let Value::Array(values) = key {
+            values.as_slice()
+        } else {
+            return Err(Error::Custom(format!(
+                "batch relationship lookup on {table_name} requires complete composite key tuples"
+            )));
+        };
+        if values.len() != pk_columns.len()
+            || values
+                .iter()
+                .any(|value| matches!(value, Value::Null | Value::Default))
+        {
+            return Err(Error::Custom(format!(
+                "batch relationship lookup on {table_name} requires {} concrete primary-key values per tuple",
+                pk_columns.len()
+            )));
+        }
+
+        let mut components = Vec::with_capacity(pk_columns.len());
+        for (column, value) in pk_columns.iter().zip(values) {
+            params.push(value.clone());
+            let placeholder = dialect.placeholder(params.len());
+            if pk_columns.len() == 1 {
+                components.push(placeholder);
+            } else {
+                components.push(format!(
+                    "{} = {placeholder}",
+                    dialect.quote_identifier(column)
+                ));
+            }
+        }
+        predicates.push(if pk_columns.len() == 1 {
+            components.join("")
+        } else {
+            format!("({})", components.join(" AND "))
+        });
+    }
+
+    let predicate = if let [column] = pk_columns {
+        format!(
+            "{} IN ({})",
+            dialect.quote_identifier(column),
+            predicates.join(", ")
+        )
+    } else {
+        predicates.join(" OR ")
+    };
+    Ok((
+        format!(
+            "SELECT * FROM {} WHERE {predicate}",
+            dialect.quote_table(table_name)
+        ),
+        params,
+    ))
 }
 
 #[allow(clippy::result_large_err)]
@@ -3313,6 +3389,8 @@ impl<C: Connection> Session<C> {
     /// a collection and accessing lazy relationships.
     /// All rows must decode successfully before relationships or the identity map
     /// are updated. A malformed row returns its error and preserves existing state.
+    /// Composite foreign keys match complete tuples in the related model's
+    /// primary-key order; a partial NULL tuple is an empty relationship.
     ///
     /// # Example
     ///
@@ -3347,7 +3425,7 @@ impl<C: Connection> Session<C> {
         self.record_lazy_load(P::TABLE_NAME, T::TABLE_NAME);
         // Collect all FK values that need loading
         let mut fk_values: Vec<Value> = Vec::new();
-        let mut load_keys: Vec<(usize, Option<Value>)> = Vec::new();
+        let mut load_keys: Vec<(usize, Option<ObjectKey>)> = Vec::new();
 
         for (idx, obj) in objects.iter().enumerate() {
             let lazy = accessor(obj);
@@ -3356,10 +3434,22 @@ impl<C: Connection> Session<C> {
                     Ok(key) => key,
                     Err(error) => return Outcome::Err(error),
                 };
-                if let Some(fk) = &key {
-                    fk_values.push(fk.clone());
+                let object_key = if let Some(key) = &key {
+                    let values = match key {
+                        Value::Array(values) if T::PRIMARY_KEY.len() > 1 => values.as_slice(),
+                        key => std::slice::from_ref(key),
+                    };
+                    match ObjectKey::try_from_pk::<T>(values) {
+                        Ok(key) => Some(key),
+                        Err(error) => return Outcome::Err(error),
+                    }
+                } else {
+                    None
+                };
+                if let Some(fk) = key {
+                    fk_values.push(fk);
                 }
-                load_keys.push((idx, key));
+                load_keys.push((idx, object_key));
             }
         }
 
@@ -3380,25 +3470,17 @@ impl<C: Connection> Session<C> {
             return Outcome::Ok(0);
         }
 
-        // Build query with IN clause (dialect-correct placeholders/quoting).
-        let dialect = self.connection.dialect();
-        let [pk_col] = T::PRIMARY_KEY else {
-            return Outcome::Err(Error::Custom(format!(
-                "batch loading a scalar foreign key requires a single primary key on {}",
-                T::TABLE_NAME
-            )));
+        let (sql, params) = match build_lazy_batch_select(
+            self.connection.dialect(),
+            T::TABLE_NAME,
+            T::PRIMARY_KEY,
+            &fk_values,
+        ) {
+            Ok(query) => query,
+            Err(error) => return Outcome::Err(error),
         };
-        let placeholders: Vec<String> = (1..=fk_values.len())
-            .map(|i| dialect.placeholder(i))
-            .collect();
-        let sql = format!(
-            "SELECT * FROM {} WHERE {} IN ({})",
-            dialect.quote_identifier(T::TABLE_NAME),
-            dialect.quote_identifier(pk_col),
-            placeholders.join(", ")
-        );
 
-        let rows = match self.connection.query(cx, &sql, &fk_values).await {
+        let rows = match self.connection.query(cx, &sql, &params).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -3407,17 +3489,35 @@ impl<C: Connection> Session<C> {
 
         // Decode the entire batch before changing either the identity map or
         // caller-owned caches. A bad suffix must not publish a valid prefix.
-        let hydrated = match rows.iter().map(T::from_row).collect::<Result<Vec<_>, _>>() {
-            Ok(objects) => objects,
-            Err(error) => return Outcome::Err(error),
-        };
+        let mut hydrated = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let obj = match T::from_row(row) {
+                Ok(obj) => obj,
+                Err(error) => return Outcome::Err(error),
+            };
+            let pk_values = obj.primary_key_value();
+            let key = match ObjectKey::try_from_pk::<T>(&pk_values) {
+                Ok(key) => key,
+                Err(error) => return Outcome::Err(error),
+            };
+            hydrated.push((obj, key, pk_values));
+        }
 
         // Build PK hash -> object lookup, preserving pending local writes.
         let mut lookup: HashMap<u64, T> = HashMap::new();
-        for obj in hydrated {
-            let pk_values = obj.primary_key_value();
-            let pk_hash = hash_values(&pk_values);
-            let key = ObjectKey::from_pk::<T>(&pk_values);
+        // A pending INSERT or local edit must also win when the database has
+        // no row to return. Only requested identities participate in this load.
+        for key in load_keys.iter().filter_map(|(_, key)| key.as_ref()) {
+            if let Some(tracked) = self.identity_map.get(key)
+                && tracked.state != ObjectState::Deleted
+                && (tracked.state == ObjectState::New || self.pending_dirty.contains(key))
+                && let Some(local) = tracked.object.downcast_ref::<T>()
+            {
+                lookup.entry(key.pk_hash()).or_insert_with(|| local.clone());
+            }
+        }
+        for (obj, key, pk_values) in hydrated {
+            let pk_hash = key.pk_hash();
 
             // Resolving a foreign key must not undo pending writes
             // when this batch reads the pre-flush database row.
@@ -3457,6 +3557,7 @@ impl<C: Connection> Session<C> {
                 fields: T::fields(),
                 expired_attributes: None,
             };
+            self.remember_rollback_snapshot(&key);
             self.identity_map.insert(key, tracked);
             self.rollback_expired_snapshots.remove(&key);
 
@@ -3470,10 +3571,7 @@ impl<C: Connection> Session<C> {
             if lazy.is_loaded() {
                 continue;
             }
-            let related = key.and_then(|fk| {
-                let fk_hash = hash_values(std::slice::from_ref(&fk));
-                lookup.get(&fk_hash).cloned()
-            });
+            let related = key.and_then(|key| lookup.get(&key.pk_hash()).cloned());
             let found = related.is_some();
             let _ = lazy.set_loaded(related);
             if found {
@@ -4755,6 +4853,7 @@ mod tests {
     use super::*;
     use asupersync::runtime::RuntimeBuilder;
     use sqlmodel_core::Row;
+    use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -6658,6 +6757,482 @@ mod tests {
     }
 
     #[test]
+    fn lazy_batch_select_preserves_tuples_and_ordered_bindings_in_every_dialect() {
+        let keys = [
+            Value::Array(vec![Value::BigInt(7), Value::Int(11)]),
+            Value::Array(vec![Value::SmallInt(8), Value::BigInt(11)]),
+        ];
+        for (dialect, expected) in [
+            (
+                sqlmodel_core::Dialect::Postgres,
+                "SELECT * FROM \"tenant\".\"order\" WHERE (\"tenant_id\" = $1 AND \"select\" = $2) OR (\"tenant_id\" = $3 AND \"select\" = $4)",
+            ),
+            (
+                sqlmodel_core::Dialect::Sqlite,
+                "SELECT * FROM \"tenant\".\"order\" WHERE (\"tenant_id\" = ?1 AND \"select\" = ?2) OR (\"tenant_id\" = ?3 AND \"select\" = ?4)",
+            ),
+            (
+                sqlmodel_core::Dialect::Mysql,
+                "SELECT * FROM `tenant`.`order` WHERE (`tenant_id` = ? AND `select` = ?) OR (`tenant_id` = ? AND `select` = ?)",
+            ),
+        ] {
+            let (sql, params) =
+                build_lazy_batch_select(dialect, "tenant.order", &["tenant_id", "select"], &keys)
+                    .expect("complete tuple query");
+            assert_eq!(sql, expected);
+            assert_eq!(
+                params,
+                [
+                    Value::BigInt(7),
+                    Value::Int(11),
+                    Value::SmallInt(8),
+                    Value::BigInt(11)
+                ]
+            );
+
+            let arrays = [keys[0].clone(), keys[1].clone()];
+            let (sql, params) = build_lazy_batch_select(dialect, "arrays", &["id"], &arrays)
+                .expect("a single array-typed key");
+            assert_eq!(params, arrays);
+            assert!(sql.contains(" IN ("));
+            assert!(!sql.contains(" OR ") && !sql.contains(" AND "));
+            assert_eq!(
+                sql,
+                format!(
+                    "SELECT * FROM {} WHERE {} IN ({}, {})",
+                    dialect.quote_table("arrays"),
+                    dialect.quote_identifier("id"),
+                    dialect.placeholder(1),
+                    dialect.placeholder(2)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_batch_select_rejects_incomplete_composite_keys() {
+        let dialect = sqlmodel_core::Dialect::Postgres;
+        let good = Value::Array(vec![Value::BigInt(7), Value::BigInt(11)]);
+        for invalid in [
+            Value::BigInt(7),
+            Value::Array(Vec::new()),
+            Value::Array(vec![Value::BigInt(7)]),
+            Value::Array(vec![Value::BigInt(7), Value::BigInt(11), Value::BigInt(19)]),
+            Value::Array(vec![Value::BigInt(7), Value::Null]),
+            Value::Array(vec![Value::Default, Value::BigInt(11)]),
+        ] {
+            assert!(
+                build_lazy_batch_select(
+                    dialect,
+                    "targets",
+                    &["tenant", "id"],
+                    &[good.clone(), invalid]
+                )
+                .is_err(),
+                "a valid prefix must not hide an invalid tuple"
+            );
+        }
+        assert!(build_lazy_batch_select(dialect, "targets", &[], &[good]).is_err());
+        assert!(build_lazy_batch_select(dialect, "targets", &["tenant", "id"], &[]).is_err());
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct CompositeBatchTarget {
+        tenant: i64,
+        id: Option<i64>,
+        name: String,
+    }
+
+    impl Model for CompositeBatchTarget {
+        const TABLE_NAME: &'static str = "batch_targets";
+        const PRIMARY_KEY: &'static [&'static str] = &["tenant", "id"];
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            &[]
+        }
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("tenant", Value::BigInt(self.tenant)),
+                ("id", self.id.map_or(Value::Null, Value::BigInt)),
+                ("name", Value::Text(self.name.clone())),
+            ]
+        }
+        fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self {
+                tenant: row.get_named("tenant")?,
+                id: row.get_named("id")?,
+                name: row.get_named("name")?,
+            })
+        }
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![
+                Value::BigInt(self.tenant),
+                self.id.map_or(Value::Null, Value::BigInt),
+            ]
+        }
+        fn is_new(&self) -> bool {
+            self.id.is_none()
+        }
+    }
+
+    #[derive(Debug)]
+    struct LazyBatchOwner<T: Model> {
+        id: i64,
+        target: Lazy<T>,
+    }
+
+    impl<T: Model> Model for LazyBatchOwner<T> {
+        const TABLE_NAME: &'static str = "batch_owners";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            &[]
+        }
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![("id", Value::BigInt(self.id))]
+        }
+        fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self {
+                id: row.get_named("id")?,
+                target: Lazy::empty(),
+            })
+        }
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![Value::BigInt(self.id)]
+        }
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    fn composite_batch_row(tenant: i64, id: Option<i64>, name: &str) -> Row {
+        Row::new(
+            vec!["tenant".into(), "id".into(), "name".into()],
+            vec![
+                Value::BigInt(tenant),
+                id.map_or(Value::Null, Value::BigInt),
+                Value::Text(name.into()),
+            ],
+        )
+    }
+
+    #[test]
+    fn load_many_composite_keys_populates_duplicate_missing_and_nullable_caches() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for dialect in [
+            sqlmodel_core::Dialect::Sqlite,
+            sqlmodel_core::Dialect::Postgres,
+            sqlmodel_core::Dialect::Mysql,
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection {
+                state: Arc::clone(&state),
+                dialect,
+            });
+            let owners = [
+                LazyBatchOwner {
+                    id: 1,
+                    target: Lazy::<CompositeBatchTarget>::from_fk_columns(
+                        Value::Array(vec![Value::Int(11), Value::SmallInt(7)]),
+                        &["id", "tenant"],
+                    ),
+                },
+                LazyBatchOwner {
+                    id: 2,
+                    target: Lazy::from_fk_columns(
+                        Value::Array(vec![Value::BigInt(11), Value::BigInt(8)]),
+                        &["id", "tenant"],
+                    ),
+                },
+                LazyBatchOwner {
+                    id: 3,
+                    target: Lazy::from_fk(Value::Array(vec![Value::BigInt(7), Value::BigInt(11)])),
+                },
+                LazyBatchOwner {
+                    id: 4,
+                    target: Lazy::from_fk(Value::Array(vec![Value::BigInt(9), Value::BigInt(11)])),
+                },
+                LazyBatchOwner {
+                    id: 5,
+                    target: Lazy::empty(),
+                },
+                LazyBatchOwner {
+                    id: 6,
+                    target: Lazy::from_fk(Value::Array(vec![Value::Null, Value::BigInt(11)])),
+                },
+                LazyBatchOwner {
+                    id: 7,
+                    target: Lazy::from_fk_columns(
+                        Value::Array(vec![Value::BigInt(99), Value::Text("cached".into())]),
+                        &["tenant", "name"],
+                    ),
+                },
+            ];
+            let eager = CompositeBatchTarget {
+                tenant: 99,
+                id: Some(99),
+                name: "Eager cache".into(),
+            };
+            owners[6]
+                .target
+                .set_loaded(Some(eager.clone()))
+                .expect("eager target");
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                composite_batch_row(8, Some(11), "Other tenant"),
+                composite_batch_row(7, Some(11), "First tenant"),
+            ]));
+            rt.block_on(async {
+                assert_eq!(
+                    unwrap_outcome(
+                        session
+                            .load_many::<_, CompositeBatchTarget, _>(&cx, &owners, |owner| &owner
+                                .target)
+                            .await
+                    ),
+                    3
+                );
+                assert!(owners.iter().all(|owner| owner.target.is_loaded()));
+                assert_eq!(owners[0].target.get().unwrap().name, "First tenant");
+                assert_eq!(owners[1].target.get().unwrap().name, "Other tenant");
+                assert_eq!(owners[2].target.get(), owners[0].target.get());
+                assert!(
+                    owners[3..6]
+                        .iter()
+                        .all(|owner| owner.target.get().is_none())
+                );
+                assert_eq!(owners[6].target.get(), Some(&eager));
+                assert_eq!(session.tracked_count(), 2);
+                assert_eq!(
+                    unwrap_outcome(
+                        session
+                            .load_many::<_, CompositeBatchTarget, _>(&cx, &owners, |owner| &owner
+                                .target)
+                            .await
+                    ),
+                    0
+                );
+            });
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.query_calls, 1, "{dialect:?}");
+            assert_eq!(
+                guard.queried[0].1,
+                [
+                    Value::SmallInt(7),
+                    Value::Int(11),
+                    Value::BigInt(8),
+                    Value::BigInt(11),
+                    Value::BigInt(7),
+                    Value::BigInt(11),
+                    Value::BigInt(9),
+                    Value::BigInt(11)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn composite_batch_decode_and_rollback_preserve_pre_transaction_snapshots() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for malformed in [
+            Row::new(
+                vec!["tenant".into(), "name".into()],
+                vec![Value::BigInt(9), Value::Text("Missing key".into())],
+            ),
+            Row::new(
+                vec!["tenant".into(), "id".into(), "name".into()],
+                vec![Value::BigInt(9), Value::BigInt(11), Value::BigInt(42)],
+            ),
+            composite_batch_row(9, None, "Incomplete persistent identity"),
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let owners: Vec<_> = [Some(7), Some(8), Some(9), None]
+                .into_iter()
+                .enumerate()
+                .map(|(index, tenant)| LazyBatchOwner {
+                    id: index as i64,
+                    target: Lazy::<CompositeBatchTarget>::from_fk(Value::Array(vec![
+                        tenant.map_or(Value::Null, Value::BigInt),
+                        Value::BigInt(11),
+                    ])),
+                })
+                .collect();
+            rt.block_on(async {
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![composite_batch_row(
+                    7,
+                    Some(11),
+                    "Before transaction",
+                )]));
+                let original = unwrap_outcome(
+                    session
+                        .get_by_pk::<CompositeBatchTarget>(
+                            &cx,
+                            &[Value::BigInt(7), Value::BigInt(11)],
+                        )
+                        .await,
+                )
+                .expect("tracked target");
+                let key = ObjectKey::from_model(&original);
+                unwrap_outcome(session.begin(&cx).await);
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                    composite_batch_row(7, Some(11), "Uncommitted refresh"),
+                    composite_batch_row(8, Some(11), "Valid new prefix"),
+                    malformed,
+                ]));
+                assert!(
+                    !session
+                        .load_many::<_, CompositeBatchTarget, _>(&cx, &owners, |owner| &owner
+                            .target)
+                        .await
+                        .is_ok()
+                );
+                assert!(owners.iter().all(|owner| !owner.target.is_loaded()));
+                assert_eq!(session.tracked_count(), 1, "no valid prefix was enrolled");
+                assert_eq!(
+                    session.tracked::<CompositeBatchTarget>(&key),
+                    Some(original.clone())
+                );
+                assert!(
+                    session.rollback_snapshots.is_empty(),
+                    "no journal prefix was published"
+                );
+
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                    composite_batch_row(7, Some(11), "Uncommitted refresh"),
+                    composite_batch_row(8, Some(11), "Valid new prefix"),
+                ]));
+                assert_eq!(
+                    unwrap_outcome(
+                        session
+                            .load_many::<_, CompositeBatchTarget, _>(&cx, &owners, |owner| &owner
+                                .target)
+                            .await
+                    ),
+                    2
+                );
+                assert!(owners.iter().all(|owner| owner.target.is_loaded()));
+                assert!(owners[2].target.get().is_none());
+                assert!(owners[3].target.get().is_none());
+                assert_eq!(session.rollback_snapshots.len(), 1);
+                let changed = owners[0].target.get().unwrap().clone();
+                unwrap_outcome(session.rollback(&cx).await);
+                session.add(&original);
+                assert_eq!(
+                    session.pending_dirty_count(),
+                    0,
+                    "the pre-transaction baseline was restored"
+                );
+                session.add(&changed);
+                assert_eq!(
+                    session.pending_dirty_count(),
+                    1,
+                    "rolled-back refresh values remain a real edit"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn composite_batches_preserve_new_dirty_and_deleted_targets_even_without_database_rows() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for returned_rows in [false, true] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                state.lock().unwrap().query_outcomes = [
+                    Outcome::Ok(vec![composite_batch_row(
+                        7,
+                        Some(11),
+                        "Original dirty target",
+                    )]),
+                    Outcome::Ok(vec![composite_batch_row(
+                        8,
+                        Some(11),
+                        "Original deleted target",
+                    )]),
+                ]
+                .into();
+                let mut dirty = unwrap_outcome(
+                    session
+                        .get_by_pk::<CompositeBatchTarget>(
+                            &cx,
+                            &[Value::BigInt(7), Value::BigInt(11)],
+                        )
+                        .await,
+                )
+                .unwrap();
+                let deleted = unwrap_outcome(
+                    session
+                        .get_by_pk::<CompositeBatchTarget>(
+                            &cx,
+                            &[Value::BigInt(8), Value::BigInt(11)],
+                        )
+                        .await,
+                )
+                .unwrap();
+                dirty.name = "Pending local edit".into();
+                session.mark_dirty(&dirty);
+                session.delete(&deleted);
+                let inserted = CompositeBatchTarget {
+                    tenant: 9,
+                    id: Some(11),
+                    name: "Pending INSERT".into(),
+                };
+                session.add(&inserted);
+                session.add(&CompositeBatchTarget {
+                    tenant: 99,
+                    id: Some(99),
+                    name: "Unrequested INSERT".into(),
+                });
+                let owners: Vec<_> = [Some(7), Some(8), Some(9), Some(10), None, Some(9)]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, tenant)| LazyBatchOwner {
+                        id: index as i64,
+                        target: Lazy::<CompositeBatchTarget>::from_fk(Value::Array(vec![
+                            tenant.map_or(Value::Null, Value::BigInt),
+                            Value::BigInt(11),
+                        ])),
+                    })
+                    .collect();
+                let rows = if returned_rows {
+                    [7, 8, 9]
+                        .map(|tenant| composite_batch_row(tenant, Some(11), "Database version"))
+                        .into()
+                } else {
+                    Vec::new()
+                };
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(rows));
+                assert_eq!(
+                    unwrap_outcome(
+                        session
+                            .load_many::<_, CompositeBatchTarget, _>(&cx, &owners, |owner| &owner
+                                .target)
+                            .await
+                    ),
+                    3,
+                    "returned_rows={returned_rows}"
+                );
+                assert!(owners.iter().all(|owner| owner.target.is_loaded()));
+                assert_eq!(owners[0].target.get(), Some(&dirty));
+                assert!(owners[1].target.get().is_none(), "pending DELETE must win");
+                assert_eq!(owners[2].target.get(), Some(&inserted));
+                assert!(owners[3].target.get().is_none());
+                assert!(owners[4].target.get().is_none());
+                assert_eq!(owners[5].target.get(), Some(&inserted));
+                assert_eq!(session.pending_dirty_count(), 1);
+                assert_eq!(session.pending_delete_count(), 1);
+                assert_eq!(session.pending_new_count(), 2);
+                assert_eq!(session.object_state(&deleted), Some(ObjectState::Deleted));
+                assert_eq!(session.object_state(&inserted), Some(ObjectState::New));
+                assert_eq!(session.tracked_count(), 4);
+                assert!(session.rollback_snapshots.is_empty());
+            });
+        }
+    }
+
+    #[test]
     fn lazy_loaders_resolve_composite_foreign_keys_in_primary_key_order() {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
@@ -6844,6 +7419,46 @@ mod tests {
                 } else {
                     assert!(unwrap_outcome(lazy.load(&cx, &mut session).await).is_some());
                 }
+                let missing = Value::Array(vec![Value::BigInt(8), Value::BigInt(9)]);
+                let owners = [
+                    LazyBatchOwner {
+                        id: 1,
+                        target: Lazy::<ArrayKey>::from_fk(key.clone()),
+                    },
+                    LazyBatchOwner {
+                        id: 2,
+                        target: Lazy::from_fk(key.clone()),
+                    },
+                    LazyBatchOwner {
+                        id: 3,
+                        target: Lazy::from_fk(missing.clone()),
+                    },
+                    LazyBatchOwner {
+                        id: 4,
+                        target: Lazy::empty(),
+                    },
+                ];
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+                    vec!["id".into()],
+                    vec![key.clone()],
+                )]));
+                assert_eq!(
+                    unwrap_outcome(
+                        session
+                            .load_many::<_, ArrayKey, _>(&cx, &owners, |owner| &owner.target)
+                            .await
+                    ),
+                    2
+                );
+                assert!(owners.iter().all(|owner| owner.target.is_loaded()));
+                assert_eq!(owners[0].target.get().unwrap().id, key);
+                assert_eq!(owners[1].target.get().unwrap().id, key);
+                assert!(owners[2].target.get().is_none());
+                assert!(owners[3].target.get().is_none());
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.query_calls, 2);
+                assert_eq!(guard.queried[1].1, [key.clone(), key.clone(), missing]);
+                assert!(guard.queried[1].0.contains("\"id\" IN ($1, $2, $3)"));
             });
             assert_eq!(lazy.get().unwrap().id, key);
             let guard = state.lock().unwrap();

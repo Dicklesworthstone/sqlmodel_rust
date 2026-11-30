@@ -135,11 +135,11 @@ lookup columns for a later reload.
 Alternate remote keys (for example, a unique name instead of the primary key)
 work with eager loading. Primary-key-only lazy loaders reject those mappings
 explicitly before SQL rather than interpreting the alternate value as an ID.
-The scalar batch `Session::load_many` and `load_one_to_many` interfaces still
-require a single related primary key or foreign-key column. Use `EagerLoader`
-for composite collection joins. The explicit `Session::load_many_to_many_pk`
-and `flush_related_many_pk` methods accept complete parent tuples for
-composite link-table operations.
+`Session::load_many` resolves both scalar and complete composite primary
+keys in one batch query. The `load_one_to_many` interface still accepts a
+single foreign-key column; use `EagerLoader` for composite collection joins.
+The explicit `Session::load_many_to_many_pk` and `flush_related_many_pk`
+methods accept complete parent tuples for composite link-table operations.
 
 ---
 
@@ -271,6 +271,14 @@ async fn inspect_player_team(
 ## Batch Loading to Eliminate N+1 Queries
 
 When dealing with lists of models, sequentially calling `load_lazy` in a loop produces $O(N)$ database queries. SQLModel provides batch loaders to fetch relations for an entire slice in a single round-trip:
+
+`Session::load_many` uses every component of a composite foreign key and
+normalizes explicitly reordered target columns before querying. Objects with
+the same local ID in different tenants remain distinct. Duplicate references
+receive their own populated wrappers, missing targets become loaded `None`,
+and existing caches remain untouched. Every mapping and returned row must
+validate before any new relationship cache is published. As with other batch
+queries, the database's parameter and expression limits apply.
 
 ```rust,no_run
 use sqlmodel::prelude::*;

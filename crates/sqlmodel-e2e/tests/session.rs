@@ -3239,11 +3239,34 @@ impl OwnedScenario for CompositeLazyLoads {
                 id: 7,
                 label: "Reversed tuple".into(),
             },
+            CompositeLazyTarget {
+                tenant: 8,
+                id: 11,
+                label: "Same id in another tenant".into(),
+            },
+            CompositeLazyTarget {
+                tenant: 7,
+                id: 7,
+                label: "Unrequested crossed pair".into(),
+            },
+            CompositeLazyTarget {
+                tenant: 11,
+                id: 11,
+                label: "Another unrequested crossed pair".into(),
+            },
         ]);
-        for (id, target_id) in [(1, Some(11)), (2, None)] {
+        for (id, target_tenant, target_id) in [
+            (1, Some(7), Some(11)),
+            (2, Some(7), None),
+            (3, Some(11), Some(7)),
+            (4, Some(8), Some(11)),
+            (5, Some(7), Some(11)),
+            (6, Some(99), Some(11)),
+            (7, None, Some(11)),
+        ] {
             session.add(&CompositeLazyOwner {
                 id,
-                target_tenant: Some(7),
+                target_tenant,
                 target_id,
                 target: Lazy::empty(),
             });
@@ -3324,14 +3347,96 @@ impl OwnedScenario for CompositeLazyLoads {
         ));
         assert!(!alternate.is_loaded());
         assert!(session.connection().statements().is_empty());
-        assert!(matches!(
-            session.load_many::<CompositeLazyOwner, CompositeLazyTarget, _>(
-                cx, std::slice::from_ref(&batch_owner), |owner| &owner.target
-            ).await,
-            Outcome::Err(Error::Custom(message)) if message.contains("single primary key")
-        ));
-        assert!(!batch_owner.target.is_loaded());
-        assert!(session.connection().statements().is_empty());
+
+        // Resolve complete tuples across tenants in one SELECT. Distinct
+        // requested pairs deliberately have existing crossed-pair distractors,
+        // so independent IN lists would incorrectly enroll additional rows.
+        let mut session = Session::new(session.into_connection());
+        let mut batch = vec![batch_owner];
+        for id in [3_i64, 4, 5, 6, 2, 7] {
+            batch.push(
+                expect_outcome(session.get::<CompositeLazyOwner>(cx, id).await, d)
+                    .expect("batch owner"),
+            );
+        }
+        session.connection().clear();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_many::<CompositeLazyOwner, CompositeLazyTarget, _>(cx, &batch, |owner| {
+                        &owner.target
+                    })
+                    .await,
+                d
+            ),
+            4,
+            "{d}: duplicate parents count independently"
+        );
+        assert!(batch.iter().all(|owner| owner.target.is_loaded()));
+        for (owner, expected) in batch.iter().zip([
+            Some((7, 11)),
+            Some((11, 7)),
+            Some((8, 11)),
+            Some((7, 11)),
+            None,
+            None,
+            None,
+        ]) {
+            assert_eq!(
+                owner.target.get().map(|target| (target.tenant, target.id)),
+                expected,
+                "{d}: complete cache for owner {}",
+                owner.id
+            );
+        }
+        for (tenant, id) in [(7, 7), (11, 11)] {
+            assert!(
+                !session.contains(&CompositeLazyTarget {
+                    tenant,
+                    id,
+                    label: String::new()
+                }),
+                "{d}: unrequested crossed pair ({tenant}, {id}) was not enrolled"
+            );
+        }
+        let statements = session.connection().statements();
+        assert_eq!(
+            statements.len(),
+            1,
+            "{d}: one query for the entire composite batch"
+        );
+        assert!(statements[0].0.starts_with("SELECT"));
+        assert_eq!(
+            statements[0].1,
+            [
+                Value::BigInt(7),
+                Value::BigInt(11),
+                Value::BigInt(11),
+                Value::BigInt(7),
+                Value::BigInt(8),
+                Value::BigInt(11),
+                Value::BigInt(7),
+                Value::BigInt(11),
+                Value::BigInt(99),
+                Value::BigInt(11),
+            ]
+        );
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_many::<CompositeLazyOwner, CompositeLazyTarget, _>(cx, &batch, |owner| {
+                        &owner.target
+                    })
+                    .await,
+                d
+            ),
+            0
+        );
+        assert_eq!(
+            session.connection().statements().len(),
+            1,
+            "{d}: complete caches are reused"
+        );
 
         for table in [&owners, &targets] {
             expect_outcome(
