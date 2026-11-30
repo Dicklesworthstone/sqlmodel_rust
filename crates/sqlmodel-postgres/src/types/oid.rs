@@ -141,6 +141,9 @@ pub const INT4_ARRAY: u32 = 1007;
 /// Text array
 pub const TEXT_ARRAY: u32 = 1009;
 
+/// Blank-padded character (SQL CHAR(n)) array
+pub const BPCHAR_ARRAY: u32 = 1014;
+
 /// Varchar array
 pub const VARCHAR_ARRAY: u32 = 1015;
 
@@ -204,6 +207,7 @@ pub const fn element_oid(array_oid: u32) -> Option<u32> {
         INT2_ARRAY => Some(INT2),
         INT4_ARRAY => Some(INT4),
         TEXT_ARRAY => Some(TEXT),
+        BPCHAR_ARRAY => Some(BPCHAR),
         VARCHAR_ARRAY => Some(VARCHAR),
         INT8_ARRAY => Some(INT8),
         FLOAT4_ARRAY => Some(FLOAT4),
@@ -235,6 +239,7 @@ pub const fn array_oid(element_oid: u32) -> Option<u32> {
         INT2 => Some(INT2_ARRAY),
         INT4 => Some(INT4_ARRAY),
         TEXT => Some(TEXT_ARRAY),
+        BPCHAR => Some(BPCHAR_ARRAY),
         VARCHAR => Some(VARCHAR_ARRAY),
         INT8 => Some(INT8_ARRAY),
         FLOAT4 => Some(FLOAT4_ARRAY),
@@ -308,6 +313,7 @@ pub const fn type_name(type_oid: u32) -> &'static str {
         INT2_ARRAY => "int2[]",
         INT4_ARRAY => "int4[]",
         TEXT_ARRAY => "text[]",
+        BPCHAR_ARRAY => "bpchar[]",
         VARCHAR_ARRAY => "varchar[]",
         INT8_ARRAY => "int8[]",
         FLOAT4_ARRAY => "float4[]",

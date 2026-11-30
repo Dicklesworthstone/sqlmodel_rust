@@ -104,7 +104,7 @@ impl TypeInfo {
             element_oid: Some(element_oid),
             category: TypeCategory::Array,
             size: -1,
-            binary_format: true,
+            binary_format: false,
         }
     }
 }
@@ -244,7 +244,7 @@ impl TypeRegistry {
             "bpchar",
             TypeCategory::String,
             -1,
-            None,
+            Some(oid::BPCHAR_ARRAY),
         ));
         self.register(TypeInfo::new(
             oid::CHAR,
@@ -437,6 +437,7 @@ impl TypeRegistry {
         self.register(TypeInfo::array(oid::FLOAT4_ARRAY, "float4[]", oid::FLOAT4));
         self.register(TypeInfo::array(oid::FLOAT8_ARRAY, "float8[]", oid::FLOAT8));
         self.register(TypeInfo::array(oid::TEXT_ARRAY, "text[]", oid::TEXT));
+        self.register(TypeInfo::array(oid::BPCHAR_ARRAY, "bpchar[]", oid::BPCHAR));
         self.register(TypeInfo::array(
             oid::VARCHAR_ARRAY,
             "varchar[]",
@@ -531,6 +532,30 @@ mod tests {
 
         let int4_array = registry.get(oid::INT4_ARRAY).unwrap();
         assert_eq!(int4_array.element_oid, Some(oid::INT4));
+    }
+
+    #[test]
+    fn fixed_length_character_arrays_preserve_padding_and_nulls() {
+        use sqlmodel_core::Value;
+
+        let registry = TypeRegistry::new();
+        let array = registry.by_name("bpchar[]").unwrap();
+        assert_eq!(array.oid, 1014);
+        assert_eq!(array.element_oid, Some(oid::BPCHAR));
+        assert_eq!(registry.get(oid::BPCHAR).unwrap().array_oid, Some(array.oid));
+        assert_eq!(oid::array_oid(oid::BPCHAR), Some(array.oid));
+        assert_eq!(oid::element_oid(array.oid), Some(oid::BPCHAR));
+        assert_eq!(oid::type_name(array.oid), "bpchar[]");
+        assert!(!registry.supports_binary(array.oid));
+
+        let values = Value::Array(vec!["A   ".into(), "NULL".into(), Value::Null]);
+        let (binding, inferred) = encode_value(&values, Format::Text).unwrap();
+        assert_eq!(inferred, oid::TEXT_ARRAY);
+        assert_eq!(binding.as_slice(), br#"{"A   ","NULL",NULL}"#);
+        assert_eq!(
+            decode_value(array.oid, Some(&binding), Format::Text).unwrap(),
+            values
+        );
     }
 
     #[test]
