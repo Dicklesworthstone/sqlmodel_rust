@@ -126,7 +126,7 @@ impl Tag {
 
 /// The link table itself, so the schema builder can create it. Its foreign
 /// keys deliberately have no `ON DELETE CASCADE`.
-#[derive(sqlmodel::Model, Debug, Clone)]
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "e2e_session_author_tags")]
 struct AuthorTag {
     #[sqlmodel(primary_key, foreign_key = "e2e_session_authors.id")]
@@ -464,11 +464,44 @@ impl OwnedScenario for SessionScenario {
             s.connection().statements().is_empty(),
             "{d}: pending-deletion reads do not fetch or reattach the database row"
         );
+        assert!(matches!(
+            s.get::<AuthorTag>(cx, 1_i64).await,
+            Outcome::Err(_)
+        ));
+        assert!(matches!(
+            s.get_by_pk::<AuthorTag>(cx, &[Value::BigInt(1), Value::Null])
+                .await,
+            Outcome::Err(_)
+        ));
+
+        let mut revised = bob2.clone();
+        revised.email = Some("robert@example.com".into());
+        s.add(&revised);
+        s.expire(&revised, None);
+        assert!(s.is_modified(&revised), "{d}: expiration retains edits");
+        let candidates = [book(100, 1, "A", "a"), book(101, 2, "B", "b")];
+        let loaded = expect_outcome(s.load_many(cx, &candidates, |b| &b.author).await, d);
+        assert_eq!(loaded, 1, "{d}: omit the author pending deletion");
+        assert!(candidates[0].author.get().is_none());
+        assert_eq!(
+            candidates[1].author.get().unwrap().email.as_deref(),
+            Some("robert@example.com"),
+            "{d}: resolve the locally edited author"
+        );
         expect_outcome(s.commit(cx).await, &format!("{d}: commit delete"));
         assert_eq!(
             count(cx, s.connection(), &authors, "count after delete").await,
             1,
             "{d}"
+        );
+
+        assert_eq!(
+            name_and_email(cx, s.connection(), &authors, 2)
+                .await
+                .1
+                .as_deref(),
+            Some("robert@example.com"),
+            "{d}: the batch read retained the pending UPDATE"
         );
 
         // A constraint violation surfaces as an error and the session stays usable.

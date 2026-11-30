@@ -969,6 +969,7 @@ impl<C: Connection> Session<C> {
     /// Get an object by primary key.
     ///
     /// First checks the identity map, then queries the database if not found.
+    /// Composite keys require [`Self::get_by_pk`] with all components.
     /// An object scheduled for deletion returns `None` until rollback or an
     /// explicit [`Self::add`] restores it, even before the DELETE is flushed.
     pub async fn get<
@@ -978,88 +979,7 @@ impl<C: Connection> Session<C> {
         cx: &Cx,
         pk: impl Into<Value>,
     ) -> Outcome<Option<M>, Error> {
-        let pk_value = pk.into();
-        let pk_values = vec![pk_value.clone()];
-        let key = ObjectKey::from_pk::<M>(&pk_values);
-
-        // Check identity map first (skip if expired - will reload below)
-        if let Some(tracked) = self.identity_map.get(&key) {
-            match tracked.state {
-                ObjectState::Deleted => {
-                    return Outcome::Ok(None);
-                }
-                ObjectState::Detached => {
-                    // Detached rows can be loaded and attached again.
-                }
-                ObjectState::Expired => {
-                    // Skip cache, will reload from DB below
-                    tracing::debug!("Object is expired, reloading from database");
-                }
-                ObjectState::New | ObjectState::Persistent => {
-                    if let Some(obj) = tracked.object.downcast_ref::<M>() {
-                        return Outcome::Ok(Some(obj.clone()));
-                    }
-                }
-            }
-        }
-
-        // Query from database
-        let pk_col = M::PRIMARY_KEY.first().unwrap_or(&"id");
-        let dialect = self.connection.dialect();
-        let sql = format!(
-            "SELECT * FROM {} WHERE {} = {} LIMIT 1",
-            dialect.quote_identifier(M::TABLE_NAME),
-            dialect.quote_identifier(pk_col),
-            dialect.placeholder(1)
-        );
-
-        let rows = match self.connection.query(cx, &sql, &[pk_value]).await {
-            Outcome::Ok(rows) => rows,
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
-        };
-
-        if rows.is_empty() {
-            return Outcome::Ok(None);
-        }
-
-        // Convert row to model
-        let obj = match M::from_row(&rows[0]) {
-            Ok(obj) => obj,
-            Err(e) => return Outcome::Err(e),
-        };
-
-        // Extract column data from the model while we have the concrete type
-        let row_data = obj.to_row();
-        let column_names: Vec<&'static str> = row_data.iter().map(|(name, _)| *name).collect();
-        let values: Vec<Value> = row_data.into_iter().map(|(_, v)| v).collect();
-
-        // Serialize values for dirty checking (must match format used in flush)
-        let serialized = serde_json::to_vec(&values).ok();
-
-        // Extract primary key info
-        let pk_columns: Vec<&'static str> = M::PRIMARY_KEY.to_vec();
-        let obj_pk_values = obj.primary_key_value();
-
-        let tracked = TrackedObject {
-            object: Box::new(obj.clone()),
-            insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
-            original_state: serialized,
-            state: ObjectState::Persistent,
-            table_name: M::TABLE_NAME,
-            column_names,
-            values,
-            pk_columns,
-            pk_values: obj_pk_values,
-            relationships: M::RELATIONSHIPS,
-            fields: M::fields(),
-            expired_attributes: None,
-        };
-
-        self.identity_map.insert(key, tracked);
-
-        Outcome::Ok(Some(obj))
+        self.get_by_pk::<M>(cx, &[pk.into()]).await
     }
 
     /// Get an object by composite primary key.
@@ -1121,60 +1041,41 @@ impl<C: Connection> Session<C> {
         options: &GetOptions,
         refresh: bool,
     ) -> Outcome<Option<M>, Error> {
-        let key = ObjectKey::from_pk::<M>(pk_values);
+        let key = match ObjectKey::try_from_pk::<M>(pk_values) {
+            Ok(key) => key,
+            Err(error) => return Outcome::Err(error),
+        };
 
-        // A read must never turn a queued DELETE back into a persistent row.
-        // Check before both cache bypasses: FOR UPDATE and refresh also read
-        // the still-existing database row before the DELETE has been flushed.
-        if self
-            .identity_map
-            .get(&key)
-            .is_some_and(|tracked| tracked.state == ObjectState::Deleted)
-        {
-            return if refresh {
-                Outcome::Err(Error::Custom(
-                    "cannot refresh an object pending deletion; rollback or re-add it first"
-                        .to_string(),
-                ))
-            } else {
-                Outcome::Ok(None)
-            };
-        }
-
-        // Check identity map first (unless with_for_update which needs fresh DB state)
-        if !refresh
-            && !options.with_for_update
-            && let Some(tracked) = self.identity_map.get(&key)
-        {
-            match tracked.state {
-                ObjectState::Deleted => {
-                    return Outcome::Ok(None);
-                }
-                ObjectState::Detached => {
-                    // Detached rows can be loaded and attached again.
-                }
-                ObjectState::Expired => {
-                    // Skip cache, will reload from DB below
-                    tracing::debug!("Object is expired, reloading from database");
-                }
-                ObjectState::New | ObjectState::Persistent => {
-                    if let Some(obj) = tracked.object.downcast_ref::<M>() {
-                        return Outcome::Ok(Some(obj.clone()));
-                    }
-                }
+        if let Some(tracked) = self.identity_map.get(&key) {
+            if tracked.state == ObjectState::Deleted {
+                return if refresh {
+                    Outcome::Err(Error::Custom(
+                        "cannot refresh an object pending deletion; rollback or re-add it first"
+                            .to_string(),
+                    ))
+                } else {
+                    Outcome::Ok(None)
+                };
+            }
+            if refresh && tracked.state == ObjectState::New {
+                return Outcome::Err(Error::Custom(
+                    "flush a pending INSERT before refreshing its row".to_string(),
+                ));
+            }
+            if tracked.state == ObjectState::New && options.with_for_update {
+                return Outcome::Err(Error::Custom(
+                    "flush a pending INSERT before locking its row".to_string(),
+                ));
+            }
+            if !refresh
+                && !options.with_for_update
+                && matches!(tracked.state, ObjectState::New | ObjectState::Persistent)
+            {
+                return Outcome::Ok(tracked.object.downcast_ref::<M>().cloned());
             }
         }
 
-        // Build WHERE clause for composite PK
         let pk_columns = M::PRIMARY_KEY;
-        if pk_columns.len() != pk_values.len() {
-            return Outcome::Err(Error::Custom(format!(
-                "Primary key mismatch: expected {} values, got {}",
-                pk_columns.len(),
-                pk_values.len()
-            )));
-        }
-
         let dialect = self.connection.dialect();
         let where_parts: Vec<String> = pk_columns
             .iter()
@@ -1213,6 +1114,15 @@ impl<C: Connection> Session<C> {
 
         if rows.is_empty() {
             return Outcome::Ok(None);
+        }
+
+        // A locking read must visit the database to acquire the lock. Once
+        // acquired, retain any local edits that are still waiting to flush.
+        if !refresh
+            && self.pending_dirty.contains(&key)
+            && let Some(tracked) = self.identity_map.get(&key)
+        {
+            return Outcome::Ok(tracked.object.downcast_ref::<M>().cloned());
         }
 
         // Convert row to model
@@ -1331,8 +1241,8 @@ impl<C: Connection> Session<C> {
             // Deleted objects are "modified" (pending DELETE)
             ObjectState::Deleted => true,
 
-            // Detached/expired objects aren't modified in session context
-            ObjectState::Detached | ObjectState::Expired => false,
+            ObjectState::Detached => false,
+            ObjectState::Expired => self.pending_dirty.contains(&key),
 
             // For persistent objects, compare current values to original
             ObjectState::Persistent => {
@@ -1376,8 +1286,9 @@ impl<C: Connection> Session<C> {
             return Vec::new();
         };
 
-        // Only meaningful for persistent objects
-        if tracked.state != ObjectState::Persistent {
+        if !(tracked.state == ObjectState::Persistent
+            || (tracked.state == ObjectState::Expired && self.pending_dirty.contains(&key)))
+        {
             return Vec::new();
         }
 
@@ -1555,6 +1466,7 @@ impl<C: Connection> Session<C> {
 
     /// Refresh an object by reloading it from the database.
     ///
+    /// Pending inserts and deletes cannot be refreshed before flush.
     /// This method immediately reloads the object from the database, updating
     /// the cached copy in the session. Unlike `expire()`, which defers the reload
     /// until the next access, `refresh()` performs the reload immediately.
@@ -2278,8 +2190,11 @@ impl<C: Connection> Session<C> {
         let dirty = self.pending_dirty.clone();
         for key in &dirty {
             if let Some(tracked) = self.identity_map.get_mut(key) {
-                // Only UPDATE persistent objects
-                if tracked.state != ObjectState::Persistent {
+                // Explicit expiration preserves queued edits until flush.
+                if !matches!(
+                    tracked.state,
+                    ObjectState::Persistent | ObjectState::Expired
+                ) {
                     continue;
                 }
 
@@ -2776,7 +2691,7 @@ impl<C: Connection> Session<C> {
         }
 
         // If no FK, set as empty and return
-        let Some(fk) = lazy.fk() else {
+        let Some(fk) = lazy.fk().filter(|fk| !matches!(fk, Value::Null)) else {
             let _ = lazy.set_loaded(None);
             return Outcome::Ok(false);
         };
@@ -2873,7 +2788,12 @@ impl<C: Connection> Session<C> {
 
         // Build query with IN clause (dialect-correct placeholders/quoting).
         let dialect = self.connection.dialect();
-        let pk_col = T::PRIMARY_KEY.first().unwrap_or(&"id");
+        let [pk_col] = T::PRIMARY_KEY else {
+            return Outcome::Err(Error::Custom(format!(
+                "batch loading a scalar foreign key requires a single primary key on {}",
+                T::TABLE_NAME
+            )));
+        };
         let placeholders: Vec<String> = (1..=fk_values.len())
             .map(|i| dialect.placeholder(i))
             .collect();
@@ -2901,6 +2821,20 @@ impl<C: Connection> Session<C> {
 
                     // Add to session identity map
                     let key = ObjectKey::from_pk::<T>(&pk_values);
+
+                    // Resolving a foreign key must not undo pending writes
+                    // when this batch reads the pre-flush database row.
+                    if let Some(tracked) = self.identity_map.get(&key) {
+                        if tracked.state == ObjectState::Deleted {
+                            continue;
+                        }
+                        if (tracked.state == ObjectState::New || self.pending_dirty.contains(&key))
+                            && let Some(local) = tracked.object.downcast_ref::<T>()
+                        {
+                            lookup.insert(pk_hash, local.clone());
+                            continue;
+                        }
+                    }
 
                     // Extract column data from the model while we have the concrete type
                     let row_data = obj.to_row();
@@ -4690,6 +4624,51 @@ mod tests {
         );
         assert_eq!(session.tracked::<GeneratedTeam>(&bulk[1]), Some(team));
         assert_eq!(session.pending_new_count(), 3);
+    }
+
+    #[test]
+    fn locking_reads_preserve_edits_and_invalid_keys_never_query() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let lock = GetOptions::new().with_for_update(true);
+        let pk = [Value::BigInt(1)];
+        rt.block_on(async {
+            for invalid in [
+                vec![],
+                vec![Value::Null],
+                vec![Value::Default],
+                vec![pk[0].clone(); 2],
+            ] {
+                assert!(matches!(
+                    session.get_by_pk::<Team>(&cx, &invalid).await,
+                    Outcome::Err(_)
+                ));
+            }
+            assert_eq!(state.lock().unwrap().query_calls, 0);
+            let mut team = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+            team.name = "Pending".into();
+            session.add(&team);
+            assert_eq!(
+                unwrap_outcome(session.get_with_options::<Team>(&cx, &pk, &lock).await),
+                Some(team.clone())
+            );
+            {
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.query_calls, 2);
+                assert!(guard.last_sql.as_ref().unwrap().ends_with("FOR UPDATE"));
+            }
+            assert_eq!(session.pending_dirty_count(), 1);
+            unwrap_outcome(session.flush(&cx).await);
+            let guard = state.lock().unwrap();
+            let (_, params) = guard
+                .executed
+                .iter()
+                .find(|(sql, _)| sql.starts_with("UPDATE"))
+                .unwrap();
+            assert_eq!(params, &[Value::Text("Pending".into()), Value::BigInt(1)]);
+        });
     }
 
     #[test]
