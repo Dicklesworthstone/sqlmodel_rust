@@ -860,10 +860,11 @@ fn generate_from_row(
             let Some((container, _)) = relationship_container(field_ty) else {
                 return default;
             };
-            if container == "RelatedMany" {
-                return default;
-            }
             let rel = f.relationship.as_ref().expect("filtered relationship");
+            if container == "RelatedMany" {
+                let fresh = generate_collection_constructor(field_ty, rel, core);
+                return quote::quote! { #field_name: #fresh };
+            }
             let local_columns: Vec<&str> = if let Some(keys) = &rel.local_keys {
                 keys.iter().map(String::as_str).collect()
             } else if let Some(key) = &rel.foreign_key {
@@ -990,6 +991,40 @@ fn generate_from_row(
         })
         .collect();
 
+    let collection_fields: Vec<_> = model
+        .relationship_fields()
+        .into_iter()
+        .filter(|field| {
+            relationship_container(&field.ty).is_some_and(|(name, _)| name == "RelatedMany")
+        })
+        .map(|field| &field.name)
+        .collect();
+    let construct = quote::quote! {
+        #name {
+            #(#field_extractions,)*
+            #(#skipped_fields,)*
+            #(#relationship_fields,)*
+            #(#parent_fields,)*
+            #(#computed_fields,)*
+        }
+    };
+    let result = if collection_fields.is_empty() {
+        quote::quote! { Ok(#construct) }
+    } else {
+        quote::quote! {
+            let mut __sm_model = #construct;
+            let mut __sm_pk = <Self as #core::Model>::primary_key_value(&__sm_model);
+            let __sm_parent = match __sm_pk.len() {
+                0 => None,
+                1 => __sm_pk.pop(),
+                _ => Some(#core::Value::Array(__sm_pk)),
+            };
+            if let Some(__sm_parent) = __sm_parent {
+                #(__sm_model.#collection_fields.set_parent_pk(__sm_parent.clone());)*
+            }
+            Ok(__sm_model)
+        }
+    };
     quote::quote! {
         let __sm_row_owned;
         let #row_ident: &#core::Row = if row
@@ -1003,13 +1038,7 @@ fn generate_from_row(
         let __sm_slots = #row_ident.locate_columns(#columns_list);
         #(#slot_decls)*
 
-        Ok(#name {
-            #(#field_extractions,)*
-            #(#skipped_fields,)*
-            #(#relationship_fields,)*
-            #(#parent_fields,)*
-            #(#computed_fields,)*
-        })
+        #result
     }
 }
 
@@ -1352,6 +1381,30 @@ fn generate_link_table(
     }
 }
 
+/// Construct an unloaded collection with the same mapping for plain and eager rows.
+fn generate_collection_constructor(
+    field_ty: &syn::Type,
+    rel: &parse::RelationshipAttr,
+    core: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    if let Some(link) = &rel.link_table {
+        let link = generate_link_table(link, core);
+        return quote::quote! { <#field_ty>::with_link_table(#link) };
+    }
+    // The single-column loader cannot represent a composite foreign key.
+    // Never silently initialize it from the first column of a tuple.
+    let fk = match rel.remote_keys.as_deref() {
+        Some([column]) => column.as_str(),
+        Some(_) => "",
+        None => rel
+            .remote_key
+            .as_deref()
+            .or(rel.foreign_key.as_deref())
+            .unwrap_or_default(),
+    };
+    quote::quote! { <#field_ty>::new(#fk) }
+}
+
 /// Generate leaf or recursive relationship hydration with identical wrapper
 /// metadata. Recursive hydration keeps full joined rows until descendants have
 /// been decoded; the legacy leaf hook receives already projected related rows.
@@ -1388,28 +1441,7 @@ fn generate_hydrate_relationship(
         let field_ty = &field.ty;
         let name_str = field_name.to_string();
         let body = if container == "RelatedMany" {
-            let fresh = if let Some(ref lt) = rel.link_table {
-                let link = generate_link_table(lt, core);
-                quote::quote! {
-                    <#field_ty>::with_link_table(#link)
-                }
-            } else {
-                // RelatedMany's lazy query API takes one FK column. Retain it
-                // for scalar mappings without truncating a composite tuple.
-                let fk = if let Some(keys) = &rel.remote_keys {
-                    if keys.len() == 1 {
-                        keys[0].as_str()
-                    } else {
-                        ""
-                    }
-                } else {
-                    rel.remote_key
-                        .as_deref()
-                        .or(rel.foreign_key.as_deref())
-                        .unwrap_or_default()
-                };
-                quote::quote! { <#field_ty>::new(#fk) }
-            };
+            let fresh = generate_collection_constructor(field_ty, rel, core);
             let decode = if eager {
                 quote::quote! {
                     let objects = #core::hydrate_eager_rows::<#related_ty>(rows, prefix, nested)?;
@@ -2099,6 +2131,9 @@ mod crate_path_tests {
         let related_many: syn::Type = parse_quote!(RelatedMany<Child>);
         let remote_column = quote::quote!(<#related_many>::new("parent_id")).to_string();
         assert!(hydration.contains(&remote_column), "{hydration}");
+        let plain = generate_from_row(&model, &core).to_string();
+        assert!(plain.contains(&remote_column), "{plain}");
+        assert!(plain.contains(&link), "{plain}");
         syn::parse2::<syn::File>(generate_model_impl(&model))
             .expect("existing scalar derive expansion is valid Rust syntax");
     }

@@ -3998,6 +3998,7 @@ impl<C: Connection> Session<C> {
         let mut pks: Vec<Value> = Vec::new();
         let mut pk_by_index: Vec<(usize, Value)> = Vec::new();
         let mut empty_parent_indices = Vec::new();
+        let mut fk_column = None;
         for (idx, obj) in objects.iter_mut().enumerate() {
             let pk = parent_pk(&*obj);
             let related = accessor(obj);
@@ -4011,6 +4012,23 @@ impl<C: Connection> Session<C> {
                 continue;
             }
 
+            if related.is_many_to_many() {
+                return Outcome::Err(Error::Custom(
+                    "use load_many_to_many_pk for a link-table relationship".to_string(),
+                ));
+            }
+            let column = related.fk_column();
+            if column.is_empty() {
+                return Outcome::Err(Error::Custom(
+                    "load_one_to_many requires one named child foreign-key column; use include and all_eager for a composite mapping".to_string(),
+                ));
+            }
+            if fk_column.is_some_and(|previous| previous != column) {
+                return Outcome::Err(Error::Custom(
+                    "load_one_to_many requires the same child foreign-key column for every parent".to_string(),
+                ));
+            }
+            fk_column = Some(column);
             pks.push(pk.clone());
             pk_by_index.push((idx, pk));
         }
@@ -4023,21 +4041,19 @@ impl<C: Connection> Session<C> {
             "Batch loading one-to-many relationships"
         );
 
-        if pks.is_empty() {
+        let Some(fk_column) = fk_column else {
             for idx in empty_parent_indices {
                 let related = accessor(&mut objects[idx]);
                 related.set_parent_pk(Value::Null);
                 let _ = related.set_loaded(Vec::new());
             }
             return Outcome::Ok(0);
-        }
+        };
 
-        // Use the FK column from the RelatedMany field on the first object.
-        let fk_column = accessor(&mut objects[pk_by_index[0].0]).fk_column();
         let dialect = self.connection.dialect();
         let placeholders: Vec<String> = (1..=pks.len()).map(|i| dialect.placeholder(i)).collect();
-        let child_table = dialect.quote_identifier(Child::TABLE_NAME);
-        let fk_q = dialect.quote_identifier(fk_column);
+        let child_table = dialect.quote_table(Child::TABLE_NAME);
+        let fk_q = format!("{child_table}.{}", dialect.quote_identifier(fk_column));
         let sql = format!(
             "SELECT *, {fk_q} AS __parent_pk FROM {child_table} WHERE {fk_q} IN ({})",
             placeholders.join(", ")
@@ -8249,6 +8265,39 @@ mod tests {
         assert!(teams[1].heroes.get().unwrap().is_empty());
         assert_eq!(teams[1].heroes.parent_pk(), Some(&Value::Null));
         assert!(!teams[0].heroes.is_loaded());
+    }
+
+    #[test]
+    fn one_to_many_rejects_incompatible_mappings_before_cache_or_query() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let link = sqlmodel_core::LinkTableInfo::new("links", "parent", "child");
+        let parent = |id, heroes| TeamWithHeroes { id, heroes };
+        for invalid in [
+            sqlmodel_core::RelatedMany::default(),
+            sqlmodel_core::RelatedMany::new("other_id"),
+            sqlmodel_core::RelatedMany::with_link_table(link),
+        ] {
+            let mut parents = vec![
+                parent(None, sqlmodel_core::RelatedMany::new("team_id")),
+                parent(Some(1), sqlmodel_core::RelatedMany::new("team_id")),
+                parent(Some(2), invalid),
+            ];
+            let result = rt.block_on(session.load_one_to_many::<TeamWithHeroes, HeroChild, _, _>(
+                &cx,
+                &mut parents,
+                |team| &mut team.heroes,
+                |team| team.id.map_or(Value::Null, Value::BigInt),
+            ));
+            assert!(matches!(result, Outcome::Err(Error::Custom(_))));
+            for team in &parents {
+                assert!(!team.heroes.is_loaded());
+                assert!(team.heroes.parent_pk().is_none());
+            }
+        }
+        assert_eq!(state.lock().unwrap().query_calls, 0);
     }
 
     #[test]

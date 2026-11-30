@@ -816,7 +816,16 @@ impl OwnedScenario for SessionScenario {
         // One-to-many loading through the session.
         s.add(&book(4, 2, "Fourth", "isbn-4"));
         expect_outcome(s.commit(cx).await, &format!("{d}: commit fourth book"));
-        let mut parents = vec![Author::new(2, "Robert", Some("bob@example.com"))];
+        let fetched = expect_outcome(
+            select!(Author)
+                .filter(Expr::col("id").eq(2_i64))
+                .one(cx, s.connection())
+                .await,
+            d,
+        );
+        assert!(!fetched.books.is_loaded(), "{d}: collection starts unloaded");
+        assert_eq!(fetched.tags.link_table(), Some(&AUTHOR_TAGS));
+        let mut parents = vec![fetched];
         let loaded_children = expect_outcome(
             s.load_one_to_many(cx, &mut parents, |a| &mut a.books, |a| Value::from(a.id))
                 .await,
