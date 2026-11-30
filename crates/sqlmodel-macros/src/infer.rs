@@ -7,6 +7,28 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{GenericArgument, PathArguments, Type};
 
+/// Vector types with matching Value conversions. Byte vectors are binary columns.
+pub(super) fn array_element_type(ty: &Type) -> Option<&Type> {
+    let Type::Path(path) = unwrap_option_type(ty) else {
+        return None;
+    };
+    let vec = path.path.segments.last()?;
+    let PathArguments::AngleBracketed(args) = &vec.arguments else {
+        return None;
+    };
+    if vec.ident != "Vec" || args.args.len() != 1 {
+        return None;
+    }
+    let GenericArgument::Type(inner) = args.args.first()? else {
+        return None;
+    };
+    matches!(
+        type_to_string(inner).as_str(),
+        "bool" | "i32" | "i64" | "f64" | "String" | "std::string::String" | "alloc::string::String"
+    )
+    .then_some(inner)
+}
+
 /// Infer the SQL type from a Rust type, returning a TokenStream that
 /// constructs the appropriate SqlType variant.
 ///
@@ -19,6 +41,11 @@ use syn::{GenericArgument, PathArguments, Type};
 pub fn infer_sql_type(ty: &Type, core_crate: &TokenStream) -> TokenStream {
     // First, unwrap Option<T> to get the inner type
     let inner_ty = unwrap_option_type(ty);
+
+    if let Some(element) = array_element_type(inner_ty) {
+        let element = infer_sql_type(element, core_crate);
+        return quote! { #core_crate::SqlType::Array(::std::boxed::Box::new(#element)) };
+    }
 
     // Get the type as a string for matching
     let type_str = type_to_string(inner_ty);
@@ -49,7 +76,9 @@ pub fn infer_sql_type(ty: &Type, core_crate: &TokenStream) -> TokenStream {
         "char" => quote! { #core_crate::SqlType::Char(1) },
 
         // Binary types
-        "Vec<u8>" | "&[u8]" | "[u8]" => quote! { #core_crate::SqlType::Blob },
+        "Vec<u8>" | "std::vec::Vec<u8>" | "alloc::vec::Vec<u8>" | "&[u8]" | "[u8]" => {
+            quote! { #core_crate::SqlType::Blob }
+        }
 
         // UUID types (various paths)
         "Uuid" | "uuid::Uuid" => quote! { #core_crate::SqlType::Uuid },

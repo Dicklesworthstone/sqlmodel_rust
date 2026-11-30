@@ -1013,9 +1013,15 @@ mod tests {
         assert_eq!(Vec::<String>::try_from(tags).unwrap(), vec!["legacy"]);
         let ints = vec![i64::MIN, i64::MAX];
         let json = array_json_text(&ints.iter().copied().map(Value::from).collect::<Vec<_>>());
-        assert_eq!(Vec::<i64>::try_from(Value::Bytes(json.into_bytes())).unwrap(), ints);
+        assert_eq!(
+            Vec::<i64>::try_from(Value::Bytes(json.into_bytes())).unwrap(),
+            ints
+        );
         assert!(Vec::<bool>::try_from(Value::Text("[true,null]".into())).is_err());
-        assert_eq!(Vec::<String>::try_from(Value::Text(r#"["inf"]"#.into())).unwrap(), ["inf"]);
+        assert_eq!(
+            Vec::<String>::try_from(Value::Text(r#"["inf"]"#.into())).unwrap(),
+            ["inf"]
+        );
         let specials = vec![Value::Double(f64::INFINITY), Value::Double(f64::NAN)];
         let decoded = Vec::<f64>::try_from(Value::Text(array_json_text(&specials))).unwrap();
         assert_eq!(decoded[0], f64::INFINITY);

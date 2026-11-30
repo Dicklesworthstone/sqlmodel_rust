@@ -120,6 +120,7 @@ impl SqlType {
             (Dialect::Sqlite, SqlType::Decimal { .. } | SqlType::Numeric { .. }) => {
                 "TEXT".to_string()
             }
+            (Dialect::Sqlite, SqlType::Array(_)) => "TEXT".to_string(),
             (Dialect::Postgres, SqlType::TinyInt) => "SMALLINT".to_string(),
             (Dialect::Postgres, SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::Blob) => {
                 "BYTEA".to_string()

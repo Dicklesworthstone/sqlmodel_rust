@@ -638,7 +638,10 @@ mod tests {
     fn array_parameters_use_json_elements_in_text_and_prepared_protocols() {
         let array = Value::Array(vec![Value::Int(3), Value::Null, Value::Bool(false)]);
         let document = b"[3,null,false]";
-        assert_eq!(crate::types::format_value_for_sql(&array), "'[3,null,false]'");
+        assert_eq!(
+            crate::types::format_value_for_sql(&array),
+            "'[3,null,false]'"
+        );
         let packet = build_stmt_execute_packet(1, &[array], 0);
         assert_eq!(packet[16], FieldType::VarString as u8);
         assert_eq!(usize::from(packet[18]), document.len());

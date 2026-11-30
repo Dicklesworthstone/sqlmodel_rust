@@ -216,6 +216,24 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
 
     // Generate static FieldInfo array for fields()
     let field_infos = generate_field_infos(model, &core);
+    let data_fields = model.data_fields();
+    let field_storage = if data_fields
+        .iter()
+        .any(|field| infer::array_element_type(&field.ty).is_some())
+    {
+        // Array descriptors own a boxed element type. Initialize once per model.
+        let count = data_fields.len();
+        quote::quote! {
+            static FIELDS: ::std::sync::LazyLock<[#core::FieldInfo; #count]> =
+                ::std::sync::LazyLock::new(|| [#field_infos]);
+            &FIELDS[..]
+        }
+    } else {
+        quote::quote! {
+            static FIELDS: &[#core::FieldInfo] = &[#field_infos];
+            FIELDS
+        }
+    };
 
     // Generate RELATIONSHIPS constant
     let relationships = generate_relationships(model, &core);
@@ -301,10 +319,7 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
             const INHERITANCE: #core::InheritanceInfo = #inheritance_body;
 
             fn fields() -> &'static [#core::FieldInfo] {
-                static FIELDS: &[#core::FieldInfo] = &[
-                    #field_infos
-                ];
-                FIELDS
+                #field_storage
             }
 
             fn to_row(&self) -> Vec<(&'static str, #core::Value)> {

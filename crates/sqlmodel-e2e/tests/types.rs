@@ -28,6 +28,11 @@ struct Everything {
     double: f64,
     text: String,
     blob: Vec<u8>,
+    tags: Option<Vec<String>>,
+    counts: Vec<i32>,
+    ids: Vec<i64>,
+    flags: Vec<bool>,
+    readings: Vec<f64>,
     #[sqlmodel(nullable)]
     maybe_int: Option<i32>,
     #[sqlmodel(nullable)]
@@ -54,6 +59,11 @@ fn rows() -> Vec<Everything> {
             double: 1e300,
             text: "héllo ✓ 日本 'quoted' \"double\"".into(),
             blob: vec![0, 1, 2, 254, 255],
+            tags: None,
+            counts: vec![i32::MIN, 0, i32::MAX],
+            ids: vec![i64::MIN, i64::MAX],
+            flags: vec![false, true],
+            readings: vec![-0.5, 2.25],
             maybe_int: Some(7),
             maybe_text: None,
             json: serde_json::json!({"a": [1, 2, {"b": null}], "c": "x"}),
@@ -78,6 +88,11 @@ fn rows() -> Vec<Everything> {
             double: -2.25,
             text: String::new(),
             blob: Vec::new(),
+            tags: Some(vec![]),
+            counts: vec![],
+            ids: vec![],
+            flags: vec![],
+            readings: vec![],
             maybe_int: None,
             maybe_text: Some(String::new()),
             json: serde_json::json!("just a string"),
@@ -102,6 +117,16 @@ fn rows() -> Vec<Everything> {
             double: 0.0,
             text: "plain".into(),
             blob: b"binary\x00data".to_vec(),
+            tags: Some(vec![
+                "NULL".into(),
+                "a,b".into(),
+                "🦀".into(),
+                r#"q"\x"#.into(),
+            ]),
+            counts: vec![1],
+            ids: vec![9_007_199_254_740_993],
+            flags: vec![true],
+            readings: vec![0.125],
             maybe_int: Some(i32::MIN),
             maybe_text: Some("some".into()),
             json: serde_json::json!([true, false, null, 1.5, "s"]),
@@ -141,16 +166,19 @@ impl Scenario for Types {
         let create = &ddl[0];
         match dialect {
             Dialect::Postgres => {
+                assert!(create.contains("\"counts\" INTEGER[]"), "{create}");
                 assert!(create.contains("\"blob\" BYTEA"), "{create}");
                 assert!(create.contains("\"uid\" UUID"), "{create}");
                 assert!(create.contains("\"stamp_utc\" TIMESTAMPTZ"), "{create}");
             }
             Dialect::Mysql => {
+                assert!(create.contains("`counts` JSON"), "{create}");
                 assert!(create.contains("`uid` BINARY(16)"), "{create}");
                 assert!(create.contains("`stamp` DATETIME(6)"), "{create}");
                 assert!(create.contains("`json` JSON"), "{create}");
             }
             Dialect::Sqlite => {
+                assert!(create.contains("\"counts\" TEXT"), "{create}");
                 assert!(create.contains("\"blob\" BLOB"), "{create}");
                 // NUMERIC affinity would round the 20-digit decimal to 15 digits.
                 assert!(create.contains("\"amount\" TEXT"), "{create}");
