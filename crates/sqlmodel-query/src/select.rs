@@ -2,13 +2,16 @@
 
 use crate::clause::{Limit, Offset, OrderBy, Where, append_pagination};
 use crate::eager::{
-    EagerLoader, IncludePath, build_aliased_column_parts, build_join_clause, find_relationship,
+    EagerJoinAliases, EagerLoader, IncludePath, build_aliased_column_parts,
+    build_aliased_join_clause, related_primary_key,
 };
 use crate::expr::{Dialect, Expr};
 use crate::join::Join;
 use crate::subquery::SelectQuery;
 use asupersync::{Cx, Outcome};
-use sqlmodel_core::{Connection, Model, RelationshipKind, Row, Value};
+use sqlmodel_core::{
+    Connection, EagerRelation, Model, RelationshipInfo, Row, Value, hydrate_eager_rows,
+};
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 
@@ -95,20 +98,88 @@ fn render_aliased_projection(dialect: Dialect, pairs: &[(&'static str, &'static 
 /// Used internally to track which relationships are being eagerly loaded
 /// and how to hydrate them from the query results.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // `kind` and `nested` are diagnostics; nested paths are not joined yet.
 struct EagerJoinInfo {
-    /// Name of the relationship field.
-    relationship_name: &'static str,
-    /// Table name of the related model.
-    related_table: &'static str,
-    /// Primary-key columns of the related model, used to drop the no-match
-    /// rows of a LEFT JOIN and to deduplicate a to-one row repeated by
-    /// another include's fan-out.
+    /// Full include path; each path has its own SQL and hydration identity.
+    path: String,
+    relationship: RelationshipInfo,
+    /// Parent node in the preorder plan, or the selected model.
+    parent: Option<usize>,
     related_pk: Vec<&'static str>,
-    /// Kind of relationship.
-    kind: RelationshipKind,
-    /// Nested relationships to load.
-    nested: Vec<IncludePath>,
+    alias: Option<String>,
+    link_alias: Option<String>,
+}
+
+impl EagerJoinInfo {
+    fn qualifier(&self) -> &str {
+        self.alias
+            .as_deref()
+            .unwrap_or(self.relationship.related_table)
+    }
+
+    fn hydration_tree(plan: &[Self], parent: Option<usize>) -> Vec<EagerRelation> {
+        plan.iter()
+            .enumerate()
+            .filter(|(_, node)| node.parent == parent)
+            .map(|(index, node)| EagerRelation {
+                relationship: node.relationship.name,
+                prefix: node.qualifier().to_string(),
+                nested: Self::hydration_tree(plan, Some(index)),
+            })
+            .collect()
+    }
+}
+
+fn merge_eager_includes(target: &mut Vec<IncludePath>, source: &[IncludePath]) {
+    for include in source {
+        if let Some(existing) = target
+            .iter_mut()
+            .find(|existing| existing.relationship == include.relationship)
+        {
+            merge_eager_includes(&mut existing.nested, &include.nested);
+        } else {
+            let mut merged = IncludePath::new(include.relationship);
+            merge_eager_includes(&mut merged.nested, &include.nested);
+            target.push(merged);
+        }
+    }
+}
+
+fn eager_namespace_name(table: &str) -> String {
+    table
+        .rsplit('.')
+        .next()
+        .unwrap_or(table)
+        .to_ascii_lowercase()
+}
+
+fn eager_prefixes_overlap(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+        || left
+            .to_ascii_lowercase()
+            .starts_with(&format!("{}__", right.to_ascii_lowercase()))
+        || right
+            .to_ascii_lowercase()
+            .starts_with(&format!("{}__", left.to_ascii_lowercase()))
+}
+
+fn allocate_eager_alias(
+    next: &mut usize,
+    used: &mut HashSet<String>,
+    prefixes: &mut Vec<String>,
+) -> String {
+    loop {
+        let alias = format!("__sqlmodel_eager_{}", *next);
+        *next += 1;
+        if !used.contains(&alias)
+            && !prefixes
+                .iter()
+                .any(|prefix| eager_prefixes_overlap(prefix, &alias))
+        {
+            used.insert(alias.clone());
+            prefixes.push(alias.clone());
+            return alias;
+        }
+    }
 }
 
 /// A SELECT query builder.
@@ -329,6 +400,166 @@ impl<M: Model> Select<M> {
         self
     }
 
+    /// Return the SQL qualifier for an included relationship path.
+    ///
+    /// Repeated tables and self relationships receive distinct aliases. Use
+    /// this qualifier with [`Expr::qualified`] to filter or order one path.
+    /// Configure includes and explicit joins before obtaining the qualifier;
+    /// changing either can change the aliases assigned by the query planner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path is not included or its metadata is invalid.
+    #[allow(clippy::result_large_err)]
+    pub fn eager_alias(&self, path: &str) -> sqlmodel_core::Result<String> {
+        self.plan_eager_joins()?
+            .into_iter()
+            .find(|node| node.path == path)
+            .map(|node| node.qualifier().to_string())
+            .ok_or_else(|| {
+                sqlmodel_core::Error::Custom(format!(
+                    "eager relationship path `{path}` is not included"
+                ))
+            })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn append_eager_paths(
+        includes: &[IncludePath],
+        relationships: &'static [RelationshipInfo],
+        parent: Option<usize>,
+        plan: &mut Vec<EagerJoinInfo>,
+    ) -> sqlmodel_core::Result<()> {
+        for include in includes {
+            let path = match parent {
+                Some(index) => format!("{}.{}", plan[index].path, include.relationship),
+                None => include.relationship.to_string(),
+            };
+            let invalid = |detail| {
+                sqlmodel_core::Error::Custom(format!(
+                    "invalid eager relationship path `{path}`: {detail}"
+                ))
+            };
+            let relationship = relationships
+                .iter()
+                .find(|relationship| relationship.name == include.relationship)
+                .ok_or_else(|| invalid("unknown relationship"))?;
+            if include.relationship.is_empty() || include.relationship.contains('.') {
+                return Err(invalid("expected a nonempty relationship name"));
+            }
+            if relationship.related_table.is_empty() {
+                return Err(invalid("related model has an empty table name"));
+            }
+            if (relationship.related_fields_fn)().is_empty() {
+                return Err(invalid("related model has no field metadata"));
+            }
+            let inheritance = (relationship.related_inheritance_fn)();
+            if inheritance.strategy == sqlmodel_core::InheritanceStrategy::Joined
+                && inheritance.parent.is_some()
+            {
+                return Err(invalid(
+                    "eager loading a joined-inheritance child is not supported",
+                ));
+            }
+            if inheritance.discriminator_value.is_some()
+                && inheritance.discriminator_column.is_none_or(str::is_empty)
+            {
+                return Err(invalid("related subtype has no discriminator column"));
+            }
+            let index = plan.len();
+            plan.push(EagerJoinInfo {
+                path,
+                relationship: *relationship,
+                parent,
+                related_pk: related_primary_key(relationship),
+                alias: None,
+                link_alias: None,
+            });
+            Self::append_eager_paths(
+                &include.nested,
+                (relationship.related_relationships_fn)(),
+                Some(index),
+                plan,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Resolve a finite include tree before generating SQL, then give every
+    /// repeated table or link table its own namespace and projection prefix.
+    #[allow(clippy::result_large_err)]
+    fn plan_eager_joins(&self) -> sqlmodel_core::Result<Vec<EagerJoinInfo>> {
+        if M::TABLE_NAME.is_empty() {
+            return Err(sqlmodel_core::Error::Custom(
+                "eager loading requires a nonempty model table name".to_string(),
+            ));
+        }
+        if let Some((parent, _)) = joined_inheritance_parent::<M>()
+            && eager_prefixes_overlap(M::TABLE_NAME, parent)
+        {
+            return Err(sqlmodel_core::Error::Custom(format!(
+                "eager loading requires distinct joined-inheritance projection prefixes: `{}` and `{parent}` overlap",
+                M::TABLE_NAME,
+            )));
+        }
+        let mut includes = Vec::new();
+        if let Some(loader) = &self.eager_loader {
+            merge_eager_includes(&mut includes, loader.includes());
+        }
+        let mut plan = Vec::new();
+        Self::append_eager_paths(&includes, M::RELATIONSHIPS, None, &mut plan)?;
+
+        let mut names = HashMap::<String, usize>::new();
+        let mut prefixes = vec![M::TABLE_NAME.to_string()];
+        *names
+            .entry(eager_namespace_name(M::TABLE_NAME))
+            .or_default() += 1;
+        if let Some((parent, _)) = joined_inheritance_parent::<M>() {
+            *names.entry(eager_namespace_name(parent)).or_default() += 1;
+            prefixes.push(parent.to_string());
+        }
+        for join in &self.joins {
+            let name = join.alias.as_deref().unwrap_or(&join.table);
+            *names.entry(eager_namespace_name(name)).or_default() += 1;
+        }
+        for node in &plan {
+            let table = node.relationship.related_table;
+            *names.entry(eager_namespace_name(table)).or_default() += 1;
+            prefixes.push(table.to_string());
+            if let Some(link) = &node.relationship.link_table {
+                *names
+                    .entry(eager_namespace_name(link.table_name))
+                    .or_default() += 1;
+            }
+        }
+        let mut used: HashSet<_> = names.keys().cloned().collect();
+        let mut next_alias = 0;
+        for node in &mut plan {
+            let table = node.relationship.related_table;
+            let collides = names[&eager_namespace_name(table)] > 1
+                || prefixes
+                    .iter()
+                    .any(|prefix| prefix != table && eager_prefixes_overlap(prefix, table));
+            if collides {
+                node.alias = Some(allocate_eager_alias(
+                    &mut next_alias,
+                    &mut used,
+                    &mut prefixes,
+                ));
+            }
+            if let Some(link) = &node.relationship.link_table
+                && names[&eager_namespace_name(link.table_name)] > 1
+            {
+                node.link_alias = Some(allocate_eager_alias(
+                    &mut next_alias,
+                    &mut used,
+                    &mut prefixes,
+                ));
+            }
+        }
+        Ok(plan)
+    }
+
     polymorphic_joined_entry!(polymorphic_joined, PolymorphicJoinedSelect, "polymorphic_joined"; (Child),);
 
     polymorphic_joined_entry!(polymorphic_joined2, PolymorphicJoinedSelect2, "polymorphic_joined2"; (C1), (C2));
@@ -400,12 +631,13 @@ impl<M: Model> Select<M> {
     fn build_eager_selection(
         &self,
         dialect: Dialect,
+        plan: &[EagerJoinInfo],
         joins: &[Join],
         where_clause: Option<&Where>,
         params: &mut Vec<Value>,
     ) -> sqlmodel_core::Result<String> {
         let mut sql = format!(" FROM {}", dialect.quote_table(M::TABLE_NAME));
-        self.append_eager_joins(&mut sql, dialect, params)?;
+        Self::append_eager_joins(&mut sql, dialect, plan, params)?;
         for join in joins {
             sql.push_str(&join.build_with_dialect(dialect, params, 0));
         }
@@ -430,19 +662,49 @@ impl<M: Model> Select<M> {
 
     #[allow(clippy::result_large_err)]
     fn append_eager_joins(
-        &self,
         sql: &mut String,
         dialect: Dialect,
+        plan: &[EagerJoinInfo],
         params: &mut Vec<Value>,
     ) -> sqlmodel_core::Result<()> {
-        if let Some(loader) = &self.eager_loader {
-            for include in loader.includes() {
-                if let Some(rel) = find_relationship::<M>(include.relationship) {
-                    let (join_sql, join_params) =
-                        build_join_clause(dialect, M::TABLE_NAME, M::PRIMARY_KEY, rel)?;
-                    sql.push_str(&join_sql);
-                    params.extend(join_params);
+        for node in plan {
+            let (parent_table, parent_key, parent_alias) = match node.parent {
+                Some(index) => {
+                    let parent = &plan[index];
+                    (
+                        parent.relationship.related_table,
+                        parent.related_pk.as_slice(),
+                        parent.alias.as_deref(),
+                    )
                 }
+                None => (M::TABLE_NAME, M::PRIMARY_KEY, None),
+            };
+            let (join_sql, join_params) = build_aliased_join_clause(
+                dialect,
+                parent_table,
+                parent_key,
+                &node.relationship,
+                EagerJoinAliases {
+                    parent: parent_alias,
+                    related: node.alias.as_deref(),
+                    link: node.link_alias.as_deref(),
+                },
+            )?;
+            sql.push_str(&join_sql);
+            params.extend(join_params);
+            let inheritance = (node.relationship.related_inheritance_fn)();
+            if let (Some(column), Some(value)) = (
+                inheritance.discriminator_column,
+                inheritance.discriminator_value,
+            ) {
+                // Keep subtype filtering inside ON so a missing or differently
+                // typed related row does not remove the parent of a LEFT JOIN.
+                sql.push_str(" AND ");
+                sql.push_str(
+                    &Expr::qualified(node.qualifier(), column)
+                        .eq(value)
+                        .build_with_dialect(dialect, params, 0),
+                );
             }
         }
         Ok(())
@@ -459,6 +721,7 @@ impl<M: Model> Select<M> {
     fn build_eager_page(
         &self,
         dialect: Dialect,
+        plan: &[EagerJoinInfo],
         joins: &[Join],
         where_clause: Option<&Where>,
         page_alias: &str,
@@ -511,7 +774,7 @@ impl<M: Model> Select<M> {
         let candidates = format!(
             "SELECT {distinct}{}{}",
             projection.join(", "),
-            self.build_eager_selection(dialect, joins, where_clause, params)?
+            self.build_eager_selection(dialect, plan, joins, where_clause, params)?
         );
         let candidates_alias = dialect.quote_identifier("__eager_candidates");
         let ranked_alias = dialect.quote_identifier("__eager_ranked");
@@ -548,16 +811,19 @@ impl<M: Model> Select<M> {
     }
 
     /// Keep the page alias out of the namespace occupied by hydration joins.
-    fn eager_page_alias() -> String {
+    fn eager_page_alias(&self, plan: &[EagerJoinInfo]) -> String {
         let mut tables = vec![M::TABLE_NAME];
         if let Some((parent, _)) = joined_inheritance_parent::<M>() {
             tables.push(parent);
         }
-        for rel in M::RELATIONSHIPS {
-            tables.push(rel.related_table);
-            if let Some(link) = &rel.link_table {
-                tables.push(link.table_name);
+        for node in plan {
+            tables.push(node.qualifier());
+            if let Some(link) = &node.relationship.link_table {
+                tables.push(node.link_alias.as_deref().unwrap_or(link.table_name));
             }
+        }
+        for join in &self.joins {
+            tables.push(join.alias.as_deref().unwrap_or(&join.table));
         }
         let mut alias = "__sqlmodel_eager_page".to_string();
         while tables.iter().any(|table| {
@@ -582,7 +848,7 @@ impl<M: Model> Select<M> {
     ) -> sqlmodel_core::Result<(String, Vec<Value>, Vec<EagerJoinInfo>)> {
         let mut sql = String::new();
         let mut params = Vec::new();
-        let mut join_info = Vec::new();
+        let join_info = self.plan_eager_joins()?;
         let mut where_clause = self.where_clause.clone();
         let mut joins = self.joins.clone();
 
@@ -622,42 +888,25 @@ impl<M: Model> Select<M> {
         }
 
         // Add columns for each eagerly loaded relationship
-        if let Some(loader) = &self.eager_loader {
-            for include in loader.includes() {
-                if let Some(rel) = find_relationship::<M>(include.relationship) {
-                    join_info.push(EagerJoinInfo {
-                        relationship_name: include.relationship,
-                        related_table: rel.related_table,
-                        related_pk: (rel.related_fields_fn)()
-                            .iter()
-                            .filter(|f| f.primary_key)
-                            .map(|f| f.column_name)
-                            .collect(),
-                        kind: rel.kind,
-                        nested: include.nested.clone(),
-                    });
-
-                    // Add aliased columns for related table so callers can use
-                    // `row.subset_by_prefix(rel.related_table)` deterministically.
-                    let related_cols: Vec<&str> = (rel.related_fields_fn)()
-                        .iter()
-                        .map(|f| f.column_name)
-                        .collect();
-                    col_parts.extend(build_aliased_column_parts(
-                        dialect,
-                        rel.related_table,
-                        &related_cols,
-                    ));
-                }
-            }
+        for node in &join_info {
+            let related_cols: Vec<&str> = (node.relationship.related_fields_fn)()
+                .iter()
+                .map(|field| field.column_name)
+                .collect();
+            col_parts.extend(build_aliased_column_parts(
+                dialect,
+                node.qualifier(),
+                &related_cols,
+            ));
         }
 
         sql.push_str(&col_parts.join(", "));
 
         if self.has_eager_pagination() {
-            let page_alias = Self::eager_page_alias();
+            let page_alias = self.eager_page_alias(&join_info);
             let (page, on, order) = self.build_eager_page(
                 dialect,
+                &join_info,
                 &joins,
                 where_clause.as_ref(),
                 &page_alias,
@@ -668,7 +917,7 @@ impl<M: Model> Select<M> {
                 dialect.quote_table(M::TABLE_NAME),
                 dialect.quote_identifier(&page_alias)
             ));
-            self.append_eager_joins(&mut sql, dialect, &mut params)?;
+            Self::append_eager_joins(&mut sql, dialect, &join_info, &mut params)?;
             if let Some(join) = joined_inheritance_join::<M>() {
                 sql.push_str(&join.build_with_dialect(dialect, &mut params, 0));
             }
@@ -679,6 +928,7 @@ impl<M: Model> Select<M> {
 
         sql.push_str(&self.build_eager_selection(
             dialect,
+            &join_info,
             &joins,
             where_clause.as_ref(),
             &mut params,
@@ -704,7 +954,10 @@ impl<M: Model> Select<M> {
     ///
     /// This method fetches the parent models along with their eagerly loaded
     /// relationships in a single query using JOINs. Results are deduplicated
-    /// by primary key to handle one-to-many JOINs.
+    /// by primary key at each included depth to handle collection JOINs.
+    /// Nested paths and shared prefixes are merged and hydrated recursively;
+    /// repeated tables, including self relationships, receive distinct aliases.
+    /// Use [`Self::eager_alias`] when filtering or ordering a particular path.
     ///
     /// LIMIT and OFFSET select distinct parent identities before loading
     /// their relationships, so a page never truncates a child's collection.
@@ -753,90 +1006,15 @@ impl<M: Model> Select<M> {
         };
         tracing::debug!(row_count = rows.len(), "Processing eager query results");
 
-        // A JOIN repeats the parent row once per related row (and a second
-        // to-many include multiplies them). Group the related rows under one
-        // parent per primary key, in first-seen order, then hand each group to
-        // the model so it can load its relationship fields.
-        struct Pending<M> {
-            model: M,
-            related: Vec<Vec<Row>>,
-            seen: Vec<HashSet<String>>,
-        }
-        let mut pending: Vec<Pending<M>> = Vec::new();
-        let mut index: HashMap<String, usize> = HashMap::new();
-
-        for row in &rows {
-            let parent_row = row.subset_by_prefix(M::TABLE_NAME);
-            // A row without the parent prefix can only come from a hand-built
-            // query; parse it as-is so such callers keep working.
-            let parsed = if parent_row.is_empty() {
-                tracing::warn!(
-                    table = M::TABLE_NAME,
-                    "Row has no columns with parent table prefix"
-                );
-                M::from_row(row)
-            } else {
-                M::from_row(&parent_row)
-            };
-            let model = match parsed {
-                Ok(model) => model,
-                Err(e) => {
-                    tracing::debug!(error = %e, "Failed to parse model from eager row");
-                    return Outcome::Err(e);
-                }
-            };
-            let key = format!("{:?}", model.primary_key_value());
-            let slot = if let Some(slot) = index.get(&key) {
-                *slot
-            } else {
-                pending.push(Pending {
-                    model,
-                    related: vec![Vec::new(); join_info.len()],
-                    seen: vec![HashSet::new(); join_info.len()],
-                });
-                index.insert(key, pending.len() - 1);
-                pending.len() - 1
-            };
-
-            for (i, info) in join_info.iter().enumerate() {
-                if !row.has_prefix(info.related_table) || row.prefix_is_all_null(info.related_table)
-                {
-                    continue;
-                }
-                let related = row.subset_by_prefix(info.related_table);
-                let related_key = if info.related_pk.is_empty() {
-                    format!("{:?}", related.values().collect::<Vec<_>>())
-                } else {
-                    let pk: Vec<Option<&Value>> = info
-                        .related_pk
-                        .iter()
-                        .map(|c| related.get_by_name(c))
-                        .collect();
-                    if pk.iter().all(|v| v.is_none_or(Value::is_null)) {
-                        // LEFT JOIN with no match for this include.
-                        continue;
-                    }
-                    format!("{pk:?}")
-                };
-                let group = &mut pending[slot];
-                if group.seen[i].insert(related_key) {
-                    group.related[i].push(related);
-                }
-            }
-        }
-
-        let mut models = Vec::with_capacity(pending.len());
-        for group in pending {
-            let mut model = group.model;
-            for (i, info) in join_info.iter().enumerate() {
-                if let Err(e) =
-                    model.hydrate_relationship(info.relationship_name, &group.related[i])
-                {
-                    return Outcome::Err(e);
-                }
-            }
-            models.push(model);
-        }
+        // Keep every full joined row until each depth has grouped its own
+        // identities. Deduplicating a child first would discard grandchildren
+        // from subsequent rows of a collection join.
+        let includes = EagerJoinInfo::hydration_tree(&join_info, None);
+        let row_refs: Vec<_> = rows.iter().collect();
+        let models = match hydrate_eager_rows::<M>(&row_refs, M::TABLE_NAME, &includes) {
+            Ok(models) => models,
+            Err(error) => return Outcome::Err(error),
+        };
 
         tracing::debug!(
             unique_models = models.len(),
@@ -851,15 +1029,15 @@ impl<M: Model> Select<M> {
     }
 
     /// The statement [`Self::all_eager`] runs for `dialect`: every column of
-    /// this model and of each included relationship aliased as
-    /// `table__column`, joined with `LEFT JOIN`s. Falls back to
+    /// this model and of each included relationship aliased with a unique
+    /// projection prefix, joined with `LEFT JOIN`s. Falls back to
     /// [`Self::build_with_dialect`] when nothing is included.
     ///
     /// # Panics
     ///
-    /// Panics for invalid relationship key metadata or when pagination is
-    /// requested for a model without a primary key. [`Self::all_eager`] returns
-    /// an error for these configurations before SQL.
+    /// Panics for invalid include paths, unsupported related inheritance,
+    /// invalid relationship key metadata, or pagination without a primary key.
+    /// [`Self::all_eager`] returns an error for these configurations before SQL.
     pub fn build_eager_sql_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
         if !self.eager_loader.as_ref().is_some_and(|e| e.has_includes()) {
             return self.build_with_dialect(dialect);
@@ -2089,7 +2267,8 @@ mod tests {
     use super::*;
     use crate::JoinType;
     use sqlmodel_core::{
-        Error, FieldInfo, InheritanceInfo, InheritanceStrategy, Result, Row, Value,
+        Error, FieldInfo, InheritanceInfo, InheritanceStrategy, RelationshipKind, Result, Row,
+        Value,
     };
 
     #[derive(Debug, Clone)]
@@ -2864,6 +3043,350 @@ mod tests {
         let (sql, _, _) = query.build_eager_with_dialect(Dialect::default()).unwrap();
 
         assert!(sql.starts_with("SELECT DISTINCT"));
+    }
+
+    #[derive(Debug, Clone)]
+    struct EagerEmployee;
+
+    impl Model for EagerEmployee {
+        const TABLE_NAME: &'static str = "employees";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        const RELATIONSHIPS: &'static [RelationshipInfo] = &[
+            RelationshipInfo::new("manager", "employees", RelationshipKind::ManyToOne)
+                .related_model::<Self>()
+                .local_key("manager_id"),
+            RelationshipInfo::new("mentor", "employees", RelationshipKind::ManyToOne)
+                .related_model::<Self>()
+                .local_key("mentor_id"),
+            RelationshipInfo::new("reports", "employees", RelationshipKind::OneToMany)
+                .related_model::<Self>()
+                .remote_key("manager_id"),
+            RelationshipInfo::new("archive", "employees__archive", RelationshipKind::ManyToOne)
+                .related_fields(EagerTeam::fields)
+                .local_key("id"),
+            RelationshipInfo::new("peers", "employees", RelationshipKind::ManyToMany)
+                .related_model::<Self>()
+                .link_table(sqlmodel_core::LinkTableInfo::new(
+                    "employee_links",
+                    "employee_id",
+                    "peer_id",
+                )),
+            RelationshipInfo {
+                related_inheritance_fn: StiManager::inheritance,
+                ..RelationshipInfo::new("supervisor", "employees", RelationshipKind::ManyToOne)
+                    .related_model::<Self>()
+                    .local_key("manager_id")
+            },
+            RelationshipInfo::new(
+                "joined_child",
+                "joined_children",
+                RelationshipKind::ManyToOne,
+            )
+            .related_model::<JoinedChild>()
+            .local_key("manager_id"),
+        ];
+
+        fn fields() -> &'static [FieldInfo] {
+            static FIELDS: &[FieldInfo] = &[
+                // Declared primary keys must work even without a field flag.
+                FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt),
+                FieldInfo::new("manager_id", "manager_id", sqlmodel_core::SqlType::BigInt),
+                FieldInfo::new("mentor_id", "mentor_id", sqlmodel_core::SqlType::BigInt),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            Vec::new()
+        }
+
+        fn from_row(_row: &Row) -> Result<Self> {
+            Err(Error::Custom("SQL generation only".to_string()))
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            Vec::new()
+        }
+
+        fn is_new(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn eager_nested_self_paths_merge_and_have_distinct_table_and_link_aliases() {
+        let query = Select::<EagerEmployee>::new().eager(
+            EagerLoader::new()
+                .include("manager")
+                .include_nested("manager.manager")
+                .include_nested("manager.reports")
+                .include("mentor")
+                .include_nested("peers.peers")
+                .include_nested("peers.manager")
+                .include_nested("manager.manager"),
+        );
+        let paths = [
+            "manager",
+            "manager.manager",
+            "manager.reports",
+            "mentor",
+            "peers",
+            "peers.peers",
+            "peers.manager",
+        ];
+        let qualifiers: Vec<_> = paths
+            .iter()
+            .map(|path| query.eager_alias(path).unwrap())
+            .collect();
+        assert_eq!(qualifiers.iter().collect::<HashSet<_>>().len(), paths.len());
+        assert!(qualifiers.iter().all(|alias| alias != "employees"));
+
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, params, plan) = query.build_eager_with_dialect(dialect).unwrap();
+            assert!(params.is_empty());
+            assert_eq!(plan.len(), paths.len());
+            assert_eq!(
+                sql.matches(&format!(
+                    "LEFT JOIN {} AS",
+                    dialect.quote_table("employees")
+                ))
+                .count(),
+                paths.len()
+            );
+            let q = |name: &str| dialect.quote_identifier(name);
+            for alias in &qualifiers {
+                assert!(
+                    sql.contains(&format!(
+                        "{}.{} AS {}",
+                        q(alias),
+                        q("id"),
+                        q(&format!("{alias}__id"))
+                    )),
+                    "{sql}"
+                );
+            }
+            // The second hop must join to the first hop, not back to the root.
+            assert!(
+                sql.contains(&format!(
+                    "{}.{} = {}.{}",
+                    q(&qualifiers[0]),
+                    q("manager_id"),
+                    q(&qualifiers[1]),
+                    q("id")
+                )),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "{}.{} = {}.{}",
+                    q(&qualifiers[2]),
+                    q("manager_id"),
+                    q(&qualifiers[0]),
+                    q("id")
+                )),
+                "{sql}"
+            );
+            let link_aliases: Vec<_> = plan
+                .iter()
+                .filter_map(|node| node.link_alias.as_deref())
+                .collect();
+            assert_eq!(link_aliases.len(), 2);
+            assert_ne!(link_aliases[0], link_aliases[1]);
+            for alias in link_aliases {
+                assert!(sql.contains(&format!(
+                    "LEFT JOIN {} AS {}",
+                    q("employee_links"),
+                    q(alias)
+                )));
+            }
+            let tree = EagerJoinInfo::hydration_tree(&plan, None);
+            assert_eq!(tree.len(), 3);
+            assert_eq!(tree[0].relationship, "manager");
+            assert_eq!(tree[0].nested.len(), 2);
+            assert_eq!(tree[2].relationship, "peers");
+            assert_eq!(tree[2].nested.len(), 2);
+        }
+    }
+
+    #[test]
+    fn eager_alias_filters_and_nested_pagination_share_the_same_plan() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let query = Select::<EagerEmployee>::new()
+                .eager(EagerLoader::new().include_nested("reports.manager"));
+            let manager = query.eager_alias("reports.manager").unwrap();
+            let reports = query.eager_alias("reports").unwrap();
+            let query = query
+                .filter(Expr::qualified(&manager, "id").gt(7))
+                .order_by(Expr::qualified("employees", "id").eq(11).desc())
+                .limit(2)
+                .offset(1);
+            let (sql, params, plan) = query.build_eager_with_dialect(dialect).unwrap();
+            assert_eq!(params, vec![Value::Int(11), Value::Int(7)]);
+            assert_eq!(plan.len(), 2);
+            for alias in [&reports, &manager] {
+                assert_eq!(
+                    sql.matches(&format!(
+                        "LEFT JOIN {} AS {}",
+                        dialect.quote_table("employees"),
+                        dialect.quote_identifier(alias)
+                    ))
+                    .count(),
+                    2,
+                    "{sql}"
+                );
+            }
+            assert!(sql.contains(&format!(
+                "WHERE {}.{} > {}",
+                dialect.quote_identifier(&manager),
+                dialect.quote_identifier("id"),
+                dialect.placeholder(2)
+            )));
+            assert!(sql.contains("LIMIT 2 OFFSET 1"));
+        }
+    }
+
+    #[test]
+    fn eager_namespaces_avoid_explicit_joins_page_aliases_and_projection_prefixes() {
+        let query = Select::<EagerEmployee>::new()
+            .eager(EagerLoader::new().include("manager").include("archive"))
+            .join(
+                Join::inner(
+                    "audit",
+                    Expr::qualified("employees", "id")
+                        .eq(Expr::qualified("__sqlmodel_eager_0", "employee_id")),
+                )
+                .alias("__sqlmodel_eager_0"),
+            )
+            .join(
+                Join::inner(
+                    "labels",
+                    Expr::qualified("employees", "id")
+                        .eq(Expr::qualified("__sqlmodel_eager_page", "employee_id")),
+                )
+                .alias("__sqlmodel_eager_page"),
+            )
+            .limit(1);
+        let manager = query.eager_alias("manager").unwrap();
+        let archive = query.eager_alias("archive").unwrap();
+        assert_ne!(manager, "__sqlmodel_eager_0");
+        assert_ne!(archive, "employees__archive");
+        assert_ne!(archive, manager);
+        let row = Row::new(
+            vec!["employees__id".to_string(), format!("{archive}__id")],
+            vec![Value::Int(1), Value::Int(2)],
+        );
+        let parent = row.subset_by_prefix("employees");
+        assert_eq!(parent.values().collect::<Vec<_>>(), vec![&Value::Int(1)]);
+        assert_eq!(
+            row.subset_by_prefix(&archive).get_by_name("id"),
+            Some(&Value::Int(2))
+        );
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, _, _) = query.build_eager_with_dialect(dialect).unwrap();
+            assert!(
+                sql.contains(&format!(
+                    "LIMIT 1) AS {} ON",
+                    dialect.quote_identifier("__sqlmodel_eager_page_")
+                )),
+                "{sql}"
+            );
+            assert_eq!(
+                sql.matches(&format!(
+                    "LEFT JOIN {} AS {}",
+                    dialect.quote_table("employees"),
+                    dialect.quote_identifier(&manager)
+                ))
+                .count(),
+                2
+            );
+            assert_eq!(
+                sql.matches(&format!(
+                    "LEFT JOIN {} AS {}",
+                    dialect.quote_table("employees__archive"),
+                    dialect.quote_identifier(&archive)
+                ))
+                .count(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn eager_paths_reject_unknown_malformed_and_unsupported_targets() {
+        for path in [
+            "missing",
+            "manager.missing",
+            "manager..reports",
+            ".manager",
+            "manager.",
+            "joined_child",
+        ] {
+            let query =
+                Select::<EagerEmployee>::new().eager(EagerLoader::new().include_nested(path));
+            assert!(
+                query.build_eager_with_dialect(Dialect::Sqlite).is_err(),
+                "{path}"
+            );
+            assert!(query.eager_alias(path).is_err(), "{path}");
+        }
+        let query = Select::<EagerEmployee>::new().eager(EagerLoader::new().include("manager"));
+        assert!(
+            query
+                .eager_alias("mentor")
+                .unwrap_err()
+                .to_string()
+                .contains("not included")
+        );
+    }
+
+    #[test]
+    fn eager_subtype_filter_stays_in_on_and_pagination_rebinds_it_in_sql_order() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for paginated in [false, true] {
+                let mut query = Select::<EagerEmployee>::new()
+                    .eager(EagerLoader::new().include("supervisor"))
+                    .filter(Expr::qualified("employees", "id").gt(7));
+                if paginated {
+                    query = query.limit(2);
+                }
+                let alias = query.eager_alias("supervisor").unwrap();
+                let (sql, params, _) = query.build_eager_with_dialect(dialect).unwrap();
+                let mut expected = vec![Value::from("manager"), Value::Int(7)];
+                if paginated {
+                    expected.push(Value::from("manager"));
+                }
+                assert_eq!(params, expected);
+                assert!(
+                    sql.contains(&format!(
+                        " AND {}.{} = {}",
+                        dialect.quote_identifier(&alias),
+                        dialect.quote_identifier("type_"),
+                        dialect.placeholder(1)
+                    )),
+                    "{sql}"
+                );
+                assert!(
+                    sql.contains(&format!(
+                        "WHERE {}.{} > {}",
+                        dialect.quote_table("employees"),
+                        dialect.quote_identifier("id"),
+                        dialect.placeholder(2)
+                    )),
+                    "{sql}"
+                );
+                if paginated {
+                    assert!(
+                        sql.contains(&format!(
+                            " AND {}.{} = {}",
+                            dialect.quote_identifier(&alias),
+                            dialect.quote_identifier("type_"),
+                            dialect.placeholder(3)
+                        )),
+                        "{sql}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

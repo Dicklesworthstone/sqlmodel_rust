@@ -1212,7 +1212,12 @@ impl sqlmodel_e2e::OwnedScenario for CompositeEagerRelationships {
         for paginated in [false, true] {
             conn.clear();
             let mut query = select!(CompositeTeam)
-                .eager(EagerLoader::new().include("players").include("tags"))
+                .eager(
+                    EagerLoader::new()
+                        .include_nested("players.team.players")
+                        .include_nested("players.team.tags")
+                        .include("tags"),
+                )
                 .order_by(Expr::qualified(CompositeTeam::TABLE_NAME, "tenant").asc())
                 .order_by(Expr::qualified(CompositeTeam::TABLE_NAME, "team_no").asc());
             if paginated {
@@ -1226,6 +1231,20 @@ impl sqlmodel_e2e::OwnedScenario for CompositeEagerRelationships {
                 vec![(1, 7), (1, 8), (2, 7), (2, 8)]
             };
             assert_composite_team_memberships(&teams, &expected, &label);
+            for team in &teams {
+                for player in team.players.iter() {
+                    let nested = player.team.get().expect("nested composite team");
+                    assert_composite_team_memberships(
+                        std::slice::from_ref(nested),
+                        &[(team.tenant, team.team_no)],
+                        &format!("{label}: players.team"),
+                    );
+                    assert!(
+                        nested.players.iter().all(|leaf| !leaf.team.is_loaded()),
+                        "{label}: unrequested fourth hop must stay unloaded"
+                    );
+                }
+            }
             assert_eq!(
                 conn.statements().len(),
                 1,
@@ -1332,6 +1351,481 @@ impl sqlmodel_e2e::OwnedScenario for CompositeEagerRelationships {
 fn composite_eager_relationships_preserve_tenant_keys_on_every_available_driver() {
     let cx = Cx::for_testing();
     let ran = sqlmodel_e2e::run_owned_on_every_driver(&cx, &CompositeEagerRelationships);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_eager_departments")]
+struct EagerDepartment {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    name: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_eager_employees")]
+struct EagerEmployee {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    name: String,
+    manager_id: Option<i64>,
+    mentor_id: Option<i64>,
+    department_id: Option<i64>,
+    #[sqlmodel(relationship(model = "EagerEmployee", foreign_key = "manager_id"))]
+    manager: Lazy<EagerEmployee>,
+    #[sqlmodel(relationship(model = "EagerEmployee", foreign_key = "mentor_id"))]
+    mentor: Lazy<EagerEmployee>,
+    #[sqlmodel(relationship(model = "EagerEmployee", remote_key = "manager_id"))]
+    reports: RelatedMany<EagerEmployee>,
+    #[sqlmodel(relationship(model = "EagerDepartment", foreign_key = "department_id"))]
+    department: Lazy<EagerDepartment>,
+    #[sqlmodel(relationship(
+        model = "EagerSkill",
+        link_table(
+            table = "e2e_ops_eager_employee_skills",
+            local_column = "employee_id",
+            remote_column = "skill_id"
+        )
+    ))]
+    skills: RelatedMany<EagerSkill>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_eager_skills")]
+struct EagerSkill {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    name: String,
+    #[sqlmodel(relationship(
+        model = "EagerEmployee",
+        link_table(
+            table = "e2e_ops_eager_employee_skills",
+            local_column = "skill_id",
+            remote_column = "employee_id"
+        )
+    ))]
+    employees: RelatedMany<EagerEmployee>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_eager_employee_skills")]
+struct EagerEmployeeSkill {
+    #[sqlmodel(primary_key)]
+    employee_id: i64,
+    #[sqlmodel(primary_key)]
+    skill_id: i64,
+}
+
+const EAGER_EMPLOYEE_ROWS: [(i64, &str, Option<i64>, Option<i64>, Option<i64>); 6] = [
+    (1, "Ada", None, None, Some(10)),
+    (2, "Bea", Some(1), Some(3), Some(10)),
+    (3, "Cy", Some(1), Some(2), Some(20)),
+    (4, "Dee", Some(2), Some(3), Some(20)),
+    (5, "Eli", Some(2), None, None),
+    (6, "Fay", None, None, None),
+];
+const EAGER_SKILL_LINKS: [(i64, i64); 8] = [
+    (1, 1),
+    (1, 2),
+    (2, 1),
+    (2, 3),
+    (3, 2),
+    (4, 1),
+    (4, 2),
+    (6, 3),
+];
+
+fn expected_eager_employee(id: i64) -> (i64, &'static str, Option<i64>, Option<i64>, Option<i64>) {
+    EAGER_EMPLOYEE_ROWS
+        .iter()
+        .copied()
+        .find(|row| row.0 == id)
+        .expect("seeded employee")
+}
+
+fn expected_eager_skills(employee_id: i64) -> Vec<i64> {
+    EAGER_SKILL_LINKS
+        .iter()
+        .filter_map(|&(employee, skill)| (employee == employee_id).then_some(skill))
+        .collect()
+}
+
+fn assert_eager_department(employee: &EagerEmployee, label: &str) {
+    assert!(
+        employee.department.is_loaded(),
+        "{label}: department not loaded"
+    );
+    assert_eq!(
+        employee.department.get().map(|department| department.id),
+        expected_eager_employee(employee.id).4,
+        "{label}: department attached to wrong path"
+    );
+    if let Some(department) = employee.department.get() {
+        assert_eq!(
+            department.name,
+            if department.id == 10 {
+                "Engineering"
+            } else {
+                "Operations"
+            },
+            "{label}"
+        );
+    }
+}
+
+fn assert_nested_eager_employees(employees: &[EagerEmployee], expected: &[i64], label: &str) {
+    assert_eq!(
+        employees
+            .iter()
+            .map(|employee| employee.id)
+            .collect::<Vec<_>>(),
+        expected,
+        "{label}: parent identities"
+    );
+    for employee in employees {
+        let (_, name, manager_id, mentor_id, _) = expected_eager_employee(employee.id);
+        assert_eq!(employee.name, name, "{label}");
+        assert!(employee.manager.is_loaded(), "{label}: manager not loaded");
+        assert!(employee.mentor.is_loaded(), "{label}: mentor not loaded");
+        assert_eq!(
+            employee.manager.get().map(|manager| manager.id),
+            manager_id,
+            "{label}"
+        );
+        assert_eq!(
+            employee.mentor.get().map(|mentor| mentor.id),
+            mentor_id,
+            "{label}"
+        );
+        assert!(
+            !employee.department.is_loaded(),
+            "{label}: unrequested root path was populated"
+        );
+
+        if let Some(manager) = employee.manager.get() {
+            assert_eq!(
+                manager.name,
+                expected_eager_employee(manager.id).1,
+                "{label}"
+            );
+            assert!(
+                manager.manager.is_loaded(),
+                "{label}: nested manager not loaded"
+            );
+            assert_eq!(
+                manager.manager.get().map(|ancestor| ancestor.id),
+                expected_eager_employee(manager.id).2,
+                "{label}: wrong second-level manager"
+            );
+            assert!(
+                !manager.mentor.is_loaded(),
+                "{label}: sibling path leaked into manager"
+            );
+        }
+        if let Some(mentor) = employee.mentor.get() {
+            assert_eq!(mentor.name, expected_eager_employee(mentor.id).1, "{label}");
+            assert_eager_department(mentor, label);
+            assert!(
+                !mentor.manager.is_loaded(),
+                "{label}: manager path leaked into mentor"
+            );
+        }
+
+        assert!(employee.reports.is_loaded(), "{label}: reports not loaded");
+        let mut reports: Vec<_> = employee.reports.iter().map(|report| report.id).collect();
+        reports.sort_unstable();
+        let expected_reports: Vec<_> = EAGER_EMPLOYEE_ROWS
+            .iter()
+            .filter_map(|row| (row.2 == Some(employee.id)).then_some(row.0))
+            .collect();
+        assert_eq!(
+            reports, expected_reports,
+            "{label}: incomplete or misassigned reports"
+        );
+        for report in employee.reports.iter() {
+            assert_eq!(report.name, expected_eager_employee(report.id).1, "{label}");
+            assert_eager_department(report, label);
+            assert!(
+                !report.manager.is_loaded(),
+                "{label}: unrelated branch populated report.manager"
+            );
+            assert!(
+                report.skills.is_loaded(),
+                "{label}: nested many-to-many collection not loaded"
+            );
+            let mut skills: Vec<_> = report.skills.iter().map(|skill| skill.id).collect();
+            skills.sort_unstable();
+            assert_eq!(
+                skills,
+                expected_eager_skills(report.id),
+                "{label}: report skills"
+            );
+            assert!(
+                report
+                    .skills
+                    .iter()
+                    .all(|skill| !skill.employees.is_loaded()),
+                "{label}: root skills.employees leaked into reports.skills"
+            );
+        }
+
+        assert!(employee.skills.is_loaded(), "{label}: skills not loaded");
+        let mut skills: Vec<_> = employee.skills.iter().map(|skill| skill.id).collect();
+        skills.sort_unstable();
+        assert_eq!(
+            skills,
+            expected_eager_skills(employee.id),
+            "{label}: root skills"
+        );
+        for skill in employee.skills.iter() {
+            assert_eq!(skill.name, format!("skill-{}", skill.id), "{label}");
+            assert!(
+                skill.employees.is_loaded(),
+                "{label}: nested reverse link not loaded"
+            );
+            let mut coworkers: Vec<_> =
+                skill.employees.iter().map(|coworker| coworker.id).collect();
+            coworkers.sort_unstable();
+            let expected_coworkers: Vec<_> = EAGER_SKILL_LINKS
+                .iter()
+                .filter_map(|&(coworker, skill_id)| (skill_id == skill.id).then_some(coworker))
+                .collect();
+            assert_eq!(
+                coworkers, expected_coworkers,
+                "{label}: nested link fanout was truncated"
+            );
+            for coworker in skill.employees.iter() {
+                assert_eq!(
+                    coworker.name,
+                    expected_eager_employee(coworker.id).1,
+                    "{label}"
+                );
+                assert!(
+                    !coworker.manager.is_loaded(),
+                    "{label}: nested leaf over-hydrated"
+                );
+            }
+        }
+    }
+}
+
+struct NestedEagerRelationships;
+
+impl sqlmodel_e2e::OwnedScenario for NestedEagerRelationships {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let conn = sqlmodel_e2e::CapturingConnection::new(conn);
+        let tables = [
+            EagerEmployeeSkill::TABLE_NAME,
+            EagerEmployee::TABLE_NAME,
+            EagerSkill::TABLE_NAME,
+            EagerDepartment::TABLE_NAME,
+        ];
+        for table in tables {
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("DROP TABLE IF EXISTS {}", dialect.quote_table(table)),
+                    &[],
+                )
+                .await,
+                &format!("{d}: drop stale nested eager {table}"),
+            );
+        }
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<EagerDepartment>()
+            .create_table::<EagerEmployee>()
+            .create_table::<EagerSkill>()
+            .create_table::<EagerEmployeeSkill>()
+            .build()
+        {
+            expect_outcome(
+                conn.execute(cx, &sql, &[]).await,
+                &format!("{d}: nested eager ddl"),
+            );
+        }
+        for (id, name) in [(10, "Engineering"), (20, "Operations")] {
+            let department = EagerDepartment {
+                id,
+                name: name.to_string(),
+            };
+            expect_outcome(
+                insert!(&department).execute(cx, &conn).await,
+                &format!("{d}: department seed"),
+            );
+        }
+        for (id, name, manager_id, mentor_id, department_id) in EAGER_EMPLOYEE_ROWS {
+            let employee = EagerEmployee {
+                id,
+                name: name.to_string(),
+                manager_id,
+                mentor_id,
+                department_id,
+                manager: Lazy::empty(),
+                mentor: Lazy::empty(),
+                reports: RelatedMany::new("manager_id"),
+                department: Lazy::empty(),
+                skills: RelatedMany::with_link_table(sqlmodel_core::LinkTableInfo::new(
+                    EagerEmployeeSkill::TABLE_NAME,
+                    "employee_id",
+                    "skill_id",
+                )),
+            };
+            expect_outcome(
+                insert!(&employee).execute(cx, &conn).await,
+                &format!("{d}: employee seed"),
+            );
+        }
+        for id in 1..=3 {
+            let skill = EagerSkill {
+                id,
+                name: format!("skill-{id}"),
+                employees: RelatedMany::with_link_table(sqlmodel_core::LinkTableInfo::new(
+                    EagerEmployeeSkill::TABLE_NAME,
+                    "skill_id",
+                    "employee_id",
+                )),
+            };
+            expect_outcome(
+                insert!(&skill).execute(cx, &conn).await,
+                &format!("{d}: skill seed"),
+            );
+        }
+        for (employee_id, skill_id) in EAGER_SKILL_LINKS {
+            let link = EagerEmployeeSkill {
+                employee_id,
+                skill_id,
+            };
+            expect_outcome(
+                insert!(&link).execute(cx, &conn).await,
+                &format!("{d}: skill link seed"),
+            );
+        }
+
+        for paginated in [false, true] {
+            conn.clear();
+            let loader = EagerLoader::new()
+                .include("manager")
+                .include_nested("manager.manager")
+                .include("manager")
+                .include_nested("mentor.department")
+                .include_nested("reports.department")
+                .include_nested("reports.skills")
+                .include_nested("reports.skills")
+                .include_nested("skills.employees");
+            let mut query = select!(EagerEmployee)
+                .eager(loader)
+                .order_by(Expr::qualified(EagerEmployee::TABLE_NAME, "id").asc());
+            if paginated {
+                query = query.limit(2).offset(1);
+            }
+            let label = format!("{d}: nested eager paginated={paginated}");
+            let employees = expect_outcome(query.all_eager(cx, &conn).await, &label);
+            assert_nested_eager_employees(
+                &employees,
+                if paginated {
+                    &[2, 3]
+                } else {
+                    &[1, 2, 3, 4, 5, 6]
+                },
+                &label,
+            );
+            assert_eq!(
+                conn.statements().len(),
+                1,
+                "{label}: nested paths caused extra queries"
+            );
+        }
+
+        // The same physical employee table is loaded in two roles. Let callers
+        // address the chosen role without depending on generated alias spelling.
+        conn.clear();
+        let query =
+            select!(EagerEmployee).eager(EagerLoader::new().include("manager").include("mentor"));
+        let manager_alias = query.eager_alias("manager").expect("manager SQL qualifier");
+        let mentor_alias = query.eager_alias("mentor").expect("mentor SQL qualifier");
+        assert_ne!(
+            manager_alias, mentor_alias,
+            "{d}: repeated table paths share an alias"
+        );
+        assert_ne!(
+            manager_alias,
+            EagerEmployee::TABLE_NAME,
+            "{d}: self join shadows the root"
+        );
+        let employees = expect_outcome(
+            query
+                .filter(Expr::qualified(mentor_alias, "id").eq(3_i64))
+                .order_by(Expr::qualified(EagerEmployee::TABLE_NAME, "id").asc())
+                .all_eager(cx, &conn)
+                .await,
+            &format!("{d}: filter repeated relationship path"),
+        );
+        assert_eq!(
+            employees
+                .iter()
+                .map(|employee| employee.id)
+                .collect::<Vec<_>>(),
+            vec![2, 4],
+            "{d}"
+        );
+        assert_eq!(
+            employees
+                .iter()
+                .map(|employee| employee.manager.get().unwrap().id)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "{d}"
+        );
+        assert!(
+            employees
+                .iter()
+                .all(|employee| employee.mentor.get().unwrap().id == 3),
+            "{d}"
+        );
+        assert_eq!(conn.statements().len(), 1, "{d}");
+
+        for path in ["unknown", "manager.unknown", "reports.skills.unknown"] {
+            for paginated in [false, true] {
+                conn.clear();
+                let mut query =
+                    select!(EagerEmployee).eager(EagerLoader::new().include_nested(path));
+                if paginated {
+                    query = query.limit(1);
+                }
+                match query.all_eager(cx, &conn).await {
+                    Outcome::Err(error) => {
+                        assert!(error.to_string().contains("unknown"), "{d}: {error}")
+                    }
+                    other => panic!("{d}: invalid nested path {path} should fail, got {other:?}"),
+                }
+                assert!(
+                    conn.statements().is_empty(),
+                    "{d}: invalid nested path dispatched SQL"
+                );
+            }
+        }
+        for table in tables {
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("DROP TABLE {}", dialect.quote_table(table)),
+                    &[],
+                )
+                .await,
+                &format!("{d}: cleanup nested eager {table}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_eager_paths_keep_self_roles_and_complete_collections_on_every_available_driver() {
+    let cx = Cx::for_testing();
+    let ran = sqlmodel_e2e::run_owned_on_every_driver(&cx, &NestedEagerRelationships);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 }

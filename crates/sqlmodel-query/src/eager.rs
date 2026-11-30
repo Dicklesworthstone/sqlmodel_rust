@@ -91,19 +91,8 @@ impl<T: Model> EagerLoader<T> {
         }
 
         let parts: Vec<&'static str> = path.split('.').collect();
-        // split('.') on non-empty string always returns at least one element
-        // but we should still guard against [""] from paths like "."
-        if parts.iter().all(|p| p.is_empty()) {
-            return self;
-        }
-
-        // Filter out empty parts (handles cases like "team..headquarters")
-        let parts: Vec<&'static str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
-        if parts.is_empty() {
-            return self;
-        }
-
-        // Build nested IncludePath structure
+        // Keep empty components so the query planner can reject malformed paths
+        // instead of silently loading a different relationship.
         let include = Self::build_nested_path(&parts);
         self.includes.push(include);
         self
@@ -148,9 +137,8 @@ pub fn find_relationship<M: Model>(name: &str) -> Option<&'static RelationshipIn
 /// Generate a JOIN clause for a relationship, comparing complete key tuples.
 ///
 /// Explicit local/remote key metadata takes precedence. Unspecified keys use
-/// the parent's declared primary key or the related fields marked as primary
-/// keys, in metadata order. Set explicit remote keys when a hand-written
-/// model's primary-key order differs from its field metadata order.
+/// the parent's and related model's declared primary keys. Metadata that only
+/// supplies related fields falls back to the fields marked as primary keys.
 ///
 /// Invalid or incomplete mappings fail before an eager query is dispatched.
 #[allow(clippy::result_large_err)] // Use the workspace's rich public error type.
@@ -160,17 +148,39 @@ pub fn build_join_clause(
     parent_primary_key: &[&str],
     rel: &RelationshipInfo,
 ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+    build_aliased_join_clause(
+        dialect,
+        parent_table,
+        parent_primary_key,
+        rel,
+        EagerJoinAliases::default(),
+    )
+}
+
+/// SQL qualifiers for a particular path through the relationship graph.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EagerJoinAliases<'a> {
+    pub parent: Option<&'a str>,
+    pub related: Option<&'a str>,
+    pub link: Option<&'a str>,
+}
+
+/// Build the same tuple predicates for physical tables or per-path aliases.
+#[allow(clippy::result_large_err)]
+pub(crate) fn build_aliased_join_clause(
+    dialect: Dialect,
+    parent_table: &str,
+    parent_primary_key: &[&str],
+    rel: &RelationshipInfo,
+    aliases: EagerJoinAliases<'_>,
+) -> sqlmodel_core::Result<(String, Vec<Value>)> {
     let invalid = |message: String| {
         sqlmodel_core::Error::Custom(format!(
             "invalid eager relationship `{parent_table}.{}`: {message}",
             rel.name
         ))
     };
-    let related_primary_key: Vec<_> = (rel.related_fields_fn)()
-        .iter()
-        .filter(|field| field.primary_key)
-        .map(|field| field.column_name)
-        .collect();
+    let related_primary_key = related_primary_key(rel);
     // An explicitly empty tuple is invalid, not permission to guess a key.
     let local_keys = if rel.local_keys.is_some() || rel.local_key.is_some() {
         rel.local_key_cols()
@@ -208,8 +218,6 @@ pub fn build_join_clause(
                 }
             }
         }
-        let left = dialect.quote_table(left);
-        let right = dialect.quote_table(right);
         Ok(left_keys
             .iter()
             .zip(right_keys)
@@ -226,14 +234,28 @@ pub fn build_join_clause(
     if parent_table.is_empty() || rel.related_table.is_empty() {
         return Err(invalid("empty model table name".to_string()));
     }
-    let related = dialect.quote_table(rel.related_table);
+    let qualifier = |table: &str, alias: Option<&str>| match alias {
+        Some(alias) => dialect.quote_identifier(alias),
+        None => dialect.quote_table(table),
+    };
+    let source = |table: &str, alias: Option<&str>| match alias {
+        Some(alias) => format!(
+            "{} AS {}",
+            dialect.quote_table(table),
+            dialect.quote_identifier(alias)
+        ),
+        None => dialect.quote_table(table),
+    };
+    let parent_ref = qualifier(parent_table, aliases.parent);
+    let related_ref = qualifier(rel.related_table, aliases.related);
+    let related = source(rel.related_table, aliases.related);
     let sql = match rel.kind {
         RelationshipKind::ManyToOne | RelationshipKind::OneToOne => {
-            let on = predicate(parent_table, local_keys, rel.related_table, remote_keys)?;
+            let on = predicate(&parent_ref, local_keys, &related_ref, remote_keys)?;
             format!(" LEFT JOIN {related} ON {on}")
         }
         RelationshipKind::OneToMany => {
-            let on = predicate(rel.related_table, remote_keys, parent_table, local_keys)?;
+            let on = predicate(&related_ref, remote_keys, &parent_ref, local_keys)?;
             format!(" LEFT JOIN {related} ON {on}")
         }
         RelationshipKind::ManyToMany => {
@@ -243,18 +265,28 @@ pub fn build_join_clause(
             if link.table_name.is_empty() {
                 return Err(invalid("empty link table name".to_string()));
             }
-            let local_on = predicate(parent_table, local_keys, link.table_name, link.local_cols())?;
-            let remote_on = predicate(
-                link.table_name,
-                link.remote_cols(),
-                rel.related_table,
-                remote_keys,
-            )?;
-            let link_table = dialect.quote_table(link.table_name);
+            let link_ref = qualifier(link.table_name, aliases.link);
+            let local_on = predicate(&parent_ref, local_keys, &link_ref, link.local_cols())?;
+            let remote_on = predicate(&link_ref, link.remote_cols(), &related_ref, remote_keys)?;
+            let link_table = source(link.table_name, aliases.link);
             format!(" LEFT JOIN {link_table} ON {local_on} LEFT JOIN {related} ON {remote_on}")
         }
     };
     Ok((sql, Vec::new()))
+}
+
+/// Prefer declared key order, including for hand-written composite-key models.
+pub(crate) fn related_primary_key(rel: &RelationshipInfo) -> Vec<&'static str> {
+    let declared = (rel.related_primary_key_fn)();
+    if declared.is_empty() {
+        (rel.related_fields_fn)()
+            .iter()
+            .filter(|field| field.primary_key)
+            .map(|field| field.column_name)
+            .collect()
+    } else {
+        declared.to_vec()
+    }
 }
 
 /// Generate aliased column names for eager loading.
@@ -518,6 +550,48 @@ mod tests {
                     q("tenant")
                 )
             );
+        }
+    }
+
+    #[test]
+    fn aliased_composite_joins_use_declared_related_key_order() {
+        let rel = RelationshipInfo {
+            related_primary_key_fn: || &["code", "tenant"],
+            ..RelationshipInfo::new("target", "app.targets", RelationshipKind::ManyToOne)
+                .related_fields(composite_related_fields)
+                .local_keys(&["target_code", "target_tenant"])
+        };
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, params) = build_aliased_join_clause(
+                dialect,
+                "app.parents",
+                &["tenant", "id"],
+                &rel,
+                EagerJoinAliases {
+                    parent: Some("parent_path"),
+                    related: Some("target_path"),
+                    link: None,
+                },
+            )
+            .unwrap();
+            let q = |name: &str| dialect.quote_identifier(name);
+            assert_eq!(
+                sql,
+                format!(
+                    " LEFT JOIN {} AS {} ON {}.{} = {}.{} AND {}.{} = {}.{}",
+                    dialect.quote_table("app.targets"),
+                    q("target_path"),
+                    q("parent_path"),
+                    q("target_code"),
+                    q("target_path"),
+                    q("code"),
+                    q("parent_path"),
+                    q("target_tenant"),
+                    q("target_path"),
+                    q("tenant"),
+                )
+            );
+            assert!(params.is_empty());
         }
     }
 

@@ -125,12 +125,21 @@ runs. Eagerly hydrated `RelatedMany` collections retain the complete link
 metadata and expose composite parent values as `Value::Array` through
 `parent_pk()`; scalar parent values remain scalar.
 
-Use `EagerLoader` for these composite to-one and one-to-many relationships. The
-scalar `Session::load_lazy`, `load_many`, and `load_one_to_many` interfaces still
-accept one foreign-key value or column; declaring `local_keys` does not initialize
-a `Lazy` FK tuple or extend those interfaces. The explicit
-`Session::load_many_to_many_pk` and `flush_related_many_pk` methods accept complete
-parent tuples for composite link-table operations.
+The derive initializes `Lazy` and `Related` foreign keys from the row's mapped
+local columns. A composite key is stored as `Value::Array`; a missing or NULL
+component leaves the wrapper empty. `Lazy::load` and `Session::load_lazy`
+resolve complete composite primary keys, including explicit remote columns in a
+different order. Resetting an eager-loaded `Lazy` retains its foreign key and
+lookup columns for a later reload.
+
+Alternate remote keys (for example, a unique name instead of the primary key)
+work with eager loading. Primary-key-only lazy loaders reject those mappings
+explicitly before SQL rather than interpreting the alternate value as an ID.
+The scalar batch `Session::load_many` and `load_one_to_many` interfaces still
+require a single related primary key or foreign-key column. Use `EagerLoader`
+for composite collection joins. The explicit `Session::load_many_to_many_pk`
+and `flush_related_many_pk` methods accept complete parent tuples for
+composite link-table operations.
 
 ---
 
@@ -170,7 +179,57 @@ async fn fetch_teams_with_players(cx: &Cx, conn: &impl Connection) -> Outcome<Ve
 Under the hood:
 1. SQLModel builds an optimized `LEFT JOIN` between `teams` and `players`.
 2. Emitted columns carry unambiguous aliases (e.g. `players__name`, `players__team_id`).
-3. The derive macro generates `Model::hydrate_relationship`, which deduplicates parents and groups child rows into `RelatedMany<Player>` collections automatically.
+3. The query groups rows by each model's complete primary key. Generated
+   `Model::hydrate_eager_relationship` implementations populate each requested
+   wrapper, including its nested relationships, before returning the graph.
+
+### Nested paths and self relationships
+
+Use `include_nested` to follow a finite path through related models. For an
+employee model with `manager`, `mentor`, and `reports` relationships:
+
+```rust,ignore
+let query = select!(Employee)
+    .eager(
+        EagerLoader::new()
+            .include_nested("manager.manager")
+            .include_nested("mentor.department")
+            .include_nested("reports.skills"),
+    );
+
+// manager and mentor refer to the same table, so select the intended SQL role.
+let mentor = query.eager_alias("mentor")?;
+let employees = query
+    .filter(Expr::qualified(mentor, "name").eq("Ada"))
+    .order_by(Expr::qualified(Employee::TABLE_NAME, "id").asc())
+    .limit(20)
+    .all_eager(cx, conn)
+    .await;
+```
+
+`Lazy<Employee>` and `Related<Employee>` can appear directly on
+`Employee`; their cached objects are stored indirectly. Repeated target tables,
+self joins, and shared many-to-many link tables receive separate SQL aliases.
+Obtain `eager_alias` after configuring includes and explicit joins: changing
+those can change the assigned qualifiers.
+
+Duplicate includes and shared path prefixes are merged. Each relationship is
+deduplicated independently, while all of its joined rows remain available to
+hydrate descendant collections. This preserves complete collections when
+several branches multiply the joined rows. LIMIT/OFFSET choose distinct parent
+identities first and then load their collections; paginated eager queries
+require a primary key and database window-function support.
+
+Unknown paths and invalid key mappings return an error before SQL runs.
+Missing LEFT JOIN targets become loaded `None` or loaded empty collections.
+Single-table subtype predicates remain in JOIN conditions, so a missing subtype
+does not remove its parent. Eager targets that are joined-inheritance children
+are currently rejected explicitly.
+
+Hand-written models can use `RelationshipInfo::related_model::<Target>()` for
+deferred target metadata and implement `Model::hydrate_eager_relationship` with
+`hydrate_eager_rows`. The existing `hydrate_relationship` hook supports leaf
+includes; nested includes require the recursive hook.
 
 ---
 
