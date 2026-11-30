@@ -36,6 +36,7 @@ struct Player {
     team_id: i64,
     #[sqlmodel(index = "e2e_fix_players_name_idx")]
     name: String,
+    #[sqlmodel(column_constraints = ["CHECK (score >= 0)"])]
     score: i32,
     active: bool,
 }
@@ -50,6 +51,7 @@ struct PlayerV2 {
     team_id: i64,
     #[sqlmodel(index = "e2e_fix_players_name_idx")]
     name: String,
+    #[sqlmodel(column_constraints = ["CHECK (score >= 0)"])]
     score: i32,
     active: bool,
     #[sqlmodel(nullable)]
@@ -68,6 +70,7 @@ struct PlayerV3 {
     team_id: i64,
     #[sqlmodel(index = "e2e_fix_players_name_idx", nullable)]
     name: Option<String>,
+    #[sqlmodel(column_constraints = ["CHECK (score >= 0)"])]
     score: i32,
     active: bool,
     #[sqlmodel(nullable)]
@@ -85,6 +88,7 @@ struct PlayerV4 {
     team_id: i64,
     #[sqlmodel(index = "e2e_fix_players_name_idx", nullable)]
     name: Option<String>,
+    #[sqlmodel(column_constraints = ["CHECK (score >= 0)"])]
     score: i32,
     active: bool,
     #[sqlmodel(nullable)]
@@ -105,6 +109,7 @@ struct PlayerV5 {
     team_id: i64,
     #[sqlmodel(index = "e2e_fix_players_name_idx", nullable)]
     name: Option<String>,
+    #[sqlmodel(column_constraints = ["CHECK (score >= 0)"])]
     score: i32,
     active: bool,
     #[sqlmodel(nullable)]
@@ -151,6 +156,21 @@ async fn count<C: Connection>(cx: &Cx, conn: &C, table: &str, label: &str) -> i6
         label,
     );
     rows[0].get_as::<i64>(0).expect("count")
+}
+
+async fn assert_score_check<C: Connection>(cx: &Cx, conn: &C, table: &str, phase: &str) {
+    assert!(
+        matches!(
+            conn.execute(
+                cx,
+                &format!("UPDATE {table} SET score = -1 WHERE id = 1"),
+                &[]
+            )
+            .await,
+            Outcome::Err(_)
+        ),
+        "{phase}: the migrated table must enforce the model's score check"
+    );
 }
 
 /// Introspect only the tables this scenario owns (the network databases are
@@ -244,6 +264,8 @@ impl Scenario for Fixpoint {
             expect_outcome(conn.execute(cx, &stmt, &[]).await, &format!("{d}: seed"));
         }
 
+        assert_score_check(cx, conn, &players_q, "after create").await;
+
         // 3. Evolve: a new nullable column on players -> exactly one AddColumn.
         let expected = <(Team, PlayerV2) as ModelTuple>::database_schema(dialect);
         let diff = schema_diff(&current, &expected);
@@ -299,6 +321,7 @@ impl Scenario for Fixpoint {
             2,
             "{d}"
         );
+        assert_score_check(cx, conn, &players_q, "after rebuild").await;
         let bob = expect_outcome(
             conn.query(
                 cx,
@@ -680,6 +703,7 @@ impl Scenario for Fixpoint {
             "{d}"
         );
 
+        assert_score_check(cx, conn, &players_q, "after rebuild rollback").await;
         let rolled = expect_outcome(runner.rollback(cx, conn).await, &format!("{d}: rollback"));
         assert_eq!(rolled.as_deref(), Some("0002_nickname"), "{d}");
         let expected = <(Team, Player) as ModelTuple>::database_schema(dialect);

@@ -97,7 +97,7 @@ pub fn table_schema_from_fields(
         for constraint in field.column_constraints {
             check_constraints.push(CheckConstraintInfo {
                 name: None,
-                expression: (*constraint).to_string(),
+                expression: crate::ddl::model_check_expression(constraint).to_string(),
             });
         }
 

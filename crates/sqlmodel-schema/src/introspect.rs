@@ -800,7 +800,7 @@ impl Introspector {
     ) -> Outcome<Vec<CheckConstraintInfo>, Error> {
         let sql = "SELECT
                        c.conname AS constraint_name,
-                       pg_get_constraintdef(c.oid, true) AS constraint_definition
+                       pg_get_expr(c.conbin, c.conrelid, true) AS constraint_definition
                    FROM pg_constraint c
                    JOIN pg_class t ON t.oid = c.conrelid
                    JOIN pg_namespace n ON n.oid = t.relnamespace
@@ -1412,21 +1412,7 @@ fn build_postgres_type(
 }
 
 fn normalize_check_expression(definition: &str) -> String {
-    let trimmed = definition.trim();
-    let check_positions = keyword_positions_outside_quotes(trimmed, "CHECK");
-    if let Some(check_pos) = check_positions.first().copied() {
-        let mut cursor = check_pos + "CHECK".len();
-        while cursor < trimmed.len() && trimmed.as_bytes()[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        if cursor < trimmed.len()
-            && trimmed.as_bytes()[cursor] == b'('
-            && let Some((expr, _)) = extract_parenthesized(trimmed, cursor)
-        {
-            return expr;
-        }
-    }
-    trimmed.to_string()
+    crate::ddl::model_check_expression(definition).to_owned()
 }
 
 /// SQLite auto-assigns a single-column `INTEGER PRIMARY KEY` (the rowid alias)
@@ -1446,387 +1432,126 @@ fn mark_sqlite_rowid_alias(columns: &mut [ColumnInfo]) {
 }
 
 fn extract_sqlite_check_constraints(create_table_sql: &str) -> Vec<CheckConstraintInfo> {
-    let Some(definitions) = sqlite_table_definitions(create_table_sql) else {
-        return Vec::new();
-    };
-
+    let tokens: Vec<_> = sqlite_tokens(create_table_sql).collect();
     let mut checks = Vec::new();
-    for definition in split_sqlite_definitions(definitions) {
-        let constraint_positions = keyword_positions_outside_quotes(definition, "CONSTRAINT");
-        let check_positions = keyword_positions_outside_quotes(definition, "CHECK");
-
-        for check_pos in check_positions {
-            let mut cursor = check_pos + "CHECK".len();
-            while cursor < definition.len() && definition.as_bytes()[cursor].is_ascii_whitespace() {
-                cursor += 1;
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < tokens.len() {
+        let (_, token) = tokens[i];
+        match token {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ if depth == 1
+                && token.eq_ignore_ascii_case("CHECK")
+                && tokens.get(i + 1).is_some_and(|(_, next)| *next == "(") =>
+            {
+                // Name only belongs to a CHECK when CONSTRAINT <name> is
+                // immediately before it (one column may have several checks).
+                let name = if i >= 2 && tokens[i - 2].1.eq_ignore_ascii_case("CONSTRAINT") {
+                    Some(sqlite_constraint_name(tokens[i - 1].1))
+                } else {
+                    None
+                };
+                let start = tokens[i + 1].0 + 1;
+                i += 2;
+                let mut nested = 1;
+                while i < tokens.len() {
+                    let (offset, part) = tokens[i];
+                    match part {
+                        "(" => nested += 1,
+                        ")" => {
+                            nested -= 1;
+                            if nested == 0 {
+                                // Preserve newlines: a final -- comment needs its
+                                // line terminator when this expression is re-emitted.
+                                let expression = create_table_sql[start..offset]
+                                    .trim_matches([' ', '\t'])
+                                    .to_owned();
+                                checks.push(CheckConstraintInfo { name, expression });
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
             }
-
-            if cursor >= definition.len() || definition.as_bytes()[cursor] != b'(' {
-                continue;
-            }
-
-            let Some((expression, _end_pos)) = extract_parenthesized(definition, cursor) else {
-                continue;
-            };
-
-            checks.push(CheckConstraintInfo {
-                name: sqlite_constraint_name_for_check(
-                    definition,
-                    check_pos,
-                    &constraint_positions,
-                ),
-                expression,
-            });
+            _ => {}
         }
+        i += 1;
     }
-
     checks
 }
 
-fn sqlite_table_definitions(create_table_sql: &str) -> Option<&str> {
-    let mut start = None;
-    let mut depth = 0usize;
-
-    for (idx, byte) in create_table_sql.as_bytes().iter().copied().enumerate() {
-        match byte {
-            b'(' => {
-                if start.is_none() {
-                    start = Some(idx + 1);
-                }
-                depth += 1;
-            }
-            b')' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    return start.map(|s| &create_table_sql[s..idx]);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    None
-}
-
-fn split_sqlite_definitions(definitions: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let bytes = definitions.as_bytes();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut single_quote = false;
-    let mut double_quote = false;
-    let mut backtick_quote = false;
-    let mut bracket_quote = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if single_quote {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                single_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if double_quote {
-            if b == b'"' {
-                double_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if backtick_quote {
-            if b == b'`' {
-                backtick_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if bracket_quote {
-            if b == b']' {
-                bracket_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        match b {
-            b'\'' => single_quote = true,
-            b'"' => double_quote = true,
-            b'`' => backtick_quote = true,
-            b'[' => bracket_quote = true,
-            b'(' => depth += 1,
-            b')' if depth > 0 => depth -= 1,
-            b',' if depth == 0 => {
-                let part = definitions[start..i].trim();
-                if !part.is_empty() {
-                    parts.push(part);
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-
-        i += 1;
-    }
-
-    let tail = definitions[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail);
-    }
-
-    parts
-}
-
-fn keyword_positions_outside_quotes(input: &str, keyword: &str) -> Vec<usize> {
-    if keyword.is_empty() || input.len() < keyword.len() {
-        return Vec::new();
-    }
-
+/// SQL token offsets allow CHECK expressions to retain their original bytes,
+/// while parentheses, commas and keywords in comments or quotes stay opaque.
+fn sqlite_tokens(input: &str) -> impl Iterator<Item = (usize, &str)> {
     let bytes = input.as_bytes();
-    let keyword_bytes = keyword.as_bytes();
-    let mut positions = Vec::new();
-    let mut i = 0usize;
-    let mut single_quote = false;
-    let mut double_quote = false;
-    let mut backtick_quote = false;
-    let mut bracket_quote = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if single_quote {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                single_quote = false;
-            }
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            let start = i;
+            let first = bytes[i];
             i += 1;
-            continue;
-        }
-        if double_quote {
-            if b == b'"' {
-                double_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if backtick_quote {
-            if b == b'`' {
-                backtick_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if bracket_quote {
-            if b == b']' {
-                bracket_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        match b {
-            b'\'' => {
-                single_quote = true;
-                i += 1;
-                continue;
-            }
-            b'"' => {
-                double_quote = true;
-                i += 1;
-                continue;
-            }
-            b'`' => {
-                backtick_quote = true;
-                i += 1;
-                continue;
-            }
-            b'[' => {
-                bracket_quote = true;
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-
-        if i + keyword_bytes.len() <= bytes.len()
-            && bytes[i..i + keyword_bytes.len()].eq_ignore_ascii_case(keyword_bytes)
-            && (i == 0 || !is_identifier_byte(bytes[i - 1]))
-            && (i + keyword_bytes.len() == bytes.len()
-                || !is_identifier_byte(bytes[i + keyword_bytes.len()]))
-        {
-            positions.push(i);
-            i += keyword_bytes.len();
-            continue;
-        }
-
-        i += 1;
-    }
-
-    positions
-}
-
-fn sqlite_constraint_name_for_check(
-    definition: &str,
-    check_pos: usize,
-    constraint_positions: &[usize],
-) -> Option<String> {
-    let constraint_pos = constraint_positions
-        .iter()
-        .copied()
-        .rfind(|pos| *pos < check_pos)?;
-
-    let mut cursor = constraint_pos + "CONSTRAINT".len();
-    while cursor < definition.len() && definition.as_bytes()[cursor].is_ascii_whitespace() {
-        cursor += 1;
-    }
-    if cursor >= definition.len() {
-        return None;
-    }
-
-    let (name, _next) = parse_sqlite_identifier_token(definition, cursor)?;
-    Some(name)
-}
-
-fn parse_sqlite_identifier_token(input: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = input.as_bytes();
-    let first = *bytes.get(start)?;
-    match first {
-        b'"' => {
-            let mut i = start + 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                        i += 2;
-                        continue;
+            match first {
+                b if b.is_ascii_whitespace() => continue,
+                b'-' if bytes.get(i) == Some(&b'-') => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
                     }
-                    let name = input[start + 1..i].replace("\"\"", "\"");
-                    return Some((name, i + 1));
-                }
-                i += 1;
-            }
-            None
-        }
-        b'`' => {
-            let mut i = start + 1;
-            while i < bytes.len() {
-                if bytes[i] == b'`' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
-                        i += 2;
-                        continue;
-                    }
-                    let name = input[start + 1..i].replace("``", "`");
-                    return Some((name, i + 1));
-                }
-                i += 1;
-            }
-            None
-        }
-        b'[' => {
-            let mut i = start + 1;
-            while i < bytes.len() {
-                if bytes[i] == b']' {
-                    let name = input[start + 1..i].to_string();
-                    return Some((name, i + 1));
-                }
-                i += 1;
-            }
-            None
-        }
-        _ => {
-            let mut i = start;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i == start {
-                None
-            } else {
-                Some((input[start..i].to_string(), i))
-            }
-        }
-    }
-}
-
-fn extract_parenthesized(input: &str, open_paren_pos: usize) -> Option<(String, usize)> {
-    let bytes = input.as_bytes();
-    if bytes.get(open_paren_pos).copied() != Some(b'(') {
-        return None;
-    }
-
-    let mut depth = 0usize;
-    let mut i = open_paren_pos;
-    let mut single_quote = false;
-    let mut double_quote = false;
-    let mut backtick_quote = false;
-    let mut bracket_quote = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if single_quote {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
                     continue;
                 }
-                single_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if double_quote {
-            if b == b'"' {
-                double_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if backtick_quote {
-            if b == b'`' {
-                backtick_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if bracket_quote {
-            if b == b']' {
-                bracket_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        match b {
-            b'\'' => single_quote = true,
-            b'"' => double_quote = true,
-            b'`' => backtick_quote = true,
-            b'[' => bracket_quote = true,
-            b'(' => depth += 1,
-            b')' => {
-                if depth == 0 {
-                    return None;
+                b'/' if bytes.get(i) == Some(&b'*') => {
+                    i = input[i + 1..]
+                        .find("*/")
+                        .map_or(bytes.len(), |end| i + end + 3);
+                    continue;
                 }
-                depth -= 1;
-                if depth == 0 {
-                    let expression = input[open_paren_pos + 1..i].trim().to_string();
-                    return Some((expression, i));
+                b'\'' | b'"' | b'`' | b'[' => {
+                    let end = if first == b'[' { b']' } else { first };
+                    while i < bytes.len() {
+                        i += 1;
+                        if bytes[i - 1] == end {
+                            if first != b'[' && bytes.get(i) == Some(&end) {
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                 }
+                b if sqlite_word_byte(b) => {
+                    while i < bytes.len() && sqlite_word_byte(bytes[i]) {
+                        i += 1;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            return Some((start, &input[start..i]));
         }
-        i += 1;
-    }
-
-    None
+        None
+    })
 }
 
-fn is_identifier_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn sqlite_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || !b.is_ascii()
+}
+
+fn sqlite_constraint_name(token: &str) -> String {
+    let Some(first) = token.as_bytes().first().copied() else {
+        return String::new();
+    };
+    let last = if first == b'[' { b']' } else { first };
+    if matches!(first, b'\'' | b'"' | b'`' | b'[')
+        && token.len() >= 2
+        && token.as_bytes().last() == Some(&last)
+    {
+        let delimiter = char::from(last);
+        return token[1..token.len() - 1]
+            .replace(&format!("{delimiter}{delimiter}"), &delimiter.to_string());
+    }
+    token.to_owned()
 }
 
 // ============================================================================
@@ -2078,6 +1803,24 @@ mod tests {
         assert_eq!(checks[1].expression, "(score >= 0) AND (score <= 100)");
         assert_eq!(checks[2].expression, "level > 0");
         assert_eq!(checks[3].expression, "level < 10");
+    }
+
+    #[test]
+    fn sqlite_check_extraction_ignores_quoted_and_commented_syntax() {
+        let sql = r#"CREATE TABLE "odd(table" (
+            kind TEXT DEFAULT ')' CONSTRAINT "allowed""kind" CHECK /* ( */ (kind != '),(')
+                 CHECK (kind != 'other' -- keep this line ending
+),
+            -- CHECK (ignored)
+            flag INTEGER /* CHECK (ignored) */ CHECK (flag >= 0)
+        )"#;
+        let checks = extract_sqlite_check_constraints(sql);
+        assert_eq!(checks.len(), 3);
+        assert_eq!(checks[0].name.as_deref(), Some("allowed\"kind"));
+        assert_eq!(checks[0].expression, "kind != '),('");
+        assert_eq!(checks[1].name, None);
+        assert!(checks[1].expression.ends_with('\n'));
+        assert_eq!(checks[2].expression, "flag >= 0");
     }
 
     #[test]

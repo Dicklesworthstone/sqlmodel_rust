@@ -250,15 +250,7 @@ impl<M: Model> CreateTable<M> {
         // `sa_column(check = ...)`) were carried in the metadata but never
         // rendered until 2026-09. Every dialect accepts them inline.
         for constraint in field.column_constraints {
-            let expression = constraint.trim();
-            let expression = expression
-                .strip_prefix("CHECK")
-                .or_else(|| expression.strip_prefix("check"))
-                .map_or(expression, str::trim);
-            let expression = expression
-                .strip_prefix('(')
-                .and_then(|e| e.strip_suffix(')'))
-                .unwrap_or(expression);
+            let expression = crate::ddl::model_check_expression(constraint);
             def.push_str(" CHECK (");
             def.push_str(expression);
             def.push(')');
@@ -1566,15 +1558,7 @@ fn alter_table_add_column(dialect: Dialect, table: &str, field: &FieldInfo) -> S
     }
 
     for constraint in field.column_constraints {
-        let expression = constraint.trim();
-        let expression = expression
-            .strip_prefix("CHECK")
-            .or_else(|| expression.strip_prefix("check"))
-            .map_or(expression, str::trim);
-        let expression = expression
-            .strip_prefix('(')
-            .and_then(|e| e.strip_suffix(')'))
-            .unwrap_or(expression);
+        let expression = crate::ddl::model_check_expression(constraint);
         stmt.push_str(" CHECK (");
         stmt.push_str(expression);
         stmt.push(')');

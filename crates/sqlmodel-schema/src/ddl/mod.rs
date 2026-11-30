@@ -74,6 +74,24 @@ fn quote_identifier(name: &str, dialect: Dialect) -> String {
     }
 }
 
+/// Field metadata accepts either an expression or a complete CHECK clause.
+/// Only unwrap the keyword form: parentheses in a bare expression can group
+/// separate operands, as in `(a OR b) AND (c OR d)`.
+pub(crate) fn model_check_expression(constraint: &str) -> &str {
+    let expression = constraint.trim();
+    if expression
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CHECK"))
+        && let Some(body) = expression[5..]
+            .trim()
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+    {
+        return body.trim();
+    }
+    expression
+}
+
 /// Format a column definition for CREATE TABLE or ADD COLUMN.
 fn format_column_def(col: &ColumnInfo, dialect: Dialect) -> String {
     let mut parts = vec![quote_identifier(&col.name, dialect), col.sql_type.clone()];
@@ -198,6 +216,14 @@ fn generate_create_table_with_if_not_exists(
     // Unique constraints
     for unique in &table.unique_constraints {
         parts.push(format!("  {}", format_unique_constraint(unique, dialect)));
+    }
+
+    for check in &table.check_constraints {
+        let clause = format!("CHECK ({})", check.expression);
+        parts.push(match &check.name {
+            Some(name) => format!("  CONSTRAINT {} {clause}", quote_identifier(name, dialect)),
+            None => format!("  {clause}"),
+        });
     }
 
     // Foreign key constraints
@@ -462,6 +488,32 @@ mod tests {
         assert!(sql.contains("\"id\""));
         assert!(sql.contains("\"name\""));
         assert!(sql.contains("PRIMARY KEY"));
+    }
+
+    #[test]
+    fn create_preserves_named_checks_and_expression_grouping() {
+        use crate::introspect::CheckConstraintInfo;
+        let mut table = make_table(
+            "items",
+            vec![make_column("checked", "INTEGER", false)],
+            vec![],
+        );
+        table.check_constraints = vec![CheckConstraintInfo {
+            name: Some("valid item".into()),
+            expression: model_check_expression("cHeCk ((checked >= 0) AND (checked <= 5))").into(),
+        }];
+        for dialect in [Dialect::Mysql, Dialect::Postgres, Dialect::Sqlite] {
+            let sql = generate_create_table(&table, dialect);
+            let name = quote_identifier("valid item", dialect);
+            assert!(sql.contains(&format!(
+                "CONSTRAINT {name} CHECK ((checked >= 0) AND (checked <= 5))"
+            )));
+        }
+        assert_eq!(model_check_expression("checked > 0"), "checked > 0");
+        assert_eq!(
+            model_check_expression("(a OR b) AND (c OR d)"),
+            "(a OR b) AND (c OR d)"
+        );
     }
 
     #[test]
