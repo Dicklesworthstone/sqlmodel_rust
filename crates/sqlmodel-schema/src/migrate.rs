@@ -6,7 +6,7 @@
 //! - Running migrations against a database
 //! - Tracking applied migrations
 
-use crate::ddl::{DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN};
+use crate::ddl::{DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN, UNSUPPORTED_COMPOSITE_FK};
 use crate::diff::SchemaOperation;
 use asupersync::{Cx, Outcome};
 use sqlmodel_core::{
@@ -762,6 +762,14 @@ impl MigrationRunner {
         let direction_kind = direction;
         let direction = direction.name();
         let statements = split_statements(script);
+        if statements
+            .iter()
+            .any(|s| without_leading_comments(s).trim() == UNSUPPORTED_COMPOSITE_FK)
+        {
+            return Outcome::Err(Error::Custom(format!(
+                "migration `{id}` {direction} requires explicit DDL for the composite foreign key change"
+            )));
+        }
         if matches!(direction_kind, ScriptDirection::Down)
             && statements
                 .iter()

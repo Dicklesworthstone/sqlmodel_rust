@@ -20,7 +20,10 @@ pub(crate) const SQLITE_REBUILD_BEGIN: &str = "BEGIN /* sqlmodel:sqlite-rebuild:
 /// the failure. Standalone execution also fails before changing the schema.
 pub(crate) const IRREVERSIBLE_DOWN: &str = "SELECT __sqlmodel_no_automatic_rollback__()";
 
-use crate::diff::SchemaOperation;
+pub(crate) const UNSUPPORTED_COMPOSITE_FK: &str =
+    "SELECT __sqlmodel_unsupported_composite_foreign_key__()";
+
+use crate::diff::{SchemaOperation, named_composite_keys};
 use crate::introspect::{
     ColumnInfo, Dialect, ForeignKeyInfo, IndexInfo, TableInfo, UniqueConstraintInfo,
 };
@@ -37,7 +40,15 @@ pub trait DdlGenerator {
 
     /// Generate DDL statements for multiple operations.
     fn generate_all(&self, ops: &[SchemaOperation]) -> Vec<String> {
-        ops.iter().flat_map(|op| self.generate(op)).collect()
+        let mut statements = Vec::new();
+        for op in ops {
+            let generated = self.generate(op);
+            if generated.iter().any(|sql| sql == UNSUPPORTED_COMPOSITE_FK) {
+                return vec![UNSUPPORTED_COMPOSITE_FK.to_owned()];
+            }
+            statements.extend(generated);
+        }
+        statements
     }
 
     /// Generate rollback DDL statements (inverse operations).
@@ -154,11 +165,18 @@ fn format_referential_action(action: Option<&String>) -> &str {
 
 /// Format a foreign key constraint clause.
 fn format_fk_constraint(fk: &ForeignKeyInfo, dialect: Dialect) -> String {
+    format_fk_columns(
+        fk,
+        dialect,
+        &quote_identifier(&fk.column, dialect),
+        &quote_identifier(&fk.foreign_column, dialect),
+    )
+}
+
+fn format_fk_columns(fk: &ForeignKeyInfo, dialect: Dialect, source: &str, target: &str) -> String {
     let mut sql = format!(
-        "FOREIGN KEY ({}) REFERENCES {}({})",
-        quote_identifier(&fk.column, dialect),
+        "FOREIGN KEY ({source}) REFERENCES {}({target})",
         quote_identifier(&fk.foreign_table, dialect),
-        quote_identifier(&fk.foreign_column, dialect),
     );
 
     let on_delete = format_referential_action(fk.on_delete.as_ref());
@@ -244,8 +262,40 @@ fn generate_create_table_with_if_not_exists(
     }
 
     // Foreign key constraints
+    let groups = named_composite_keys(&table.foreign_keys);
     for fk in &table.foreign_keys {
-        parts.push(format!("  {}", format_fk_constraint(fk, dialect)));
+        if !fk
+            .name
+            .as_deref()
+            .is_some_and(|name| groups.contains_key(name))
+        {
+            parts.push(format!("  {}", format_fk_constraint(fk, dialect)));
+        }
+    }
+    for (name, members) in groups {
+        let first = members[0];
+        if members.iter().any(|fk| {
+            fk.foreign_table != first.foreign_table
+                || format_referential_action(fk.on_delete.as_ref())
+                    != format_referential_action(first.on_delete.as_ref())
+                || format_referential_action(fk.on_update.as_ref())
+                    != format_referential_action(first.on_update.as_ref())
+        }) {
+            return UNSUPPORTED_COMPOSITE_FK.to_owned();
+        }
+        let source: Vec<_> = members
+            .iter()
+            .map(|fk| quote_identifier(&fk.column, dialect))
+            .collect();
+        let target: Vec<_> = members
+            .iter()
+            .map(|fk| quote_identifier(&fk.foreign_column, dialect))
+            .collect();
+        let clause = format_fk_columns(first, dialect, &source.join(", "), &target.join(", "));
+        parts.push(format!(
+            "  CONSTRAINT {} {clause}",
+            quote_identifier(name, dialect)
+        ));
     }
 
     let table_name = quote_identifier(&table.name, dialect);
