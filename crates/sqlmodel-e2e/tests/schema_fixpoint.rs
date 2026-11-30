@@ -1058,7 +1058,7 @@ impl Scenario for PartialExpressionIndex {
         let terms = "(tenant, lower(email) COLLATE NOCASE DESC) WHERE active = 1";
         for sql in [
             format!("CREATE TABLE {table} (tenant INTEGER, email TEXT NOT NULL, active INTEGER)"),
-            format!("CREATE UNIQUE INDEX {index} ON {table}{terms}"),
+            format!("CREATE UNIQUE INDEX {index} ON {table}{terms} -- retained in sqlite_master"),
             format!("CREATE TRIGGER {trigger} AFTER DELETE ON {table} BEGIN SELECT 1; END"),
             format!("INSERT INTO {table} VALUES (1, 'First', 1), (1, 'First', 0), (1, 'First', 0)"),
         ] {

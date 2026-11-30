@@ -1751,9 +1751,12 @@ async fn sqlite_index_definitions<C: Connection>(
 /// Extract the portion of a catalog CREATE INDEX statement following its
 /// table name. Quoted identifiers and comments may themselves contain '('.
 pub(crate) fn sqlite_index_terms(sql: &str) -> Option<&str> {
-    sqlite_tokens(sql)
-        .find(|(_, token)| *token == "(")
-        .map(|(offset, _)| &sql[offset..])
+    let mut tokens = sqlite_tokens(sql);
+    let (start, _) = tokens.find(|(_, token)| *token == "(")?;
+    // SQLite can retain a final -- comment without a newline in sqlite_master.
+    // Exclude trailing trivia so the migration's next semicolon is executable.
+    let (offset, last) = tokens.last()?;
+    Some(&sql[start..offset + last.len()])
 }
 
 fn sqlite_plain_index(terms: &str, columns: &[String]) -> bool {
@@ -1917,6 +1920,10 @@ mod tests {
         let ddl = r#"CREATE INDEX "idx(quoted" ON [tbl(] /* ( */ ("x,)""", [y])"#;
         let terms = sqlite_index_terms(ddl).unwrap();
         assert_eq!(terms, r#"("x,)""", [y])"#);
+        assert_eq!(
+            sqlite_index_terms("CREATE INDEX i ON t(x) WHERE x /* keep */ > 0 -- tail"),
+            Some("(x) WHERE x /* keep */ > 0")
+        );
         assert!(sqlite_plain_index(terms, &["x,)\"".into(), "y".into()]));
         for special in [
             "(x) WHERE x > 0",

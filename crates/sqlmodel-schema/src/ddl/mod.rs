@@ -413,7 +413,8 @@ fn generate_create_index(table: &str, index: &IndexInfo, dialect: Dialect) -> St
         && let Some(terms) = &index.sqlite_terms
     {
         return format!(
-            "CREATE {unique}INDEX {} ON {}{terms}",
+            // A caller-supplied expression may end with a SQL line comment.
+            "CREATE {unique}INDEX {} ON {}{terms}\n",
             quote_identifier(&index.name, dialect),
             quote_identifier(table, dialect),
         );
