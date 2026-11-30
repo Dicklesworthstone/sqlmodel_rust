@@ -389,6 +389,178 @@ impl<M: Model> Select<M> {
         }
     }
 
+    fn has_eager_pagination(&self) -> bool {
+        self.limit.is_some() || self.offset.is_some()
+    }
+
+    /// The filtering scope is shared by ordinary eager queries and the
+    /// candidate rows of a paginated eager query. In the latter, these joins
+    /// qualify parents; a second set of joins loads their complete collections.
+    fn build_eager_selection(
+        &self,
+        dialect: Dialect,
+        joins: &[Join],
+        where_clause: Option<&Where>,
+        params: &mut Vec<Value>,
+    ) -> String {
+        let mut sql = format!(" FROM {}", dialect.quote_table(M::TABLE_NAME));
+        self.append_eager_joins(&mut sql, dialect, params);
+        for join in joins {
+            sql.push_str(&join.build_with_dialect(dialect, params, 0));
+        }
+        if let Some(where_clause) = where_clause {
+            let (where_sql, where_params) = where_clause.build_with_dialect(dialect, params.len());
+            sql.push_str(" WHERE ");
+            sql.push_str(&where_sql);
+            params.extend(where_params);
+        }
+        if !self.group_by.is_empty() {
+            sql.push_str(" GROUP BY ");
+            sql.push_str(&self.group_by.join(", "));
+        }
+        if let Some(having) = &self.having {
+            let (having_sql, having_params) = having.build_with_dialect(dialect, params.len());
+            sql.push_str(" HAVING ");
+            sql.push_str(&having_sql);
+            params.extend(having_params);
+        }
+        sql
+    }
+
+    fn append_eager_joins(&self, sql: &mut String, dialect: Dialect, params: &mut Vec<Value>) {
+        if let Some(loader) = &self.eager_loader {
+            for include in loader.includes() {
+                if let Some(rel) = find_relationship::<M>(include.relationship) {
+                    let (join_sql, join_params) =
+                        build_join_clause(dialect, M::TABLE_NAME, rel, params.len());
+                    sql.push_str(&join_sql);
+                    params.extend(join_params);
+                }
+            }
+        }
+    }
+
+    /// Select one row per parent before applying LIMIT/OFFSET. Sorting keys
+    /// are projected once, so bound expressions retain their parameter order
+    /// and expressions over explicitly joined tables remain in scope.
+    ///
+    /// Ranking also handles a qualifying join that has several rows per
+    /// parent: its first row in the requested order determines that parent's
+    /// position, just as deduplicating an ordered eager result would.
+    fn build_eager_page(
+        &self,
+        dialect: Dialect,
+        joins: &[Join],
+        where_clause: Option<&Where>,
+        page_alias: &str,
+        params: &mut Vec<Value>,
+    ) -> (String, String, String) {
+        assert!(
+            !M::PRIMARY_KEY.is_empty(),
+            "paginated eager loading requires a model primary key"
+        );
+        let key_aliases: Vec<_> = (0..M::PRIMARY_KEY.len())
+            .map(|i| format!("__eager_key_{i}"))
+            .collect();
+        let mut projection: Vec<_> = M::PRIMARY_KEY
+            .iter()
+            .zip(&key_aliases)
+            .map(|(column, alias)| {
+                format!(
+                    "{}.{} AS {}",
+                    dialect.quote_table(M::TABLE_NAME),
+                    dialect.quote_identifier(column),
+                    dialect.quote_identifier(alias)
+                )
+            })
+            .collect();
+        let mut ordering = Vec::with_capacity(self.order_by.len() + key_aliases.len());
+        for (i, order) in self.order_by.iter().enumerate() {
+            let alias = format!("__eager_order_{i}");
+            let expr = order.expr.build_with_dialect(dialect, params, 0);
+            projection.push(format!("{expr} AS {}", dialect.quote_identifier(&alias)));
+            ordering.push(OrderBy {
+                expr: Expr::col(alias),
+                direction: order.direction,
+                nulls: order.nulls,
+            });
+        }
+        // Make ties deterministic and provide an order for offset-only pages.
+        ordering.extend(key_aliases.iter().map(|key| OrderBy::asc(Expr::col(key))));
+        let order_sql = ordering
+            .iter()
+            .map(|order| order.build(dialect, &mut Vec::new(), 0))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let keys_sql = key_aliases
+            .iter()
+            .map(|key| dialect.quote_identifier(key))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let distinct = if self.distinct { "DISTINCT " } else { "" };
+        let candidates = format!(
+            "SELECT {distinct}{}{}",
+            projection.join(", "),
+            self.build_eager_selection(dialect, joins, where_clause, params)
+        );
+        let candidates_alias = dialect.quote_identifier("__eager_candidates");
+        let ranked_alias = dialect.quote_identifier("__eager_ranked");
+        let rank_column = dialect.quote_identifier("__eager_rank");
+        let mut page = format!(
+            "SELECT * FROM (SELECT {candidates_alias}.*, ROW_NUMBER() OVER \
+             (PARTITION BY {keys_sql} ORDER BY {order_sql}) AS {rank_column} \
+             FROM ({candidates}) AS {candidates_alias}) AS {ranked_alias} \
+             WHERE {rank_column} = 1 ORDER BY {order_sql}"
+        );
+        append_pagination(&mut page, dialect, self.limit, self.offset);
+
+        let on = M::PRIMARY_KEY
+            .iter()
+            .zip(&key_aliases)
+            .map(|(column, key)| {
+                Expr::qualified(M::TABLE_NAME, *column)
+                    .is_not_distinct_from(Expr::qualified(page_alias, key))
+                    .build_with_dialect(dialect, &mut Vec::new(), 0)
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let outer_order = ordering
+            .into_iter()
+            .map(|mut order| {
+                if let Expr::Column { table, .. } = &mut order.expr {
+                    *table = Some(page_alias.to_string());
+                }
+                order.build(dialect, &mut Vec::new(), 0)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        (page, on, outer_order)
+    }
+
+    /// Keep the page alias out of the namespace occupied by hydration joins.
+    fn eager_page_alias() -> String {
+        let mut tables = vec![M::TABLE_NAME];
+        if let Some((parent, _)) = joined_inheritance_parent::<M>() {
+            tables.push(parent);
+        }
+        for rel in M::RELATIONSHIPS {
+            tables.push(rel.related_table);
+            if let Some(link) = &rel.link_table {
+                tables.push(link.table_name);
+            }
+        }
+        let mut alias = "__sqlmodel_eager_page".to_string();
+        while tables.iter().any(|table| {
+            table
+                .rsplit('.')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&alias))
+        }) {
+            alias.push('_');
+        }
+        alias
+    }
+
     /// Build SQL for eager loading with JOINs using a specific dialect.
     ///
     /// Generates SELECT with aliased columns and LEFT JOINs for included relationships.
@@ -418,9 +590,9 @@ impl<M: Model> Select<M> {
         // Collect parent table columns (database column names).
         let parent_cols: Vec<&str> = M::fields().iter().map(|f| f.column_name).collect();
 
-        // Start with SELECT DISTINCT to avoid duplicates from JOINs
+        // Paginated queries deduplicate parent identities inside their page.
         sql.push_str("SELECT ");
-        if self.distinct {
+        if self.distinct && !self.has_eager_pagination() {
             sql.push_str("DISTINCT ");
         }
 
@@ -471,48 +643,35 @@ impl<M: Model> Select<M> {
 
         sql.push_str(&col_parts.join(", "));
 
-        // FROM
-        sql.push_str(" FROM ");
-        sql.push_str(&dialect.quote_table(M::TABLE_NAME));
-
-        // Add JOINs for eager loading
-        if let Some(loader) = &self.eager_loader {
-            for include in loader.includes() {
-                if let Some(rel) = find_relationship::<M>(include.relationship) {
-                    let (join_sql, join_params) =
-                        build_join_clause(dialect, M::TABLE_NAME, rel, params.len());
-                    sql.push_str(&join_sql);
-                    params.extend(join_params);
-                }
+        if self.has_eager_pagination() {
+            let page_alias = Self::eager_page_alias();
+            let (page, on, order) = self.build_eager_page(
+                dialect,
+                &joins,
+                where_clause.as_ref(),
+                &page_alias,
+                &mut params,
+            );
+            sql.push_str(&format!(
+                " FROM {} INNER JOIN ({page}) AS {} ON {on}",
+                dialect.quote_table(M::TABLE_NAME),
+                dialect.quote_identifier(&page_alias)
+            ));
+            self.append_eager_joins(&mut sql, dialect, &mut params);
+            if let Some(join) = joined_inheritance_join::<M>() {
+                sql.push_str(&join.build_with_dialect(dialect, &mut params, 0));
             }
+            sql.push_str(" ORDER BY ");
+            sql.push_str(&order);
+            return (sql, params, join_info);
         }
 
-        // Additional explicit JOINs (plus joined-inheritance join if present)
-        for join in &joins {
-            sql.push_str(&join.build_with_dialect(dialect, &mut params, 0));
-        }
-
-        // WHERE
-        if let Some(where_clause) = &where_clause {
-            let (where_sql, where_params) = where_clause.build_with_dialect(dialect, params.len());
-            sql.push_str(" WHERE ");
-            sql.push_str(&where_sql);
-            params.extend(where_params);
-        }
-
-        // GROUP BY
-        if !self.group_by.is_empty() {
-            sql.push_str(" GROUP BY ");
-            sql.push_str(&self.group_by.join(", "));
-        }
-
-        // HAVING
-        if let Some(having) = &self.having {
-            let (having_sql, having_params) = having.build_with_dialect(dialect, params.len());
-            sql.push_str(" HAVING ");
-            sql.push_str(&having_sql);
-            params.extend(having_params);
-        }
+        sql.push_str(&self.build_eager_selection(
+            dialect,
+            &joins,
+            where_clause.as_ref(),
+            &mut params,
+        ));
 
         // ORDER BY
         if !self.order_by.is_empty() {
@@ -536,14 +695,12 @@ impl<M: Model> Select<M> {
     /// relationships in a single query using JOINs. Results are deduplicated
     /// by primary key to handle one-to-many JOINs.
     ///
-    /// # Note
-    ///
-    /// Currently, this method parses parent models from aliased columns and
-    /// deduplicates by primary key. Full hydration of `Related<T>` and
-    /// `RelatedMany<T>` fields requires macro support and is tracked
-    /// separately. The JOIN query is still valuable as it:
-    /// - Fetches all data in a single query (avoiding N+1)
-    /// - Returns related data that can be accessed via `row.subset_by_prefix()`
+    /// LIMIT and OFFSET select distinct parent identities before loading
+    /// their relationships, so a page never truncates a child's collection.
+    /// Qualifying JOINs, filters, grouping and HAVING apply to parent selection.
+    /// When ordering by a to-many row, the first matching row in that order
+    /// determines the parent's position. Primary keys break ordering ties.
+    /// Paginated eager queries require a primary key and window-function support.
     ///
     /// # Example
     ///
@@ -563,6 +720,12 @@ impl<M: Model> Select<M> {
         if !self.eager_loader.as_ref().is_some_and(|e| e.has_includes()) {
             tracing::trace!("No eager loading configured, falling back to regular all()");
             return self.all(cx, conn).await;
+        }
+
+        if self.has_eager_pagination() && M::PRIMARY_KEY.is_empty() {
+            return Outcome::Err(sqlmodel_core::Error::Custom(
+                "paginated eager loading requires a model primary key".to_string(),
+            ));
         }
 
         let (sql, params, join_info) = self.build_eager_with_dialect(conn.dialect());
@@ -683,6 +846,11 @@ impl<M: Model> Select<M> {
     /// this model and of each included relationship aliased as
     /// `table__column`, joined with `LEFT JOIN`s. Falls back to
     /// [`Self::build_with_dialect`] when nothing is included.
+    ///
+    /// # Panics
+    ///
+    /// Panics when pagination is requested for a model without a primary key.
+    /// [`Self::all_eager`] returns an error for that configuration before SQL.
     pub fn build_eager_sql_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
         if !self.eager_loader.as_ref().is_some_and(|e| e.has_includes()) {
             return self.build_with_dialect(dialect);
@@ -2540,6 +2708,132 @@ mod tests {
     }
 
     #[test]
+    fn eager_pagination_keeps_qualifying_joins_and_bindings_inside_the_page() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let hero = dialect.quote_table("heroes");
+            let team = dialect.quote_table("teams");
+            let scores = dialect.quote_table("scores");
+            let id = dialect.quote_identifier("id");
+            let name = dialect.quote_identifier("name");
+            let grouped_columns = [format!("{hero}.{id}"), format!("{hero}.{name}")];
+            let query = Select::<EagerHero>::new()
+                .eager(EagerLoader::new().include("team"))
+                .join(Join::inner(
+                    "scores",
+                    Expr::qualified("heroes", "id")
+                        .eq(Expr::qualified("scores", "hero_id"))
+                        .and(Expr::qualified("scores", "points").ge(7)),
+                ))
+                .filter(Expr::qualified("heroes", "id").gt(10))
+                .group_by(&[&grouped_columns[0], &grouped_columns[1]])
+                .having(Expr::count_star().gt(3))
+                .distinct()
+                .order_by(Expr::qualified("heroes", "name").eq("priority").desc())
+                .limit(2)
+                .offset(1);
+            let (sql, params) = query.build_eager_sql_with_dialect(dialect);
+
+            // The ordering expression precedes FROM in the candidate SELECT.
+            // Repeated ordering of aliases must not add duplicate bindings.
+            assert_eq!(
+                params,
+                vec![
+                    Value::from("priority"),
+                    Value::Int(7),
+                    Value::Int(10),
+                    Value::Int(3)
+                ]
+            );
+            assert_eq!(sql.matches(&format!("{hero}.{name} =")).count(), 1);
+            assert!(sql.contains(&format!("{hero}.{name} = {}", dialect.placeholder(1))));
+            assert!(sql.contains(&format!(
+                "{}.{} >= {}",
+                scores,
+                dialect.quote_identifier("points"),
+                dialect.placeholder(2)
+            )));
+            assert!(sql.contains(&format!("WHERE {hero}.{id} > {}", dialect.placeholder(3))));
+            assert!(sql.contains(&format!("HAVING COUNT(*) > {}", dialect.placeholder(4))));
+            assert!(sql.contains(&format!("SELECT DISTINCT {hero}.{id} AS")));
+            assert!(sql.contains(&format!("GROUP BY {hero}.{id}, {hero}.{name}")));
+            assert_eq!(sql.matches(&format!("INNER JOIN {scores}")).count(), 1);
+            assert_eq!(sql.matches(&format!("LEFT JOIN {team}")).count(), 2);
+            let page_end = sql.find("LIMIT 2 OFFSET 1").unwrap();
+            let hydration_join = sql.rfind(&format!("LEFT JOIN {team}")).unwrap();
+            assert!(page_end < hydration_join);
+            assert!(sql.ends_with(&format!(
+                "ORDER BY {}.{} DESC, {}.{} ASC",
+                dialect.quote_identifier("__sqlmodel_eager_page"),
+                dialect.quote_identifier("__eager_order_0"),
+                dialect.quote_identifier("__sqlmodel_eager_page"),
+                dialect.quote_identifier("__eager_key_0")
+            )));
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct EagerComposite;
+
+    impl Model for EagerComposite {
+        // Also exercise a table colliding with the preferred page alias.
+        const TABLE_NAME: &'static str = "__sqlmodel_eager_page";
+        const PRIMARY_KEY: &'static [&'static str] = &["tenant", "local_id"];
+        const RELATIONSHIPS: &'static [RelationshipInfo] = EagerHero::RELATIONSHIPS;
+
+        fn fields() -> &'static [FieldInfo] {
+            static FIELDS: &[FieldInfo] = &[
+                FieldInfo::new("tenant", "tenant", sqlmodel_core::SqlType::BigInt),
+                FieldInfo::new("local_id", "local_id", sqlmodel_core::SqlType::BigInt),
+                FieldInfo::new("team_id", "team_id", sqlmodel_core::SqlType::BigInt),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            Vec::new()
+        }
+
+        fn from_row(_row: &Row) -> Result<Self> {
+            Err(Error::Custom("not used in tests".to_string()))
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            Vec::new()
+        }
+
+        fn is_new(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn eager_pagination_keeps_the_complete_parent_key_and_avoids_alias_collisions() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, params) = Select::<EagerComposite>::new()
+                .eager(EagerLoader::new().include("team"))
+                .limit(0)
+                .build_eager_sql_with_dialect(dialect);
+            let table = dialect.quote_table(EagerComposite::TABLE_NAME);
+            let alias = dialect.quote_identifier("__sqlmodel_eager_page_");
+            let key0 = dialect.quote_identifier("__eager_key_0");
+            let key1 = dialect.quote_identifier("__eager_key_1");
+            assert!(sql.contains(&format!("PARTITION BY {key0}, {key1}")));
+            assert!(sql.contains("LIMIT 0) AS"));
+            for (column, key) in [("tenant", &key0), ("local_id", &key1)] {
+                let column = dialect.quote_identifier(column);
+                let comparison = if dialect == Dialect::Mysql {
+                    format!("(({table}.{column}) <=> ({alias}.{key}))")
+                } else {
+                    format!("{table}.{column} IS NOT DISTINCT FROM {alias}.{key}")
+                };
+                assert!(sql.contains(&comparison), "{sql}");
+            }
+            assert!(sql.ends_with(&format!("ORDER BY {alias}.{key0} ASC, {alias}.{key1} ASC")));
+            assert!(params.is_empty());
+        }
+    }
+
+    #[test]
     fn test_select_eager_no_includes_fallback() {
         // Eager loader with no includes
         let loader = EagerLoader::<EagerHero>::new();
@@ -2808,7 +3102,12 @@ mod tests {
                 .offset(2)
                 .build_eager_sql_with_dialect(dialect);
             assert!(eager.0.contains("LEFT JOIN"));
-            assert!(eager.0.ends_with(pagination));
+            assert!(eager.0.contains(&format!("{pagination}) AS")));
+            assert!(eager.0.ends_with(&format!(
+                "ORDER BY {}.{} ASC",
+                dialect.quote_identifier("__sqlmodel_eager_page"),
+                dialect.quote_identifier("__eager_key_0")
+            )));
             assert!(eager.1.is_empty());
 
             let concrete = Select::<ConcreteBase>::new()

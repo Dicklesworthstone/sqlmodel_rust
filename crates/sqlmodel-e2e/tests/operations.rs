@@ -24,6 +24,8 @@ struct Team {
     /// One-to-many, hydrated by `all_eager`.
     #[sqlmodel(relationship(model = "Player", foreign_key = "team_id"))]
     players: RelatedMany<Player>,
+    #[sqlmodel(relationship(model = "TeamBadge", foreign_key = "team_id"))]
+    badges: RelatedMany<TeamBadge>,
 }
 
 #[derive(sqlmodel::Model, Debug, Clone)]
@@ -41,14 +43,25 @@ struct Player {
     team: Lazy<Team>,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_team_badges")]
+struct TeamBadge {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "e2e_ops_teams.id")]
+    team_id: i64,
+}
+
 const TEAMS: &str = <Team as Model>::TABLE_NAME;
 const PLAYERS: &str = <Player as Model>::TABLE_NAME;
+const BADGES: &str = <TeamBadge as Model>::TABLE_NAME;
 
 fn team(id: i64, name: &str) -> Team {
     Team {
         id,
         name: name.into(),
         players: RelatedMany::new("team_id"),
+        badges: RelatedMany::new("team_id"),
     }
 }
 
@@ -106,13 +119,43 @@ fn team_ids_named(name: &str) -> sqlmodel::SelectQuery {
         .into_query()
 }
 
+fn assert_complete_eager_teams(teams: &[Team], expected: &[i64], label: &str) {
+    assert_eq!(
+        teams.iter().map(|team| team.id).collect::<Vec<_>>(),
+        expected,
+        "{label}"
+    );
+    for team in teams {
+        assert!(
+            team.players.is_loaded(),
+            "{label}: team {} players not loaded",
+            team.id
+        );
+        let mut actual: Vec<_> = team.players.iter().map(|player| player.id).collect();
+        actual.sort_unstable();
+        let expected_players: Vec<_> = (1..=99).filter(|id| (id - 1) % 3 + 1 == team.id).collect();
+        assert_eq!(
+            actual, expected_players,
+            "{label}: team {} incomplete players",
+            team.id
+        );
+        assert!(
+            team.players
+                .iter()
+                .all(|player| player.team_id == Some(team.id)),
+            "{label}: team {} received another team's player",
+            team.id
+        );
+    }
+}
+
 struct Operations;
 
 impl Scenario for Operations {
     async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
         let d = driver.name();
         let dialect = driver.dialect();
-        for table in [PLAYERS, TEAMS] {
+        for table in [BADGES, PLAYERS, TEAMS] {
             let quoted = dialect.quote_identifier(table);
             expect_outcome(
                 conn.execute(cx, &format!("DROP TABLE IF EXISTS {quoted}"), &[])
@@ -124,6 +167,7 @@ impl Scenario for Operations {
             .dialect(dialect)
             .create_table::<Team>()
             .create_table::<Player>()
+            .create_table::<TeamBadge>()
             .build()
         {
             expect_outcome(
@@ -228,6 +272,16 @@ impl Scenario for Operations {
             100,
             "{d}"
         );
+        for id in 1..=6 {
+            let badge = TeamBadge {
+                id,
+                team_id: (id - 1) / 2 + 1,
+            };
+            expect_outcome(
+                insert!(&badge).execute(cx, conn).await,
+                &format!("{d}: seed badge {id}"),
+            );
+        }
 
         // ---- RETURNING -----------------------------------------------------
         if driver.supports_returning() {
@@ -382,6 +436,121 @@ impl Scenario for Operations {
             );
         }
 
+        // Pagination counts parents, even when a single parent fans out to
+        // more joined rows than the requested page size. The empty team is
+        // retained, and every returned relationship is completely loaded.
+        for (limit, offset, expected) in [
+            (Some(2), 0, vec![1, 2]),
+            (Some(2), 1, vec![2, 3]),
+            (Some(1), 2, vec![3]),
+            (Some(2), 3, vec![4]),
+            (Some(0), 0, vec![]),
+            (Some(2), 99, vec![]),
+            (None, 1, vec![2, 3, 4]),
+            (None, 0, vec![1, 2, 3, 4]),
+        ] {
+            let mut query = select!(Team)
+                .eager(EagerLoader::new().include("players"))
+                .order_by(Expr::qualified(TEAMS, "id").asc())
+                .offset(offset);
+            if let Some(limit) = limit {
+                query = query.limit(limit);
+            }
+            let label = format!("{d}: eager page limit={limit:?} offset={offset}");
+            let page = expect_outcome(query.all_eager(cx, conn).await, &label);
+            assert_complete_eager_teams(&page, &expected, &label);
+        }
+
+        // A bound sort expression is projected before WHERE bindings and is
+        // reused by the page and final hydration order without rebinding.
+        let page = expect_outcome(
+            select!(Team)
+                .eager(EagerLoader::new().include("players"))
+                .filter(Expr::qualified(TEAMS, "id").le(3))
+                .order_by(Expr::qualified(TEAMS, "name").eq("navy").desc())
+                .order_by(Expr::qualified(TEAMS, "id").desc())
+                .limit(2)
+                .offset(1)
+                .all_eager(cx, conn)
+                .await,
+            &format!("{d}: eager bound order"),
+        );
+        assert_complete_eager_teams(&page, &[3, 1], &format!("{d}: eager bound order"));
+
+        let page = expect_outcome(
+            select!(Team)
+                .eager(EagerLoader::new().include("players").include("badges"))
+                .order_by(Expr::qualified(TEAMS, "id").asc())
+                .limit(2)
+                .offset(1)
+                .all_eager(cx, conn)
+                .await,
+            &format!("{d}: eager multiple collections"),
+        );
+        assert_complete_eager_teams(&page, &[2, 3], &format!("{d}: eager multiple collections"));
+        for team in page {
+            assert!(team.badges.is_loaded(), "{d}: badges not loaded");
+            let mut badges: Vec<_> = team.badges.iter().map(|badge| badge.id).collect();
+            badges.sort_unstable();
+            assert_eq!(
+                badges,
+                [team.id * 2 - 1, team.id * 2],
+                "{d}: incomplete badges"
+            );
+            assert!(
+                team.badges.iter().all(|badge| badge.team_id == team.id),
+                "{d}"
+            );
+        }
+
+        // Both the eager join and an explicit to-many join qualify parents.
+        // Neither may truncate hydration or multiply the number of parents
+        // consumed by OFFSET. Order by the explicit joined row stays in scope.
+        for distinct in [false, true] {
+            let mut query = select!(Team)
+                .eager(EagerLoader::new().include("players"))
+                .join(
+                    Join::inner(
+                        PLAYERS,
+                        Expr::qualified(TEAMS, "id")
+                            .eq(Expr::qualified("qualifying_players", "team_id"))
+                            .and(Expr::qualified("qualifying_players", "score").ge(90)),
+                    )
+                    .alias("qualifying_players"),
+                )
+                .filter(Expr::qualified(PLAYERS, "id").lt(20))
+                .order_by(Expr::qualified("qualifying_players", "id").desc())
+                .limit(2)
+                .offset(1);
+            if distinct {
+                query = query.distinct();
+            }
+            let label = format!("{d}: eager qualifying joins distinct={distinct}");
+            let page = expect_outcome(query.all_eager(cx, conn).await, &label);
+            assert_complete_eager_teams(&page, &[2, 1], &label);
+        }
+
+        // GROUP BY/HAVING and aggregate ordering belong to parent selection.
+        // Re-applying grouping while hydrating would discard child rows.
+        let grouped_key = format!(
+            "{}.{}",
+            dialect.quote_table(TEAMS),
+            dialect.quote_identifier("id")
+        );
+        let page = expect_outcome(
+            select!(Team)
+                .eager(EagerLoader::new().include("players"))
+                .group_by(&[&grouped_key])
+                .having(Expr::qualified(PLAYERS, "id").count().ge(33))
+                .order_by(Expr::qualified(PLAYERS, "score").sum().desc())
+                .limit(2)
+                .offset(1)
+                .all_eager(cx, conn)
+                .await,
+            &format!("{d}: eager grouped page"),
+        );
+        assert_complete_eager_teams(&page, &[2, 1], &format!("{d}: eager grouped page"));
+
         // ---- Explicit Join builder -----------------------------------------
         let navy = player_ids(
             cx,
@@ -519,7 +688,7 @@ impl Scenario for Operations {
         );
         assert_eq!(rows[0].get_named::<i64>("score").unwrap(), 1, "{d}");
 
-        for table in [PLAYERS, TEAMS] {
+        for table in [BADGES, PLAYERS, TEAMS] {
             let quoted = dialect.quote_identifier(table);
             expect_outcome(
                 conn.execute(cx, &format!("DROP TABLE IF EXISTS {quoted}"), &[])
