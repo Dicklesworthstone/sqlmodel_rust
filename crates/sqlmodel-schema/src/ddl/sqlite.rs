@@ -278,7 +278,7 @@ fn sanitize_temp_ident(s: &str) -> String {
 
 fn sqlite_recreate_table(
     new_table: &TableInfo,
-    tmp_old: &str,
+    replacement_name: &str,
     insert_cols: &[String],
     select_exprs: &[String],
 ) -> Vec<String> {
@@ -287,24 +287,34 @@ fn sqlite_recreate_table(
     // For SQLite we intentionally implement unique constraints via named unique indexes
     // (not table-level UNIQUE constraints) so we can DROP them later without table recreation.
     let mut create_table = new_table.clone();
+    create_table.name = replacement_name.to_string();
     create_table.unique_constraints.clear();
 
+    // Never rename the original table out of the way. Since SQLite 3.26,
+    // RENAME rewrites incoming foreign keys even with foreign_keys=OFF,
+    // leaving other tables referring to the temporary table after it is
+    // dropped. Build the replacement alongside the original instead, then
+    // drop the original and give the replacement its final name.
     let mut stmts = vec![
         "PRAGMA foreign_keys=OFF".to_string(),
         "BEGIN".to_string(),
-        generate_rename_table(table_name, tmp_old, Dialect::Sqlite),
         super::generate_create_table_with_if_not_exists(&create_table, Dialect::Sqlite, false),
     ];
 
     stmts.push(format!(
         "INSERT INTO {} ({}) SELECT {} FROM {}",
-        quote_identifier(table_name, Dialect::Sqlite),
+        quote_identifier(replacement_name, Dialect::Sqlite),
         insert_cols.join(", "),
         select_exprs.join(", "),
-        quote_identifier(tmp_old, Dialect::Sqlite)
+        quote_identifier(table_name, Dialect::Sqlite)
     ));
 
-    stmts.push(generate_drop_table(tmp_old, Dialect::Sqlite));
+    stmts.push(generate_drop_table(table_name, Dialect::Sqlite));
+    stmts.push(generate_rename_table(
+        replacement_name,
+        table_name,
+        Dialect::Sqlite,
+    ));
 
     for uk in &new_table.unique_constraints {
         let cols: Vec<String> = uk
@@ -350,7 +360,7 @@ fn sqlite_unique_effective_name(table: &str, uk: &UniqueConstraintInfo) -> Strin
 
 fn sqlite_add_primary_key_recreate(table: &TableInfo, pk_columns: &[String]) -> Vec<String> {
     let table_name = table.name.as_str();
-    let tmp_old = format!("__sqlmodel_old_{}_add_pk", sanitize_temp_ident(table_name));
+    let replacement_name = format!("__sqlmodel_new_{}_add_pk", sanitize_temp_ident(table_name));
 
     let mut new_table = table.clone();
     new_table.primary_key = pk_columns.to_vec();
@@ -364,12 +374,12 @@ fn sqlite_add_primary_key_recreate(table: &TableInfo, pk_columns: &[String]) -> 
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &tmp_old, &cols, &cols)
+    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_drop_primary_key_recreate(table: &TableInfo) -> Vec<String> {
     let table_name = table.name.as_str();
-    let tmp_old = format!("__sqlmodel_old_{}_drop_pk", sanitize_temp_ident(table_name));
+    let replacement_name = format!("__sqlmodel_new_{}_drop_pk", sanitize_temp_ident(table_name));
 
     let mut new_table = table.clone();
     new_table.primary_key.clear();
@@ -383,13 +393,13 @@ fn sqlite_drop_primary_key_recreate(table: &TableInfo) -> Vec<String> {
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &tmp_old, &cols, &cols)
+    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_add_foreign_key_recreate(table: &TableInfo, fk: &ForeignKeyInfo) -> Vec<String> {
     let table_name = table.name.as_str();
-    let tmp_old = format!(
-        "__sqlmodel_old_{}_add_fk_{}",
+    let replacement_name = format!(
+        "__sqlmodel_new_{}_add_fk_{}",
         sanitize_temp_ident(table_name),
         sanitize_temp_ident(&fk.column)
     );
@@ -405,13 +415,13 @@ fn sqlite_add_foreign_key_recreate(table: &TableInfo, fk: &ForeignKeyInfo) -> Ve
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &tmp_old, &cols, &cols)
+    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_drop_foreign_key_recreate(table: &TableInfo, name: &str) -> Vec<String> {
     let table_name = table.name.as_str();
-    let tmp_old = format!(
-        "__sqlmodel_old_{}_drop_fk_{}",
+    let replacement_name = format!(
+        "__sqlmodel_new_{}_drop_fk_{}",
         sanitize_temp_ident(table_name),
         sanitize_temp_ident(name)
     );
@@ -427,13 +437,13 @@ fn sqlite_drop_foreign_key_recreate(table: &TableInfo, name: &str) -> Vec<String
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &tmp_old, &cols, &cols)
+    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_drop_unique_recreate(table: &TableInfo, name: &str) -> Vec<String> {
     let table_name = table.name.as_str();
-    let tmp_old = format!(
-        "__sqlmodel_old_{}_drop_uk_{}",
+    let replacement_name = format!(
+        "__sqlmodel_new_{}_drop_uk_{}",
         sanitize_temp_ident(table_name),
         sanitize_temp_ident(name)
     );
@@ -449,7 +459,7 @@ fn sqlite_drop_unique_recreate(table: &TableInfo, name: &str) -> Vec<String> {
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &tmp_old, &cols, &cols)
+    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_drop_column_recreate(table: &TableInfo, drop_column: &str) -> Vec<String> {
@@ -482,8 +492,8 @@ fn sqlite_drop_column_recreate(table: &TableInfo, drop_column: &str) -> Vec<Stri
         )];
     }
 
-    let tmp_old = format!(
-        "__sqlmodel_old_{}_drop_{}",
+    let replacement_name = format!(
+        "__sqlmodel_new_{}_drop_{}",
         sanitize_temp_ident(table_name),
         sanitize_temp_ident(&drop_column)
     );
@@ -493,7 +503,7 @@ fn sqlite_drop_column_recreate(table: &TableInfo, drop_column: &str) -> Vec<Stri
         .iter()
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
-    sqlite_recreate_table(&new_table, &tmp_old, &cols, &cols)
+    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_alter_column_type_recreate(
@@ -502,8 +512,8 @@ fn sqlite_alter_column_type_recreate(
     to_type: &str,
 ) -> Vec<String> {
     let table_name = table.name.as_str();
-    let tmp_old = format!(
-        "__sqlmodel_old_{}_type_{}",
+    let replacement_name = format!(
+        "__sqlmodel_new_{}_type_{}",
         sanitize_temp_ident(table_name),
         sanitize_temp_ident(column)
     );
@@ -535,7 +545,7 @@ fn sqlite_alter_column_type_recreate(
         })
         .collect();
 
-    sqlite_recreate_table(&new_table, &tmp_old, &insert_cols, &select_exprs)
+    sqlite_recreate_table(&new_table, &replacement_name, &insert_cols, &select_exprs)
 }
 
 fn sqlite_alter_column_nullable_recreate(
@@ -544,8 +554,8 @@ fn sqlite_alter_column_nullable_recreate(
     to_nullable: bool,
 ) -> Vec<String> {
     let table_name = table.name.as_str();
-    let tmp_old = format!(
-        "__sqlmodel_old_{}_nullable_{}",
+    let replacement_name = format!(
+        "__sqlmodel_new_{}_nullable_{}",
         sanitize_temp_ident(table_name),
         sanitize_temp_ident(column)
     );
@@ -563,7 +573,7 @@ fn sqlite_alter_column_nullable_recreate(
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &tmp_old, &cols, &cols)
+    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
 }
 
 fn sqlite_alter_column_default_recreate(
@@ -572,8 +582,8 @@ fn sqlite_alter_column_default_recreate(
     to_default: Option<&str>,
 ) -> Vec<String> {
     let table_name = table.name.as_str();
-    let tmp_old = format!(
-        "__sqlmodel_old_{}_default_{}",
+    let replacement_name = format!(
+        "__sqlmodel_new_{}_default_{}",
         sanitize_temp_ident(table_name),
         sanitize_temp_ident(column)
     );
@@ -591,7 +601,7 @@ fn sqlite_alter_column_default_recreate(
         .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
         .collect();
 
-    sqlite_recreate_table(&new_table, &tmp_old, &cols, &cols)
+    sqlite_recreate_table(&new_table, &replacement_name, &cols, &cols)
 }
 
 // ============================================================================
@@ -762,7 +772,7 @@ mod tests {
         assert!(
             stmts
                 .iter()
-                .any(|s| s.contains("CREATE TABLE") && s.contains("\"heroes\""))
+                .any(|s| s.contains("CREATE TABLE \"__sqlmodel_new_heroes_drop_old_field\""))
         );
         assert!(
             stmts
@@ -802,7 +812,11 @@ mod tests {
         };
         let stmts = ddl.generate(&op);
 
-        assert!(stmts.iter().any(|s| s.contains("CREATE TABLE \"heroes\"")));
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("CREATE TABLE \"__sqlmodel_new_heroes_type_age\""))
+        );
         assert!(!stmts.iter().any(|s| s.contains("IF NOT EXISTS")));
         assert!(
             stmts

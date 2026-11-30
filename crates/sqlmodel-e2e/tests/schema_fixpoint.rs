@@ -8,8 +8,10 @@
 
 use asupersync::Cx;
 use sqlmodel::prelude::*;
-use sqlmodel_e2e::{DriverUnderTest, Scenario, expect_outcome, run_on_every_driver};
-use sqlmodel_schema::diff::schema_diff;
+use sqlmodel_e2e::{
+    DriverUnderTest, Scenario, expect_outcome, run_on_drivers, run_on_every_driver, unique_table,
+};
+use sqlmodel_schema::diff::{SchemaOperation, schema_diff};
 use sqlmodel_schema::{
     DatabaseSchema, Introspector, Migration, MigrationRunner, ModelTuple, generator_for_dialect,
 };
@@ -267,7 +269,7 @@ impl Scenario for Fixpoint {
         );
 
         // 4. Evolve again: `name` becomes nullable. On SQLite this is the
-        // table-recreation path (rename, create, copy, drop, re-index).
+        // table-recreation path (create, copy, drop, rename, re-index).
         let expected = <(Team, PlayerV3) as ModelTuple>::database_schema(dialect);
         let diff = schema_diff(&current, &expected);
         assert!(
@@ -717,4 +719,134 @@ fn schema_diff_migration_and_introspection_reach_a_fixpoint_on_every_available_d
     let cx = Cx::for_testing();
     let ran = run_on_every_driver(&cx, &Fixpoint);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+}
+
+/// Rebuilding a referenced table must leave both incoming and self-referential
+/// foreign keys pointing to its public name, on both apply and rollback.
+struct ReferencedTableRebuild;
+
+impl Scenario for ReferencedTableRebuild {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let parents = unique_table("e2e_rebuild_parents");
+        let children = unique_table("e2e_rebuild_children");
+        let history = unique_table("e2e_rebuild_history");
+        for sql in [
+            "PRAGMA foreign_keys=ON".to_string(),
+            format!(
+                "CREATE TABLE {parents} (id INTEGER PRIMARY KEY, \
+                 parent_id INTEGER REFERENCES {parents}(id) ON DELETE CASCADE, \
+                 name TEXT NOT NULL)"
+            ),
+            format!(
+                "CREATE TABLE {children} (id INTEGER PRIMARY KEY, \
+                 parent_id INTEGER NOT NULL REFERENCES {parents}(id) ON DELETE CASCADE)"
+            ),
+            format!("INSERT INTO {parents} VALUES (1, NULL, 'root'), (2, 1, 'leaf')"),
+            format!("INSERT INTO {children} VALUES (1, 1)"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, &format!("{d}: {sql}"));
+        }
+
+        let before = expect_outcome(
+            Introspector::new(Dialect::Sqlite)
+                .table_info(cx, conn, &parents)
+                .await,
+            &format!("{d}: introspect referenced parent"),
+        );
+        let column = before
+            .columns
+            .iter()
+            .find(|column| column.name == "name")
+            .expect("name column")
+            .clone();
+        let operation = SchemaOperation::AlterColumnNullable {
+            table: parents.clone(),
+            column,
+            from_nullable: false,
+            to_nullable: true,
+            table_info: Some(before),
+        };
+        let ddl = generator_for_dialect(Dialect::Sqlite);
+        let mut migration =
+            Migration::from_operations(&[operation], &*ddl, "relax referenced parent");
+        migration.id = "0001_rebuild".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, &format!("{d}: rebuild"));
+
+        for phase in ["after apply", "after rollback"] {
+            if phase == "after rollback" {
+                expect_outcome(runner.rollback(cx, conn).await, &format!("{d}: rollback"));
+            }
+            for table in [&parents, &children] {
+                let keys = expect_outcome(
+                    conn.query(cx, &format!("PRAGMA foreign_key_list({table})"), &[])
+                        .await,
+                    &format!("{d}: {phase}: foreign keys on {table}"),
+                );
+                assert_eq!(keys.len(), 1, "{d}: {phase}: {table}");
+                assert_eq!(
+                    keys[0].get_as::<String>(2).unwrap(),
+                    parents,
+                    "{d}: {phase}: foreign key must not reference the discarded table"
+                );
+            }
+            let violations = expect_outcome(
+                conn.query(cx, "PRAGMA foreign_key_check", &[]).await,
+                &format!("{d}: {phase}: foreign key check"),
+            );
+            assert!(violations.is_empty(), "{d}: {phase}: {violations:?}");
+            assert_eq!(count(cx, conn, &parents, phase).await, 2, "{d}: {phase}");
+            assert_eq!(count(cx, conn, &children, phase).await, 1, "{d}: {phase}");
+
+            // Exercise the constraint rather than only comparing introspection.
+            expect_outcome(
+                conn.execute(cx, &format!("INSERT INTO {children} VALUES (2, 1)"), &[])
+                    .await,
+                &format!("{d}: {phase}: valid child insert"),
+            );
+            assert!(
+                matches!(
+                    conn.execute(cx, &format!("INSERT INTO {children} VALUES (3, 999)"), &[])
+                        .await,
+                    Outcome::Err(_)
+                ),
+                "{d}: {phase}: orphan child must still be rejected"
+            );
+            expect_outcome(
+                conn.execute(cx, &format!("DELETE FROM {children} WHERE id=2"), &[])
+                    .await,
+                &format!("{d}: {phase}: remove probe child"),
+            );
+        }
+
+        expect_outcome(
+            conn.execute(cx, &format!("DELETE FROM {parents} WHERE id=1"), &[])
+                .await,
+            &format!("{d}: delete root with cascades"),
+        );
+        assert_eq!(count(cx, conn, &parents, "self cascade").await, 0, "{d}");
+        assert_eq!(
+            count(cx, conn, &children, "incoming cascade").await,
+            0,
+            "{d}"
+        );
+        for table in [&children, &parents, &history] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                &format!("{d}: cleanup {table}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_table_rebuild_preserves_incoming_and_self_references() {
+    let cx = Cx::for_testing();
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() == Dialect::Sqlite)
+        .collect();
+    let ran = run_on_drivers(&cx, &drivers, &ReferencedTableRebuild);
+    assert_eq!(ran.len(), 3, "{ran:?}");
 }
