@@ -3147,6 +3147,8 @@ impl<C: Connection> Session<C> {
     /// This method collects all FK values, executes a single query, and populates
     /// each Lazy field. This prevents the N+1 query problem when iterating over
     /// a collection and accessing lazy relationships.
+    /// All rows must decode successfully before relationships or the identity map
+    /// are updated. A malformed row returns its error and preserves existing state.
     ///
     /// # Example
     ///
@@ -3239,64 +3241,59 @@ impl<C: Connection> Session<C> {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        // Convert rows to objects and build PK hash -> object lookup
+        // Decode the entire batch before changing either the identity map or
+        // caller-owned caches. A bad suffix must not publish a valid prefix.
+        let hydrated = match rows.iter().map(T::from_row).collect::<Result<Vec<_>, _>>() {
+            Ok(objects) => objects,
+            Err(error) => return Outcome::Err(error),
+        };
+
+        // Build PK hash -> object lookup, preserving pending local writes.
         let mut lookup: HashMap<u64, T> = HashMap::new();
-        for row in &rows {
-            match T::from_row(row) {
-                Ok(obj) => {
-                    let pk_values = obj.primary_key_value();
-                    let pk_hash = hash_values(&pk_values);
+        for obj in hydrated {
+            let pk_values = obj.primary_key_value();
+            let pk_hash = hash_values(&pk_values);
+            let key = ObjectKey::from_pk::<T>(&pk_values);
 
-                    // Add to session identity map
-                    let key = ObjectKey::from_pk::<T>(&pk_values);
-
-                    // Resolving a foreign key must not undo pending writes
-                    // when this batch reads the pre-flush database row.
-                    if let Some(tracked) = self.identity_map.get(&key) {
-                        if tracked.state == ObjectState::Deleted {
-                            continue;
-                        }
-                        if (tracked.state == ObjectState::New || self.pending_dirty.contains(&key))
-                            && let Some(local) = tracked.object.downcast_ref::<T>()
-                        {
-                            lookup.insert(pk_hash, local.clone());
-                            continue;
-                        }
-                    }
-
-                    // Extract column data from the model while we have the concrete type
-                    let row_data = obj.to_row();
-                    let column_names: Vec<&'static str> =
-                        row_data.iter().map(|(name, _)| *name).collect();
-                    let values: Vec<Value> = row_data.into_iter().map(|(_, v)| v).collect();
-
-                    // Serialize values for dirty checking (must match format used in flush)
-                    let serialized = serde_json::to_vec(&values).ok();
-
-                    let tracked = TrackedObject {
-                        object: Box::new(obj.clone()),
-                        insert_tracking: self
-                            .identity_map
-                            .get(&key)
-                            .and_then(|t| t.insert_tracking),
-                        original_state: serialized,
-                        state: ObjectState::Persistent,
-                        table_name: T::TABLE_NAME,
-                        column_names,
-                        values,
-                        pk_columns: T::PRIMARY_KEY.to_vec(),
-                        pk_values: pk_values.clone(),
-                        relationships: T::RELATIONSHIPS,
-                        fields: T::fields(),
-                        expired_attributes: None,
-                    };
-                    self.identity_map.insert(key, tracked);
-
-                    // Add to lookup
-                    lookup.insert(pk_hash, obj);
+            // Resolving a foreign key must not undo pending writes
+            // when this batch reads the pre-flush database row.
+            if let Some(tracked) = self.identity_map.get(&key) {
+                if tracked.state == ObjectState::Deleted {
+                    continue;
                 }
-                Err(_) => continue,
+                if (tracked.state == ObjectState::New || self.pending_dirty.contains(&key))
+                    && let Some(local) = tracked.object.downcast_ref::<T>()
+                {
+                    lookup.insert(pk_hash, local.clone());
+                    continue;
+                }
             }
+
+            // Extract column data from the model while we have the concrete type
+            let row_data = obj.to_row();
+            let column_names: Vec<&'static str> = row_data.iter().map(|(name, _)| *name).collect();
+            let values: Vec<Value> = row_data.into_iter().map(|(_, v)| v).collect();
+
+            // Serialize values for dirty checking (must match format used in flush)
+            let serialized = serde_json::to_vec(&values).ok();
+
+            let tracked = TrackedObject {
+                object: Box::new(obj.clone()),
+                insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
+                original_state: serialized,
+                state: ObjectState::Persistent,
+                table_name: T::TABLE_NAME,
+                column_names,
+                values,
+                pk_columns: T::PRIMARY_KEY.to_vec(),
+                pk_values: pk_values.clone(),
+                relationships: T::RELATIONSHIPS,
+                fields: T::fields(),
+                expired_attributes: None,
+            };
+            self.identity_map.insert(key, tracked);
+
+            lookup.insert(pk_hash, obj);
         }
 
         // Populate each Lazy field
@@ -3373,6 +3370,9 @@ impl<C: Connection> Session<C> {
     ///
     /// This is the generalized form of `load_many_to_many` that supports composite parent and/or
     /// child primary keys via `LinkTableInfo::composite(...)`.
+    /// Parent tuples must match the link table's local-column count. Invalid tuples,
+    /// missing parent aliases, and child decoding failures return an error before
+    /// any collection or parent-key metadata is updated.
     #[tracing::instrument(level = "debug", skip(self, cx, objects, accessor, parent_pk))]
     pub async fn load_many_to_many_pk<P, Child, FA, FP>(
         &mut self,
@@ -3431,6 +3431,15 @@ impl<C: Connection> Session<C> {
                 Child::PRIMARY_KEY.len()
             )));
         }
+        for pk in &pk_tuples {
+            if pk.len() != local_cols.len() {
+                return Outcome::Err(Error::Custom(format!(
+                    "parent_pk len ({}) must match link_table local cols len ({})",
+                    pk.len(),
+                    local_cols.len()
+                )));
+            }
+        }
 
         let child_table = dialect.quote_identifier(Child::TABLE_NAME);
         let link_table_q = dialect.quote_identifier(link_table.table_name);
@@ -3474,9 +3483,7 @@ impl<C: Connection> Session<C> {
         let (where_sql, params) = if local_cols.len() == 1 {
             let mut params: Vec<Value> = Vec::with_capacity(pk_tuples.len());
             for t in &pk_tuples {
-                if let Some(v) = t.first() {
-                    params.push(v.clone());
-                }
+                params.push(t[0].clone());
             }
             let placeholders: Vec<String> =
                 (1..=params.len()).map(|i| dialect.placeholder(i)).collect();
@@ -3487,16 +3494,9 @@ impl<C: Connection> Session<C> {
             );
             (where_sql, params)
         } else {
-            let mut tuples: Vec<Vec<Value>> = Vec::with_capacity(pk_tuples.len());
-            for t in &pk_tuples {
-                if t.len() == local_cols.len() {
-                    tuples.push(t.clone());
-                }
-            }
-
-            let mut params: Vec<Value> = Vec::with_capacity(tuples.len() * local_cols.len());
+            let mut params: Vec<Value> = Vec::with_capacity(pk_tuples.len() * local_cols.len());
             let mut idx = 1;
-            let tuple_sql: Vec<String> = tuples
+            let tuple_sql: Vec<String> = pk_tuples
                 .iter()
                 .map(|t| {
                     for v in t {
@@ -3539,32 +3539,25 @@ impl<C: Connection> Session<C> {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        // Group children by parent PK
+        // Validate and group the entire result before populating any collection.
         let mut by_parent: HashMap<u64, Vec<Child>> = HashMap::new();
         for row in &rows {
-            // Extract the parent PK tuple from the __parent_pk{N} aliases.
+            // Every component is required to map a child back to its parent.
             let mut parent_tuple: Vec<Value> = Vec::with_capacity(local_cols.len());
-            let mut missing = false;
             for i in 0..local_cols.len() {
                 let col = format!("__parent_pk{}", i);
-                let Some(v) = row.get_by_name(&col) else {
-                    missing = true;
-                    break;
+                let value = match row.get_named::<Value>(&col) {
+                    Ok(value) => value,
+                    Err(error) => return Outcome::Err(error),
                 };
-                parent_tuple.push(v.clone());
-            }
-            if missing {
-                continue;
+                parent_tuple.push(value);
             }
             let parent_pk_hash = hash_values(&parent_tuple);
-
-            // Parse the child model
-            match Child::from_row(row) {
-                Ok(child) => {
-                    by_parent.entry(parent_pk_hash).or_default().push(child);
-                }
-                Err(_) => continue,
-            }
+            let child = match Child::from_row(row) {
+                Ok(child) => child,
+                Err(error) => return Outcome::Err(error),
+            };
+            by_parent.entry(parent_pk_hash).or_default().push(child);
         }
 
         // Populate each RelatedMany field
@@ -3602,6 +3595,8 @@ impl<C: Connection> Session<C> {
     /// `SELECT *, <fk_col> AS __parent_pk FROM <child_table> WHERE <fk_col> IN (...)`
     ///
     /// and then groups results per parent PK to populate each `RelatedMany`.
+    /// Missing parent aliases and child decoding failures leave all collections,
+    /// parent-key metadata, and the identity map unchanged.
     #[tracing::instrument(level = "debug", skip(self, cx, objects, accessor, parent_pk))]
     pub async fn load_one_to_many<P, Child, FA, FP>(
         &mut self,
@@ -3622,6 +3617,7 @@ impl<C: Connection> Session<C> {
         // Collect parent PKs for objects that still need loading.
         let mut pks: Vec<Value> = Vec::new();
         let mut pk_by_index: Vec<(usize, Value)> = Vec::new();
+        let mut empty_parent_indices = Vec::new();
         for (idx, obj) in objects.iter_mut().enumerate() {
             let pk = parent_pk(&*obj);
             let related = accessor(obj);
@@ -3629,11 +3625,9 @@ impl<C: Connection> Session<C> {
                 continue;
             }
 
-            related.set_parent_pk(pk.clone());
-
             if matches!(pk, Value::Null) {
-                // Unsaved parent: empty collection, mark loaded.
-                let _ = related.set_loaded(Vec::new());
+                // Defer even an unsaved parent's empty cache until the batch succeeds.
+                empty_parent_indices.push(idx);
                 continue;
             }
 
@@ -3650,6 +3644,11 @@ impl<C: Connection> Session<C> {
         );
 
         if pks.is_empty() {
+            for idx in empty_parent_indices {
+                let related = accessor(&mut objects[idx]);
+                related.set_parent_pk(Value::Null);
+                let _ = related.set_loaded(Vec::new());
+            }
             return Outcome::Ok(0);
         }
 
@@ -3673,53 +3672,63 @@ impl<C: Connection> Session<C> {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        // Group by parent PK
-        let mut by_parent: HashMap<u64, Vec<Child>> = HashMap::new();
+        // Validate aliases and hydrate every child before publishing any result.
+        let mut hydrated = Vec::with_capacity(rows.len());
         for row in &rows {
-            let parent_pk_value: Value = match row.get_by_name("__parent_pk") {
-                Some(v) => v.clone(),
-                None => continue,
+            let parent_pk_value = match row.get_named::<Value>("__parent_pk") {
+                Ok(value) => value,
+                Err(error) => return Outcome::Err(error),
             };
             let parent_pk_hash = hash_values(std::slice::from_ref(&parent_pk_value));
-            match Child::from_row(row) {
-                Ok(child) => {
-                    // Add to session identity map so later `get()` calls can reuse loaded instances.
-                    let pk_values = child.primary_key_value();
-                    let key = ObjectKey::from_pk::<Child>(&pk_values);
-
-                    self.identity_map.entry(key).or_insert_with(|| {
-                        // Extract column data from the model while we have the concrete type
-                        let row_data = child.to_row();
-                        let column_names: Vec<&'static str> =
-                            row_data.iter().map(|(name, _)| *name).collect();
-                        let values: Vec<Value> = row_data.into_iter().map(|(_, v)| v).collect();
-
-                        // Serialize values for dirty checking (must match format used in flush)
-                        let serialized = serde_json::to_vec(&values).ok();
-
-                        TrackedObject {
-                            object: Box::new(child.clone()),
-                            insert_tracking: None,
-                            original_state: serialized,
-                            state: ObjectState::Persistent,
-                            table_name: Child::TABLE_NAME,
-                            column_names,
-                            values,
-                            pk_columns: Child::PRIMARY_KEY.to_vec(),
-                            pk_values: pk_values.clone(),
-                            relationships: Child::RELATIONSHIPS,
-                            fields: Child::fields(),
-                            expired_attributes: None,
-                        }
-                    });
-
-                    by_parent.entry(parent_pk_hash).or_default().push(child);
-                }
-                Err(_) => continue,
-            }
+            let child = match Child::from_row(row) {
+                Ok(child) => child,
+                Err(error) => return Outcome::Err(error),
+            };
+            hydrated.push((parent_pk_hash, child));
         }
 
-        // Populate each RelatedMany.
+        // Group by parent PK and enroll the successfully decoded batch.
+        let mut by_parent: HashMap<u64, Vec<Child>> = HashMap::new();
+        for (parent_pk_hash, child) in hydrated {
+            // Add to session identity map so later `get()` calls can reuse loaded instances.
+            let pk_values = child.primary_key_value();
+            let key = ObjectKey::from_pk::<Child>(&pk_values);
+
+            self.identity_map.entry(key).or_insert_with(|| {
+                // Extract column data from the model while we have the concrete type
+                let row_data = child.to_row();
+                let column_names: Vec<&'static str> =
+                    row_data.iter().map(|(name, _)| *name).collect();
+                let values: Vec<Value> = row_data.into_iter().map(|(_, v)| v).collect();
+
+                // Serialize values for dirty checking (must match format used in flush)
+                let serialized = serde_json::to_vec(&values).ok();
+
+                TrackedObject {
+                    object: Box::new(child.clone()),
+                    insert_tracking: None,
+                    original_state: serialized,
+                    state: ObjectState::Persistent,
+                    table_name: Child::TABLE_NAME,
+                    column_names,
+                    values,
+                    pk_columns: Child::PRIMARY_KEY.to_vec(),
+                    pk_values: pk_values.clone(),
+                    relationships: Child::RELATIONSHIPS,
+                    fields: Child::fields(),
+                    expired_attributes: None,
+                }
+            });
+
+            by_parent.entry(parent_pk_hash).or_default().push(child);
+        }
+
+        // Populate each RelatedMany only after the entire result is valid.
+        for idx in empty_parent_indices {
+            let related = accessor(&mut objects[idx]);
+            related.set_parent_pk(Value::Null);
+            let _ = related.set_loaded(Vec::new());
+        }
         let mut loaded_count = 0;
         for (idx, pk) in pk_by_index {
             let pk_hash = hash_values(std::slice::from_ref(&pk));
@@ -3728,6 +3737,7 @@ impl<C: Connection> Session<C> {
             loaded_count += children.len();
 
             let related = accessor(&mut objects[idx]);
+            related.set_parent_pk(pk);
             let _ = related.set_loaded(children);
         }
 
@@ -6455,6 +6465,112 @@ mod tests {
     }
 
     #[test]
+    fn load_many_rejects_malformed_rows_without_publishing_a_valid_prefix() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+
+        for malformed in [
+            Row::new(vec!["id".into()], vec![Value::BigInt(2)]),
+            Row::new(
+                vec!["id".into(), "name".into()],
+                vec![Value::BigInt(2), Value::BigInt(99)],
+            ),
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                let original =
+                    unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).expect("existing team");
+                let key = ObjectKey::from_model(&original);
+                let heroes = [
+                    Hero {
+                        id: Some(1),
+                        team: Lazy::from_fk(1_i64),
+                    },
+                    Hero {
+                        id: Some(2),
+                        team: Lazy::from_fk(3_i64),
+                    },
+                    Hero {
+                        id: Some(3),
+                        team: Lazy::from_fk(2_i64),
+                    },
+                    Hero {
+                        id: Some(4),
+                        team: Lazy::empty(),
+                    },
+                ];
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                    Row::new(
+                        vec!["id".into(), "name".into()],
+                        vec![Value::BigInt(1), Value::Text("Changed on server".into())],
+                    ),
+                    Row::new(
+                        vec!["id".into(), "name".into()],
+                        vec![Value::BigInt(3), Value::Text("Third team".into())],
+                    ),
+                    malformed,
+                ]));
+
+                assert!(matches!(
+                    session.load_many::<Hero, Team, _>(&cx, &heroes, |hero| &hero.team).await,
+                    Outcome::Err(Error::Type(error)) if error.column.as_deref() == Some("name")
+                ));
+                assert!(heroes.iter().all(|hero| !hero.team.is_loaded()));
+                assert_eq!(session.tracked_count(), 1, "valid prefix was not enrolled");
+                assert_eq!(session.tracked::<Team>(&key), Some(original));
+                assert!(
+                    !session
+                        .identity_map
+                        .contains_key(&ObjectKey::from_pk::<Team>(&[Value::BigInt(3)]))
+                );
+
+                // A corrected result can still populate every cache, including
+                // a genuinely missing foreign key and an empty relationship.
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                    Row::new(
+                        vec!["id".into(), "name".into()],
+                        vec![Value::Int(1), Value::Text("Changed on server".into())],
+                    ),
+                    Row::new(
+                        vec!["id".into(), "name".into()],
+                        vec![Value::SmallInt(3), Value::Text("Third team".into())],
+                    ),
+                ]));
+                assert_eq!(
+                    unwrap_outcome(
+                        session
+                            .load_many::<Hero, Team, _>(&cx, &heroes, |hero| &hero.team)
+                            .await
+                    ),
+                    2
+                );
+                assert_eq!(heroes[0].team.get().unwrap().name, "Changed on server");
+                assert_eq!(heroes[1].team.get().unwrap().name, "Third team");
+                assert!(heroes[2].team.get().is_none());
+                assert!(heroes[3].team.get().is_none());
+                assert!(heroes.iter().all(|hero| hero.team.is_loaded()));
+                assert_eq!(session.tracked_count(), 2);
+                assert_eq!(state.lock().unwrap().query_calls, 3);
+
+                assert_eq!(
+                    unwrap_outcome(
+                        session
+                            .load_many::<Hero, Team, _>(&cx, &heroes, |hero| &hero.team)
+                            .await
+                    ),
+                    0
+                );
+                assert_eq!(
+                    state.lock().unwrap().query_calls,
+                    3,
+                    "successful caches are reused"
+                );
+            });
+        }
+    }
+
+    #[test]
     fn test_load_many_single_query_and_populates_lazy() {
         let rt = RuntimeBuilder::current_thread()
             .build()
@@ -6796,6 +6912,223 @@ mod tests {
         fn is_new(&self) -> bool {
             self.id1.is_none() || self.id2.is_none()
         }
+    }
+
+    #[test]
+    fn one_to_many_rejects_bad_rows_without_changing_relationships_or_identity_map() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+
+        for (malformed, column) in [
+            (
+                Row::new(
+                    vec!["id".into(), "team_id".into(), "__parent_pk".into()],
+                    vec![
+                        Value::BigInt(102),
+                        Value::Text("invalid".into()),
+                        Value::BigInt(1),
+                    ],
+                ),
+                "team_id",
+            ),
+            (
+                Row::new(
+                    vec!["team_id".into(), "__parent_pk".into()],
+                    vec![Value::BigInt(1), Value::BigInt(1)],
+                ),
+                "id",
+            ),
+            (
+                Row::new(
+                    vec!["id".into(), "team_id".into()],
+                    vec![Value::BigInt(102), Value::BigInt(1)],
+                ),
+                "__parent_pk",
+            ),
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let mut teams = [
+                TeamWithHeroes {
+                    id: Some(1),
+                    heroes: sqlmodel_core::RelatedMany::with_parent_pk("team_id", 77_i64),
+                },
+                TeamWithHeroes {
+                    id: Some(2),
+                    heroes: sqlmodel_core::RelatedMany::new("team_id"),
+                },
+                TeamWithHeroes {
+                    id: None,
+                    heroes: sqlmodel_core::RelatedMany::new("team_id"),
+                },
+                TeamWithHeroes {
+                    id: Some(1),
+                    heroes: sqlmodel_core::RelatedMany::new("team_id"),
+                },
+            ];
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                Row::new(
+                    vec!["id".into(), "team_id".into(), "__parent_pk".into()],
+                    vec![Value::BigInt(101), Value::BigInt(1), Value::BigInt(1)],
+                ),
+                malformed,
+            ]));
+
+            rt.block_on(async {
+                assert!(matches!(
+                    session.load_one_to_many::<TeamWithHeroes, HeroChild, _, _>(
+                        &cx,
+                        &mut teams,
+                        |team| &mut team.heroes,
+                        |team| team.id.map_or(Value::Null, Value::BigInt),
+                    ).await,
+                    Outcome::Err(Error::Type(error)) if error.column.as_deref() == Some(column)
+                ));
+                assert!(teams.iter().all(|team| !team.heroes.is_loaded()));
+                assert_eq!(teams[0].heroes.parent_pk(), Some(&Value::BigInt(77)));
+                assert!(
+                    teams[1..]
+                        .iter()
+                        .all(|team| team.heroes.parent_pk().is_none())
+                );
+                assert_eq!(session.tracked_count(), 0, "valid prefix was not enrolled");
+
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                    Row::new(
+                        vec!["id".into(), "team_id".into(), "__parent_pk".into()],
+                        vec![Value::BigInt(101), Value::BigInt(1), Value::Int(1)],
+                    ),
+                    Row::new(
+                        vec!["id".into(), "team_id".into(), "__parent_pk".into()],
+                        vec![Value::BigInt(102), Value::BigInt(1), Value::SmallInt(1)],
+                    ),
+                ]));
+                assert_eq!(
+                    unwrap_outcome(
+                        session
+                            .load_one_to_many::<TeamWithHeroes, HeroChild, _, _>(
+                                &cx,
+                                &mut teams,
+                                |team| &mut team.heroes,
+                                |team| team.id.map_or(Value::Null, Value::BigInt),
+                            )
+                            .await
+                    ),
+                    4,
+                    "both instances of the same parent receive their children"
+                );
+                for index in [0, 3] {
+                    assert_eq!(
+                        teams[index]
+                            .heroes
+                            .iter()
+                            .map(|child| child.id)
+                            .collect::<Vec<_>>(),
+                        vec![Some(101), Some(102)]
+                    );
+                    assert_eq!(teams[index].heroes.parent_pk(), Some(&Value::BigInt(1)));
+                }
+                assert!(teams[1].heroes.get().unwrap().is_empty());
+                assert_eq!(teams[1].heroes.parent_pk(), Some(&Value::BigInt(2)));
+                assert!(teams[2].heroes.get().unwrap().is_empty());
+                assert_eq!(teams[2].heroes.parent_pk(), Some(&Value::Null));
+                assert_eq!(session.tracked_count(), 2);
+                let child = unwrap_outcome(session.get::<HeroChild>(&cx, 101_i64).await).unwrap();
+                assert_eq!(child.team_id, 1);
+                assert_eq!(
+                    state.lock().unwrap().query_calls,
+                    2,
+                    "children use the identity map"
+                );
+
+                assert_eq!(
+                    unwrap_outcome(
+                        session
+                            .load_one_to_many::<TeamWithHeroes, HeroChild, _, _>(
+                                &cx,
+                                &mut teams,
+                                |team| &mut team.heroes,
+                                |team| team.id.map_or(Value::Null, Value::BigInt),
+                            )
+                            .await
+                    ),
+                    0
+                );
+                assert_eq!(state.lock().unwrap().query_calls, 2);
+            });
+        }
+    }
+
+    #[test]
+    fn one_to_many_query_interruptions_leave_unsaved_parents_unloaded() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let mut teams = [
+            TeamWithHeroes {
+                id: Some(1),
+                heroes: sqlmodel_core::RelatedMany::new("team_id"),
+            },
+            TeamWithHeroes {
+                id: None,
+                heroes: sqlmodel_core::RelatedMany::new("team_id"),
+            },
+        ];
+
+        for terminal in [
+            RetryTerminal::Error,
+            RetryTerminal::Cancelled,
+            RetryTerminal::Panicked,
+        ] {
+            state.lock().unwrap().query_outcome =
+                Some(retry_terminal(terminal, "relationship query interrupted"));
+            assert_retry_terminal(
+                rt.block_on(session.load_one_to_many::<TeamWithHeroes, HeroChild, _, _>(
+                    &cx,
+                    &mut teams,
+                    |team| &mut team.heroes,
+                    |team| team.id.map_or(Value::Null, Value::BigInt),
+                )),
+                terminal,
+                "relationship query interrupted",
+            );
+            assert!(teams.iter().all(|team| !team.heroes.is_loaded()));
+            assert!(teams.iter().all(|team| team.heroes.parent_pk().is_none()));
+            assert_eq!(session.tracked_count(), 0);
+        }
+
+        state.lock().unwrap().stall_query = true;
+        let mut load = Box::pin(session.load_one_to_many::<TeamWithHeroes, HeroChild, _, _>(
+            &cx,
+            &mut teams,
+            |team| &mut team.heroes,
+            |team| team.id.map_or(Value::Null, Value::BigInt),
+        ));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(load.as_mut().poll(&mut context).is_pending());
+        drop(load);
+        assert!(teams.iter().all(|team| !team.heroes.is_loaded()));
+        assert!(teams.iter().all(|team| team.heroes.parent_pk().is_none()));
+        assert_eq!(session.tracked_count(), 0);
+
+        // An all-unsaved batch succeeds without dispatching a query, even when
+        // the connection would otherwise suspend.
+        assert_eq!(
+            unwrap_outcome(rt.block_on(
+                session.load_one_to_many::<TeamWithHeroes, HeroChild, _, _>(
+                    &cx,
+                    &mut teams[1..],
+                    |team| &mut team.heroes,
+                    |team| team.id.map_or(Value::Null, Value::BigInt),
+                )
+            )),
+            0
+        );
+        assert_eq!(state.lock().unwrap().query_calls, 4);
+        assert!(teams[1].heroes.get().unwrap().is_empty());
+        assert_eq!(teams[1].heroes.parent_pk(), Some(&Value::Null));
+        assert!(!teams[0].heroes.is_loaded());
     }
 
     #[test]
@@ -7203,7 +7536,11 @@ mod tests {
         const PRIMARY_KEY: &'static [&'static str] = &["id1", "id2"];
 
         fn fields() -> &'static [sqlmodel_core::FieldInfo] {
-            &[]
+            use sqlmodel_core::{FieldInfo, SqlType};
+            &[
+                FieldInfo::new("id1", "id1", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("id2", "id2", SqlType::BigInt).primary_key(true),
+            ]
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {
@@ -7213,8 +7550,11 @@ mod tests {
             ]
         }
 
-        fn from_row(_row: &Row) -> sqlmodel_core::Result<Self> {
-            Ok(Self { id1: 0, id2: 0 })
+        fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self {
+                id1: row.get_named("id1")?,
+                id2: row.get_named("id2")?,
+            })
         }
 
         fn primary_key_value(&self) -> Vec<Value> {
@@ -7798,6 +8138,245 @@ mod tests {
                     unwrap_outcome(run_bulk_write(&mut session, &cx, &models, update).await);
                 });
             }
+        }
+    }
+
+    #[test]
+    fn many_to_many_rejects_invalid_parent_tuple_lengths_before_querying() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let scalar_link = sqlmodel_core::LinkTableInfo::composite(
+            "mm_link",
+            &["parent_id1"],
+            &["child_id1", "child_id2"],
+        );
+        let composite_link = sqlmodel_core::LinkTableInfo::composite(
+            "mm_link",
+            &["parent_id1", "parent_id2"],
+            &["child_id1", "child_id2"],
+        );
+
+        for (link, valid_pk, invalid_pk) in [
+            (scalar_link, vec![Value::BigInt(1)], vec![]),
+            (
+                scalar_link,
+                vec![Value::BigInt(1)],
+                vec![Value::BigInt(3), Value::BigInt(4)],
+            ),
+            (
+                composite_link,
+                vec![Value::BigInt(1), Value::BigInt(2)],
+                vec![Value::BigInt(3)],
+            ),
+            (
+                composite_link,
+                vec![Value::BigInt(1), Value::BigInt(2)],
+                vec![Value::BigInt(3), Value::BigInt(4), Value::BigInt(5)],
+            ),
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let mut parents: Vec<_> = [(1, 2), (3, 4)]
+                .into_iter()
+                .map(|(id1, id2)| MmParentComposite {
+                    id1,
+                    id2,
+                    children: sqlmodel_core::RelatedMany::with_link_table(link),
+                })
+                .collect();
+            let original_pk = Value::Array(vec![Value::BigInt(77)]);
+            parents[0].children.set_parent_pk(original_pk.clone());
+
+            let result = rt.block_on(
+                session.load_many_to_many_pk::<MmParentComposite, MmChildComposite, _, _>(
+                    &cx,
+                    &mut parents,
+                    |parent| &mut parent.children,
+                    |parent| {
+                        if parent.id1 == 1 {
+                            valid_pk.clone()
+                        } else {
+                            invalid_pk.clone()
+                        }
+                    },
+                    &link,
+                ),
+            );
+            assert!(matches!(
+                result,
+                Outcome::Err(Error::Custom(message))
+                    if message.contains("parent_pk len") && message.contains("local cols len")
+            ));
+            assert_eq!(state.lock().unwrap().query_calls, 0);
+            assert!(parents.iter().all(|parent| !parent.children.is_loaded()));
+            assert_eq!(parents[0].children.parent_pk(), Some(&original_pk));
+            assert!(parents[1].children.parent_pk().is_none());
+            assert_eq!(session.tracked_count(), 0);
+        }
+    }
+
+    #[test]
+    fn many_to_many_rejects_bad_children_and_missing_composite_parent_aliases() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let link = sqlmodel_core::LinkTableInfo::composite(
+            "mm_link",
+            &["parent_id1", "parent_id2"],
+            &["child_id1", "child_id2"],
+        );
+
+        for (malformed, column) in [
+            (
+                Row::new(
+                    vec![
+                        "id1".into(),
+                        "id2".into(),
+                        "__parent_pk0".into(),
+                        "__parent_pk1".into(),
+                    ],
+                    vec![
+                        Value::BigInt(8),
+                        Value::Text("invalid".into()),
+                        Value::BigInt(1),
+                        Value::BigInt(2),
+                    ],
+                ),
+                "id2",
+            ),
+            (
+                Row::new(
+                    vec!["id1".into(), "__parent_pk0".into(), "__parent_pk1".into()],
+                    vec![Value::BigInt(8), Value::BigInt(1), Value::BigInt(2)],
+                ),
+                "id2",
+            ),
+            (
+                Row::new(
+                    vec!["id1".into(), "id2".into(), "__parent_pk0".into()],
+                    vec![Value::BigInt(8), Value::BigInt(10), Value::BigInt(1)],
+                ),
+                "__parent_pk1",
+            ),
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let mut parents: Vec<_> = [(1, 2), (3, 4), (1, 2)]
+                .into_iter()
+                .map(|(id1, id2)| MmParentComposite {
+                    id1,
+                    id2,
+                    children: sqlmodel_core::RelatedMany::with_link_table(link),
+                })
+                .collect();
+            let original_pk = Value::Array(vec![Value::BigInt(99), Value::BigInt(100)]);
+            parents[0].children.set_parent_pk(original_pk.clone());
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                Row::new(
+                    vec![
+                        "id1".into(),
+                        "id2".into(),
+                        "__parent_pk0".into(),
+                        "__parent_pk1".into(),
+                    ],
+                    vec![
+                        Value::BigInt(7),
+                        Value::BigInt(9),
+                        Value::BigInt(1),
+                        Value::BigInt(2),
+                    ],
+                ),
+                malformed,
+            ]));
+
+            rt.block_on(async {
+                assert!(matches!(
+                    session.load_many_to_many_pk::<MmParentComposite, MmChildComposite, _, _>(
+                        &cx,
+                        &mut parents,
+                        |parent| &mut parent.children,
+                        |parent| vec![Value::BigInt(parent.id1), Value::BigInt(parent.id2)],
+                        &link,
+                    ).await,
+                    Outcome::Err(Error::Type(error)) if error.column.as_deref() == Some(column)
+                ));
+                assert!(parents.iter().all(|parent| !parent.children.is_loaded()));
+                assert_eq!(parents[0].children.parent_pk(), Some(&original_pk));
+                assert!(
+                    parents[1..]
+                        .iter()
+                        .all(|parent| parent.children.parent_pk().is_none())
+                );
+                assert_eq!(session.tracked_count(), 0);
+
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                    Row::new(
+                        vec![
+                            "id1".into(),
+                            "id2".into(),
+                            "__parent_pk0".into(),
+                            "__parent_pk1".into(),
+                        ],
+                        vec![
+                            Value::BigInt(7),
+                            Value::BigInt(9),
+                            Value::Int(1),
+                            Value::SmallInt(2),
+                        ],
+                    ),
+                    Row::new(
+                        vec![
+                            "id1".into(),
+                            "id2".into(),
+                            "__parent_pk0".into(),
+                            "__parent_pk1".into(),
+                        ],
+                        vec![
+                            Value::BigInt(8),
+                            Value::BigInt(10),
+                            Value::SmallInt(1),
+                            Value::Int(2),
+                        ],
+                    ),
+                ]));
+                assert_eq!(
+                    unwrap_outcome(
+                        session
+                            .load_many_to_many_pk::<MmParentComposite, MmChildComposite, _, _>(
+                                &cx,
+                                &mut parents,
+                                |parent| &mut parent.children,
+                                |parent| vec![Value::BigInt(parent.id1), Value::BigInt(parent.id2)],
+                                &link,
+                            )
+                            .await
+                    ),
+                    4
+                );
+                for index in [0, 2] {
+                    assert_eq!(
+                        parents[index]
+                            .children
+                            .iter()
+                            .map(|child| (child.id1, child.id2))
+                            .collect::<Vec<_>>(),
+                        vec![(7, 9), (8, 10)]
+                    );
+                    assert_eq!(
+                        parents[index].children.parent_pk(),
+                        Some(&Value::Array(vec![Value::BigInt(1), Value::BigInt(2)]))
+                    );
+                }
+                assert!(parents[1].children.get().unwrap().is_empty());
+                assert_eq!(
+                    parents[1].children.parent_pk(),
+                    Some(&Value::Array(vec![Value::BigInt(3), Value::BigInt(4)]))
+                );
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.query_calls, 2);
+                let sql = guard.last_sql.as_deref().unwrap();
+                assert!(sql.contains("\"mm_children\".\"id1\""));
+                assert!(sql.contains("\"mm_children\".\"id2\""));
+            });
         }
     }
 
