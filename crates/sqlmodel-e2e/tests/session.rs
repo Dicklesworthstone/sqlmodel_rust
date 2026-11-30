@@ -416,6 +416,27 @@ impl OwnedScenario for SessionScenario {
             "{d}"
         );
 
+        // Retry an identical edit after two flushed versions are rolled back.
+        // A raw read observes the stored value without refreshing the Session.
+        for name in ["First tentative edit", "Final tentative edit"] {
+            edited_bob.name = name.into();
+            s.add(&edited_bob);
+            expect_outcome(s.flush(cx).await, d);
+        }
+        expect_outcome(s.rollback(cx).await, d);
+        assert_eq!(
+            name_and_email(cx, s.connection(), &authors, 2).await.0,
+            "Bobby",
+            "{d}"
+        );
+        s.add(&edited_bob);
+        expect_outcome(s.commit(cx).await, d);
+        assert_eq!(
+            name_and_email(cx, s.connection(), &authors, 2).await.0,
+            "Final tentative edit",
+            "{d}: identical rolled-back edit must reach the database"
+        );
+
         // rollback discards a flushed-but-uncommitted insert.
         let cy = Author::new(3, "Cy", None);
         s.add(&cy);

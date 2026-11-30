@@ -19,7 +19,7 @@ use sqlmodel_schema::{
 #[derive(sqlmodel::Model, Debug, Clone)]
 #[sqlmodel(table = "e2e_fix_teams")]
 struct Team {
-    #[sqlmodel(primary_key)]
+    #[sqlmodel(primary_key, auto_increment)]
     id: i64,
     #[sqlmodel(unique)]
     name: String,
@@ -255,7 +255,7 @@ impl Scenario for Fixpoint {
         let teams_q = q(<Team as Model>::TABLE_NAME);
         let players_q = q(<Player as Model>::TABLE_NAME);
         for stmt in [
-            format!("INSERT INTO {teams_q} (id, name) VALUES (1, 'red'), (2, 'blue')"),
+            format!("INSERT INTO {teams_q} (name) VALUES ('red'), ('blue')"),
             format!(
                 "INSERT INTO {players_q} (id, team_id, name, score, active) \
                  VALUES (1, 1, 'ann', 10, TRUE), (2, 2, 'bob', 20, FALSE)"

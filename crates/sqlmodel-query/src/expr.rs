@@ -280,6 +280,43 @@ pub enum JsonPath {
     Index(i64),
 }
 
+// SQLite and MySQL accept JSON strings as member labels in a bound path.
+fn json_object_path<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
+    let mut path = String::from("$");
+    for key in keys {
+        path.push('.');
+        path.push_str(&serde_json::to_string(key).expect("strings serialize to JSON"));
+    }
+    path
+}
+
+fn bind_json_text(
+    value: String,
+    dialect: Dialect,
+    params: &mut Vec<Value>,
+    offset: usize,
+) -> String {
+    params.push(Value::Text(value));
+    dialect.placeholder(offset + params.len())
+}
+
+fn bind_pg_keys(keys: &[String], params: &mut Vec<Value>, offset: usize) -> String {
+    let items = keys
+        .iter()
+        .map(|key| bind_json_text(key.clone(), Dialect::Postgres, params, offset))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("ARRAY[{items}]::text[]")
+}
+
+fn json_extract_sql(expr: &str, path: &str, dialect: Dialect, text: bool) -> String {
+    match dialect {
+        Dialect::Mysql if text => format!("JSON_UNQUOTE(JSON_EXTRACT({expr}, {path}))"),
+        Dialect::Mysql => format!("JSON_EXTRACT({expr}, {path})"),
+        _ => format!("json_extract({expr}, {path})"),
+    }
+}
+
 /// Binary operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
@@ -1475,7 +1512,7 @@ impl Expr {
 
     /// Extract a JSON value by key (returns JSON).
     ///
-    /// Generates dialect-specific SQL:
+    /// SQL equivalent (keys and paths are bound at execution):
     /// - PostgreSQL: `expr -> 'key'`
     /// - MySQL: `JSON_EXTRACT(expr, '$.key')`
     /// - SQLite: `json_extract(expr, '$.key')`
@@ -1493,9 +1530,9 @@ impl Expr {
         }
     }
 
-    /// Extract a JSON value by array index (returns JSON).
+    /// Extract a JSON value by array index (returns JSON). Negative indices count from the end.
     ///
-    /// Generates dialect-specific SQL:
+    /// SQL equivalent (keys and paths are bound at execution):
     /// - PostgreSQL: `expr -> 0`
     /// - MySQL: `JSON_EXTRACT(expr, '$[0]')`
     /// - SQLite: `json_extract(expr, '$[0]')`
@@ -1514,7 +1551,7 @@ impl Expr {
 
     /// Extract a JSON value as text by key.
     ///
-    /// Generates dialect-specific SQL:
+    /// SQL equivalent (keys and paths are bound at execution):
     /// - PostgreSQL: `expr ->> 'key'`
     /// - MySQL: `JSON_UNQUOTE(JSON_EXTRACT(expr, '$.key'))`
     /// - SQLite: `json_extract(expr, '$.key')` (returns text)
@@ -1531,7 +1568,7 @@ impl Expr {
         }
     }
 
-    /// Extract a JSON value as text by array index.
+    /// Extract a JSON value as text by array index. Negative indices count from the end.
     ///
     /// # Example
     /// ```ignore
@@ -1547,7 +1584,7 @@ impl Expr {
 
     /// Extract a nested JSON value by path (returns JSON).
     ///
-    /// Generates dialect-specific SQL:
+    /// SQL equivalent (keys and paths are bound at execution):
     /// - PostgreSQL: `expr #> '{path, to, value}'`
     /// - MySQL: `JSON_EXTRACT(expr, '$.path.to.value')`
     /// - SQLite: `json_extract(expr, '$.path.to.value')`
@@ -1566,7 +1603,7 @@ impl Expr {
 
     /// Extract a nested JSON value by path as text.
     ///
-    /// Generates dialect-specific SQL:
+    /// SQL equivalent (keys and paths are bound at execution):
     /// - PostgreSQL: `expr #>> '{path, to, value}'`
     /// - MySQL: `JSON_UNQUOTE(JSON_EXTRACT(expr, '$.path.to.value'))`
     /// - SQLite: `json_extract(expr, '$.path.to.value')`
@@ -1620,7 +1657,7 @@ impl Expr {
 
     /// Check if JSON object has a specific key.
     ///
-    /// Generates dialect-specific SQL:
+    /// SQL equivalent (keys and paths are bound at execution):
     /// - PostgreSQL: `expr ? 'key'` (JSONB only)
     /// - MySQL: `JSON_CONTAINS_PATH(expr, 'one', '$.key')`
     /// - SQLite: `json_type(expr, '$.key') IS NOT NULL`
@@ -1637,9 +1674,9 @@ impl Expr {
         }
     }
 
-    /// Check if JSON object has any of the specified keys.
+    /// Check if JSON object has any of the specified keys. An empty set yields false.
     ///
-    /// Generates dialect-specific SQL:
+    /// SQL equivalent (keys and paths are bound at execution):
     /// - PostgreSQL: `expr ?| array['key1', 'key2']` (JSONB only)
     /// - MySQL: `JSON_CONTAINS_PATH(expr, 'one', '$.key1', '$.key2')`
     ///
@@ -1655,9 +1692,9 @@ impl Expr {
         }
     }
 
-    /// Check if JSON object has all of the specified keys.
+    /// Check if JSON object has all of the specified keys. An empty set yields true.
     ///
-    /// Generates dialect-specific SQL:
+    /// SQL equivalent (keys and paths are bound at execution):
     /// - PostgreSQL: `expr ?& array['key1', 'key2']` (JSONB only)
     /// - MySQL: `JSON_CONTAINS_PATH(expr, 'all', '$.key1', '$.key2')`
     ///
@@ -2022,89 +2059,47 @@ impl Expr {
             }
 
             // ==================== JSON Expressions ====================
-            Expr::JsonExtract { expr, path } => {
+            Expr::JsonExtract { expr, path } | Expr::JsonExtractText { expr, path } => {
                 let expr_sql = expr.build_with_dialect(dialect, params, offset);
-                match dialect {
-                    Dialect::Postgres => match path {
-                        JsonPath::Key(key) => format!("{expr_sql} -> '{key}'"),
-                        JsonPath::Index(idx) => format!("{expr_sql} -> {idx}"),
-                    },
-                    Dialect::Mysql => {
-                        let json_path = match path {
-                            JsonPath::Key(key) => format!("$.{key}"),
-                            JsonPath::Index(idx) => format!("$[{idx}]"),
-                        };
-                        format!("JSON_EXTRACT({expr_sql}, '{json_path}')")
-                    }
-                    Dialect::Sqlite => {
-                        let json_path = match path {
-                            JsonPath::Key(key) => format!("$.{key}"),
-                            JsonPath::Index(idx) => format!("$[{idx}]"),
-                        };
-                        format!("json_extract({expr_sql}, '{json_path}')")
-                    }
+                let text = matches!(self, Expr::JsonExtractText { .. });
+                if dialect == Dialect::Postgres {
+                    let op = if text { "->>" } else { "->" };
+                    let arg = match path {
+                        JsonPath::Key(key) => {
+                            let key = bind_json_text(key.clone(), dialect, params, offset);
+                            format!("{key}::text")
+                        }
+                        // PostgreSQL's JSON index overload takes an int4.
+                        // A larger absolute subscript cannot address an element.
+                        JsonPath::Index(index) => i32::try_from(*index)
+                            .map_or_else(|_| "NULL::integer".to_owned(), |i| i.to_string()),
+                    };
+                    format!("{expr_sql} {op} {arg}")
+                } else {
+                    let path = match path {
+                        JsonPath::Key(key) => json_object_path([key.as_str()]),
+                        JsonPath::Index(index) if *index < 0 => match dialect {
+                            Dialect::Sqlite => format!("$[#{index}]"),
+                            _ => format!("$[last-{}]", index.unsigned_abs() - 1),
+                        },
+                        JsonPath::Index(index) => format!("$[{index}]"),
+                    };
+                    let path = bind_json_text(path, dialect, params, offset);
+                    json_extract_sql(&expr_sql, &path, dialect, text)
                 }
             }
 
-            Expr::JsonExtractText { expr, path } => {
+            Expr::JsonExtractPath { expr, path } | Expr::JsonExtractPathText { expr, path } => {
                 let expr_sql = expr.build_with_dialect(dialect, params, offset);
-                match dialect {
-                    Dialect::Postgres => match path {
-                        JsonPath::Key(key) => format!("{expr_sql} ->> '{key}'"),
-                        JsonPath::Index(idx) => format!("{expr_sql} ->> {idx}"),
-                    },
-                    Dialect::Mysql => {
-                        let json_path = match path {
-                            JsonPath::Key(key) => format!("$.{key}"),
-                            JsonPath::Index(idx) => format!("$[{idx}]"),
-                        };
-                        format!("JSON_UNQUOTE(JSON_EXTRACT({expr_sql}, '{json_path}'))")
-                    }
-                    Dialect::Sqlite => {
-                        // SQLite's json_extract returns text for scalar values
-                        let json_path = match path {
-                            JsonPath::Key(key) => format!("$.{key}"),
-                            JsonPath::Index(idx) => format!("$[{idx}]"),
-                        };
-                        format!("json_extract({expr_sql}, '{json_path}')")
-                    }
-                }
-            }
-
-            Expr::JsonExtractPath { expr, path } => {
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
-                match dialect {
-                    Dialect::Postgres => {
-                        let path_array = path.join(", ");
-                        format!("{expr_sql} #> '{{{path_array}}}'")
-                    }
-                    Dialect::Mysql | Dialect::Sqlite => {
-                        let json_path = format!("$.{}", path.join("."));
-                        let func = if dialect == Dialect::Mysql {
-                            "JSON_EXTRACT"
-                        } else {
-                            "json_extract"
-                        };
-                        format!("{func}({expr_sql}, '{json_path}')")
-                    }
-                }
-            }
-
-            Expr::JsonExtractPathText { expr, path } => {
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
-                match dialect {
-                    Dialect::Postgres => {
-                        let path_array = path.join(", ");
-                        format!("{expr_sql} #>> '{{{path_array}}}'")
-                    }
-                    Dialect::Mysql => {
-                        let json_path = format!("$.{}", path.join("."));
-                        format!("JSON_UNQUOTE(JSON_EXTRACT({expr_sql}, '{json_path}'))")
-                    }
-                    Dialect::Sqlite => {
-                        let json_path = format!("$.{}", path.join("."));
-                        format!("json_extract({expr_sql}, '{json_path}')")
-                    }
+                let text = matches!(self, Expr::JsonExtractPathText { .. });
+                if dialect == Dialect::Postgres {
+                    let op = if text { "#>>" } else { "#>" };
+                    let keys = bind_pg_keys(path, params, offset);
+                    format!("{expr_sql} {op} {keys}")
+                } else {
+                    let path = json_object_path(path.iter().map(String::as_str));
+                    let path = bind_json_text(path, dialect, params, offset);
+                    json_extract_sql(&expr_sql, &path, dialect, text)
                 }
             }
 
@@ -2139,69 +2134,44 @@ impl Expr {
 
             Expr::JsonHasKey { expr, key } => {
                 let expr_sql = expr.build_with_dialect(dialect, params, offset);
-                match dialect {
-                    Dialect::Postgres => format!("{expr_sql} ? '{key}'"),
-                    Dialect::Mysql => format!("JSON_CONTAINS_PATH({expr_sql}, 'one', '$.{key}')"),
-                    Dialect::Sqlite => format!("json_type({expr_sql}, '$.{key}') IS NOT NULL"),
-                }
-            }
-
-            Expr::JsonHasAnyKey { expr, keys } => {
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
-                match dialect {
-                    Dialect::Postgres => {
-                        let keys_array = keys
-                            .iter()
-                            .map(|k| format!("'{k}'"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!("{expr_sql} ?| array[{keys_array}]")
-                    }
-                    Dialect::Mysql => {
-                        let paths = keys
-                            .iter()
-                            .map(|k| format!("'$.{k}'"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!("JSON_CONTAINS_PATH({expr_sql}, 'one', {paths})")
-                    }
-                    Dialect::Sqlite => {
-                        let checks = keys
-                            .iter()
-                            .map(|k| format!("json_type({expr_sql}, '$.{k}') IS NOT NULL"))
-                            .collect::<Vec<_>>()
-                            .join(" OR ");
-                        format!("({checks})")
+                if dialect == Dialect::Postgres {
+                    let key = bind_json_text(key.clone(), dialect, params, offset);
+                    format!("{expr_sql} ? {key}::text")
+                } else {
+                    let path =
+                        bind_json_text(json_object_path([key.as_str()]), dialect, params, offset);
+                    if dialect == Dialect::Mysql {
+                        format!("JSON_CONTAINS_PATH({expr_sql}, 'one', {path})")
+                    } else {
+                        format!("json_type({expr_sql}, {path}) IS NOT NULL")
                     }
                 }
             }
 
-            Expr::JsonHasAllKeys { expr, keys } => {
+            Expr::JsonHasAnyKey { expr, keys } | Expr::JsonHasAllKeys { expr, keys } => {
+                let all = matches!(self, Expr::JsonHasAllKeys { .. });
+                if keys.is_empty() {
+                    return if all { "TRUE" } else { "FALSE" }.to_owned();
+                }
                 let expr_sql = expr.build_with_dialect(dialect, params, offset);
-                match dialect {
-                    Dialect::Postgres => {
-                        let keys_array = keys
-                            .iter()
-                            .map(|k| format!("'{k}'"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!("{expr_sql} ?& array[{keys_array}]")
-                    }
-                    Dialect::Mysql => {
-                        let paths = keys
-                            .iter()
-                            .map(|k| format!("'$.{k}'"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!("JSON_CONTAINS_PATH({expr_sql}, 'all', {paths})")
-                    }
-                    Dialect::Sqlite => {
-                        let checks = keys
-                            .iter()
-                            .map(|k| format!("json_type({expr_sql}, '$.{k}') IS NOT NULL"))
-                            .collect::<Vec<_>>()
-                            .join(" AND ");
-                        format!("({checks})")
+                if dialect == Dialect::Postgres {
+                    let keys = bind_pg_keys(keys, params, offset);
+                    let op = if all { "?&" } else { "?|" };
+                    format!("{expr_sql} {op} {keys}")
+                } else {
+                    let paths = keys.iter().map(|key| {
+                        bind_json_text(json_object_path([key.as_str()]), dialect, params, offset)
+                    });
+                    if dialect == Dialect::Mysql {
+                        let paths = paths.collect::<Vec<_>>().join(", ");
+                        let mode = if all { "all" } else { "one" };
+                        format!("JSON_CONTAINS_PATH({expr_sql}, '{mode}', {paths})")
+                    } else {
+                        let checks = paths
+                            .map(|path| format!("json_type({expr_sql}, {path}) IS NOT NULL"))
+                            .collect::<Vec<_>>();
+                        let op = if all { " AND " } else { " OR " };
+                        format!("({})", checks.join(op))
                     }
                 }
             }
@@ -3710,8 +3680,8 @@ mod tests {
         let expr = Expr::col("data").json_get("name");
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Postgres, &mut params, 0);
-        assert_eq!(sql, "\"data\" -> 'name'");
-        assert!(params.is_empty());
+        assert_eq!(sql, "\"data\" -> $1::text");
+        assert_eq!(params.len(), 1);
     }
 
     #[test]
@@ -3719,8 +3689,8 @@ mod tests {
         let expr = Expr::col("data").json_get("name");
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Mysql, &mut params, 0);
-        assert_eq!(sql, "JSON_EXTRACT(`data`, '$.name')");
-        assert!(params.is_empty());
+        assert_eq!(sql, "JSON_EXTRACT(`data`, ?)");
+        assert_eq!(params.len(), 1);
     }
 
     #[test]
@@ -3728,8 +3698,8 @@ mod tests {
         let expr = Expr::col("data").json_get("name");
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Sqlite, &mut params, 0);
-        assert_eq!(sql, "json_extract(\"data\", '$.name')");
-        assert!(params.is_empty());
+        assert_eq!(sql, "json_extract(\"data\", ?1)");
+        assert_eq!(params.len(), 1);
     }
 
     #[test]
@@ -3745,7 +3715,7 @@ mod tests {
         let expr = Expr::col("items").json_get_index(0);
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Mysql, &mut params, 0);
-        assert_eq!(sql, "JSON_EXTRACT(`items`, '$[0]')");
+        assert_eq!(sql, "JSON_EXTRACT(`items`, ?)");
     }
 
     #[test]
@@ -3753,7 +3723,7 @@ mod tests {
         let expr = Expr::col("data").json_get_text("name");
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Postgres, &mut params, 0);
-        assert_eq!(sql, "\"data\" ->> 'name'");
+        assert_eq!(sql, "\"data\" ->> $1::text");
     }
 
     #[test]
@@ -3761,7 +3731,7 @@ mod tests {
         let expr = Expr::col("data").json_get_text("name");
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Mysql, &mut params, 0);
-        assert_eq!(sql, "JSON_UNQUOTE(JSON_EXTRACT(`data`, '$.name'))");
+        assert_eq!(sql, "JSON_UNQUOTE(JSON_EXTRACT(`data`, ?))");
     }
 
     #[test]
@@ -3769,7 +3739,7 @@ mod tests {
         let expr = Expr::col("data").json_path(&["address", "city"]);
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Postgres, &mut params, 0);
-        assert_eq!(sql, "\"data\" #> '{address, city}'");
+        assert_eq!(sql, "\"data\" #> ARRAY[$1, $2]::text[]");
     }
 
     #[test]
@@ -3777,7 +3747,7 @@ mod tests {
         let expr = Expr::col("data").json_path(&["address", "city"]);
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Mysql, &mut params, 0);
-        assert_eq!(sql, "JSON_EXTRACT(`data`, '$.address.city')");
+        assert_eq!(sql, "JSON_EXTRACT(`data`, ?)");
     }
 
     #[test]
@@ -3785,7 +3755,77 @@ mod tests {
         let expr = Expr::col("data").json_path_text(&["address", "city"]);
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Postgres, &mut params, 0);
-        assert_eq!(sql, "\"data\" #>> '{address, city}'");
+        assert_eq!(sql, "\"data\" #>> ARRAY[$1, $2]::text[]");
+    }
+
+    #[test]
+    fn json_extraction_binds_literal_keys_and_paths_after_existing_params() {
+        let key = "a.b's";
+        for (dialect, key_sql, path_sql, key_arg, path_args) in [
+            (
+                Dialect::Postgres,
+                r#""data" -> $3::text"#,
+                r#""data" #>> ARRAY[$3, $4]::text[]"#,
+                key,
+                vec![key, "b\"\\c"],
+            ),
+            (
+                Dialect::Sqlite,
+                r#"json_extract("data", ?3)"#,
+                r#"json_extract("data", ?3)"#,
+                r#"$."a.b's""#,
+                vec![r#"$."a.b's"."b\"\\c""#],
+            ),
+            (
+                Dialect::Mysql,
+                "JSON_EXTRACT(`data`, ?)",
+                "JSON_UNQUOTE(JSON_EXTRACT(`data`, ?))",
+                r#"$."a.b's""#,
+                vec![r#"$."a.b's"."b\"\\c""#],
+            ),
+        ] {
+            let mut params = vec![Value::Int(5)];
+            let sql = Expr::col("data")
+                .json_get(key)
+                .build_with_dialect(dialect, &mut params, 1);
+            assert_eq!(sql, key_sql);
+            assert_eq!(params, [Value::Int(5), Value::Text(key_arg.into())]);
+            params.truncate(1);
+            let sql = Expr::col("data")
+                .json_path_text(&[key, "b\"\\c"])
+                .build_with_dialect(dialect, &mut params, 1);
+            assert_eq!(sql, path_sql);
+            assert_eq!(
+                &params[1..],
+                path_args.into_iter().map(Value::from).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn negative_json_indices_count_from_the_end_in_each_dialect() {
+        for (dialect, sql, args) in [
+            (Dialect::Postgres, r#""items" ->> -2"#, vec![]),
+            (
+                Dialect::Sqlite,
+                r#"json_extract("items", ?1)"#,
+                vec![Value::from("$[#-2]")],
+            ),
+            (
+                Dialect::Mysql,
+                "JSON_UNQUOTE(JSON_EXTRACT(`items`, ?))",
+                vec![Value::from("$[last-1]")],
+            ),
+        ] {
+            let mut params = Vec::new();
+            assert_eq!(
+                Expr::col("items")
+                    .json_get_text_index(-2)
+                    .build_with_dialect(dialect, &mut params, 0),
+                sql
+            );
+            assert_eq!(params, args);
+        }
     }
 
     #[test]
@@ -3809,7 +3849,7 @@ mod tests {
         let expr = Expr::col("data").json_has_key("email");
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Postgres, &mut params, 0);
-        assert_eq!(sql, "\"data\" ? 'email'");
+        assert_eq!(sql, "\"data\" ? $1::text");
     }
 
     #[test]
@@ -3817,7 +3857,7 @@ mod tests {
         let expr = Expr::col("data").json_has_key("email");
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Mysql, &mut params, 0);
-        assert_eq!(sql, "JSON_CONTAINS_PATH(`data`, 'one', '$.email')");
+        assert_eq!(sql, "JSON_CONTAINS_PATH(`data`, 'one', ?)");
     }
 
     #[test]
@@ -3825,7 +3865,7 @@ mod tests {
         let expr = Expr::col("data").json_has_key("email");
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Sqlite, &mut params, 0);
-        assert_eq!(sql, "json_type(\"data\", '$.email') IS NOT NULL");
+        assert_eq!(sql, "json_type(\"data\", ?1) IS NOT NULL");
     }
 
     #[test]
@@ -3833,7 +3873,7 @@ mod tests {
         let expr = Expr::col("data").json_has_any_key(&["email", "phone"]);
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Postgres, &mut params, 0);
-        assert_eq!(sql, "\"data\" ?| array['email', 'phone']");
+        assert_eq!(sql, "\"data\" ?| ARRAY[$1, $2]::text[]");
     }
 
     #[test]
@@ -3841,7 +3881,66 @@ mod tests {
         let expr = Expr::col("data").json_has_all_keys(&["email", "phone"]);
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Postgres, &mut params, 0);
-        assert_eq!(sql, "\"data\" ?& array['email', 'phone']");
+        assert_eq!(sql, "\"data\" ?& ARRAY[$1, $2]::text[]");
+    }
+
+    #[test]
+    fn json_key_sets_bind_all_keys_and_handle_empty_sets() {
+        for (dialect, key_sql, any_sql, all_sql) in [
+            (
+                Dialect::Postgres,
+                r#""data" ? $1::text"#,
+                r#""data" ?| ARRAY[$1, $2]::text[]"#,
+                r#""data" ?& ARRAY[$1, $2]::text[]"#,
+            ),
+            (
+                Dialect::Mysql,
+                "JSON_CONTAINS_PATH(`data`, 'one', ?)",
+                "JSON_CONTAINS_PATH(`data`, 'one', ?, ?)",
+                "JSON_CONTAINS_PATH(`data`, 'all', ?, ?)",
+            ),
+            (
+                Dialect::Sqlite,
+                r#"json_type("data", ?1) IS NOT NULL"#,
+                r#"(json_type("data", ?1) IS NOT NULL OR json_type("data", ?2) IS NOT NULL)"#,
+                r#"(json_type("data", ?1) IS NOT NULL AND json_type("data", ?2) IS NOT NULL)"#,
+            ),
+        ] {
+            let keys = ["a.b", "x'y"];
+            let arg = |k: &str| {
+                if dialect == Dialect::Postgres {
+                    k.to_owned()
+                } else {
+                    format!("$.\"{k}\"")
+                }
+            };
+            for (expr, expected, args) in [
+                (
+                    Expr::col("data").json_has_key(keys[0]),
+                    key_sql,
+                    vec![arg(keys[0])],
+                ),
+                (
+                    Expr::col("data").json_has_any_key(&keys),
+                    any_sql,
+                    keys.map(arg).to_vec(),
+                ),
+                (
+                    Expr::col("data").json_has_all_keys(&keys),
+                    all_sql,
+                    keys.map(arg).to_vec(),
+                ),
+                (Expr::lit("unused").json_has_any_key(&[]), "FALSE", vec![]),
+                (Expr::lit("unused").json_has_all_keys(&[]), "TRUE", vec![]),
+            ] {
+                let mut params = Vec::new();
+                assert_eq!(expr.build_with_dialect(dialect, &mut params, 0), expected);
+                assert_eq!(
+                    params,
+                    args.into_iter().map(Value::Text).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     #[test]
@@ -3892,7 +3991,8 @@ mod tests {
         let sql = expr.build_with_dialect(Dialect::Postgres, &mut params, 0);
         // The inner expression is first evaluated, then text extraction
         // This tests nested JSON expressions
-        assert_eq!(sql, "\"data\" -> 'user' ->> 'name'");
+        assert_eq!(sql, "\"data\" -> $1::text ->> $2::text");
+        assert_eq!(params, [Value::from("user"), Value::from("name")]);
     }
 
     #[test]
@@ -3901,8 +4001,8 @@ mod tests {
         let expr = Expr::col("data").json_get_text("status").eq("active");
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Postgres, &mut params, 0);
-        assert_eq!(sql, "\"data\" ->> 'status' = $1");
-        assert_eq!(params.len(), 1);
+        assert_eq!(sql, "\"data\" ->> $1::text = $2");
+        assert_eq!(params, [Value::from("status"), Value::from("active")]);
     }
 
     // ==================== Array Operations ====================

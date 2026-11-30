@@ -22,6 +22,9 @@ impl DdlGenerator for SqliteDdlGenerator {
         tracing::debug!(dialect = "sqlite", op = ?op, "Generating DDL");
 
         let statements = match op {
+            SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
+                vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
+            }
             // Tables
             SchemaOperation::CreateTable(table) => {
                 // For SQLite, implement UNIQUE constraints via named UNIQUE indexes so they can

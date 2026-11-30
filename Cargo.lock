@@ -2946,6 +2946,7 @@ version = "0.6.0"
 dependencies = [
  "asupersync",
  "serde",
+ "serde_json",
  "sqlmodel-core",
  "tracing",
 ]

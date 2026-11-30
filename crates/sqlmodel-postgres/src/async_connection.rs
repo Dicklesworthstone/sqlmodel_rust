@@ -417,8 +417,13 @@ async fn await_cancellable<T>(
         }
         if cancelled.as_mut().poll(task_cx).is_ready() {
             return Poll::Ready(Outcome::Cancelled(
-                cx.cancel_reason()
-                    .unwrap_or_else(|| CancelReason::user("PostgreSQL operation cancelled")),
+                cx.cancel_reason().unwrap_or_else(|| {
+                    if deadline.is_some_and(|deadline| cx.now() >= deadline) {
+                        CancelReason::deadline()
+                    } else {
+                        CancelReason::user("PostgreSQL operation cancelled")
+                    }
+                }),
             ));
         }
         Poll::Pending
@@ -445,40 +450,42 @@ async fn lock_owned<T>(mutex: Arc<Mutex<T>>, cx: &Cx) -> Outcome<OwnedMutexGuard
     .await
 }
 
+/// Bound the entire connection establishment, including DNS, TLS, and
+/// authentication, with one timeout. Dropping the owned future closes any
+/// socket it has opened before the caller observes cancellation or timeout.
+async fn await_connect<T>(
+    cx: &Cx,
+    timeout: std::time::Duration,
+    future: impl Future<Output = Outcome<T, Error>>,
+) -> Outcome<T, Error> {
+    await_cancellable(cx, async {
+        if timeout.is_zero() {
+            return Outcome::Err(Error::Timeout);
+        }
+        match asupersync::time::timeout(cx.now(), timeout, future).await {
+            Ok(outcome) => outcome,
+            Err(_) => Outcome::Err(Error::Timeout),
+        }
+    })
+    .await
+}
+
 impl PgAsyncConnection {
     /// Establish a new async connection to the PostgreSQL server.
-    pub async fn connect(_cx: &Cx, config: PgConfig) -> Outcome<Self, Error> {
-        let addr = config.socket_addr();
-        // `host` may be a hostname ("localhost") or a literal IP; resolve
-        // through the OS resolver so both work. The first resolved address
-        // wins.
-        let socket_addr: std::net::SocketAddr = if let Ok(a) = addr.parse() {
-            a
-        } else {
-            use std::net::ToSocketAddrs;
-            let mut candidates = match addr.to_socket_addrs() {
-                Ok(candidates) => candidates,
-                Err(e) => {
-                    return Outcome::Err(Error::Connection(ConnectionError {
-                        kind: ConnectionErrorKind::Connect,
-                        message: format!("Failed to resolve {}: {}", addr, e),
-                        source: Some(Box::new(e)),
-                    }));
-                }
-            };
-            match candidates.next() {
-                Some(a) => a,
-                None => {
-                    return Outcome::Err(Error::Connection(ConnectionError {
-                        kind: ConnectionErrorKind::Connect,
-                        message: format!("host {} resolved to no addresses", addr),
-                        source: None,
-                    }));
-                }
-            }
-        };
+    ///
+    /// The caller's cancellation and budget cover every startup phase. The
+    /// configured connection timeout also covers DNS, TLS, and authentication,
+    /// rather than restarting after the TCP connection is established.
+    pub async fn connect(cx: &Cx, config: PgConfig) -> Outcome<Self, Error> {
+        await_connect(cx, config.connect_timeout, Self::connect_inner(config)).await
+    }
 
-        let stream = match TcpStream::connect_timeout(socket_addr, config.connect_timeout).await {
+    async fn connect_inner(config: PgConfig) -> Outcome<Self, Error> {
+        let addr = config.socket_addr();
+        // Let the runtime resolve hostnames without blocking its executor and
+        // try every returned address. Keeping host and port separate also
+        // accepts IPv6 literals without constructing an ambiguous address.
+        let stream = match TcpStream::connect((config.host.clone(), config.port)).await {
             Ok(s) => s,
             Err(e) => {
                 let kind = if e.kind() == std::io::ErrorKind::ConnectionRefused {
@@ -2728,7 +2735,382 @@ fn md5_password(user: &str, password: &str, salt: [u8; 4]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream as ServerStream};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::{Budget, CancelKind, LabConfig, LabRuntime, Time};
+
     use super::*;
+
+    struct Dropped(Arc<AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn run_connect_lab<F, Fut>(budget: Budget, test: F)
+    where
+        F: FnOnce(Cx) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut runtime = LabRuntime::new(LabConfig::new(0x5067).max_steps(100_000));
+        let region = runtime.state.create_root_region(Budget::INFINITE);
+        let completed = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&completed);
+        let (task, _) = runtime
+            .state
+            .create_task(region, budget, async move {
+                test(Cx::current().expect("lab task has a context")).await;
+                observed.store(true, Ordering::Release);
+            })
+            .expect("spawn connection deadline regression");
+        runtime.scheduler.lock().schedule(task, 0);
+        runtime.run_with_auto_advance();
+        assert!(
+            completed.load(Ordering::Acquire),
+            "connection deadline regression must reach every assertion"
+        );
+    }
+
+    #[test]
+    fn lab_connect_timeout_is_shared_across_startup_phases() {
+        run_connect_lab(Budget::INFINITE, |cx| async move {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let resource = Dropped(Arc::clone(&dropped));
+            let phases = AtomicUsize::new(0);
+            let startup = async {
+                let _resource = resource;
+                for _ in 0..3 {
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(40)).await;
+                    phases.fetch_add(1, Ordering::Relaxed);
+                }
+                Outcome::<(), Error>::Ok(())
+            };
+            let mut connect = Box::pin(await_connect(&cx, Duration::from_millis(100), startup));
+            assert!(matches!(
+                connect.as_mut().await,
+                Outcome::Err(Error::Timeout)
+            ));
+            assert_eq!(cx.now(), Time::from_millis(100));
+            assert_eq!(phases.load(Ordering::Relaxed), 2);
+            assert!(
+                dropped.load(Ordering::Acquire),
+                "startup resources must drop even while the completed future is retained"
+            );
+        });
+    }
+
+    #[test]
+    fn lab_connect_request_deadline_precedes_configured_timeout() {
+        run_connect_lab(
+            Budget::new().with_deadline(Time::from_millis(60)),
+            |cx| async move {
+                let dropped = Arc::new(AtomicBool::new(false));
+                let resource = Dropped(Arc::clone(&dropped));
+                let startup = async {
+                    let _resource = resource;
+                    std::future::pending::<Outcome<(), Error>>().await
+                };
+                let mut connect = Box::pin(await_connect(&cx, Duration::from_millis(100), startup));
+                assert!(matches!(
+                    connect.as_mut().await,
+                    Outcome::Cancelled(reason) if reason.kind == CancelKind::Deadline
+                ));
+                assert_eq!(cx.now(), Time::from_millis(60));
+                assert!(dropped.load(Ordering::Acquire));
+            },
+        );
+    }
+
+    #[test]
+    fn lab_connect_zero_timeout_drops_unpolled_startup() {
+        run_connect_lab(Budget::INFINITE, |cx| async move {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let resource = Dropped(Arc::clone(&dropped));
+            let polled = AtomicBool::new(false);
+            let startup = async {
+                let _resource = resource;
+                polled.store(true, Ordering::Release);
+                Outcome::<(), Error>::Ok(())
+            };
+            let mut connect = Box::pin(await_connect(&cx, Duration::ZERO, startup));
+            assert!(matches!(
+                connect.as_mut().await,
+                Outcome::Err(Error::Timeout)
+            ));
+            assert!(!polled.load(Ordering::Acquire));
+            assert!(dropped.load(Ordering::Acquire));
+            assert_eq!(cx.now(), Time::ZERO);
+        });
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum StartupPause {
+        Authentication,
+        Password,
+        Ready,
+        #[cfg(feature = "tls")]
+        SslResponse,
+        #[cfg(feature = "tls")]
+        TlsHandshake,
+    }
+
+    fn read_server_frame(stream: &mut ServerStream, tagged: bool) -> (Option<u8>, Vec<u8>) {
+        let tag = if tagged {
+            let mut tag = [0];
+            stream.read_exact(&mut tag).expect("frontend message tag");
+            Some(tag[0])
+        } else {
+            None
+        };
+        let mut length = [0; 4];
+        stream
+            .read_exact(&mut length)
+            .expect("frontend message length");
+        let length = usize::try_from(u32::from_be_bytes(length)).expect("message size");
+        assert!((4..=65_536).contains(&length));
+        let mut payload = vec![0; length - 4];
+        stream
+            .read_exact(&mut payload)
+            .expect("frontend message payload");
+        (tag, payload)
+    }
+
+    fn assert_peer_closed(stream: &mut ServerStream) {
+        let mut byte = [0];
+        match stream.read(&mut byte) {
+            Ok(0) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            other => panic!("cancelled startup must close its socket: {other:?}"),
+        }
+    }
+
+    fn stalled_startup(
+        pause: StartupPause,
+        cancel: Option<Cx>,
+    ) -> (PgConfig, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind scripted PostgreSQL server");
+        let config = PgConfig::new("127.0.0.1", "test", "test")
+            .port(listener.local_addr().expect("listener address").port())
+            .password("test-password");
+        #[cfg(feature = "tls")]
+        let config = if matches!(
+            pause,
+            StartupPause::SslResponse | StartupPause::TlsHandshake
+        ) {
+            config.ssl_mode(SslMode::Require)
+        } else {
+            config
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept startup connection");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("server watchdog");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .expect("server write watchdog");
+            let (_, startup) = read_server_frame(&mut stream, false);
+            match pause {
+                #[cfg(feature = "tls")]
+                StartupPause::SslResponse | StartupPause::TlsHandshake => {
+                    assert_eq!(startup, 80_877_103_u32.to_be_bytes());
+                    if matches!(pause, StartupPause::TlsHandshake) {
+                        stream.write_all(b"S").expect("accept TLS negotiation");
+                        let mut record = [0; 5];
+                        stream.read_exact(&mut record).expect("TLS record header");
+                        assert_eq!(record[0], 22, "client sent a handshake record");
+                        let length = usize::from(u16::from_be_bytes([record[3], record[4]]));
+                        assert!(length > 0);
+                        let mut hello = vec![0; length];
+                        stream.read_exact(&mut hello).expect("TLS ClientHello");
+                        assert_eq!(hello[0], 1, "client sent ClientHello");
+                    }
+                }
+                StartupPause::Authentication => {
+                    assert!(startup.starts_with(&PROTOCOL_VERSION.to_be_bytes()));
+                }
+                StartupPause::Password => {
+                    assert!(startup.starts_with(&PROTOCOL_VERSION.to_be_bytes()));
+                    // AuthenticationCleartextPassword, then stall after
+                    // the client's password to cover the second auth read.
+                    stream
+                        .write_all(b"R\0\0\0\x08\0\0\0\x03")
+                        .expect("request authentication");
+                    let (tag, password) = read_server_frame(&mut stream, true);
+                    assert_eq!(tag, Some(b'p'));
+                    assert_eq!(password, b"test-password\0");
+                }
+                StartupPause::Ready => {
+                    assert!(startup.starts_with(&PROTOCOL_VERSION.to_be_bytes()));
+                    stream
+                        .write_all(b"R\0\0\0\x08\0\0\0\0")
+                        .expect("complete authentication");
+                }
+            }
+            if let Some(cx) = cancel {
+                cx.cancel_with(CancelKind::User, Some("cancel PostgreSQL startup"));
+            }
+            assert_peer_closed(&mut stream);
+        });
+        (config, server)
+    }
+
+    fn startup_pauses() -> Vec<StartupPause> {
+        vec![
+            StartupPause::Authentication,
+            StartupPause::Password,
+            StartupPause::Ready,
+            #[cfg(feature = "tls")]
+            StartupPause::SslResponse,
+            #[cfg(feature = "tls")]
+            StartupPause::TlsHandshake,
+        ]
+    }
+
+    #[test]
+    fn connect_cancelled_context_never_opens_a_socket() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        cx.cancel_with(CancelKind::User, Some("cancel before connect"));
+        let config = PgConfig::new("127.0.0.1", "test", "test")
+            .port(listener.local_addr().expect("listener address").port());
+        let result = runtime.block_on(asupersync::time::timeout(
+            asupersync::time::wall_now(),
+            Duration::from_secs(2),
+            SharedPgConnection::connect(&cx, config),
+        ));
+        assert!(matches!(
+            result.expect("pre-cancelled connect must complete promptly"),
+            Outcome::Cancelled(reason) if Some(&reason) == cx.cancel_reason().as_ref()
+        ));
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn connect_cancellation_closes_sockets_in_every_startup_phase() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for pause in startup_pauses() {
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            let (config, server) = stalled_startup(pause, Some(cx.clone()));
+            runtime.block_on(async {
+                let mut connect = Box::pin(SharedPgConnection::connect(&cx, config));
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(2),
+                    connect.as_mut(),
+                )
+                .await
+                .expect("startup cancellation must wake pending wire I/O");
+                assert!(
+                    matches!(result, Outcome::Cancelled(reason) if Some(&reason) == cx.cancel_reason().as_ref()),
+                    "phase {pause:?} must preserve the request cancellation"
+                );
+                // The completed connection future remains alive while the
+                // server proves that its socket has already been released.
+                server.join().expect("server observed startup cleanup");
+            });
+        }
+    }
+
+    #[test]
+    fn connect_timeout_closes_sockets_in_every_startup_phase() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for pause in startup_pauses() {
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            let (config, server) = stalled_startup(pause, None);
+            let config = config.connect_timeout(Duration::from_millis(250));
+            runtime.block_on(async {
+                let mut connect = Box::pin(SharedPgConnection::connect(&cx, config));
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(2),
+                    connect.as_mut(),
+                )
+                .await
+                .expect("connection timeout must include authentication and startup");
+                assert!(
+                    matches!(result, Outcome::Err(Error::Timeout)),
+                    "phase {pause:?} must expire the configured timeout"
+                );
+                server.join().expect("server observed timeout cleanup");
+            });
+        }
+    }
+
+    #[test]
+    fn connect_preserves_success_and_authentication_errors() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for accepted in [false, true] {
+            let listener =
+                TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("scripted server");
+            // Resolving localhost can return IPv6 first. The driver must also
+            // try the IPv4 address on which this server is actually listening.
+            let config = PgConfig::new("localhost", "test", "test")
+                .port(listener.local_addr().expect("listener address").port())
+                .connect_timeout(Duration::from_secs(2));
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept startup connection");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .expect("server watchdog");
+                let (_, startup) = read_server_frame(&mut stream, false);
+                assert!(startup.starts_with(&PROTOCOL_VERSION.to_be_bytes()));
+                if accepted {
+                    stream
+                        .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                        .expect("AuthenticationOk and ReadyForQuery");
+                    let (tag, payload) = read_server_frame(&mut stream, true);
+                    assert_eq!(tag, Some(b'X'), "the client sends Terminate on close");
+                    assert!(payload.is_empty());
+                } else {
+                    let fields = b"SFATAL\0C28P01\0Mscripted authentication failure\0\0";
+                    let mut error = vec![b'E'];
+                    error.extend_from_slice(
+                        &u32::try_from(fields.len() + 4)
+                            .expect("error message length")
+                            .to_be_bytes(),
+                    );
+                    error.extend_from_slice(fields);
+                    stream.write_all(&error).expect("authentication rejection");
+                }
+                assert_peer_closed(&mut stream);
+            });
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            runtime.block_on(async {
+                match SharedPgConnection::connect(&cx, config).await {
+                    Outcome::Ok(connection) if accepted => {
+                        connection
+                            .close(&cx)
+                            .await
+                            .expect("close accepted connection");
+                    }
+                    Outcome::Err(Error::Connection(error)) if !accepted => {
+                        assert_eq!(error.kind, ConnectionErrorKind::Authentication);
+                        assert_eq!(error.message, "scripted authentication failure");
+                    }
+                    other => panic!("accepted={accepted}: unexpected connect outcome: {other:?}"),
+                }
+                server.join().expect("server observed connection cleanup");
+            });
+        }
+    }
 
     #[test]
     fn test_statement_cache_key_equality() {
