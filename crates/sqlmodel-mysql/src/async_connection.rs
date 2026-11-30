@@ -2640,6 +2640,20 @@ impl SharedMySqlTransaction<'_> {
 }
 
 impl SharedMySqlConnection {
+    /// Validate finalization for a transaction managed directly by Session.
+    async fn finish_transaction_impl(&self, cx: &Cx, sql: &str) -> Outcome<(), Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        let mut connection = match lock_owned(Arc::clone(&self.inner), cx).await {
+            Outcome::Ok(connection) => connection,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        };
+        connection.transaction_command(cx, sql, false).await
+    }
+
     /// Internal implementation for beginning a transaction.
     async fn begin_transaction_impl(
         &self,
@@ -2860,6 +2874,14 @@ impl Connection for SharedMySqlConnection {
         isolation: IsolationLevel,
     ) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
         self.begin_transaction_impl(cx, Some(isolation))
+    }
+
+    fn commit_transaction(&self, cx: &Cx) -> impl Future<Output = Outcome<(), Error>> + Send {
+        self.finish_transaction_impl(cx, "COMMIT")
+    }
+
+    fn rollback_transaction(&self, cx: &Cx) -> impl Future<Output = Outcome<(), Error>> + Send {
+        self.finish_transaction_impl(cx, "ROLLBACK")
     }
 
     /// InnoDB transactions are MVCC-concurrent by nature, so
@@ -3466,6 +3488,82 @@ mod tests {
                 server.finish();
             }
         }
+    }
+
+    #[test]
+    fn raw_transaction_finalization_requires_a_complete_idle_acknowledgement() {
+        for command in ["COMMIT", "ROLLBACK"] {
+            for reply in [
+                vec![0],
+                ok_payload(ACTIVE_STATUS),
+                ok_payload(IDLE_STATUS | SERVER_MORE_RESULTS_EXISTS),
+            ] {
+                let server = ScriptServer::start(vec![
+                    ScriptStep::ok("BEGIN", ACTIVE_STATUS),
+                    ScriptStep {
+                        command,
+                        reply: ScriptReply::Packets(vec![reply]),
+                    },
+                ]);
+                run(async {
+                    let cx = Cx::for_testing();
+                    let conn = server.connect().await;
+                    ok(conn.execute(&cx, "BEGIN", &[]).await);
+                    let outcome = if command == "COMMIT" {
+                        conn.commit_transaction(&cx).await
+                    } else {
+                        conn.rollback_transaction(&cx).await
+                    };
+                    assert!(matches!(outcome, Outcome::Err(Error::Protocol(_))));
+                    assert_closed(&conn).await;
+                });
+                server.finish();
+            }
+            let server = ScriptServer::start(vec![
+                ScriptStep::ok("BEGIN", ACTIVE_STATUS),
+                ScriptStep::ok(command, IDLE_STATUS),
+                ScriptStep::ok("UPDATE finalized", IDLE_STATUS),
+            ]);
+            run(async {
+                let cx = Cx::for_testing();
+                let conn = server.connect().await;
+                ok(conn.execute(&cx, "BEGIN", &[]).await);
+                if command == "COMMIT" {
+                    ok(conn.commit_transaction(&cx).await);
+                } else {
+                    ok(conn.rollback_transaction(&cx).await);
+                }
+                assert_eq!(ok(conn.execute(&cx, "UPDATE finalized", &[]).await), 1);
+                assert!(!conn.physically_closed.load(Ordering::Acquire));
+            });
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn raw_commit_error_preserves_explicit_rollback() {
+        let server = ScriptServer::start(vec![
+            ScriptStep::ok("BEGIN", ACTIVE_STATUS),
+            ScriptStep {
+                command: "COMMIT",
+                reply: ScriptReply::Packets(vec![error_payload()]),
+            },
+            ScriptStep::ok("ROLLBACK", IDLE_STATUS),
+            ScriptStep::ok("UPDATE recovered", IDLE_STATUS),
+        ]);
+        run(async {
+            let cx = Cx::for_testing();
+            let conn = server.connect().await;
+            ok(conn.execute(&cx, "BEGIN", &[]).await);
+            assert!(matches!(
+                conn.commit_transaction(&cx).await,
+                Outcome::Err(Error::Query(_))
+            ));
+            assert!(!conn.physically_closed.load(Ordering::Acquire));
+            ok(conn.rollback_transaction(&cx).await);
+            assert_eq!(ok(conn.execute(&cx, "UPDATE recovered", &[]).await), 1);
+        });
+        server.finish();
     }
 
     #[test]
