@@ -138,8 +138,7 @@ pub unsafe fn bind_value(stmt: *mut ffi::sqlite3_stmt, index: c_int, value: &Val
 
             // Arrays stored as JSON text
             Value::Array(arr) => {
-                let json = serde_json::Value::Array(arr.iter().map(value_to_json).collect());
-                let s = json.to_string();
+                let s = sqlmodel_core::value::array_json_text(arr);
                 let bytes = s.as_bytes();
                 ffi::sqlite3_bind_text(
                     stmt,
@@ -247,84 +246,6 @@ fn micros_to_timestamp(micros: i64) -> String {
     sqlmodel_core::value::iso_timestamp(micros)
 }
 
-/// Convert a Value to a serde_json::Value for array serialization.
-fn value_to_json(value: &Value) -> serde_json::Value {
-    match value {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(b) => serde_json::Value::Bool(*b),
-        Value::TinyInt(v) => serde_json::Value::Number((*v).into()),
-        Value::SmallInt(v) => serde_json::Value::Number((*v).into()),
-        Value::Int(v) => serde_json::Value::Number((*v).into()),
-        Value::BigInt(v) => serde_json::Value::Number((*v).into()),
-        Value::Float(v) => serde_json::Number::from_f64(f64::from(*v))
-            .map_or(serde_json::Value::Null, serde_json::Value::Number),
-        Value::Double(v) => serde_json::Number::from_f64(*v)
-            .map_or(serde_json::Value::Null, serde_json::Value::Number),
-        Value::Decimal(s) | Value::Text(s) => serde_json::Value::String(s.clone()),
-        Value::Bytes(b) => serde_json::Value::String(base64_encode(b)),
-        Value::Date(d) => serde_json::Value::String(days_to_date(*d)),
-        Value::Time(t) => serde_json::Value::String(micros_to_time(*t)),
-        Value::Timestamp(ts) | Value::TimestampTz(ts) => {
-            serde_json::Value::String(micros_to_timestamp(*ts))
-        }
-        Value::Uuid(bytes) => serde_json::Value::String(uuid_to_string(bytes)),
-        Value::Json(j) => j.clone(),
-        Value::Array(arr) => serde_json::Value::Array(arr.iter().map(value_to_json).collect()),
-        Value::Default => serde_json::Value::Null,
-    }
-}
-
-/// Simple base64 encoding for bytes in JSON.
-fn base64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    let mut result = String::new();
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-
-        result.push(ALPHABET[(b0 >> 2) as usize] as char);
-        result.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-
-        if chunk.len() > 1 {
-            result.push(ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            result.push('=');
-        }
-
-        if chunk.len() > 2 {
-            result.push(ALPHABET[(b2 & 0x3f) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-    result
-}
-
-/// Convert UUID bytes to hyphenated string format.
-fn uuid_to_string(bytes: &[u8; 16]) -> String {
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,24 +271,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_base64_encode() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
-    }
-
-    #[test]
-    fn test_uuid_to_string() {
-        let uuid = [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
-            0x0f, 0x10,
-        ];
-        assert_eq!(
-            uuid_to_string(&uuid),
-            "01020304-0506-0708-090a-0b0c0d0e0f10"
-        );
-    }
 }

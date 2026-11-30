@@ -752,20 +752,150 @@ where
     }
 }
 
+/// Encode an SQL array for databases that store arrays as JSON documents.
+pub fn array_json_text(values: &[Value]) -> String {
+    serde_json::Value::Array(values.iter().map(array_element_json).collect()).to_string()
+}
+
+fn array_element_json(value: &Value) -> serde_json::Value {
+    match value {
+        Value::Null => serde_json::Value::Null,
+        Value::Bool(b) => serde_json::Value::Bool(*b),
+        Value::TinyInt(v) => serde_json::Value::Number((*v).into()),
+        Value::SmallInt(v) => serde_json::Value::Number((*v).into()),
+        Value::Int(v) => serde_json::Value::Number((*v).into()),
+        Value::BigInt(v) => serde_json::Value::Number((*v).into()),
+        Value::Float(v) => float_array_element(f64::from(*v)),
+        Value::Double(v) => float_array_element(*v),
+        Value::Decimal(s) | Value::Text(s) => serde_json::Value::String(s.clone()),
+        Value::Bytes(b) => serde_json::Value::String(base64_encode(b)),
+        Value::Date(d) => serde_json::Value::String(iso_date(*d)),
+        Value::Time(t) => serde_json::Value::String(iso_time(*t)),
+        Value::Timestamp(ts) | Value::TimestampTz(ts) => {
+            serde_json::Value::String(iso_timestamp(*ts))
+        }
+        Value::Uuid(bytes) => serde_json::Value::String(uuid_to_string(bytes)),
+        Value::Json(j) => j.clone(),
+        Value::Array(arr) => serde_json::Value::Array(arr.iter().map(array_element_json).collect()),
+        Value::Default => serde_json::Value::Null,
+    }
+}
+
+// JSON numbers cannot represent nonfinite IEEE values. Preserve their spellings
+// for typed float readers, without truncating the value or turning it into NULL.
+fn float_array_element(value: f64) -> serde_json::Value {
+    serde_json::Number::from_f64(value).map_or_else(
+        || serde_json::Value::String(value.to_string()),
+        serde_json::Value::Number,
+    )
+}
+
+/// Simple base64 encoding for bytes in JSON.
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    let mut result = String::new();
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+
+        result.push(ALPHABET[(b0 >> 2) as usize] as char);
+        result.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+
+        if chunk.len() > 1 {
+            result.push(ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            result.push('=');
+        }
+
+        if chunk.len() > 2 {
+            result.push(ALPHABET[(b2 & 0x3f) as usize] as char);
+        } else {
+            result.push('=');
+        }
+    }
+    result
+}
+
+/// Convert UUID bytes to hyphenated string format.
+fn uuid_to_string(bytes: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+fn decode_array<T>(value: Value) -> crate::Result<Vec<T>>
+where
+    T: TryFrom<Value, Error = Error>,
+{
+    fn invalid(reason: impl std::fmt::Display) -> Error {
+        Error::Type(TypeError {
+            expected: "ARRAY",
+            actual: reason.to_string(),
+            column: None,
+            rust_type: None,
+        })
+    }
+
+    let document = match value {
+        Value::Array(values) => return values.into_iter().map(T::try_from).collect(),
+        Value::Json(json) => json,
+        Value::Text(text) => serde_json::from_str(&text).map_err(invalid)?,
+        Value::Bytes(bytes) => serde_json::from_slice(&bytes).map_err(invalid)?,
+        other => return Err(invalid(other.type_name())),
+    };
+    let serde_json::Value::Array(values) = document else {
+        return Err(invalid("expected a JSON array"));
+    };
+    values
+        .into_iter()
+        .map(|element| {
+            let scalar = match element {
+                serde_json::Value::Number(n) if n.is_i64() => Value::BigInt(n.as_i64().unwrap()),
+                serde_json::Value::Number(n) if n.is_f64() => Value::Double(n.as_f64().unwrap()),
+                serde_json::Value::String(s) => {
+                    if matches!(s.as_str(), "NaN" | "inf" | "-inf") {
+                        if let Ok(value) = T::try_from(Value::Text(s.clone())) {
+                            return Ok(value);
+                        }
+                        Value::Double(s.parse::<f64>().map_err(invalid)?)
+                    } else {
+                        Value::Text(s)
+                    }
+                }
+                serde_json::Value::Bool(b) => Value::Bool(b),
+                // Older MySQL bindings used serde's tagged SQL Value objects.
+                serde_json::Value::Object(_) => serde_json::from_value(element).map_err(invalid)?,
+                _ => return Err(invalid("invalid element in a typed SQL array")),
+            };
+            T::try_from(scalar)
+        })
+        .collect()
+}
+
 /// TryFrom for `Vec<String>` - extracts text array.
 impl TryFrom<Value> for Vec<String> {
     type Error = Error;
 
     fn try_from(value: Value) -> Result<Self, Self::Error> {
-        match value {
-            Value::Array(arr) => arr.into_iter().map(String::try_from).collect(),
-            other => Err(Error::Type(TypeError {
-                expected: "ARRAY",
-                actual: other.type_name().to_string(),
-                column: None,
-                rust_type: None,
-            })),
-        }
+        decode_array(value)
     }
 }
 
@@ -774,15 +904,7 @@ impl TryFrom<Value> for Vec<i32> {
     type Error = Error;
 
     fn try_from(value: Value) -> Result<Self, Self::Error> {
-        match value {
-            Value::Array(arr) => arr.into_iter().map(i32::try_from).collect(),
-            other => Err(Error::Type(TypeError {
-                expected: "ARRAY",
-                actual: other.type_name().to_string(),
-                column: None,
-                rust_type: None,
-            })),
-        }
+        decode_array(value)
     }
 }
 
@@ -791,15 +913,7 @@ impl TryFrom<Value> for Vec<i64> {
     type Error = Error;
 
     fn try_from(value: Value) -> Result<Self, Self::Error> {
-        match value {
-            Value::Array(arr) => arr.into_iter().map(i64::try_from).collect(),
-            other => Err(Error::Type(TypeError {
-                expected: "ARRAY",
-                actual: other.type_name().to_string(),
-                column: None,
-                rust_type: None,
-            })),
-        }
+        decode_array(value)
     }
 }
 
@@ -808,15 +922,7 @@ impl TryFrom<Value> for Vec<bool> {
     type Error = Error;
 
     fn try_from(value: Value) -> Result<Self, Self::Error> {
-        match value {
-            Value::Array(arr) => arr.into_iter().map(bool::try_from).collect(),
-            other => Err(Error::Type(TypeError {
-                expected: "ARRAY",
-                actual: other.type_name().to_string(),
-                column: None,
-                rust_type: None,
-            })),
-        }
+        decode_array(value)
     }
 }
 
@@ -824,15 +930,7 @@ impl TryFrom<Value> for Vec<f64> {
     type Error = Error;
 
     fn try_from(value: Value) -> Result<Self, Self::Error> {
-        match value {
-            Value::Array(arr) => arr.into_iter().map(f64::try_from).collect(),
-            other => Err(Error::Type(TypeError {
-                expected: "ARRAY",
-                actual: other.type_name().to_string(),
-                column: None,
-                rust_type: None,
-            })),
-        }
+        decode_array(value)
     }
 }
 
@@ -907,6 +1005,43 @@ pub fn iso_timestamp(micros: i64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn portable_array_storage_round_trips_typed_values_and_legacy_mysql_rows() {
+        let array = vec![Value::Null, Value::from("NULL"), vec![1_i32, 2].into()];
+        assert_eq!(array_json_text(&array), r#"[null,"NULL",[1,2]]"#);
+        let tags = Value::Text(r#"[{"Text":"legacy"}]"#.into());
+        assert_eq!(Vec::<String>::try_from(tags).unwrap(), vec!["legacy"]);
+        let ints = vec![i64::MIN, i64::MAX];
+        let json = array_json_text(&ints.iter().copied().map(Value::from).collect::<Vec<_>>());
+        assert_eq!(Vec::<i64>::try_from(Value::Bytes(json.into_bytes())).unwrap(), ints);
+        assert!(Vec::<bool>::try_from(Value::Text("[true,null]".into())).is_err());
+        assert_eq!(Vec::<String>::try_from(Value::Text(r#"["inf"]"#.into())).unwrap(), ["inf"]);
+        let specials = vec![Value::Double(f64::INFINITY), Value::Double(f64::NAN)];
+        let decoded = Vec::<f64>::try_from(Value::Text(array_json_text(&specials))).unwrap();
+        assert_eq!(decoded[0], f64::INFINITY);
+        assert!(decoded[1].is_nan());
+    }
+
+    #[test]
+    fn test_base64_encode() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn test_uuid_to_string() {
+        let uuid = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10,
+        ];
+        assert_eq!(
+            uuid_to_string(&uuid),
+            "01020304-0506-0708-090a-0b0c0d0e0f10"
+        );
+    }
     #[test]
     fn iso_formatters_are_exact_and_handle_pre_epoch_values() {
         assert_eq!(iso_date(0), "1970-01-01");

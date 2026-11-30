@@ -31,7 +31,7 @@ pub fn value_to_sqlite(v: &Value) -> SqliteValue {
         }
         Value::Uuid(bytes) => SqliteValue::Blob(bytes.to_vec().into()),
         Value::Json(v) => SqliteValue::Text(serde_json::to_string(v).unwrap_or_default().into()),
-        Value::Array(_) => SqliteValue::Null, // Arrays not supported in SQLite
+        Value::Array(items) => SqliteValue::Text(sqlmodel_core::value::array_json_text(items).into()),
     }
 }
 
@@ -164,6 +164,13 @@ mod tests {
             value_to_sqlite(&Value::Default),
             SqliteValue::Null
         ));
+    }
+
+    #[test]
+    fn array_is_stored_as_json_even_when_empty() {
+        assert_eq!(value_to_sqlite(&Value::Array(vec![])), SqliteValue::Text("[]".into()));
+        let value = Value::Array(vec![Value::Int(7), Value::Null]);
+        assert_eq!(value_to_sqlite(&value), SqliteValue::Text("[7,null]".into()));
     }
 
     #[test]

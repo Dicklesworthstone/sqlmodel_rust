@@ -1046,7 +1046,7 @@ pub fn encode_binary_value(value: &Value, field_type: FieldType) -> Vec<u8> {
 
         // Array - encode as JSON for MySQL
         Value::Array(arr) => {
-            let json = serde_json::to_string(arr).unwrap_or_default();
+            let json = sqlmodel_core::value::array_json_text(arr);
             encode_length_prefixed_bytes(json.as_bytes())
         }
 
@@ -1396,7 +1396,7 @@ pub fn format_value_for_sql(value: &Value) -> String {
         Value::Uuid(u) => escape_bytes(u),
         Value::Array(arr) => {
             // MySQL doesn't have native arrays, encode as JSON
-            let json = serde_json::to_string(arr).unwrap_or_default();
+            let json = sqlmodel_core::value::array_json_text(arr);
             escape_string(&json)
         }
         Value::Default => "DEFAULT".to_string(),

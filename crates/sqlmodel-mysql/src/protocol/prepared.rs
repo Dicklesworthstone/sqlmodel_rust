@@ -355,7 +355,7 @@ fn encode_binary_param(writer: &mut PacketWriter, value: &Value) {
         }
         Value::Array(arr) => {
             // Encode arrays as JSON
-            let s = serde_json::to_string(arr).unwrap_or_default();
+            let s = sqlmodel_core::value::array_json_text(arr);
             write_length_encoded_string(writer, &s);
         }
         Value::Default => {
@@ -632,6 +632,17 @@ mod tests {
         assert_eq!(packet[17], 0x00); // flags
         assert_eq!(packet[18], FieldType::VarString as u8);
         assert_eq!(packet[19], 0x00); // flags
+    }
+
+    #[test]
+    fn array_parameters_use_json_elements_in_text_and_prepared_protocols() {
+        let array = Value::Array(vec![Value::Int(3), Value::Null, Value::Bool(false)]);
+        let document = b"[3,null,false]";
+        assert_eq!(crate::types::format_value_for_sql(&array), "'[3,null,false]'");
+        let packet = build_stmt_execute_packet(1, &[array], 0);
+        assert_eq!(packet[16], FieldType::VarString as u8);
+        assert_eq!(usize::from(packet[18]), document.len());
+        assert_eq!(&packet[19..], document);
     }
 
     #[test]
