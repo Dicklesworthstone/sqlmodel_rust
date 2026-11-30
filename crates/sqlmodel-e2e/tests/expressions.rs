@@ -455,17 +455,63 @@ impl Scenario for Expressions {
             "{d}: EXISTS false removes every row"
         );
 
+        let categories = select!(Item)
+            .columns(&["category"])
+            .distinct()
+            .limit(1)
+            .offset(1);
+        assert_eq!(
+            expect_outcome(categories.clone().count(cx, conn).await, "distinct total"),
+            3,
+            "{d}"
+        );
+        assert_eq!(
+            expect_outcome(categories.count_page(cx, conn).await, "distinct page"),
+            1,
+            "{d}"
+        );
+        let groups = select!(Item)
+            .columns(&["category", "SUM(price) AS total"])
+            .group_by(&["category"])
+            .having(price().sum().lt(100));
+        assert_eq!(
+            expect_outcome(groups.count(cx, conn).await, "count groups after HAVING"),
+            1,
+            "{d}: one qualifying group contains two rows"
+        );
+        assert!(
+            expect_outcome(select!(Item).limit(0).first(cx, conn).await, "empty first").is_none(),
+            "{d}"
+        );
+        let one = select!(Item)
+            .order_by(Expr::col("id").asc())
+            .offset(2)
+            .limit(1);
+        assert_eq!(
+            expect_outcome(one.one(cx, conn).await, "bounded one").id,
+            3,
+            "{d}: one() must preserve a narrower LIMIT"
+        );
+
         // EXISTS must preserve row cardinality, not only the WHERE predicate.
-        for (label, predicate, expected_len) in [
-            ("LIMIT 0", select!(Item).limit(0).into_exists(), 0),
-            ("exhausted OFFSET", select!(Item).offset(6).into_exists(), 0),
-            ("remaining OFFSET", select!(Item).offset(5).into_exists(), 6),
+        for (label, query, expected_len) in [
+            ("LIMIT 0", select!(Item).limit(0), 0),
+            ("exhausted OFFSET", select!(Item).offset(6), 0),
+            ("remaining OFFSET", select!(Item).offset(5), 6),
+            (
+                "DISTINCT model before JOIN fan-out OFFSET",
+                select!(Item)
+                    .join(sqlmodel_query::Join::cross(<Item as Model>::TABLE_NAME).alias("copies"))
+                    .filter(Expr::qualified(<Item as Model>::TABLE_NAME, "id").eq(1))
+                    .distinct()
+                    .offset(1),
+                0,
+            ),
             (
                 "aggregate on empty input",
                 select!(Item)
                     .columns(&["COUNT(*)"])
-                    .filter(price().gt(9000))
-                    .into_exists(),
+                    .filter(price().gt(9000)),
                 6,
             ),
             (
@@ -474,13 +520,22 @@ impl Scenario for Expressions {
                     .columns(&["category"])
                     .distinct()
                     .filter(Expr::col("category").eq("tools"))
-                    .offset(1)
-                    .into_exists(),
+                    .offset(1),
                 0,
             ),
         ] {
             assert_eq!(
-                ids(cx, conn, select!(Item).filter(predicate), label)
+                expect_outcome(query.clone().exists(cx, conn).await, label),
+                expected_len != 0,
+                "{d}: terminal exists {label}"
+            );
+            assert_eq!(
+                expect_outcome(query.clone().count_page(cx, conn).await, label) != 0,
+                expected_len != 0,
+                "{d}: count_page {label}"
+            );
+            assert_eq!(
+                ids(cx, conn, select!(Item).filter(query.into_exists()), label)
                     .await
                     .len(),
                 expected_len,

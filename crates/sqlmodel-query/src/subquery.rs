@@ -54,6 +54,10 @@ impl SelectQuery {
         if for_exists && self.columns.is_empty() && !self.distinct {
             sql.push('1');
         } else if self.columns.is_empty() {
+            if !self.joins.is_empty() {
+                sql.push_str(&dialect.quote_table(&self.table));
+                sql.push('.');
+            }
             sql.push('*');
         } else {
             sql.push_str(&self.columns.join(", "));
@@ -117,6 +121,13 @@ impl SelectQuery {
     /// aggregates, and DISTINCT plus OFFSET depends on the projected values,
     /// so those projections and pagination must be retained.
     pub fn build_exists_subquery_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
-        self.build_query(dialect, true)
+        let (sql, params) = self.build_query(dialect, true);
+        // Some engines discard DISTINCT directly inside EXISTS. With OFFSET
+        // that can turn one distinct row into multiple rows before skipping.
+        if self.distinct && self.offset.is_some() {
+            (format!("SELECT 1 FROM ({sql}) AS exists_rows"), params)
+        } else {
+            (sql, params)
+        }
     }
 }

@@ -275,6 +275,12 @@ impl<M: Model> Select<M> {
         self
     }
 
+    // Reading at most N rows must not widen an existing page.
+    fn capped_limit(self, n: u64) -> Self {
+        let limit = self.limit.map_or(n, |limit| limit.0.min(n));
+        self.limit(limit)
+    }
+
     /// Set OFFSET.
     pub fn offset(mut self, n: u64) -> Self {
         self.offset = Some(Offset(n));
@@ -975,7 +981,7 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Option<M>, sqlmodel_core::Error> {
-        let query = self.limit(1);
+        let query = self.capped_limit(1);
         let (sql, params) = query.build_with_dialect(conn.dialect());
         let row = conn.query_one(cx, &sql, &params).await;
 
@@ -1009,8 +1015,7 @@ impl<M: Model> Select<M> {
     ) -> Outcome<Option<M>, sqlmodel_core::Error> {
         // Fetch up to two rows so we can enforce exact-one semantics without
         // scanning the full result set.
-        let mut query = self;
-        query.limit = Some(Limit(2));
+        let query = self.capped_limit(2);
         let (sql, params) = query.build_with_dialect(conn.dialect());
         let rows = conn.query(cx, &sql, &params).await;
 
@@ -1026,38 +1031,55 @@ impl<M: Model> Select<M> {
         })
     }
 
-    /// Execute the query and return the count of matching rows.
+    /// Count result rows before LIMIT and OFFSET, including the effects of
+    /// DISTINCT, grouping, and aggregate projections.
     pub async fn count<C: Connection>(
+        mut self,
+        cx: &Cx,
+        conn: &C,
+    ) -> Outcome<u64, sqlmodel_core::Error> {
+        self.order_by.clear();
+        self.limit = None;
+        self.offset = None;
+        self.count_page(cx, conn).await
+    }
+
+    /// Count the rows returned by this SELECT, including LIMIT and OFFSET.
+    pub async fn count_page<C: Connection>(
         self,
         cx: &Cx,
         conn: &C,
     ) -> Outcome<u64, sqlmodel_core::Error> {
-        let mut count_query = self;
-        count_query.columns = vec!["COUNT(*) as count".to_string()];
-        count_query.order_by.clear();
-        count_query.limit = None;
-        count_query.offset = None;
-
-        let (sql, params) = count_query.build_with_dialect(conn.dialect());
+        let (select, params) = self.build_with_dialect(conn.dialect());
+        let sql = format!("SELECT COUNT(*) FROM ({select}) AS counted_rows");
         let row = conn.query_one(cx, &sql, &params).await;
-
-        row.and_then(|opt_row| match opt_row {
-            Some(row) => match row.get_named::<i64>("count") {
-                Ok(count) => Outcome::Ok(count as u64),
+        row.and_then(|row| match row {
+            Some(row) => match row.get_as::<u64>(0) {
+                Ok(count) => Outcome::Ok(count),
                 Err(e) => Outcome::Err(e),
             },
             None => Outcome::Ok(0),
         })
     }
 
-    /// Check if any rows match the query.
+    /// Check whether this SELECT returns a row, including LIMIT and OFFSET.
     pub async fn exists<C: Connection>(
         self,
         cx: &Cx,
         conn: &C,
     ) -> Outcome<bool, sqlmodel_core::Error> {
-        let count = self.count(cx, conn).await;
-        count.map(|n| n > 0)
+        let (select, params) = self
+            .into_query()
+            .build_exists_subquery_with_dialect(conn.dialect());
+        let sql = format!("SELECT EXISTS ({select})");
+        let row = conn.query_one(cx, &sql, &params).await;
+        row.and_then(|row| match row {
+            Some(row) => match row.get_as::<bool>(0) {
+                Ok(exists) => Outcome::Ok(exists),
+                Err(e) => Outcome::Err(e),
+            },
+            None => Outcome::Ok(false),
+        })
     }
 }
 
@@ -2720,7 +2742,7 @@ mod tests {
                     explicit.build_with_dialect(dialect, &mut explicit_params, 0)
                 );
                 assert!(sql.contains("SELECT DISTINCT name"));
-                assert!(sql.ends_with("LIMIT 4 OFFSET 1)"));
+                assert!(sql.ends_with("LIMIT 4 OFFSET 1) AS exists_rows)"));
                 assert!(sql.contains(&format!(
                     "{} = {}",
                     dialect.quote_identifier("active"),
