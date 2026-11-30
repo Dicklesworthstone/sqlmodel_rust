@@ -9,10 +9,11 @@
 use crate::ddl::{DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN, UNSUPPORTED_COMPOSITE_FK};
 use crate::diff::SchemaOperation;
 use asupersync::{Cx, Outcome};
+use sqlmodel_core::Dialect;
 use sqlmodel_core::{
     Connection, Error, TransactionMode, TransactionOps, TransactionOptions, Value,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -162,17 +163,50 @@ fn is_leap_year(year: i64) -> bool {
 
 /// Split a migration script into its statements on top-level semicolons.
 ///
-/// Single- and double-quoted strings, backtick identifiers, `--` line
+/// Single- and double-quoted strings, backtick and bracket identifiers, `--` line
 /// comments, `/* */` block comments, and PostgreSQL dollar quoting (`$$`,
 /// `$tag$`) are respected, so a semicolon inside any of them does not split.
+/// SQLite `CREATE [TEMP] TRIGGER` bodies stay intact through their final
+/// `; END;`, including statements containing `CASE ... END` expressions.
 /// Statements that contain nothing but whitespace or comments are dropped
 /// (MySQL rejects an empty query).
+/// Block comments use SQLite/MySQL's flat convention. The migration runner
+/// selects PostgreSQL's nested-comment convention from its connection dialect.
 #[must_use]
 pub fn split_statements(sql: &str) -> Vec<String> {
+    split_statements_with_dialect(sql, Dialect::Sqlite)
+}
+
+fn split_statements_with_dialect(sql: &str, dialect: Dialect) -> Vec<String> {
+    #[derive(Clone, Copy)]
+    enum Prefix {
+        Empty,
+        Explain,
+        Create,
+        Trigger,
+        Other,
+    }
+
+    #[derive(Clone, Copy)]
+    enum TriggerHeader {
+        BeforeOn,
+        Table,
+        AfterTable,
+        Tail,
+    }
+
     let chars: Vec<char> = sql.chars().collect();
     let mut statements = Vec::new();
     let mut current = String::new();
     let mut has_content = false;
+    let mut prefix = Prefix::Empty;
+    let mut trigger_header = TriggerHeader::BeforeOn;
+    let mut trigger_body = false;
+    let mut previous_dot = false;
+    // SQLite terminates a trigger with the token sequence `; END;`.
+    // A CASE expression's END is inside a statement, not after its semicolon.
+    let mut trigger_semicolon = false;
+    let mut trigger_end = false;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -186,22 +220,42 @@ pub fn split_statements(sql: &str) -> Vec<String> {
         if c == '/' && chars.get(i + 1) == Some(&'*') {
             let start = i;
             i += 2;
-            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
-                i += 1;
+            let mut depth = 1;
+            while i < chars.len() && depth > 0 {
+                if dialect == Dialect::Postgres && chars[i] == '/' && chars.get(i + 1) == Some(&'*')
+                {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            i = (i + 2).min(chars.len());
             current.extend(&chars[start..i]);
             continue;
         }
-        if c == '\'' || c == '"' || c == '`' {
+        if c == '\'' || c == '"' || c == '`' || c == '[' {
+            if matches!(prefix, Prefix::Trigger) {
+                trigger_header = match trigger_header {
+                    TriggerHeader::Table => TriggerHeader::AfterTable,
+                    TriggerHeader::AfterTable => TriggerHeader::Tail,
+                    other => other,
+                };
+            }
+            trigger_semicolon = false;
+            trigger_end = false;
+            previous_dot = false;
+            let closing = if c == '[' { ']' } else { c };
             has_content = true;
             current.push(c);
             i += 1;
             while i < chars.len() {
                 current.push(chars[i]);
-                if chars[i] == c {
-                    if chars.get(i + 1) == Some(&c) {
-                        current.push(c);
+                if chars[i] == closing {
+                    if c != '[' && chars.get(i + 1) == Some(&closing) {
+                        current.push(closing);
                         i += 2;
                         continue;
                     }
@@ -220,6 +274,9 @@ pub fn split_statements(sql: &str) -> Vec<String> {
             let is_tag =
                 chars.get(j) == Some(&'$') && (j == i + 1 || !chars[i + 1].is_ascii_digit());
             if is_tag {
+                trigger_semicolon = false;
+                trigger_end = false;
+                previous_dot = false;
                 has_content = true;
                 let tag: Vec<char> = chars[i..=j].to_vec();
                 current.extend(&tag);
@@ -236,17 +293,96 @@ pub fn split_statements(sql: &str) -> Vec<String> {
                 continue;
             }
         }
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if matches!(prefix, Prefix::Trigger) {
+                match trigger_header {
+                    TriggerHeader::BeforeOn => {
+                        if word.eq_ignore_ascii_case("ON") {
+                            trigger_header = TriggerHeader::Table;
+                        }
+                    }
+                    TriggerHeader::Table => trigger_header = TriggerHeader::AfterTable,
+                    TriggerHeader::AfterTable | TriggerHeader::Tail => {
+                        trigger_header = TriggerHeader::Tail;
+                        // Header names (including a table named begin), qualified
+                        // members, and begin /* comment */ () calls are not a
+                        // compound body. PostgreSQL triggers never have one.
+                        if dialect != Dialect::Postgres
+                            && word.eq_ignore_ascii_case("BEGIN")
+                            && !previous_dot
+                        {
+                            let tail: String = chars[i..].iter().collect();
+                            if !without_leading_comments(&tail, dialect).starts_with('(') {
+                                trigger_body = true;
+                            }
+                        }
+                    }
+                }
+                trigger_end = trigger_semicolon && word.eq_ignore_ascii_case("END");
+                trigger_semicolon = false;
+            } else {
+                prefix = match prefix {
+                    Prefix::Empty if word.eq_ignore_ascii_case("EXPLAIN") => Prefix::Explain,
+                    Prefix::Empty | Prefix::Explain if word.eq_ignore_ascii_case("CREATE") => {
+                        Prefix::Create
+                    }
+                    Prefix::Create
+                        if word.eq_ignore_ascii_case("TEMP")
+                            || word.eq_ignore_ascii_case("TEMPORARY") =>
+                    {
+                        Prefix::Create
+                    }
+                    Prefix::Create if word.eq_ignore_ascii_case("TRIGGER") => Prefix::Trigger,
+                    _ => Prefix::Other,
+                };
+            }
+            previous_dot = false;
+            has_content = true;
+            current.push_str(&word);
+            continue;
+        }
         if c == ';' {
+            if trigger_body && !trigger_end {
+                current.push(c);
+                trigger_semicolon = true;
+                i += 1;
+                continue;
+            }
             if has_content {
                 statements.push(current.trim().to_string());
             }
             current.clear();
             has_content = false;
+            prefix = Prefix::Empty;
+            trigger_header = TriggerHeader::BeforeOn;
+            trigger_body = false;
+            previous_dot = false;
+            trigger_semicolon = false;
+            trigger_end = false;
             i += 1;
             continue;
         }
         if !c.is_whitespace() {
+            if matches!(prefix, Prefix::Trigger)
+                && matches!(trigger_header, TriggerHeader::AfterTable)
+            {
+                trigger_header = if c == '.' {
+                    TriggerHeader::Table
+                } else {
+                    TriggerHeader::Tail
+                };
+            }
             has_content = true;
+            trigger_semicolon = false;
+            trigger_end = false;
+            previous_dot = c == '.';
         }
         current.push(c);
         i += 1;
@@ -261,9 +397,9 @@ pub fn split_statements(sql: &str) -> Vec<String> {
 /// transaction itself. A `BEGIN`
 /// inside a dollar-quoted function body is not a top-level statement and
 /// does not count.
-fn statement_controls_transaction(statement: &str) -> bool {
+fn statement_controls_transaction(statement: &str, dialect: Dialect) -> bool {
     matches!(
-        statement_keyword(statement).as_str(),
+        statement_keyword(statement, dialect).as_str(),
         "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" | "START"
     )
 }
@@ -271,7 +407,7 @@ fn statement_controls_transaction(statement: &str) -> bool {
 /// Remove leading comments for statement classification, without changing the
 /// SQL sent to the driver. In particular, a comment before BEGIN must not make
 /// a deliberately self-managed script acquire another transaction.
-fn without_leading_comments(mut statement: &str) -> &str {
+fn without_leading_comments(mut statement: &str, dialect: Dialect) -> &str {
     loop {
         statement = statement.trim_start();
         if let Some(comment) = statement.strip_prefix("--") {
@@ -281,7 +417,7 @@ fn without_leading_comments(mut statement: &str) -> &str {
             let mut i = 2;
             let mut depth = 1;
             while i < bytes.len() && depth > 0 {
-                if bytes[i..].starts_with(b"/*") {
+                if dialect == Dialect::Postgres && bytes[i..].starts_with(b"/*") {
                     depth += 1;
                     i += 2;
                 } else if bytes[i..].starts_with(b"*/") {
@@ -298,48 +434,71 @@ fn without_leading_comments(mut statement: &str) -> &str {
     }
 }
 
-fn statement_keyword(statement: &str) -> String {
-    without_leading_comments(statement)
+fn statement_keyword(statement: &str, dialect: Dialect) -> String {
+    without_leading_comments(statement, dialect)
         .split(|c: char| !c.is_ascii_alphabetic())
         .next()
         .unwrap_or("")
         .to_ascii_uppercase()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ScriptGroup<'a> {
+    statements: Vec<(usize, &'a str)>,
+    sqlite_rebuild: bool,
+}
+
+impl<'a> ScriptGroup<'a> {
+    fn statement(index: usize, sql: &'a str) -> Self {
+        Self {
+            statements: vec![(index, sql)],
+            sqlite_rebuild: false,
+        }
+    }
+}
+
 /// Strip only explicitly marked generator envelopes, keeping each body's
 /// original statement index for diagnostics. Several rebuilds and ordinary
 /// DDL statements become one migration transaction. Unmarked scripts retain
 /// their transaction boundaries; malformed marked scripts fail before SQL.
-fn sqlite_rebuild_body(statements: &[String]) -> Result<Option<Vec<(usize, &str)>>, &'static str> {
-    if !statements
-        .iter()
-        .any(|statement| without_leading_comments(statement).trim_end() == SQLITE_REBUILD_BEGIN)
-    {
+/// Rebuild boundaries remain explicit so dependent objects are restored before
+/// any following ordinary statement, including another generated rebuild.
+fn sqlite_rebuild_body(
+    statements: &[String],
+) -> Result<Option<Vec<ScriptGroup<'_>>>, &'static str> {
+    let dialect = Dialect::Sqlite;
+    if !statements.iter().any(|statement| {
+        without_leading_comments(statement, dialect).trim_end() == SQLITE_REBUILD_BEGIN
+    }) {
         return Ok(None);
     }
 
     let mut body = Vec::new();
     let mut i = 0;
     while i < statements.len() {
-        let statement = without_leading_comments(&statements[i]).trim_end();
+        let statement = without_leading_comments(&statements[i], dialect).trim_end();
         if statement.eq_ignore_ascii_case("PRAGMA foreign_keys=OFF")
             && statements.get(i + 1).is_some_and(|next| {
-                without_leading_comments(next).trim_end() == SQLITE_REBUILD_BEGIN
+                without_leading_comments(next, dialect).trim_end() == SQLITE_REBUILD_BEGIN
             })
         {
             i += 2;
             let body_start = i;
+            let mut group = ScriptGroup {
+                statements: Vec::new(),
+                sqlite_rebuild: true,
+            };
             while i < statements.len()
-                && !without_leading_comments(&statements[i])
+                && !without_leading_comments(&statements[i], dialect)
                     .trim_end()
                     .eq_ignore_ascii_case("COMMIT")
             {
-                if statement_controls_transaction(&statements[i])
-                    || statement_keyword(&statements[i]) == "PRAGMA"
+                if statement_controls_transaction(&statements[i], dialect)
+                    || statement_keyword(&statements[i], dialect) == "PRAGMA"
                 {
                     return Err("unexpected transaction or PRAGMA statement inside a rebuild");
                 }
-                body.push((i, statements[i].as_str()));
+                group.statements.push((i, statements[i].as_str()));
                 i += 1;
             }
             if i == body_start {
@@ -347,22 +506,24 @@ fn sqlite_rebuild_body(statements: &[String]) -> Result<Option<Vec<(usize, &str)
             }
             if i == statements.len()
                 || !statements.get(i + 1).is_some_and(|next| {
-                    without_leading_comments(next)
+                    without_leading_comments(next, dialect)
                         .trim_end()
                         .eq_ignore_ascii_case("PRAGMA foreign_keys=ON")
                 })
             {
                 return Err("rebuild must end with COMMIT followed by PRAGMA foreign_keys=ON");
             }
+            body.push(group);
             i += 2;
         } else {
-            if statement_controls_transaction(statement) || statement_keyword(statement) == "PRAGMA"
+            if statement_controls_transaction(statement, dialect)
+                || statement_keyword(statement, dialect) == "PRAGMA"
             {
                 return Err(
                     "unmarked transaction or PRAGMA statement mixed with generated rebuilds",
                 );
             }
-            body.push((i, statements[i].as_str()));
+            body.push(ScriptGroup::statement(i, statements[i].as_str()));
             i += 1;
         }
     }
@@ -409,6 +570,411 @@ fn migration_error(
         ),
         source: Some(Box::new(source)),
     })
+}
+
+struct SqliteDependentObject {
+    name: String,
+    sql: String,
+    // Preserve order within each object kind, since recreating triggers in a
+    // different order can change their firing.
+    is_trigger: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SqliteColumnLayout {
+    name: String,
+    hidden: i64,
+    primary_key: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SqliteIndexColumnLayout {
+    column_id: i64,
+    name: Option<String>,
+    descending: i64,
+    collation: Option<String>,
+    key: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SqliteIndexLayout {
+    unique: i64,
+    origin: String,
+    partial: i64,
+    columns: Vec<SqliteIndexColumnLayout>,
+    // PRAGMA metadata does not describe expressions or partial predicates.
+    // Preserve their complete definition conservatively.
+    expression_or_partial_sql: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SqliteTableLayout {
+    columns: Vec<SqliteColumnLayout>,
+    indexes: BTreeMap<String, SqliteIndexLayout>,
+}
+
+/// Capture the structure that trigger column references, INDEXED BY clauses,
+/// and UPSERT conflict targets depend on. Declared types, defaults,
+/// nullability, and foreign keys are not compared. Unknown metadata fails closed.
+async fn sqlite_table_layouts<T: TransactionOps>(
+    cx: &Cx,
+    tx: &mut T,
+    id: &str,
+    direction: &str,
+    index: usize,
+) -> Outcome<BTreeMap<String, SqliteTableLayout>, Error> {
+    macro_rules! checked_outcome {
+        ($sql:expr, $outcome:expr) => {
+            match $outcome {
+                Outcome::Ok(value) => value,
+                Outcome::Err(error) => {
+                    return Outcome::Err(migration_error(id, direction, index, $sql, error));
+                }
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            }
+        };
+    }
+    macro_rules! checked_result {
+        ($sql:expr, $result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) => {
+                    return Outcome::Err(migration_error(id, direction, index, $sql, error));
+                }
+            }
+        };
+    }
+
+    // GLOB makes the underscore literal; sqlite_sequence is an internal table
+    // whose creation is legitimate when AUTOINCREMENT is first introduced.
+    let tables_sql = "SELECT name FROM main.sqlite_master \
+                      WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name";
+    let tables = checked_outcome!(tables_sql, tx.query(cx, tables_sql, &[]).await);
+    let dialect = sqlmodel_core::Dialect::Sqlite;
+    let mut layouts = BTreeMap::new();
+    for table in tables {
+        let name = checked_result!(tables_sql, table.get_named::<String>("name"));
+        let columns_sql = format!(
+            "PRAGMA main.table_xinfo({})",
+            dialect.quote_identifier(&name)
+        );
+        let rows = checked_outcome!(&columns_sql, tx.query(cx, &columns_sql, &[]).await);
+        let columns = checked_result!(
+            &columns_sql,
+            rows.iter()
+                .map(|row| {
+                    Ok(SqliteColumnLayout {
+                        name: row.get_named("name")?,
+                        hidden: row.get_named("hidden")?,
+                        primary_key: row.get_named("pk")?,
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()
+        );
+        if columns.is_empty() {
+            return Outcome::Err(migration_error(
+                id,
+                direction,
+                index,
+                &columns_sql,
+                Error::Custom(format!(
+                    "Cannot preserve SQLite triggers: table_xinfo returned no columns for `{name}`"
+                )),
+            ));
+        }
+
+        let indexes_sql = format!(
+            "PRAGMA main.index_list({})",
+            dialect.quote_identifier(&name)
+        );
+        let rows = checked_outcome!(&indexes_sql, tx.query(cx, &indexes_sql, &[]).await);
+        let mut indexes = BTreeMap::new();
+        for row in rows {
+            let index_name = checked_result!(&indexes_sql, row.get_named::<String>("name"));
+            let unique = checked_result!(&indexes_sql, row.get_named::<i64>("unique"));
+            let origin = checked_result!(&indexes_sql, row.get_named::<String>("origin"));
+            let partial = checked_result!(&indexes_sql, row.get_named::<i64>("partial"));
+            let detail_sql = format!(
+                "PRAGMA main.index_xinfo({})",
+                dialect.quote_identifier(&index_name)
+            );
+            let rows = checked_outcome!(&detail_sql, tx.query(cx, &detail_sql, &[]).await);
+            let index_columns = checked_result!(
+                &detail_sql,
+                rows.iter()
+                    .map(|row| {
+                        Ok(SqliteIndexColumnLayout {
+                            column_id: row.get_named("cid")?,
+                            name: row.get_named("name")?,
+                            descending: row.get_named("desc")?,
+                            collation: row.get_named("coll")?,
+                            key: row.get_named("key")?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+            );
+            if index_columns.is_empty() {
+                return Outcome::Err(migration_error(
+                    id,
+                    direction,
+                    index,
+                    &detail_sql,
+                    Error::Custom(format!(
+                        "Cannot preserve SQLite triggers: index_xinfo returned no columns for `{index_name}`"
+                    )),
+                ));
+            }
+            let expression_or_partial_sql = if partial != 0
+                || index_columns.iter().any(|column| column.column_id == -2)
+            {
+                let sql = "SELECT sql FROM main.sqlite_master WHERE type = 'index' AND name = ?1";
+                let definitions = checked_outcome!(
+                    sql,
+                    tx.query(cx, sql, &[Value::Text(index_name.clone())]).await
+                );
+                let Some(definition) = definitions.first() else {
+                    return Outcome::Err(migration_error(
+                        id,
+                        direction,
+                        index,
+                        sql,
+                        Error::Custom(format!(
+                            "Cannot preserve SQLite triggers: missing definition for index `{index_name}`"
+                        )),
+                    ));
+                };
+                Some(checked_result!(sql, definition.get_named::<String>("sql")))
+            } else {
+                None
+            };
+            indexes.insert(
+                index_name,
+                SqliteIndexLayout {
+                    unique,
+                    origin,
+                    partial,
+                    columns: index_columns,
+                    expression_or_partial_sql,
+                },
+            );
+        }
+        layouts.insert(name, SqliteTableLayout { columns, indexes });
+    }
+    Outcome::Ok(layouts)
+}
+
+/// Run a generated rebuild with its live dependent objects suspended only
+/// around that rebuild. The caller's schema-change transaction owns rollback
+/// and FK restoration, including if any query or statement is cancelled.
+async fn execute_migration_group<T: TransactionOps>(
+    cx: &Cx,
+    tx: &mut T,
+    id: &str,
+    direction: &str,
+    group: &ScriptGroup<'_>,
+) -> Outcome<(), Error> {
+    let first_index = group.statements.first().map_or(0, |(index, _)| *index);
+
+    macro_rules! checked_outcome {
+        ($index:expr, $sql:expr, $outcome:expr) => {
+            match $outcome {
+                Outcome::Ok(value) => value,
+                Outcome::Err(error) => {
+                    return Outcome::Err(migration_error(id, direction, $index, $sql, error));
+                }
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            }
+        };
+    }
+
+    macro_rules! checked_result {
+        ($sql:expr, $result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) => {
+                    return Outcome::Err(migration_error(id, direction, first_index, $sql, error));
+                }
+            }
+        };
+    }
+
+    if !group.sqlite_rebuild {
+        for &(index, sql) in &group.statements {
+            checked_outcome!(index, sql, tx.execute(cx, sql, &[]).await);
+        }
+        return Outcome::Ok(());
+    }
+
+    // Generated table names are unqualified. A TEMP table can shadow a main
+    // table, and TEMP view/trigger SQL loses its TEMP qualifier in the catalog.
+    // Refuse this unsupported scope before dropping or rebuilding anything.
+    let databases_sql = "PRAGMA database_list";
+    let databases = checked_outcome!(
+        first_index,
+        databases_sql,
+        tx.query(cx, databases_sql, &[]).await
+    );
+    let database_names = checked_result!(
+        databases_sql,
+        databases
+            .iter()
+            .map(|row| row.get_named::<String>("name"))
+            .collect::<Result<Vec<_>, Error>>()
+    );
+    if database_names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("temp"))
+    {
+        // Use the unambiguous TEMP alias in a separate query: FrankenSQLite
+        // materializes main/temp sqlite_master names independently.
+        let temp_sql = "SELECT type, name FROM sqlite_temp_master \
+                        WHERE type IN ('table', 'view', 'trigger') LIMIT 1";
+        let temporary = checked_outcome!(first_index, temp_sql, tx.query(cx, temp_sql, &[]).await);
+        if let Some(object) = temporary.first() {
+            let kind = checked_result!(temp_sql, object.get_named::<String>("type"));
+            let name = checked_result!(temp_sql, object.get_named::<String>("name"));
+            return Outcome::Err(migration_error(
+                id,
+                direction,
+                first_index,
+                temp_sql,
+                Error::Custom(format!(
+                    "SQLite generated rebuild cannot preserve TEMP {kind} `{name}`; \
+                     remove temporary schema objects before running this migration"
+                )),
+            ));
+        }
+    }
+
+    let catalog_sql = "SELECT type, name, sql FROM main.sqlite_master \
+                       WHERE type IN ('view', 'trigger') ORDER BY rowid";
+    let catalog = checked_outcome!(
+        first_index,
+        catalog_sql,
+        tx.query(cx, catalog_sql, &[]).await
+    );
+    let mut objects = Vec::with_capacity(catalog.len());
+    let dialect = sqlmodel_core::Dialect::Sqlite;
+    for row in catalog {
+        let kind = checked_result!(catalog_sql, row.get_named::<String>("type"));
+        let name = checked_result!(catalog_sql, row.get_named::<String>("name"));
+        let sql = checked_result!(catalog_sql, row.get_named::<String>("sql"));
+        let is_trigger = match kind.as_str() {
+            "view" => false,
+            "trigger" => true,
+            _ => {
+                return Outcome::Err(migration_error(
+                    id,
+                    direction,
+                    first_index,
+                    catalog_sql,
+                    Error::Custom(format!("Unexpected SQLite schema object type `{kind}`")),
+                ));
+            }
+        };
+        objects.push(SqliteDependentObject {
+            name,
+            sql,
+            is_trigger,
+        });
+    }
+    // Some SQLite-family engines accept invalid trigger bodies at CREATE time
+    // and do not validate them through EXPLAIN. Keep trigger-dependent layouts
+    // unchanged instead of relying on a validation capability they lack.
+    let before_layouts = if objects.iter().any(|object| object.is_trigger) {
+        match sqlite_table_layouts(cx, tx, id, direction, first_index).await {
+            Outcome::Ok(layouts) => Some(layouts),
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        }
+    } else {
+        None
+    };
+
+    // Triggers on views must be saved before those views are dropped. External
+    // triggers and chained views can also make ALTER TABLE RENAME reject the
+    // temporarily missing original table, so suspend all main-schema objects.
+    for triggers in [true, false] {
+        for object in objects
+            .iter()
+            .filter(|object| object.is_trigger == triggers)
+        {
+            let kind = if triggers { "TRIGGER" } else { "VIEW" };
+            let sql = format!(
+                "DROP {kind} main.{}",
+                dialect.quote_identifier(&object.name)
+            );
+            checked_outcome!(first_index, &sql, tx.execute(cx, &sql, &[]).await);
+        }
+    }
+    for &(index, sql) in &group.statements {
+        checked_outcome!(index, sql, tx.execute(cx, sql, &[]).await);
+    }
+    if let Some(before) = before_layouts {
+        let after = match sqlite_table_layouts(cx, tx, id, direction, first_index).await {
+            Outcome::Ok(layouts) => layouts,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        if before != after {
+            let changed_table = before
+                .keys()
+                .chain(after.keys())
+                .find(|name| before.get(*name) != after.get(*name))
+                .expect("different table layouts contain a changed table");
+            let columns_changed = before.get(changed_table).map(|layout| &layout.columns)
+                != after.get(changed_table).map(|layout| &layout.columns);
+            let pragma = if columns_changed {
+                "table_xinfo"
+            } else {
+                "index_list"
+            };
+            let sql = format!(
+                "PRAGMA main.{pragma}({})",
+                dialect.quote_identifier(changed_table)
+            );
+            return Outcome::Err(migration_error(
+                id,
+                direction,
+                first_index,
+                &sql,
+                Error::Custom(format!(
+                    "SQLite rebuild would change table, column, primary-key, or index layout \
+                     for `{changed_table}` while triggers exist; explicitly drop and recreate \
+                     all main-schema triggers outside the generated rebuild"
+                )),
+            ));
+        }
+    }
+    for triggers in [false, true] {
+        for object in objects
+            .iter()
+            .filter(|object| object.is_trigger == triggers)
+        {
+            // Catalog definitions are complete statements, including trigger
+            // bodies. Do not split or rewrite their SQL.
+            checked_outcome!(
+                first_index,
+                &object.sql,
+                tx.execute(cx, &object.sql, &[]).await
+            );
+        }
+    }
+
+    // CREATE VIEW can accept references to removed columns. Preparing each
+    // restored view catches those errors while transaction rollback is possible.
+    for object in objects.iter().filter(|object| !object.is_trigger) {
+        let sql = format!(
+            "SELECT * FROM main.{} LIMIT 0",
+            dialect.quote_identifier(&object.name)
+        );
+        checked_outcome!(first_index, &sql, tx.query(cx, &sql, &[]).await);
+    }
+    Outcome::Ok(())
 }
 
 // ============================================================================
@@ -761,10 +1327,11 @@ impl MigrationRunner {
         };
         let direction_kind = direction;
         let direction = direction.name();
-        let statements = split_statements(script);
+        let dialect = conn.dialect();
+        let statements = split_statements_with_dialect(script, dialect);
         if statements
             .iter()
-            .any(|s| without_leading_comments(s).trim() == UNSUPPORTED_COMPOSITE_FK)
+            .any(|s| without_leading_comments(s, dialect).trim() == UNSUPPORTED_COMPOSITE_FK)
         {
             return Outcome::Err(Error::Custom(format!(
                 "migration `{id}` {direction} requires explicit DDL for the composite foreign key change"
@@ -773,7 +1340,7 @@ impl MigrationRunner {
         if matches!(direction_kind, ScriptDirection::Down)
             && statements
                 .iter()
-                .any(|s| without_leading_comments(s).trim() == IRREVERSIBLE_DOWN)
+                .any(|s| without_leading_comments(s, dialect).trim() == IRREVERSIBLE_DOWN)
         {
             return Outcome::Err(Error::Custom(format!(
                 "migration `{id}` cannot be rolled back automatically: at least one schema operation has no inverse"
@@ -796,7 +1363,7 @@ impl MigrationRunner {
             statements
                 .iter()
                 .enumerate()
-                .map(|(index, statement)| (index, statement.as_str()))
+                .map(|(index, statement)| ScriptGroup::statement(index, statement.as_str()))
                 .collect()
         });
         // Only the generator's marked envelopes are absorbed. Hand-written
@@ -804,7 +1371,8 @@ impl MigrationRunner {
         // their own transaction boundaries.
         let owns_transaction = executable
             .iter()
-            .any(|(_, statement)| statement_controls_transaction(statement));
+            .flat_map(|group| &group.statements)
+            .any(|(_, statement)| statement_controls_transaction(statement, dialect));
         if conn.dialect().supports_transactional_ddl() && !owns_transaction {
             // On SQLite take the write lock at BEGIN (IMMEDIATE) so two
             // runners serialize here instead of conflicting at COMMIT.
@@ -821,7 +1389,7 @@ impl MigrationRunner {
             } else {
                 conn.begin_with_options(cx, options).await
             };
-            let tx = match transaction {
+            let mut tx = match transaction {
                 Outcome::Ok(tx) => tx,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -859,12 +1427,12 @@ impl MigrationRunner {
             if already_done {
                 return tx.rollback(cx).await.map(|()| false);
             }
-            for &(index, statement) in &executable {
-                match tx.execute(cx, statement, &[]).await {
-                    Outcome::Ok(_) => {}
+            for group in &executable {
+                match execute_migration_group(cx, &mut tx, id, direction, group).await {
+                    Outcome::Ok(()) => {}
                     Outcome::Err(e) => {
                         let _ = tx.rollback(cx).await;
-                        return Outcome::Err(migration_error(id, direction, index, statement, e));
+                        return Outcome::Err(e);
                     }
                     Outcome::Cancelled(r) => {
                         let _ = tx.rollback(cx).await;
@@ -935,7 +1503,7 @@ impl MigrationRunner {
 
         // No transactional DDL (MySQL): statements before a failure stay
         // applied and no tracking row is written; see `migrate`.
-        for &(index, statement) in &executable {
+        for &(index, statement) in executable.iter().flat_map(|group| &group.statements) {
             match conn.execute(cx, statement, &[]).await {
                 Outcome::Ok(_) => {}
                 Outcome::Err(e) => {
@@ -1495,6 +2063,10 @@ mod tests {
         assert_eq!(split_statements("SELECT 1"), vec!["SELECT 1"]);
         assert_eq!(split_statements("   ;  ; \n"), Vec::<String>::new());
         assert_eq!(
+            split_statements("/* Describe the /* token. */\nCREATE TABLE kept(id INTEGER);"),
+            vec!["/* Describe the /* token. */\nCREATE TABLE kept(id INTEGER)"]
+        );
+        assert_eq!(
             split_statements("INSERT INTO t VALUES ('a;b', \"c;d\", `e;f`); SELECT 'it''s;'"),
             vec![
                 "INSERT INTO t VALUES ('a;b', \"c;d\", `e;f`)",
@@ -1535,6 +2107,95 @@ mod tests {
     }
 
     #[test]
+    fn split_statements_keeps_sqlite_trigger_bodies_and_case_expressions() {
+        let trigger = "CREATE TEMP TRIGGER [audit; trigger] AFTER INSERT ON items\n\
+            BEGIN\n\
+              INSERT INTO audit VALUES (CASE WHEN NEW.id > 0 THEN 'yes; END;' ELSE 'no' END);\n\
+              -- a comment containing ; END; is not the delimiter\n\
+              UPDATE audit SET label = 'changed;';\n\
+            END";
+        let script = format!("{trigger}; SELECT [name; column] FROM audit;");
+        assert_eq!(
+            split_statements(&script),
+            vec![
+                trigger.to_string(),
+                "SELECT [name; column] FROM audit".into()
+            ]
+        );
+        assert!(!statement_controls_transaction(trigger, Dialect::Sqlite));
+
+        let second = "create /* keyword separator */ temporary trigger t \
+            after update on items begin select CASE WHEN 1 THEN 2 ELSE 3 END; \
+            select 'END'; /* ; END; */ end";
+        let statements = split_statements(&format!("{second};{trigger};SELECT 9;"));
+        assert_eq!(statements, vec![second, trigger, "SELECT 9"]);
+        assert_eq!(split_statements(second), vec![second]);
+
+        for trigger in [
+            "CREATE TRIGGER pg_trigger AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION audit()",
+            "CREATE TRIGGER pg_begin AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION begin()",
+            "CREATE TRIGGER begin AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION audit()",
+            "CREATE TRIGGER pg_table AFTER INSERT ON begin FOR EACH ROW EXECUTE FUNCTION audit()",
+            "CREATE TRIGGER pg_table AFTER INSERT ON public.begin FOR EACH ROW EXECUTE FUNCTION audit()",
+            "CREATE TRIGGER pg_comment AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION begin /* separator */ ()",
+            "CREATE TRIGGER pg_line AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION begin -- separator\n()",
+            "CREATE TRIGGER mysql_trigger BEFORE INSERT ON items FOR EACH ROW SET NEW.id = 1",
+            "CREATE TRIGGER mysql_member BEFORE INSERT ON items FOR EACH ROW SET NEW.begin = 1",
+        ] {
+            assert_eq!(
+                split_statements(&format!("{trigger}; SELECT 2;")),
+                vec![trigger, "SELECT 2"]
+            );
+            assert_eq!(
+                split_statements_with_dialect(&format!("{trigger}; SELECT 2;"), Dialect::Postgres),
+                vec![trigger, "SELECT 2"]
+            );
+        }
+
+        let named = "CREATE TRIGGER begin AFTER INSERT ON main.begin WHEN NEW.id > 0.5 \
+            BEGIN SELECT CASE WHEN NEW.id > 1 THEN 2 ELSE 3 END; SELECT 4; END";
+        assert_eq!(
+            split_statements(&format!("{named}; SELECT 5;")),
+            vec![named, "SELECT 5"]
+        );
+    }
+
+    #[test]
+    fn splitting_and_boundary_classification_share_dialect_comment_rules() {
+        let flat = "/* Describe the /* token. */ BEGIN";
+        for dialect in [Dialect::Sqlite, Dialect::Mysql] {
+            let statements =
+                split_statements_with_dialect(&format!("{flat}; SELECT 1; COMMIT;"), dialect);
+            assert_eq!(statements, vec![flat, "SELECT 1", "COMMIT"]);
+            assert!(statement_controls_transaction(&statements[0], dialect));
+            assert_eq!(statement_keyword(&statements[0], dialect), "BEGIN");
+        }
+        assert_eq!(split_statements(&format!("{flat};")), vec![flat]);
+
+        let nested = "/* outer /* ; BEGIN; */ still a comment ; */ BEGIN";
+        let statements = split_statements_with_dialect(
+            &format!("{nested}; SELECT 1; COMMIT;"),
+            Dialect::Postgres,
+        );
+        assert_eq!(statements, vec![nested, "SELECT 1", "COMMIT"]);
+        assert!(statement_controls_transaction(
+            &statements[0],
+            Dialect::Postgres
+        ));
+        assert_eq!(
+            statement_keyword(&statements[0], Dialect::Postgres),
+            "BEGIN"
+        );
+
+        let trigger = "CREATE TRIGGER begin AFTER INSERT ON begin FOR EACH ROW \
+            EXECUTE FUNCTION begin /* outer /* nested */ still comment */ ()";
+        assert_eq!(
+            split_statements_with_dialect(&format!("{trigger}; SELECT 2;"), Dialect::Postgres),
+            vec![trigger, "SELECT 2"]
+        );
+    }
+
+    #[test]
     fn scripts_that_manage_their_own_transaction_are_detected() {
         for s in [
             "BEGIN",
@@ -1544,12 +2205,13 @@ mod tests {
             "ROLLBACK",
             "  Begin;",
             "-- runner must keep this boundary\nBEGIN IMMEDIATE",
-            "/* outer /* nested */ comment */ COMMIT",
             "SAVEPOINT custom_step",
             "RELEASE custom_step",
             "START TRANSACTION",
         ] {
-            assert!(statement_controls_transaction(s), "{s}");
+            for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+                assert!(statement_controls_transaction(s, dialect), "{s}");
+            }
         }
         for s in [
             "CREATE TABLE t (id INT)",
@@ -1557,7 +2219,9 @@ mod tests {
             "DO $$ BEGIN PERFORM 1; END $$",
             "SELECT 'BEGIN'",
         ] {
-            assert!(!statement_controls_transaction(s), "{s}");
+            for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+                assert!(!statement_controls_transaction(s, dialect), "{s}");
+            }
         }
     }
 
@@ -1578,10 +2242,16 @@ mod tests {
         assert_eq!(
             sqlite_rebuild_body(&statements).unwrap().unwrap(),
             vec![
-                (0, "CREATE TABLE audit (id INT)"),
-                (3, "CREATE TABLE replacement_a (id INT)"),
-                (6, "INSERT INTO audit VALUES (1)"),
-                (9, "CREATE TABLE replacement_b (id INT)"),
+                ScriptGroup::statement(0, "CREATE TABLE audit (id INT)"),
+                ScriptGroup {
+                    statements: vec![(3, "CREATE TABLE replacement_a (id INT)")],
+                    sqlite_rebuild: true,
+                },
+                ScriptGroup::statement(6, "INSERT INTO audit VALUES (1)"),
+                ScriptGroup {
+                    statements: vec![(9, "CREATE TABLE replacement_b (id INT)")],
+                    sqlite_rebuild: true,
+                },
             ]
         );
     }

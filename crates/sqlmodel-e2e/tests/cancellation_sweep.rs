@@ -293,6 +293,9 @@ fn rebuild_fixture(foreign_keys: bool, applied: bool) -> Fixture {
                 "CREATE TABLE e2e_cancel_rebuild (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
             },
             "CREATE TABLE e2e_cancel_rebuild_child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES e2e_cancel_rebuild(id))",
+            "CREATE TABLE e2e_cancel_rebuild_audit (id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE VIEW e2e_cancel_rebuild_view AS SELECT id, name FROM e2e_cancel_rebuild",
+            "CREATE TRIGGER e2e_cancel_rebuild_trigger AFTER INSERT ON e2e_cancel_rebuild BEGIN INSERT INTO e2e_cancel_rebuild_audit VALUES (NEW.id, NEW.name); UPDATE e2e_cancel_rebuild_audit SET name = name || ';checked' WHERE id = NEW.id; END",
             "CREATE TABLE _sqlmodel_migrations (id VARCHAR(255) PRIMARY KEY, description TEXT NOT NULL, applied_at BIGINT NOT NULL, checksum VARCHAR(64) NOT NULL DEFAULT '')",
         ],
         seed: vec![
@@ -316,6 +319,8 @@ async fn rebuild_state(cx: &Cx, conn: &SqliteConnection) -> Vec<String> {
         "SELECT type, name, sql FROM sqlite_master ORDER BY type, name",
         "SELECT * FROM e2e_cancel_rebuild ORDER BY id",
         "SELECT * FROM e2e_cancel_rebuild_child ORDER BY id",
+        "SELECT * FROM e2e_cancel_rebuild_audit ORDER BY id",
+        "SELECT * FROM e2e_cancel_rebuild_view ORDER BY id",
         "SELECT * FROM _sqlmodel_migrations ORDER BY id",
         "PRAGMA foreign_key_check",
     ] {

@@ -1017,3 +1017,321 @@ fn migration_runner_works_on_every_available_driver() {
     let ran = run_on_every_driver(&cx, &Migrations);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
 }
+
+struct DependentObjectRebuilds;
+
+impl Scenario for DependentObjectRebuilds {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let q = |name: &str| Dialect::Sqlite.quote_identifier(name);
+        for case in [
+            "success",
+            "late failure",
+            "column layout",
+            "unique layout",
+            "invalid view",
+            "temp table",
+            "temp view",
+            "temp trigger",
+        ] {
+            let context = format!("{}: dependent rebuild: {case}", driver.name());
+            let items = unique_table("e2e_dep_items");
+            let audit = unique_table("e2e_dep_audit");
+            let source = unique_table("e2e_dep_source");
+            let view = unique_table("e2e_dep_view");
+            let nested = unique_table("e2e_dep_nested");
+            let history = unique_table("e2e_dep_history");
+            let trigger = format!("{items};audit");
+            let view_trigger = format!("{view}_insert");
+            let external_trigger = format!("{source}_insert");
+            let temporary = unique_table("e2e_dep_temp");
+            let qi = q(&items);
+            let qa = q(&audit);
+            let qs = q(&source);
+            let qv = q(&view);
+            let qn = q(&nested);
+            let qt = q(&trigger);
+            let has_triggers = case != "invalid view";
+            let unique = if case == "unique layout" {
+                " UNIQUE"
+            } else {
+                ""
+            };
+
+            for sql in [
+                "PRAGMA foreign_keys=ON".to_string(),
+                format!(
+                    "CREATE TABLE {qi} (id INTEGER PRIMARY KEY, name TEXT{unique}, obsolete TEXT)"
+                ),
+                format!("CREATE TABLE {qa} (id INTEGER PRIMARY KEY, name TEXT)"),
+                format!("CREATE TABLE {qs} (id INTEGER PRIMARY KEY)"),
+                format!(
+                    "CREATE VIEW {qv} AS SELECT id, {} AS name FROM {qi}",
+                    if has_triggers { "name" } else { "obsolete" }
+                ),
+                format!("CREATE VIEW {qn} AS SELECT id, name FROM {qv}"),
+                format!("INSERT INTO {qi} VALUES (1, 'seed', 'old')"),
+            ] {
+                expect_outcome(conn.execute(cx, &sql, &[]).await, &context);
+            }
+            let audit_definition = |prefix: &str| {
+                format!(
+                    "CREATE TRIGGER {qt} AFTER INSERT ON {qi} BEGIN \
+                     INSERT INTO {qa} VALUES (NEW.id, CASE WHEN NEW.name IS NULL \
+                     THEN 'null;value' ELSE '{prefix}' || NEW.name END); \
+                     UPDATE {qa} SET name = name || ';done' WHERE id = NEW.id; END"
+                )
+            };
+            if has_triggers {
+                for sql in [
+                    audit_definition("initial:"),
+                    format!(
+                        "CREATE TRIGGER {} INSTEAD OF INSERT ON {qv} BEGIN \
+                         INSERT INTO {qi}(id, name) VALUES (NEW.id, NEW.name); END",
+                        q(&view_trigger)
+                    ),
+                    format!(
+                        "CREATE TRIGGER {} AFTER INSERT ON {qs} BEGIN \
+                         INSERT INTO {qi}(id, name) VALUES (NEW.id, 'external'); END",
+                        q(&external_trigger)
+                    ),
+                ] {
+                    expect_outcome(conn.execute(cx, &sql, &[]).await, &context);
+                }
+            }
+            let table = expect_outcome(
+                Introspector::new(Dialect::Sqlite)
+                    .table_info(cx, conn, &items)
+                    .await,
+                &context,
+            );
+            let operation = match case {
+                "column layout" | "invalid view" => SchemaOperation::DropColumn {
+                    table: items.clone(),
+                    column: "obsolete".into(),
+                    table_info: Some(table.clone()),
+                },
+                "unique layout" => SchemaOperation::DropUnique {
+                    table: items.clone(),
+                    name: table.unique_constraints[0].name.clone().unwrap(),
+                    table_info: Some(table.clone()),
+                },
+                _ => default_rebuild(table.clone()),
+            };
+            let ddl = generator_for_dialect(Dialect::Sqlite);
+            let mut migration =
+                Migration::from_operations(&[operation], &*ddl, "dependent objects");
+            migration.id = "0001_dependents".into();
+            if case == "success" {
+                let mut after_default = table.clone();
+                after_default
+                    .columns
+                    .iter_mut()
+                    .find(|column| column.name == "name")
+                    .unwrap()
+                    .default = Some("'new default'".into());
+                let second = Migration::from_operations(
+                    &[SchemaOperation::AlterColumnNullable {
+                        table: items.clone(),
+                        column: after_default.column("name").unwrap().clone(),
+                        from_nullable: true,
+                        to_nullable: false,
+                        table_info: Some(after_default),
+                    }],
+                    &*ddl,
+                    "second dependent rebuild",
+                );
+                // Objects must be restored between groups. Changing the trigger
+                // here also proves the next group captures live definitions.
+                migration.up.push_str(&format!(
+                    "\nINSERT INTO {qv}(id, name) VALUES (2, 'middle');\n\
+                     DROP TRIGGER {qt};\n{};\n{}",
+                    audit_definition("updated:"),
+                    second.up
+                ));
+                migration.down = format!("{}\n{}", second.down, migration.down);
+            } else if case == "late failure" {
+                migration.up.push_str(&format!(
+                    "\nINSERT INTO {} VALUES (1);",
+                    q(&unique_table("e2e_dep_missing"))
+                ));
+            }
+            let temporary_sql = match case {
+                // The TEMP table deliberately shadows the main rebuild target.
+                "temp table" => Some(format!("CREATE TEMP TABLE {qi}(id INTEGER PRIMARY KEY)")),
+                "temp view" => Some(format!(
+                    "CREATE TEMP VIEW {} AS SELECT * FROM main.{qi}",
+                    q(&temporary)
+                )),
+                "temp trigger" => Some(format!(
+                    "CREATE TEMP TRIGGER {} AFTER INSERT ON main.{qi} BEGIN SELECT NEW.id; END",
+                    q(&temporary)
+                )),
+                _ => None,
+            };
+            if let Some(sql) = temporary_sql {
+                expect_outcome(conn.execute(cx, &sql, &[]).await, &context);
+            }
+            let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+            expect_outcome(runner.init(cx, conn).await, &context);
+            let tables = [
+                format!("main.{qi}"),
+                format!("main.{qa}"),
+                format!("main.{qs}"),
+                format!("main.{}", q(&history)),
+            ];
+            let table_refs: Vec<_> = tables.iter().map(String::as_str).collect();
+            let before = sqlite_rebuild_snapshot(cx, conn, &table_refs).await;
+            let temp_before = expect_outcome(
+                conn.query(
+                    cx,
+                    "SELECT type, name, sql FROM sqlite_temp_master ORDER BY type, name",
+                    &[],
+                )
+                .await,
+                &context,
+            )
+            .into_iter()
+            .map(|row| format!("{:?}", row.iter().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+
+            if case == "success" {
+                expect_outcome(runner.migrate(cx, conn).await, &context);
+                let migrated = expect_outcome(
+                    Introspector::new(Dialect::Sqlite)
+                        .table_info(cx, conn, &items)
+                        .await,
+                    &context,
+                );
+                let name = migrated.column("name").unwrap();
+                assert_eq!(name.default.as_deref(), Some("'new default'"), "{context}");
+                assert!(
+                    !name.nullable,
+                    "{context}: up migration changes nullability"
+                );
+                for sql in [
+                    format!("INSERT INTO {qs} VALUES (3)"),
+                    format!("INSERT INTO {qv}(id, name) VALUES (4, 'through view')"),
+                ] {
+                    expect_outcome(conn.execute(cx, &sql, &[]).await, &context);
+                }
+                let rows = expect_outcome(
+                    conn.query(cx, &format!("SELECT name FROM {qa} ORDER BY id"), &[])
+                        .await,
+                    &context,
+                );
+                let names: Vec<String> = rows.iter().map(|row| row.get_as(0).unwrap()).collect();
+                assert_eq!(
+                    names,
+                    [
+                        "initial:middle;done",
+                        "updated:external;done",
+                        "updated:through view;done"
+                    ],
+                    "{context}"
+                );
+                let rows = expect_outcome(
+                    conn.query(cx, &format!("SELECT id FROM {qn} ORDER BY id"), &[])
+                        .await,
+                    &context,
+                );
+                assert_eq!(
+                    rows.iter()
+                        .map(|row| row.get_as::<i64>(0).unwrap())
+                        .collect::<Vec<_>>(),
+                    [1, 2, 3, 4],
+                    "{context}"
+                );
+                expect_outcome(runner.rollback(cx, conn).await, &context);
+                let restored = expect_outcome(
+                    Introspector::new(Dialect::Sqlite)
+                        .table_info(cx, conn, &items)
+                        .await,
+                    &context,
+                );
+                let name = restored.column("name").unwrap();
+                assert_eq!(
+                    name.default, None,
+                    "{context}: down migration restores default"
+                );
+                assert!(
+                    name.nullable,
+                    "{context}: down migration restores nullability"
+                );
+                expect_outcome(
+                    conn.execute(cx, &format!("INSERT INTO {qs} VALUES (5)"), &[])
+                        .await,
+                    &context,
+                );
+                let rows = expect_outcome(
+                    conn.query(cx, &format!("SELECT name FROM {qa} WHERE id=5"), &[])
+                        .await,
+                    &context,
+                );
+                assert_eq!(
+                    rows[0].get_as::<String>(0).unwrap(),
+                    "updated:external;done",
+                    "{context}: trigger survives down migration"
+                );
+            } else {
+                assert!(
+                    matches!(runner.migrate(cx, conn).await, Outcome::Err(_)),
+                    "{context}: unsafe or failing rebuild must not commit"
+                );
+                assert_eq!(
+                    sqlite_rebuild_snapshot(cx, conn, &table_refs).await,
+                    before,
+                    "{context}: original schema, data and history restored"
+                );
+                let temp_after = expect_outcome(
+                    conn.query(
+                        cx,
+                        "SELECT type, name, sql FROM sqlite_temp_master ORDER BY type, name",
+                        &[],
+                    )
+                    .await,
+                    &context,
+                )
+                .into_iter()
+                .map(|row| format!("{:?}", row.iter().collect::<Vec<_>>()))
+                .collect::<Vec<_>>();
+                assert_eq!(
+                    temp_after, temp_before,
+                    "{context}: temporary objects retained"
+                );
+            }
+            assert_eq!(sqlite_foreign_keys(cx, conn).await, 1, "{context}");
+            let tx = expect_outcome(conn.begin(cx).await, &context);
+            expect_outcome(tx.rollback(cx).await, &context);
+            let temp_drop = match case {
+                "temp table" => Some(format!("DROP TABLE temp.{qi}")),
+                "temp view" => Some(format!("DROP VIEW temp.{}", q(&temporary))),
+                "temp trigger" => Some(format!("DROP TRIGGER temp.{}", q(&temporary))),
+                _ => None,
+            };
+            if let Some(sql) = temp_drop {
+                expect_outcome(conn.execute(cx, &sql, &[]).await, &context);
+            }
+            for sql in [
+                format!("DROP VIEW {qn}"),
+                format!("DROP VIEW {qv}"),
+                format!("DROP TABLE {qs}"),
+                format!("DROP TABLE {qi}"),
+                format!("DROP TABLE {qa}"),
+                format!("DROP TABLE {}", q(&history)),
+            ] {
+                expect_outcome(conn.execute(cx, &sql, &[]).await, &context);
+            }
+        }
+    }
+}
+
+#[test]
+fn sqlite_rebuild_preserves_live_triggers_and_views_or_rolls_back() {
+    let cx = Cx::for_testing();
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() == Dialect::Sqlite)
+        .collect();
+    let ran = run_on_drivers(&cx, &drivers, &DependentObjectRebuilds);
+    assert_eq!(ran.len(), 3, "{ran:?}");
+}
