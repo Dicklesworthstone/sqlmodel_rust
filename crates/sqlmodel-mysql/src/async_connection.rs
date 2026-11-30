@@ -1534,6 +1534,24 @@ impl MySqlAsyncConnection {
         sql: &str,
         params: &[Value],
     ) -> Outcome<Vec<Row>, Error> {
+        await_cancellable(cx, async {
+            let mut exchange = match MySqlExchangeGuard::new(self) {
+                Ok(exchange) => exchange,
+                Err(error) => return Outcome::Err(error),
+            };
+            let outcome = exchange.connection.query_exchange(cx, sql, params).await;
+            exchange.finish(outcome)
+        })
+        .await
+    }
+
+    /// The caller owns one guard across preparation, eviction, and execution.
+    async fn query_exchange(
+        &mut self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> Outcome<Vec<Row>, Error> {
         if params.is_empty() || !sql.contains('?') {
             return self.query_text_async(cx, sql, params).await;
         }
@@ -1544,7 +1562,7 @@ impl MySqlAsyncConnection {
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-        self.query_prepared_async(cx, &stmt, params).await
+        self.query_prepared_exchange(cx, &stmt, params).await
     }
 
     /// Prepare `sql` once per connection. `Ok(None)` means the server refuses
@@ -1562,7 +1580,20 @@ impl MySqlAsyncConnection {
             self.statement_order.push_back(sql.to_string());
             return Outcome::Ok(Some(stmt));
         }
-        let stmt = match self.prepare_async(cx, sql).await {
+        while self.statement_cache.len() >= STATEMENT_CACHE_CAPACITY {
+            let Some(oldest) = self.statement_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.statement_cache.remove(&oldest) {
+                match self.close_prepared_exchange(&evicted).await {
+                    Outcome::Ok(()) => {}
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(info) => return Outcome::Panicked(info),
+                }
+            }
+        }
+        let stmt = match self.prepare_exchange(cx, sql).await {
             Outcome::Ok(stmt) => stmt,
             Outcome::Err(Error::Query(q))
                 if q.message
@@ -1574,14 +1605,6 @@ impl MySqlAsyncConnection {
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-        while self.statement_cache.len() >= STATEMENT_CACHE_CAPACITY {
-            let Some(oldest) = self.statement_order.pop_front() else {
-                break;
-            };
-            if let Some(evicted) = self.statement_cache.remove(&oldest) {
-                self.close_prepared_async(&evicted).await;
-            }
-        }
         self.statement_cache.insert(sql.to_string(), stmt.clone());
         self.statement_order.push_back(sql.to_string());
         Outcome::Ok(Some(stmt))
@@ -1837,11 +1860,19 @@ impl MySqlAsyncConnection {
     ///
     /// This sends COM_STMT_PREPARE to the server and stores the metadata
     /// needed for later execution via `query_prepared_async` or `execute_prepared_async`.
-    pub async fn prepare_async(
-        &mut self,
-        _cx: &Cx,
-        sql: &str,
-    ) -> Outcome<PreparedStatement, Error> {
+    pub async fn prepare_async(&mut self, cx: &Cx, sql: &str) -> Outcome<PreparedStatement, Error> {
+        await_cancellable(cx, async {
+            let mut exchange = match MySqlExchangeGuard::new(self) {
+                Ok(exchange) => exchange,
+                Err(error) => return Outcome::Err(error),
+            };
+            let outcome = exchange.connection.prepare_exchange(cx, sql).await;
+            exchange.finish(outcome)
+        })
+        .await
+    }
+
+    async fn prepare_exchange(&mut self, _cx: &Cx, sql: &str) -> Outcome<PreparedStatement, Error> {
         if !self.is_ready() && self.state != ConnectionState::InTransaction {
             return Outcome::Err(connection_error("Connection not ready for prepare"));
         }
@@ -1900,8 +1931,13 @@ impl MySqlAsyncConnection {
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-            if payload.first() != Some(&0xFE) {
-                return Outcome::Err(protocol_error("Expected EOF after param definitions"));
+            let terminal = parse_result_terminator(&payload).is_some_and(|(status, _)| {
+                status & crate::protocol::server_status::SERVER_MORE_RESULTS_EXISTS == 0
+            });
+            if payload.first() != Some(&0xFE) || !terminal {
+                return Outcome::Err(protocol_error(
+                    "Invalid or nonterminal EOF after param definitions",
+                ));
             }
         }
 
@@ -1928,8 +1964,13 @@ impl MySqlAsyncConnection {
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-            if payload.first() != Some(&0xFE) {
-                return Outcome::Err(protocol_error("Expected EOF after column definitions"));
+            let terminal = parse_result_terminator(&payload).is_some_and(|(status, _)| {
+                status & crate::protocol::server_status::SERVER_MORE_RESULTS_EXISTS == 0
+            });
+            if payload.first() != Some(&0xFE) || !terminal {
+                return Outcome::Err(protocol_error(
+                    "Invalid or nonterminal EOF after column definitions",
+                ));
             }
         }
 
@@ -1953,6 +1994,26 @@ impl MySqlAsyncConnection {
 
     /// Execute a prepared statement and return result rows (binary protocol).
     pub async fn query_prepared_async(
+        &mut self,
+        cx: &Cx,
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> Outcome<Vec<Row>, Error> {
+        await_cancellable(cx, async {
+            let mut exchange = match MySqlExchangeGuard::new(self) {
+                Ok(exchange) => exchange,
+                Err(error) => return Outcome::Err(error),
+            };
+            let outcome = exchange
+                .connection
+                .query_prepared_exchange(cx, stmt, params)
+                .await;
+            exchange.finish(outcome)
+        })
+        .await
+    }
+
+    async fn query_prepared_exchange(
         &mut self,
         _cx: &Cx,
         stmt: &PreparedStatement,
@@ -2042,15 +2103,35 @@ impl MySqlAsyncConnection {
     }
 
     /// Close a prepared statement.
+    ///
+    /// The server sends no acknowledgement. A complete write makes the
+    /// connection reusable; dropping this operation during its write closes it.
     pub async fn close_prepared_async(&mut self, stmt: &PreparedStatement) {
         #[allow(clippy::cast_possible_truncation)] // Statement IDs are u32 in MySQL
         let stmt_id = stmt.id() as u32;
+        if !self.prepared_stmts.contains_key(&stmt_id) {
+            return;
+        }
+        let mut exchange = match MySqlExchangeGuard::new(self) {
+            Ok(exchange) => exchange,
+            Err(_) => return,
+        };
+        let outcome = exchange.connection.close_prepared_exchange(stmt).await;
+        let _ = exchange.finish(outcome);
+    }
+
+    async fn close_prepared_exchange(&mut self, stmt: &PreparedStatement) -> Outcome<(), Error> {
+        #[allow(clippy::cast_possible_truncation)] // Statement IDs are u32 in MySQL
+        let stmt_id = stmt.id() as u32;
         self.prepared_stmts.remove(&stmt_id);
+        self.statement_cache
+            .retain(|_, cached| cached.id() != stmt.id());
+        self.statement_order
+            .retain(|sql| self.statement_cache.contains_key(sql));
 
         self.sequence_id = 0;
         let packet = prepared::build_stmt_close_packet(stmt_id, self.sequence_id);
-        // Best effort - no response expected
-        let _ = self.write_packet_raw_async(&packet).await;
+        self.write_packet_raw_async(&packet).await
     }
 
     /// Read a binary protocol result set.
@@ -2279,7 +2360,19 @@ impl MySqlAsyncConnection {
     }
 
     /// Ping the server asynchronously.
-    pub async fn ping_async(&mut self, _cx: &Cx) -> Outcome<(), Error> {
+    pub async fn ping_async(&mut self, cx: &Cx) -> Outcome<(), Error> {
+        await_cancellable(cx, async {
+            let mut exchange = match MySqlExchangeGuard::new(self) {
+                Ok(exchange) => exchange,
+                Err(error) => return Outcome::Err(error),
+            };
+            let outcome = exchange.connection.ping_exchange().await;
+            exchange.finish(outcome)
+        })
+        .await
+    }
+
+    async fn ping_exchange(&mut self) -> Outcome<(), Error> {
         if !self.is_ready() && self.state != ConnectionState::InTransaction {
             return Outcome::Err(connection_error("Connection not ready for ping"));
         }
@@ -2317,21 +2410,39 @@ impl MySqlAsyncConnection {
     }
 
     /// Close the connection asynchronously.
-    pub async fn close_async(mut self, _cx: &Cx) -> Result<(), Error> {
-        if self.state == ConnectionState::Closed {
+    pub async fn close_async(mut self, cx: &Cx) -> Result<(), Error> {
+        if !matches!(
+            self.state,
+            ConnectionState::Ready | ConnectionState::InTransaction
+        ) || self.stream.is_none()
+        {
+            self.close_stream();
             return Ok(());
         }
 
-        self.sequence_id = 0;
-
-        let mut writer = PacketWriter::new();
-        writer.write_u8(Command::Quit as u8);
-
-        // Best effort - ignore errors on close
-        let _ = self.write_packet_async(writer.as_bytes()).await;
-
-        self.close_stream();
+        // This guard is deliberately never completed: even a successful QUIT
+        // disposes of the socket, including on cancellation or future drop.
+        let exchange = MySqlExchangeGuard::new(&mut self)
+            .expect("ready connection checked before graceful close");
+        let _ = await_cancellable(cx, async {
+            exchange.connection.sequence_id = 0;
+            let mut writer = PacketWriter::new();
+            writer.write_u8(Command::Quit as u8);
+            exchange
+                .connection
+                .write_packet_async(writer.as_bytes())
+                .await
+        })
+        .await;
+        drop(exchange);
         Ok(())
+    }
+}
+
+impl Drop for MySqlAsyncConnection {
+    fn drop(&mut self) {
+        // Also publish disposal when an owned close future is never polled.
+        self.close_stream();
     }
 }
 
@@ -2600,12 +2711,7 @@ impl SharedMySqlTransaction<'_> {
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         };
-        let mut exchange = match MySqlExchangeGuard::new(state.connection_mut()) {
-            Ok(exchange) => exchange,
-            Err(error) => return Outcome::Err(error),
-        };
-        let outcome = await_cancellable(cx, exchange.connection.query_async(cx, sql, params)).await;
-        exchange.finish(outcome)
+        state.connection_mut().query_async(cx, sql, params).await
     }
 
     async fn execute_owned(
@@ -2623,13 +2729,7 @@ impl SharedMySqlTransaction<'_> {
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         };
-        let mut exchange = match MySqlExchangeGuard::new(state.connection_mut()) {
-            Ok(exchange) => exchange,
-            Err(error) => return Outcome::Err(error),
-        };
-        let outcome =
-            await_cancellable(cx, exchange.connection.execute_async(cx, sql, params)).await;
-        exchange.finish(outcome)
+        state.connection_mut().execute_async(cx, sql, params).await
     }
 
     fn savepoint_command(
@@ -2778,13 +2878,7 @@ impl Connection for SharedMySqlConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            let mut exchange = match MySqlExchangeGuard::new(&mut guard) {
-                Ok(exchange) => exchange,
-                Err(error) => return Outcome::Err(error),
-            };
-            let outcome =
-                await_cancellable(cx, exchange.connection.query_async(cx, &sql, &params)).await;
-            exchange.finish(outcome)
+            guard.query_async(cx, &sql, &params).await
         }
     }
 
@@ -2817,13 +2911,7 @@ impl Connection for SharedMySqlConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            let mut exchange = match MySqlExchangeGuard::new(&mut guard) {
-                Ok(exchange) => exchange,
-                Err(error) => return Outcome::Err(error),
-            };
-            let outcome =
-                await_cancellable(cx, exchange.connection.execute_async(cx, &sql, &params)).await;
-            exchange.finish(outcome)
+            guard.execute_async(cx, &sql, &params).await
         }
     }
 
@@ -2846,14 +2934,10 @@ impl Connection for SharedMySqlConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            let mut exchange = match MySqlExchangeGuard::new(&mut guard) {
-                Ok(exchange) => exchange,
-                Err(error) => return Outcome::Err(error),
-            };
-            let outcome =
-                await_cancellable(cx, exchange.connection.execute_async(cx, &sql, &params)).await;
-            let outcome = outcome.map(|_| exchange.connection.last_insert_id() as i64);
-            exchange.finish(outcome)
+            guard
+                .execute_async(cx, &sql, &params)
+                .await
+                .map(|_| guard.last_insert_id() as i64)
         }
     }
 
@@ -2879,13 +2963,7 @@ impl Connection for SharedMySqlConnection {
                 if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
                     return Outcome::Cancelled(reason);
                 }
-                let mut exchange = match MySqlExchangeGuard::new(&mut guard) {
-                    Ok(exchange) => exchange,
-                    Err(error) => return Outcome::Err(error),
-                };
-                let outcome =
-                    await_cancellable(cx, exchange.connection.execute_async(cx, sql, params)).await;
-                match exchange.finish(outcome) {
+                match guard.execute_async(cx, sql, params).await {
                     Outcome::Ok(n) => results.push(n),
                     Outcome::Err(e) => return Outcome::Err(e),
                     Outcome::Cancelled(c) => return Outcome::Cancelled(c),
@@ -2941,12 +3019,7 @@ impl Connection for SharedMySqlConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            let mut exchange = match MySqlExchangeGuard::new(&mut guard) {
-                Ok(exchange) => exchange,
-                Err(error) => return Outcome::Err(error),
-            };
-            let outcome = await_cancellable(cx, exchange.connection.prepare_async(cx, &sql)).await;
-            exchange.finish(outcome)
+            guard.prepare_async(cx, &sql).await
         }
     }
 
@@ -2969,16 +3042,7 @@ impl Connection for SharedMySqlConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            let mut exchange = match MySqlExchangeGuard::new(&mut guard) {
-                Ok(exchange) => exchange,
-                Err(error) => return Outcome::Err(error),
-            };
-            let outcome = await_cancellable(
-                cx,
-                exchange.connection.query_prepared_async(cx, &stmt, &params),
-            )
-            .await;
-            exchange.finish(outcome)
+            guard.query_prepared_async(cx, &stmt, &params).await
         }
     }
 
@@ -3001,18 +3065,7 @@ impl Connection for SharedMySqlConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            let mut exchange = match MySqlExchangeGuard::new(&mut guard) {
-                Ok(exchange) => exchange,
-                Err(error) => return Outcome::Err(error),
-            };
-            let outcome = await_cancellable(
-                cx,
-                exchange
-                    .connection
-                    .execute_prepared_async(cx, &stmt, &params),
-            )
-            .await;
-            exchange.finish(outcome)
+            guard.execute_prepared_async(cx, &stmt, &params).await
         }
     }
 
@@ -3028,12 +3081,7 @@ impl Connection for SharedMySqlConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            let mut exchange = match MySqlExchangeGuard::new(&mut guard) {
-                Ok(exchange) => exchange,
-                Err(error) => return Outcome::Err(error),
-            };
-            let outcome = await_cancellable(cx, exchange.connection.ping_async(cx)).await;
-            exchange.finish(outcome)
+            guard.ping_async(cx).await
         }
     }
 
@@ -3715,6 +3763,7 @@ mod tests {
                         }
                         Some(opcode) if opcode == Command::StmtClose as u8 => "CLOSE".to_string(),
                         Some(opcode) if opcode == Command::Ping as u8 => "PING".to_string(),
+                        Some(opcode) if opcode == Command::Quit as u8 => "QUIT".to_string(),
                         other => panic!("unexpected command opcode {other:?}"),
                     };
                     assert_eq!(command, step.command);
@@ -3759,10 +3808,14 @@ mod tests {
         }
 
         async fn connect(&self) -> SharedMySqlConnection {
+            SharedMySqlConnection::new(self.connect_raw().await)
+        }
+
+        async fn connect_raw(&self) -> MySqlAsyncConnection {
             let stream = TcpStream::connect(self.address)
                 .await
                 .expect("connect scripted MySQL peer");
-            Self::connection_with_stream(ConnectionStream::Async(stream))
+            Self::raw_connection_with_stream(ConnectionStream::Async(stream))
         }
 
         #[cfg(feature = "tls")]
@@ -3781,8 +3834,13 @@ mod tests {
             Self::connection_with_stream(ConnectionStream::Tls(tls))
         }
 
+        #[cfg(feature = "tls")]
         fn connection_with_stream(stream: ConnectionStream) -> SharedMySqlConnection {
-            SharedMySqlConnection::new(MySqlAsyncConnection {
+            SharedMySqlConnection::new(Self::raw_connection_with_stream(stream))
+        }
+
+        fn raw_connection_with_stream(stream: ConnectionStream) -> MySqlAsyncConnection {
+            MySqlAsyncConnection {
                 stream: Some(stream),
                 state: ConnectionState::Ready,
                 server_caps: None,
@@ -3799,7 +3857,7 @@ mod tests {
                 physically_closed: Arc::new(AtomicBool::new(false)),
                 #[cfg(feature = "console")]
                 console: None,
-            })
+            }
         }
 
         async fn wait_for_command<F: Future>(&self, mut future: Pin<&mut F>, expected: &str) {
@@ -3859,6 +3917,10 @@ mod tests {
 
     async fn seed_prepared(conn: &SharedMySqlConnection, cx: &Cx, sql: &str) {
         let mut connection = ok(lock_owned(Arc::clone(&conn.inner), cx).await);
+        seed_raw_prepared(&mut connection, sql);
+    }
+
+    fn seed_raw_prepared(connection: &mut MySqlAsyncConnection, sql: &str) {
         let column = connection
             .parse_column_def(&column_payload())
             .expect("valid scripted column definition");
@@ -3889,6 +3951,351 @@ mod tests {
         assert!(connection.stream.is_none());
         assert!(connection.prepared_stmts.is_empty());
         assert!(connection.statement_cache.is_empty());
+    }
+
+    const RAW_ACTIONS: [&str; 8] = [
+        "query",
+        "execute",
+        "prepare",
+        "query_prepared",
+        "execute_prepared",
+        "parameterized",
+        "cached",
+        "ping",
+    ];
+
+    fn raw_action_command(action: &str) -> &'static str {
+        match action {
+            "prepare" | "parameterized" => "PREPARE SELECT ?",
+            "query_prepared" | "execute_prepared" | "cached" => "EXECUTE",
+            "ping" => "PING",
+            _ => "SELECT waiting",
+        }
+    }
+
+    fn seed_raw_action(conn: &mut MySqlAsyncConnection, action: &str) {
+        if matches!(action, "query_prepared" | "execute_prepared" | "cached") {
+            seed_raw_prepared(conn, "SELECT ?");
+        }
+    }
+
+    async fn raw_action(
+        conn: &mut MySqlAsyncConnection,
+        cx: &Cx,
+        action: &str,
+    ) -> Outcome<(), Error> {
+        let stmt = PreparedStatement::new(1, "SELECT ?".to_string(), 1);
+        match action {
+            "query" => conn
+                .query_async(cx, "SELECT waiting", &[])
+                .await
+                .map(|_| ()),
+            "execute" => conn
+                .execute_async(cx, "SELECT waiting", &[])
+                .await
+                .map(|_| ()),
+            "prepare" => conn.prepare_async(cx, "SELECT ?").await.map(|_| ()),
+            "query_prepared" => conn
+                .query_prepared_async(cx, &stmt, &[Value::Int(1)])
+                .await
+                .map(|_| ()),
+            "execute_prepared" => conn
+                .execute_prepared_async(cx, &stmt, &[Value::Int(1)])
+                .await
+                .map(|_| ()),
+            "parameterized" | "cached" => conn
+                .query_async(cx, "SELECT ?", &[Value::Int(1)])
+                .await
+                .map(|_| ()),
+            "ping" => conn.ping_async(cx).await,
+            _ => unreachable!(),
+        }
+    }
+
+    fn assert_raw_closed(conn: &MySqlAsyncConnection) {
+        assert!(conn.physically_closed.load(Ordering::Acquire));
+        assert_eq!(conn.state, ConnectionState::Closed);
+        assert!(conn.stream.is_none());
+        assert!(conn.prepared_stmts.is_empty());
+        assert!(conn.statement_cache.is_empty());
+        assert!(conn.statement_order.is_empty());
+    }
+
+    #[test]
+    fn interrupted_raw_operations_dispose_before_returning_or_reuse() {
+        for action in RAW_ACTIONS {
+            for cancel in [false, true] {
+                let command = raw_action_command(action);
+                let server = ScriptServer::start(vec![ScriptStep {
+                    command,
+                    reply: ScriptReply::Incomplete(vec![7, 0, 0, 1, 0]),
+                }]);
+                run(async {
+                    let cx = Cx::for_testing();
+                    let mut conn = server.connect_raw().await;
+                    seed_raw_action(&mut conn, action);
+                    let closed = Arc::clone(&conn.physically_closed);
+                    let mut operation = Box::pin(raw_action(&mut conn, &cx, action));
+                    server.wait_for_command(operation.as_mut(), command).await;
+                    if cancel {
+                        cx.set_cancel_requested(true);
+                        assert!(matches!(operation.as_mut().await, Outcome::Cancelled(_)));
+                        assert!(
+                            closed.load(Ordering::Acquire),
+                            "a retained completed future must not retain socket cleanup"
+                        );
+                    }
+                    drop(operation);
+                    assert_raw_closed(&conn);
+                    let fresh = Cx::for_testing();
+                    assert!(matches!(
+                        conn.query_async(&fresh, "NEVER SENT", &[]).await,
+                        Outcome::Err(_)
+                    ));
+                });
+                server.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn raw_preflight_cancellation_and_expired_deadlines_preserve_reuse() {
+        for action in RAW_ACTIONS {
+            for expired in [false, true] {
+                let server = ScriptServer::start(vec![ScriptStep::ok("PING", IDLE_STATUS)]);
+                let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+                let cx = runtime.request_cx_with_budget(if expired {
+                    Budget::new().with_deadline(Time::ZERO)
+                } else {
+                    Budget::INFINITE
+                });
+                if !expired {
+                    cx.set_cancel_requested(true);
+                }
+                runtime.block_on(async {
+                    let mut conn = server.connect_raw().await;
+                    seed_raw_action(&mut conn, action);
+                    let closed = Arc::clone(&conn.physically_closed);
+                    let mut operation = Box::pin(raw_action(&mut conn, &cx, action));
+                    assert!(matches!(operation.as_mut().await, Outcome::Cancelled(_)));
+                    assert!(!closed.load(Ordering::Acquire));
+                    drop(operation);
+                    assert_eq!(conn.state, ConnectionState::Ready);
+                    ok(conn.ping_async(&Cx::for_testing()).await);
+                });
+                server.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn raw_server_errors_finish_the_exchange_and_allow_reuse() {
+        for action in RAW_ACTIONS {
+            let server = ScriptServer::start(vec![
+                ScriptStep {
+                    command: raw_action_command(action),
+                    reply: ScriptReply::Packets(vec![error_payload()]),
+                },
+                ScriptStep::ok("UPDATE after error", IDLE_STATUS),
+                ScriptStep::ok("PING", IDLE_STATUS),
+            ]);
+            run(async {
+                let cx = Cx::for_testing();
+                let mut conn = server.connect_raw().await;
+                seed_raw_action(&mut conn, action);
+                assert!(matches!(
+                    raw_action(&mut conn, &cx, action).await,
+                    Outcome::Err(Error::Query(_))
+                ));
+                assert!(!conn.physically_closed.load(Ordering::Acquire));
+                assert_eq!(
+                    ok(conn.execute_async(&cx, "UPDATE after error", &[]).await),
+                    1
+                );
+                ok(conn.ping_async(&cx).await);
+            });
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn raw_operations_quarantine_malformed_or_nonterminal_responses() {
+        for action in RAW_ACTIONS {
+            for reply in [
+                vec![0],
+                ok_payload(IDLE_STATUS | SERVER_MORE_RESULTS_EXISTS),
+            ] {
+                let server = ScriptServer::start(vec![ScriptStep {
+                    command: raw_action_command(action),
+                    reply: ScriptReply::Packets(vec![reply]),
+                }]);
+                run(async {
+                    let cx = Cx::for_testing();
+                    let mut conn = server.connect_raw().await;
+                    seed_raw_action(&mut conn, action);
+                    assert!(matches!(
+                        raw_action(&mut conn, &cx, action).await,
+                        Outcome::Err(Error::Protocol(_))
+                    ));
+                    assert_raw_closed(&conn);
+                });
+                server.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn raw_prepare_requires_complete_terminal_metadata_eof_packets() {
+        let [idle_low, idle_high] = IDLE_STATUS.to_le_bytes();
+        let [more_low, more_high] = (IDLE_STATUS | SERVER_MORE_RESULTS_EXISTS).to_le_bytes();
+        for parameters in [false, true] {
+            for (valid, terminator) in [
+                (false, vec![0xfe]),
+                (false, vec![0xfe, 0, 0]),
+                (false, vec![0xfe, 0, 0, more_low, more_high]),
+                (true, vec![0xfe, 0, 0, idle_low, idle_high]),
+            ] {
+                let sql = if parameters { "SELECT ?" } else { "SELECT 1" };
+                let mut steps = vec![ScriptStep {
+                    command: if parameters {
+                        "PREPARE SELECT ?"
+                    } else {
+                        "PREPARE SELECT 1"
+                    },
+                    reply: ScriptReply::Packets(vec![
+                        vec![
+                            0,
+                            1,
+                            0,
+                            0,
+                            0,
+                            u8::from(!parameters),
+                            0,
+                            u8::from(parameters),
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                        column_payload(),
+                        terminator,
+                    ]),
+                }];
+                if valid {
+                    steps.push(ScriptStep::ok("PING", IDLE_STATUS));
+                }
+                let server = ScriptServer::start(steps);
+                run(async {
+                    let cx = Cx::for_testing();
+                    let mut conn = server.connect_raw().await;
+                    let prepared = conn.prepare_async(&cx, sql).await;
+                    if valid {
+                        assert_eq!(ok(prepared).id(), 1);
+                        assert!(conn.prepared_stmts.contains_key(&1));
+                        ok(conn.ping_async(&cx).await);
+                    } else {
+                        assert!(matches!(prepared, Outcome::Err(Error::Protocol(_))));
+                        assert_raw_closed(&conn);
+                    }
+                });
+                server.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn raw_prepared_close_keeps_completed_writes_reusable_and_clears_cache() {
+        let server = ScriptServer::start(vec![
+            ScriptStep {
+                command: "CLOSE",
+                reply: ScriptReply::Packets(vec![]),
+            },
+            ScriptStep::ok("PING", IDLE_STATUS),
+        ]);
+        run(async {
+            let cx = Cx::for_testing();
+            let mut conn = server.connect_raw().await;
+            seed_raw_prepared(&mut conn, "SELECT ?");
+            let stmt = PreparedStatement::new(1, "SELECT ?".to_string(), 1);
+            // An unpolled borrowed operation has not touched the protocol.
+            drop(conn.close_prepared_async(&stmt));
+            assert!(conn.prepared_stmts.contains_key(&1));
+            conn.close_prepared_async(&stmt).await;
+            assert!(!conn.physically_closed.load(Ordering::Acquire));
+            assert!(conn.prepared_stmts.is_empty());
+            assert!(conn.statement_cache.is_empty());
+            assert!(conn.statement_order.is_empty());
+            // Closing the same handle twice must not send another command.
+            conn.close_prepared_async(&stmt).await;
+            ok(conn.ping_async(&cx).await);
+        });
+        server.finish();
+    }
+
+    #[test]
+    fn failed_prepared_close_quarantines_direct_and_cache_eviction_paths() {
+        for eviction in [false, true] {
+            let server = ScriptServer::start(vec![]);
+            let stream = StdTcpStream::connect(server.address).expect("scripted peer");
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("make command writes fail without closing the reader");
+            let mut conn = ScriptServer::raw_connection_with_stream(ConnectionStream::Sync(stream));
+            seed_raw_prepared(&mut conn, "SELECT ?");
+            if eviction {
+                for index in 1..STATEMENT_CACHE_CAPACITY {
+                    let sql = format!("SELECT cached {index}");
+                    conn.statement_cache
+                        .insert(sql.clone(), PreparedStatement::new(1, sql.clone(), 1));
+                    conn.statement_order.push_back(sql);
+                }
+            }
+            run(async {
+                if eviction {
+                    assert!(matches!(
+                        conn.query_async(&Cx::for_testing(), "SELECT new ?", &[Value::Int(1)])
+                            .await,
+                        Outcome::Err(Error::Connection(_))
+                    ));
+                } else {
+                    let stmt = PreparedStatement::new(1, "SELECT ?".to_string(), 1);
+                    conn.close_prepared_async(&stmt).await;
+                }
+                assert_raw_closed(&conn);
+            });
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn raw_connection_close_disposes_on_success_cancellation_and_unpolled_drop() {
+        for action in ["success", "cancel", "drop"] {
+            let server = ScriptServer::start(if action == "success" {
+                vec![ScriptStep {
+                    command: "QUIT",
+                    reply: ScriptReply::Packets(vec![]),
+                }]
+            } else {
+                vec![]
+            });
+            run(async {
+                let cx = Cx::for_testing();
+                if action == "cancel" {
+                    cx.set_cancel_requested(true);
+                }
+                let conn = server.connect_raw().await;
+                let closed = Arc::clone(&conn.physically_closed);
+                let mut close = Box::pin(conn.close_async(&cx));
+                if action == "drop" {
+                    drop(close);
+                    assert!(closed.load(Ordering::Acquire));
+                } else {
+                    close.as_mut().await.expect("best effort close");
+                    assert!(closed.load(Ordering::Acquire));
+                }
+            });
+            server.finish();
+        }
     }
 
     #[test]
