@@ -1557,13 +1557,14 @@ impl<C: Connection> Session<C> {
     /// Order actual pending rows, rather than rejecting every schema-level
     /// cycle. NULL references and references to existing rows need no edge;
     /// self-referential trees still require parents before their children.
-    #[allow(clippy::result_large_err)]
+    /// If no order can satisfy all required edges, preserve the entire caller
+    /// order and let the database enforce its possibly deferred constraints.
     fn ordered_pending(
         &self,
         keys: &[ObjectKey],
         state: ObjectState,
         children_first: bool,
-    ) -> Result<Vec<ObjectKey>, Error> {
+    ) -> Vec<ObjectKey> {
         use std::borrow::Cow;
         use std::collections::HashSet;
 
@@ -1713,13 +1714,19 @@ impl<C: Connection> Session<C> {
             .map(|(_, tracked)| tracked.table_name)
             .collect();
         let ranks = if children_first {
-            flush::delete_dependency_ranks(&tables, &outgoing, &required, &cascading)?
+            flush::delete_dependency_ranks(&tables, &outgoing, &required, &cascading)
         } else {
-            flush::dependency_ranks(&tables, &outgoing)?
+            flush::dependency_ranks(&tables, &outgoing)
+        };
+        let Ok(ranks) = ranks else {
+            // Field metadata does not say whether constraints are deferred.
+            // A cycle can be legal within a caller-managed transaction, so do
+            // not reject it or reorder only its independent prefix.
+            return objects.into_iter().map(|(key, _)| key).collect();
         };
         let mut order: Vec<_> = (0..objects.len()).collect();
         order.sort_by_key(|&index| ranks[index]);
-        Ok(order.into_iter().map(|index| objects[index].0).collect())
+        order.into_iter().map(|index| objects[index].0).collect()
     }
     /// Begin a transaction in the session's configured [`TransactionMode`].
     ///
@@ -1772,8 +1779,10 @@ impl<C: Connection> Session<C> {
     /// Pending INSERTs and DELETEs are ordered by their concrete foreign-key
     /// values declared in model field metadata, including self-referential
     /// trees. INSERT parents run first; DELETE children run first. Database-
-    /// managed DELETE cycles retain all external child dependencies, while
-    /// unresolvable required cycles fail before BEGIN or any write.
+    /// managed DELETE cycles retain all external child dependencies. If no
+    /// ordering satisfies the known dependencies, the entire group retains
+    /// caller order so the database can enforce deferred constraints at commit
+    /// or reject an immediate constraint violation during the flush.
     /// Foreign keys must already contain their target values. Flush a parent
     /// that needs a generated key before assigning its ID to a new child.
     pub async fn flush(&mut self, cx: &Cx) -> Outcome<(), Error> {
@@ -1800,16 +1809,10 @@ impl<C: Connection> Session<C> {
             return Outcome::Err(e);
         }
 
-        // Plan both write groups before starting a transaction or performing
-        // any DELETE. A cycle in later INSERTs must not partially apply a flush.
-        let deletes = match self.ordered_pending(&self.pending_delete, ObjectState::Deleted, true) {
-            Ok(keys) => keys,
-            Err(error) => return Outcome::Err(error),
-        };
-        let inserts = match self.ordered_pending(&self.pending_new, ObjectState::New, false) {
-            Ok(keys) => keys,
-            Err(error) => return Outcome::Err(error),
-        };
+        // Plan both write groups before a cascading DELETE can detach rows.
+        // Keep the original queues owned by the session across every await.
+        let deletes = self.ordered_pending(&self.pending_delete, ObjectState::Deleted, true);
+        let inserts = self.ordered_pending(&self.pending_new, ObjectState::New, false);
         // Auto-begin transaction if configured
         if self.config.auto_begin && !self.in_transaction {
             match self.begin(cx).await {
@@ -5222,36 +5225,67 @@ mod tests {
     }
 
     #[test]
-    fn session_flush_rejects_row_cycles_before_begin_or_pending_deletes() {
+    fn session_flush_preserves_the_entire_caller_order_for_deferred_cycles() {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
         let state = Arc::new(Mutex::new(MockState::default()));
         let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
-        let existing = DependencyRow::<3> {
-            id: 1,
-            parent_id: None,
-        };
-        session.add(&existing);
-        rt.block_on(async { unwrap_outcome(session.commit(&cx).await) });
-        session.delete(&existing);
-        session.add(&DependencyRow::<3> {
+        let first = DependencyRow::<3> {
             id: 2,
             parent_id: Some(3),
-        });
-        session.add(&DependencyRow::<3> {
+        };
+        let independent = DependencyRow::<0> {
+            id: 10,
+            parent_id: None,
+        };
+        let second = DependencyRow::<3> {
             id: 3,
             parent_id: Some(2),
-        });
-        state.lock().unwrap().executed.clear();
+        };
+        let keys = vec![
+            session.add(&first),
+            session.add(&independent),
+            session.add(&second),
+        ];
 
         rt.block_on(async {
-            assert!(matches!(session.flush(&cx).await,
-                Outcome::Err(Error::Custom(message)) if message.contains("dependency cycle")));
+            assert_eq!(
+                session.ordered_pending(&session.pending_new, ObjectState::New, false),
+                keys
+            );
+            assert_eq!(session.pending_new, keys);
+            unwrap_outcome(session.commit(&cx).await);
+            let inserts: Vec<_> = state
+                .lock()
+                .unwrap()
+                .executed
+                .iter()
+                .filter(|(sql, _)| sql.starts_with("INSERT"))
+                .map(|(_, params)| params[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(inserts, [2, 10, 3]);
+
+            session.delete(&first);
+            session.delete(&independent);
+            session.delete(&second);
+            assert_eq!(
+                session.ordered_pending(&session.pending_delete, ObjectState::Deleted, true),
+                keys
+            );
+            assert_eq!(session.pending_delete, keys);
+            unwrap_outcome(session.commit(&cx).await);
+            let deletes: Vec<_> = state
+                .lock()
+                .unwrap()
+                .executed
+                .iter()
+                .filter(|(sql, _)| sql.starts_with("DELETE"))
+                .map(|(_, params)| params[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(deletes, [2, 10, 3]);
         });
-        assert!(state.lock().unwrap().executed.is_empty());
-        assert!(!session.in_transaction());
-        assert_eq!(session.pending_new_count(), 2);
-        assert_eq!(session.pending_delete_count(), 1);
+        assert_eq!(session.pending_new_count(), 0);
+        assert_eq!(session.pending_delete_count(), 0);
     }
 
     #[test]

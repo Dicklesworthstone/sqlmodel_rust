@@ -1078,7 +1078,7 @@ impl OwnedScenario for ForeignKeyOrdering {
         );
 
         // A database-managed DELETE cycle is legal. Seed and load it directly
-        // so Session's INSERT cycle check is not involved in this witness.
+        // so immediate INSERT constraints are not involved in this witness.
         for id in [1_i64, 2_i64, 3_i64] {
             expect_outcome(
                 insert!(&OrderedCascadeNode {
@@ -1143,9 +1143,10 @@ impl OwnedScenario for ForeignKeyOrdering {
             "{d}: cascade cycle removed"
         );
 
-        // A cycle in later INSERT work must not run an earlier pending DELETE,
-        // and it must not open a transaction just to discover the bad plan.
-        session.delete(&root);
+        // Model metadata cannot distinguish immediate and deferred constraints.
+        // An immediate cycle must still fail in the database, and rollback must
+        // remove the independent row inserted before that failure.
+        session.add(&OrderedRoot { id: 99 });
         session.add(&OrderedNode {
             id: 4,
             parent_id: Some(5),
@@ -1156,21 +1157,35 @@ impl OwnedScenario for ForeignKeyOrdering {
         });
         session.connection().clear();
         assert!(
-            matches!(session.flush(cx).await,
-            Outcome::Err(Error::Custom(message)) if message.contains("dependency cycle")),
-            "{d}: concrete row cycle rejected"
+            matches!(session.flush(cx).await, Outcome::Err(_)),
+            "{d}: database rejects an immediate foreign-key cycle"
         );
         assert!(
-            session.connection().statements().is_empty(),
-            "{d}: no preflight side effects"
+            session
+                .connection()
+                .statements()
+                .iter()
+                .any(|(sql, params)| sql.starts_with("INSERT")
+                    && sql.contains(&roots)
+                    && params == &[Value::BigInt(99)]),
+            "{d}: independent INSERT preceded the rejected cycle"
         );
-        assert!(!session.in_transaction(), "{d}: no BEGIN for invalid plan");
+        assert!(
+            session.in_transaction(),
+            "{d}: failed flush retains transaction"
+        );
+        assert_eq!(session.pending_new_count(), 2, "{d}: cycle remains queued");
+        expect_outcome(session.rollback(cx).await, d);
         assert_eq!(
             count(cx, session.connection(), &roots, d).await,
             1,
-            "{d}: root retained"
+            "{d}: rollback removed the acknowledged independent INSERT"
         );
-        expect_outcome(session.rollback(cx).await, d);
+        assert_eq!(
+            count(cx, session.connection(), &nodes, d).await,
+            3,
+            "{d}: rollback preserved the previously committed tree"
+        );
 
         // The unflushed FK edit must not hide the database's dependency when
         // delete() withdraws that update. Use the stored snapshot for ordering.
@@ -1220,6 +1235,88 @@ impl OwnedScenario for ForeignKeyOrdering {
             );
         }
     }
+}
+
+#[test]
+fn session_preserves_database_managed_deferred_foreign_key_cycles() {
+    let rt = RuntimeBuilder::current_thread()
+        .build()
+        .expect("create asupersync runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = sqlmodel_sqlite::SqliteConnection::open_memory().expect("open SQLite");
+        expect_outcome(
+            conn.execute(&cx, "PRAGMA foreign_keys = ON", &[]).await,
+            "enable deferred-cycle foreign keys",
+        );
+        expect_outcome(
+            conn.execute(
+                &cx,
+                "CREATE TABLE e2e_session_order_nodes (
+                    id BIGINT NOT NULL PRIMARY KEY,
+                    parent_id BIGINT,
+                    FOREIGN KEY (parent_id) REFERENCES e2e_session_order_nodes(id)
+                        DEFERRABLE INITIALLY DEFERRED
+                )",
+                &[],
+            )
+            .await,
+            "create table with deferred foreign key",
+        );
+        let mut session = Session::new(CapturingConnection::new(conn));
+        let nodes = [
+            OrderedNode {
+                id: 6,
+                parent_id: Some(7),
+            },
+            OrderedNode {
+                id: 8,
+                parent_id: None,
+            },
+            OrderedNode {
+                id: 7,
+                parent_id: Some(6),
+            },
+        ];
+        session.add_all(&nodes);
+        expect_outcome(session.commit(&cx).await, "commit deferred insert cycle");
+        let inserted_ids: Vec<_> = session
+            .connection()
+            .statements()
+            .into_iter()
+            .filter(|(sql, _)| sql.starts_with("INSERT INTO"))
+            .map(|(_, values)| values[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            inserted_ids,
+            vec![6, 8, 7],
+            "retain the entire caller order"
+        );
+        assert_eq!(
+            count(
+                &cx,
+                session.connection(),
+                "e2e_session_order_nodes",
+                "count deferred cycle",
+            )
+            .await,
+            3
+        );
+        for node in &nodes {
+            session.delete(node);
+        }
+        expect_outcome(session.commit(&cx).await, "commit deferred delete cycle");
+        assert_eq!(
+            count(
+                &cx,
+                session.connection(),
+                "e2e_session_order_nodes",
+                "count after deferred deletes",
+            )
+            .await,
+            0
+        );
+    });
 }
 
 /// Independent of the async runtime's deadline machinery. Completing a case
