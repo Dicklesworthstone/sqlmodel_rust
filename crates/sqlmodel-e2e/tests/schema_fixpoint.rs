@@ -1194,7 +1194,7 @@ impl Scenario for SqliteRowidRebuild {
                 let actual = expect_outcome(conn.query(cx, &select, &[]).await, d);
                 assert_eq!(actual.len(), expected.len(), "{d}: {decl}");
                 for (actual, expected) in actual.iter().zip(&expected) {
-                    assert_eq!(actual.values(), expected.values(), "{d}: {decl}");
+                    assert!(actual.values().eq(expected.values()), "{d}: {decl}");
                 }
             }
         }
