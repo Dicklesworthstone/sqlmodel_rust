@@ -288,8 +288,12 @@ impl ForeignKeyInfo {
 pub struct IndexInfo {
     /// Index name
     pub name: String,
-    /// Columns in the index
+    /// Named index columns in order. SQLite expression terms have no column name.
     pub columns: Vec<String>,
+    /// SQLite's original parenthesized key terms and optional WHERE clause for
+    /// an explicitly created index that cannot be represented by column names
+    /// alone. The index and table names are deliberately outside this fragment.
+    pub sqlite_terms: Option<String>,
     /// Whether this is a unique index
     pub unique: bool,
     /// Index type (BTREE, HASH, GIN, GIST, etc.)
@@ -436,7 +440,7 @@ impl Introspector {
                 let mut uks = Vec::new();
                 let mut idxs = Vec::new();
                 for idx in indexes {
-                    if idx.unique && !idx.primary {
+                    if idx.unique && !idx.primary && idx.sqlite_terms.is_none() {
                         uks.push(UniqueConstraintInfo {
                             name: Some(idx.name.clone()),
                             columns: idx.columns.clone(),
@@ -1270,18 +1274,33 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let mut indexes = Vec::new();
-
+        if rows.is_empty() {
+            return Outcome::Ok(Vec::new());
+        }
+        let (schema, definitions) = match sqlite_index_definitions(cx, conn, table_name).await {
+            Outcome::Ok(catalog) => catalog,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        let mut indexes = Vec::with_capacity(rows.len());
         for row in &rows {
-            let Ok(name) = row.get_named::<String>("name") else {
-                continue;
+            let name = match row.get_named::<String>("name") {
+                Ok(name) => name,
+                Err(e) => return Outcome::Err(e),
             };
-            let unique = row.get_named::<i64>("unique").ok().unwrap_or(0) == 1;
+            let unique = match row.get_named::<i64>("unique") {
+                Ok(flag) => flag != 0,
+                Err(e) => return Outcome::Err(e),
+            };
             let origin = row.get_named::<String>("origin").ok().unwrap_or_default();
             let primary = origin == "pk";
 
             // Get column info for this index
-            let info_sql = format!("PRAGMA index_info({})", quote_sqlite_identifier(&name));
+            let info_sql = format!(
+                "PRAGMA {schema}.index_info({})",
+                quote_sqlite_identifier(&name)
+            );
             let info_rows = match conn.query(cx, &info_sql, &[]).await {
                 Outcome::Ok(r) => r,
                 Outcome::Err(error) => return Outcome::Err(error),
@@ -1289,20 +1308,38 @@ impl Introspector {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
 
-            let mut ordered_columns: Vec<_> = info_rows
-                .iter()
-                .filter_map(|row| {
-                    let name = row.get_named::<String>("name").ok()?;
-                    let ordinal = row.get_named::<i64>("seqno").ok()?;
-                    Some((ordinal, name))
-                })
-                .collect();
+            let mut ordered_columns = Vec::new();
+            for row in info_rows {
+                match (
+                    row.get_named::<i64>("seqno"),
+                    row.get_named::<Option<String>>("name"),
+                ) {
+                    (Ok(ordinal), Ok(Some(column))) => ordered_columns.push((ordinal, column)),
+                    // SQLite reports a NULL name for an expression term.
+                    (Ok(_), Ok(None)) => {}
+                    (Err(e), _) | (_, Err(e)) => return Outcome::Err(e),
+                }
+            }
             ordered_columns.sort_by_key(|(ordinal, _)| *ordinal);
-            let columns = ordered_columns.into_iter().map(|(_, name)| name).collect();
+            let columns: Vec<_> = ordered_columns.into_iter().map(|(_, name)| name).collect();
+            let sqlite_terms = if name.starts_with("sqlite_autoindex_") {
+                None
+            } else {
+                let Some(terms) = definitions
+                    .get(&name)
+                    .and_then(|sql| sqlite_index_terms(sql))
+                else {
+                    return Outcome::Err(Error::Custom(format!(
+                        "Missing SQLite index definition for {name:?} on {table_name:?}"
+                    )));
+                };
+                (!sqlite_plain_index(terms, &columns)).then(|| terms.to_owned())
+            };
 
             indexes.push(IndexInfo {
                 name,
                 columns,
+                sqlite_terms,
                 unique,
                 index_type: None, // SQLite doesn't expose index type
                 primary,
@@ -1381,6 +1418,7 @@ impl Introspector {
                 .or_insert_with(|| IndexInfo {
                     name,
                     columns: vec![column],
+                    sqlite_terms: None,
                     unique,
                     index_type,
                     primary,
@@ -1440,6 +1478,7 @@ impl Introspector {
                 IndexInfo {
                     name,
                     columns: acc.columns.into_iter().map(|(_, col)| col).collect(),
+                    sqlite_terms: None,
                     unique: acc.unique,
                     index_type: acc.index_type,
                     primary: acc.primary,
@@ -1645,6 +1684,92 @@ fn sqlite_tokens(input: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
+/// Resolve the same unqualified table as PRAGMA index_list. The catalog and
+/// subsequent index_info reads must come from that database: different schemas
+/// can contain identically named indexes with different definitions.
+async fn sqlite_index_definitions<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    table: &str,
+) -> Outcome<(String, HashMap<String, String>), Error> {
+    let databases = match conn.query(cx, "PRAGMA database_list", &[]).await {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(e) => return Outcome::Err(e),
+        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+        Outcome::Panicked(p) => return Outcome::Panicked(p),
+    };
+    let mut schemas = Vec::with_capacity(databases.len());
+    for row in databases {
+        match (row.get_named::<i64>("seq"), row.get_named::<String>("name")) {
+            (Ok(seq), Ok(name)) => schemas.push((seq, name)),
+            (Err(e), _) | (_, Err(e)) => return Outcome::Err(e),
+        }
+    }
+    // TEMP shadows main, followed by attached databases in attachment order.
+    schemas.sort_by_key(|(seq, name)| (!name.eq_ignore_ascii_case("temp"), *seq));
+    for (_, name) in schemas {
+        let schema = quote_sqlite_identifier(&name);
+        let catalog = if name.eq_ignore_ascii_case("temp") {
+            "sqlite_temp_master".to_owned()
+        } else {
+            format!("{schema}.sqlite_master")
+        };
+        let sql = format!(
+            "SELECT name, sql FROM {catalog} WHERE type IN ('index', 'table') \
+                           AND tbl_name=?1 COLLATE NOCASE AND sql IS NOT NULL"
+        );
+        let rows = match conn
+            .query(cx, &sql, &[sqlmodel_core::Value::Text(table.to_owned())])
+            .await
+        {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        if !rows.is_empty() {
+            let mut definitions = HashMap::with_capacity(rows.len());
+            for row in rows {
+                match (
+                    row.get_named::<String>("name"),
+                    row.get_named::<String>("sql"),
+                ) {
+                    (Ok(name), Ok(sql)) => {
+                        definitions.insert(name, sql);
+                    }
+                    (Err(e), _) | (_, Err(e)) => return Outcome::Err(e),
+                }
+            }
+            return Outcome::Ok((schema, definitions));
+        }
+    }
+    Outcome::Err(Error::Custom(format!(
+        "Missing SQLite catalog for indexed table {table:?}"
+    )))
+}
+
+/// Extract the portion of a catalog CREATE INDEX statement following its
+/// table name. Quoted identifiers and comments may themselves contain '('.
+pub(crate) fn sqlite_index_terms(sql: &str) -> Option<&str> {
+    sqlite_tokens(sql)
+        .find(|(_, token)| *token == "(")
+        .map(|(offset, _)| &sql[offset..])
+}
+
+fn sqlite_plain_index(terms: &str, columns: &[String]) -> bool {
+    let mut tokens = sqlite_tokens(terms).map(|(_, token)| token);
+    for (i, column) in columns.iter().enumerate() {
+        if tokens.next() != Some(if i == 0 { "(" } else { "," })
+            || !tokens
+                .next()
+                .is_some_and(|token| sqlite_constraint_name(token).eq_ignore_ascii_case(column))
+        {
+            return false;
+        }
+    }
+    tokens.next() == Some(")") && tokens.next().is_none()
+}
+
 fn sqlite_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || !b.is_ascii()
 }
@@ -1785,6 +1910,23 @@ mod tests {
         assert!(!explicit.has_sqlite_autoincrement());
         explicit.primary_key.clear();
         assert!(!explicit.has_sqlite_autoincrement());
+    }
+
+    #[test]
+    fn sqlite_recognizes_simple_columns_without_erasing_decorated_terms() {
+        let ddl = r#"CREATE INDEX "idx(quoted" ON [tbl(] /* ( */ ("x,)""", [y])"#;
+        let terms = sqlite_index_terms(ddl).unwrap();
+        assert_eq!(terms, r#"("x,)""", [y])"#);
+        assert!(sqlite_plain_index(terms, &["x,)\"".into(), "y".into()]));
+        for special in [
+            "(x) WHERE x > 0",
+            "(x COLLATE NOCASE)",
+            "(x DESC)",
+            "(lower(x))",
+            "(x, trim(y, '),('))",
+        ] {
+            assert!(!sqlite_plain_index(special, &["x".into()]), "{special}");
+        }
     }
 
     #[test]

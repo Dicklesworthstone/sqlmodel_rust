@@ -1046,6 +1046,123 @@ fn sqlite_table_rebuild_preserves_autoincrement_history_and_plain_rowid_reuse() 
     assert_eq!(ran.len(), 3, "{ran:?}");
 }
 
+struct PartialExpressionIndex;
+
+impl Scenario for PartialExpressionIndex {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let table = unique_table("indexed_accounts");
+        let index = unique_table("active_email");
+        let trigger = unique_table("account_trigger");
+        let history = unique_table("indexed_history");
+        let terms = "(tenant, lower(email) COLLATE NOCASE DESC) WHERE active = 1";
+        for sql in [
+            format!("CREATE TABLE {table} (tenant INTEGER, email TEXT NOT NULL, active INTEGER)"),
+            format!("CREATE UNIQUE INDEX {index} ON {table}{terms}"),
+            format!("CREATE TRIGGER {trigger} AFTER DELETE ON {table} BEGIN SELECT 1; END"),
+            format!("INSERT INTO {table} VALUES (1, 'First', 1), (1, 'First', 0), (1, 'First', 0)"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+
+        let dialect = Dialect::Sqlite;
+        let before = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        let snapshot = &before.tables[&table];
+        let inspected = snapshot.indexes.iter().find(|i| i.name == index).unwrap();
+        assert!(inspected.unique);
+        assert_eq!(inspected.columns, ["tenant"]);
+        assert_eq!(inspected.sqlite_terms.as_deref(), Some(terms));
+        assert!(snapshot.unique_constraints.is_empty());
+
+        let mut alternative = before.clone();
+        let alternative_index = alternative
+            .tables
+            .get_mut(&table)
+            .unwrap()
+            .indexes
+            .iter_mut()
+            .find(|i| i.name == index)
+            .unwrap();
+        alternative_index.sqlite_terms = Some(terms.replace("= 1", "= 0"));
+        assert!(matches!(
+            schema_diff(&before, &alternative).operations.as_slice(),
+            [
+                SchemaOperation::DropIndex { .. },
+                SchemaOperation::CreateIndex { .. }
+            ]
+        ));
+        let mut expected = before.clone();
+        expected
+            .tables
+            .get_mut(&table)
+            .unwrap()
+            .columns
+            .iter_mut()
+            .find(|column| column.name == "email")
+            .unwrap()
+            .nullable = true;
+        let ops = schema_diff(&before, &expected).operations;
+        assert!(matches!(
+            ops.as_slice(),
+            [SchemaOperation::AlterColumnNullable { .. }]
+        ));
+        let ddl = generator_for_dialect(dialect);
+        let migration = Migration::from_operations(&ops, &*ddl, "change account nullability");
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        for up in [true, false] {
+            if up {
+                expect_outcome(runner.migrate(cx, conn).await, d);
+            } else {
+                expect_outcome(runner.rollback(cx, conn).await, d);
+            }
+            let actual = introspect_ours(cx, conn, dialect, &[&table], d).await;
+            assert!(schema_diff(&actual, if up { &expected } else { &before }).is_empty());
+            let sql = format!("INSERT INTO {table} VALUES (1, 'FIRST', 1)");
+            assert!(matches!(conn.execute(cx, &sql, &[]).await, Outcome::Err(_)));
+            let sql = format!("INSERT INTO {table} VALUES (1, 'FIRST', 0)");
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        assert_eq!(count(cx, conn, &table, d).await, 5);
+
+        // A catalog search by bare index name can accidentally copy main's
+        // predicate onto a shadowing TEMP table, or onto an attached table.
+        for sql in [
+            "ATTACH DATABASE ':memory:' AS archive".to_owned(),
+            format!("CREATE TABLE archive.{table} (n INTEGER)"),
+            format!("CREATE INDEX archive.{index} ON {table}(n) WHERE n = 7"),
+            format!("CREATE TEMP TABLE {table} (n INTEGER)"),
+            format!("CREATE INDEX temp.{index} ON {table}(n) WHERE n = 3"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        for (schema, terms) in [("temp", "(n) WHERE n = 3"), ("archive", "(n) WHERE n = 7")] {
+            if schema == "archive" {
+                for db in ["temp", "main"] {
+                    let sql = format!("DROP TABLE {db}.{table}");
+                    expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+                }
+            }
+            let info = expect_outcome(
+                Introspector::new(dialect)
+                    .table_info(cx, conn, &table)
+                    .await,
+                d,
+            );
+            assert_eq!(info.indexes[0].sqlite_terms.as_deref(), Some(terms));
+        }
+    }
+}
+
+#[test]
+fn sqlite_rebuild_retains_partial_expression_index_semantics() {
+    let cx = Cx::for_testing();
+    let drivers = [DriverUnderTest::CSqliteMemory];
+    assert_eq!(
+        run_on_drivers(&cx, &drivers, &PartialExpressionIndex).len(),
+        1
+    );
+}
+
 /// The declaration order (a, b) differs from the key order (b, a). Losing that
 /// order during introspection changes implicit SQLite reference targets when
 /// an unrelated column migration reconstructs the parent table.

@@ -274,6 +274,7 @@ mod tests {
         );
         table.indexes.push(IndexInfo {
             name: "idx_heroes_name".to_string(),
+            sqlite_terms: None,
             columns: vec!["name".to_string()],
             unique: false,
             index_type: Some("btree".to_string()),
@@ -543,6 +544,7 @@ mod tests {
             table: "heroes".to_string(),
             index: IndexInfo {
                 name: "idx_heroes_name".to_string(),
+                sqlite_terms: None,
                 columns: vec!["name".to_string()],
                 unique: false,
                 index_type: Some("btree".to_string()),
@@ -563,6 +565,7 @@ mod tests {
             table: "heroes".to_string(),
             index: IndexInfo {
                 name: "idx_heroes_tags".to_string(),
+                sqlite_terms: None,
                 columns: vec!["tags".to_string()],
                 unique: false,
                 index_type: Some("gin".to_string()),

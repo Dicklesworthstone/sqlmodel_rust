@@ -744,7 +744,16 @@ async fn sqlite_table_layouts<T: TransactionOps>(
                         )),
                     ));
                 };
-                Some(checked_result!(sql, definition.get_named::<String>("sql")))
+                let ddl = checked_result!(sql, definition.get_named::<String>("sql"));
+                // Rebuild DDL re-quotes the index/table names. Those names are
+                // already layout keys; compare the actual index semantics here.
+                let terms = checked_result!(
+                    sql,
+                    crate::introspect::sqlite_index_terms(&ddl).ok_or_else(|| Error::Custom(
+                        format!("Missing key terms for SQLite index {index_name:?}")
+                    ))
+                );
+                Some(terms.to_owned())
             } else {
                 None
             };

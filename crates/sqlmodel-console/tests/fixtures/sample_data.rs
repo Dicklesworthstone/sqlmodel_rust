@@ -51,6 +51,7 @@ pub fn user_table_info() -> TableInfo {
         check_constraints: Vec::new(),
         indexes: vec![IndexInfo {
             name: "idx_users_email".to_string(),
+            sqlite_terms: None,
             columns: vec!["email".to_string()],
             unique: true,
             index_type: None,
@@ -84,6 +85,7 @@ pub fn posts_table_info() -> TableInfo {
         check_constraints: Vec::new(),
         indexes: vec![IndexInfo {
             name: "idx_posts_user".to_string(),
+            sqlite_terms: None,
             columns: vec!["user_id".to_string()],
             unique: false,
             index_type: None,

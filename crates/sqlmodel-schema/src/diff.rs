@@ -1343,7 +1343,9 @@ fn diff_indexes(
     for (name, expected_idx) in &expected_map {
         if let Some(current_idx) = current_map.get(name)
             && (current_idx.columns != expected_idx.columns
-                || current_idx.unique != expected_idx.unique)
+                || current_idx.unique != expected_idx.unique
+                || (dialect == Dialect::Sqlite
+                    && current_idx.sqlite_terms != expected_idx.sqlite_terms))
         {
             // Drop and recreate
             diff.add_op(SchemaOperation::DropIndex {
@@ -1484,7 +1486,14 @@ fn table_signature(table: &TableInfo, dialect: Dialect) -> String {
         .iter()
         .map(|i| {
             let ty = i.index_type.as_deref().unwrap_or("");
-            format!("{}:{}:{}:{}", i.columns.join(","), i.unique, i.primary, ty)
+            format!(
+                "{}:{}:{}:{}:{:?}",
+                i.columns.join(","),
+                i.unique,
+                i.primary,
+                ty,
+                i.sqlite_terms
+            )
         })
         .collect();
     indexes.sort();
@@ -1723,6 +1732,7 @@ mod tests {
                     .indexes
                     .push(IndexInfo {
                         name: "pair_fk".into(),
+                        sqlite_terms: None,
                         columns: vec!["y".into(), "x".into()],
                         unique: false,
                         primary: false,
@@ -1919,6 +1929,7 @@ mod tests {
     fn mysql_implicit_foreign_key_index_is_not_a_difference() {
         let fk_index = IndexInfo {
             name: "team_id".to_string(),
+            sqlite_terms: None,
             columns: vec!["team_id".to_string()],
             unique: false,
             index_type: None,
@@ -2441,6 +2452,7 @@ mod tests {
         let mut heroes = make_table("heroes", vec![make_column("name", "TEXT", false)]);
         heroes.indexes.push(IndexInfo {
             name: "idx_heroes_name".to_string(),
+            sqlite_terms: None,
             columns: vec!["name".to_string()],
             unique: false,
             index_type: None,

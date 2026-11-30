@@ -127,6 +127,7 @@ pub fn table_schema_from_fields(
         if let Some(idx_name) = field.index {
             indexes.push(IndexInfo {
                 name: idx_name.to_string(),
+                sqlite_terms: None,
                 columns: vec![field.column_name.to_string()],
                 unique: false,
                 index_type: None,

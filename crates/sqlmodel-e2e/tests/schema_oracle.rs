@@ -622,6 +622,7 @@ fn generate_table(rng: &mut Lcg, _case: usize, name: &str) -> TableInfo {
         if indexable && rng.below(3) == 0 {
             indexes.push(IndexInfo {
                 name: format!("idx_{col_name}"),
+                sqlite_terms: None,
                 columns: vec![col_name.clone()],
                 unique: false,
                 index_type: None,
@@ -714,6 +715,7 @@ async fn run_generated_batch<C: Connection>(
             });
             widened.indexes.push(sqlmodel_schema::IndexInfo {
                 name: format!("idx_{}_extra", table.name),
+                sqlite_terms: None,
                 columns: vec![format!("{}_extra", table.name)],
                 unique: false,
                 index_type: None,

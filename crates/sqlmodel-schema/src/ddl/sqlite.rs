@@ -760,6 +760,7 @@ mod tests {
         );
         table.indexes.push(IndexInfo {
             name: "idx_heroes_name".to_string(),
+            sqlite_terms: None,
             columns: vec!["name".to_string()],
             unique: false,
             index_type: None,
@@ -828,6 +829,7 @@ mod tests {
         table.indexes = vec![
             IndexInfo {
                 name: "idx_name".to_string(),
+                sqlite_terms: None,
                 columns: vec!["name".to_string()],
                 unique: false,
                 index_type: None,
@@ -835,6 +837,7 @@ mod tests {
             },
             IndexInfo {
                 name: "idx_old_field".to_string(),
+                sqlite_terms: None,
                 columns: vec!["old_field".to_string()],
                 unique: false,
                 index_type: None,
@@ -972,6 +975,7 @@ mod tests {
             table: "heroes".to_string(),
             index: IndexInfo {
                 name: "idx_heroes_name".to_string(),
+                sqlite_terms: None,
                 columns: vec!["name".to_string()],
                 unique: false,
                 index_type: None,
@@ -992,6 +996,7 @@ mod tests {
             table: "heroes".to_string(),
             index: IndexInfo {
                 name: "idx_heroes_name_unique".to_string(),
+                sqlite_terms: None,
                 columns: vec!["name".to_string()],
                 unique: true,
                 index_type: None,
@@ -1075,6 +1080,7 @@ mod tests {
                 table: "heroes".to_string(),
                 index: IndexInfo {
                     name: "idx_heroes_name".to_string(),
+                    sqlite_terms: None,
                     columns: vec!["name".to_string()],
                     unique: false,
                     index_type: None,

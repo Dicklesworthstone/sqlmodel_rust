@@ -267,6 +267,7 @@ mod tests {
         );
         table.indexes.push(IndexInfo {
             name: "idx_heroes_name".to_string(),
+            sqlite_terms: None,
             columns: vec!["name".to_string()],
             unique: false,
             index_type: None,
@@ -501,6 +502,7 @@ mod tests {
             table: "heroes".to_string(),
             index: IndexInfo {
                 name: "idx_heroes_name".to_string(),
+                sqlite_terms: None,
                 columns: vec!["name".to_string()],
                 unique: false,
                 index_type: None,

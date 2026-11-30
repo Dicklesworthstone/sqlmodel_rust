@@ -409,6 +409,15 @@ fn generate_create_index(table: &str, index: &IndexInfo, dialect: Dialect) -> St
     );
 
     let unique = if index.unique { "UNIQUE " } else { "" };
+    if dialect == Dialect::Sqlite
+        && let Some(terms) = &index.sqlite_terms
+    {
+        return format!(
+            "CREATE {unique}INDEX {} ON {}{terms}",
+            quote_identifier(&index.name, dialect),
+            quote_identifier(table, dialect),
+        );
+    }
     let cols: Vec<String> = index
         .columns
         .iter()
@@ -679,6 +688,7 @@ mod tests {
     fn test_generate_create_index() {
         let index = IndexInfo {
             name: "idx_heroes_name".to_string(),
+            sqlite_terms: None,
             columns: vec!["name".to_string()],
             unique: false,
             index_type: None,
@@ -694,6 +704,7 @@ mod tests {
     fn test_generate_create_unique_index() {
         let index = IndexInfo {
             name: "idx_heroes_name_unique".to_string(),
+            sqlite_terms: None,
             columns: vec!["name".to_string()],
             unique: true,
             index_type: None,
