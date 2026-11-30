@@ -863,6 +863,8 @@ pub struct RelatedMany<T: Model> {
     loaded: OnceLock<Vec<T>>,
     /// Foreign key column on the related model (for one-to-many).
     fk_column: &'static str,
+    fk_columns: &'static [&'static str],
+    local_columns: &'static [&'static str],
     /// Parent's primary key value.
     parent_pk: Option<Value>,
     /// Link table info for many-to-many relationships.
@@ -883,10 +885,26 @@ impl<T: Model> RelatedMany<T> {
         Self {
             loaded: OnceLock::new(),
             fk_column,
+            fk_columns: &[],
+            local_columns: &[],
             parent_pk: None,
             link_table: None,
             pending_links: std::sync::Mutex::new(Vec::new()),
             pending_unlinks: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Construct a one-to-many collection with ordered parent and child columns.
+    /// An empty local mapping uses the parent key supplied to the batch loader.
+    #[must_use]
+    pub fn with_key_columns(
+        local: &'static [&'static str],
+        remote: &'static [&'static str],
+    ) -> Self {
+        Self {
+            local_columns: local,
+            fk_columns: remote,
+            ..Self::new(if let [column] = remote { column } else { "" })
         }
     }
 
@@ -903,6 +921,8 @@ impl<T: Model> RelatedMany<T> {
         Self {
             loaded: OnceLock::new(),
             fk_column: "",
+            fk_columns: &[],
+            local_columns: &[],
             parent_pk: None,
             link_table: Some(link_table),
             pending_links: std::sync::Mutex::new(Vec::new()),
@@ -916,6 +936,8 @@ impl<T: Model> RelatedMany<T> {
         Self {
             loaded: OnceLock::new(),
             fk_column,
+            fk_columns: &[],
+            local_columns: &[],
             parent_pk: Some(pk.into()),
             link_table: None,
             pending_links: std::sync::Mutex::new(Vec::new()),
@@ -961,6 +983,22 @@ impl<T: Model> RelatedMany<T> {
     #[must_use]
     pub fn fk_column(&self) -> &'static str {
         self.fk_column
+    }
+
+    /// Ordered child foreign-key columns for one-to-many loading.
+    #[must_use]
+    pub fn fk_columns(&self) -> &[&'static str] {
+        if self.fk_columns.is_empty() && !self.fk_column.is_empty() {
+            std::slice::from_ref(&self.fk_column)
+        } else {
+            self.fk_columns
+        }
+    }
+
+    /// Explicit parent-side lookup columns in relationship declaration order.
+    #[must_use]
+    pub fn local_columns(&self) -> &'static [&'static str] {
+        self.local_columns
     }
 
     /// Get the parent PK value (if set).
@@ -1140,6 +1178,8 @@ impl<T: Model + Clone> Clone for RelatedMany<T> {
         let cloned = Self {
             loaded: OnceLock::new(),
             fk_column: self.fk_column,
+            fk_columns: self.fk_columns,
+            local_columns: self.local_columns,
             parent_pk: self.parent_pk.clone(),
             link_table: self.link_table,
             pending_links: std::sync::Mutex::new(cloned_links),

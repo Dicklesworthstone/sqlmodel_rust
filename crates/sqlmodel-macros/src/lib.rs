@@ -1406,17 +1406,16 @@ fn generate_collection_constructor(
         let link = generate_link_table(link, core);
         return quote::quote! { <#field_ty>::with_link_table(#link) };
     }
-    // The single-column loader cannot represent a composite foreign key.
-    // Never silently initialize it from the first column of a tuple.
-    let fk = match rel.remote_keys.as_deref() {
-        Some([column]) => column.as_str(),
-        Some(_) => "",
-        None => rel
-            .remote_key
-            .as_deref()
-            .or(rel.foreign_key.as_deref())
-            .unwrap_or_default(),
-    };
+    let scalar_fk = rel.remote_key.as_deref().or(rel.foreign_key.as_deref());
+    if rel.remote_keys.is_some() || rel.local_keys.is_some() {
+        let local = rel.local_keys.as_deref().unwrap_or_default();
+        let remote: Vec<_> = match &rel.remote_keys {
+            Some(columns) => columns.iter().map(String::as_str).collect(),
+            None => scalar_fk.into_iter().collect(),
+        };
+        return quote::quote! { <#field_ty>::with_key_columns(&[#(#local),*], &[#(#remote),*]) };
+    }
+    let fk = scalar_fk.unwrap_or_default();
     quote::quote! { <#field_ty>::new(#fk) }
 }
 

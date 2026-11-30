@@ -585,12 +585,35 @@ fn build_lazy_batch_select(
     pk_columns: &[&str],
     keys: &[Value],
 ) -> Result<(String, Vec<Value>), Error> {
+    build_relationship_batch_select(dialect, table_name, pk_columns, keys, &[])
+}
+
+#[allow(clippy::result_large_err)]
+fn build_relationship_batch_select(
+    dialect: sqlmodel_core::Dialect,
+    table_name: &str,
+    pk_columns: &[&str],
+    keys: &[Value],
+    aliases: &[String],
+) -> Result<(String, Vec<Value>), Error> {
     if pk_columns.is_empty() || keys.is_empty() {
         return Err(Error::Custom(format!(
             "batch relationship lookup on {table_name} requires primary-key columns and values"
         )));
     }
 
+    let table = dialect.quote_table(table_name);
+    let columns: Vec<_> = pk_columns
+        .iter()
+        .map(|column| {
+            let column = dialect.quote_identifier(column);
+            if aliases.is_empty() {
+                column
+            } else {
+                format!("{table}.{column}")
+            }
+        })
+        .collect();
     let mut params = Vec::new();
     let mut predicates = Vec::with_capacity(keys.len());
     for key in keys {
@@ -615,16 +638,13 @@ fn build_lazy_batch_select(
         }
 
         let mut components = Vec::with_capacity(pk_columns.len());
-        for (column, value) in pk_columns.iter().zip(values) {
+        for (column, value) in columns.iter().zip(values) {
             params.push(value.clone());
             let placeholder = dialect.placeholder(params.len());
             if pk_columns.len() == 1 {
                 components.push(placeholder);
             } else {
-                components.push(format!(
-                    "{} = {placeholder}",
-                    dialect.quote_identifier(column)
-                ));
+                components.push(format!("{column} = {placeholder}"));
             }
         }
         predicates.push(if pk_columns.len() == 1 {
@@ -634,22 +654,98 @@ fn build_lazy_batch_select(
         });
     }
 
-    let predicate = if let [column] = pk_columns {
-        format!(
-            "{} IN ({})",
-            dialect.quote_identifier(column),
-            predicates.join(", ")
-        )
+    let predicate = if let [column] = columns.as_slice() {
+        format!("{column} IN ({})", predicates.join(", "))
     } else {
         predicates.join(" OR ")
     };
+    let mut projection = "*".to_string();
+    for (column, alias) in columns.iter().zip(aliases) {
+        projection.push_str(&format!(
+            ", {column} AS {}",
+            dialect.quote_identifier(alias)
+        ));
+    }
     Ok((
-        format!(
-            "SELECT * FROM {} WHERE {predicate}",
-            dialect.quote_table(table_name)
-        ),
+        format!("SELECT {projection} FROM {table} WHERE {predicate}"),
         params,
     ))
+}
+
+/// Resolve repeated parents by exact tuple identity after numeric-width normalization.
+#[derive(Default)]
+struct CollectionBatchKeys {
+    values: Vec<Value>,
+    by_hash: HashMap<u64, Vec<usize>>,
+}
+
+impl CollectionBatchKeys {
+    // Keep bound parameter types intact. SQLite returns BOOLEAN as an integer
+    // and REAL as a double, including within composite lookups.
+    fn hash(key: &Value) -> u64 {
+        fn component(value: &Value, hasher: &mut impl Hasher) {
+            match value {
+                Value::Bool(value) => hash_value(&Value::BigInt(i64::from(*value)), hasher),
+                Value::Float(value) => {
+                    let value = if *value == 0.0 {
+                        0.0
+                    } else {
+                        f64::from(*value)
+                    };
+                    hash_value(&Value::Double(value), hasher);
+                }
+                Value::Double(value) if *value == 0.0 => hash_value(&Value::Double(0.0), hasher),
+                Value::Array(values) => {
+                    17u8.hash(hasher);
+                    values.len().hash(hasher);
+                    for value in values {
+                        component(value, hasher);
+                    }
+                }
+                other => hash_value(other, hasher),
+            }
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        component(key, &mut hasher);
+        hasher.finish()
+    }
+
+    #[allow(clippy::float_cmp)] // Keys match exactly, without epsilon rounding.
+    fn equivalent(left: &Value, right: &Value) -> bool {
+        match (left, right) {
+            (Value::Float(a), Value::Double(b)) | (Value::Double(b), Value::Float(a)) => {
+                f64::from(*a) == *b
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Self::equivalent(a, b))
+            }
+            _ => match (left.as_i64(), right.as_i64()) {
+                (Some(a), Some(b)) => a == b,
+                _ => left == right,
+            },
+        }
+    }
+
+    fn lookup(&self, key: &Value) -> Option<usize> {
+        self.by_hash
+            .get(&Self::hash(key))?
+            .iter()
+            .copied()
+            .find(|&index| Self::equivalent(key, &self.values[index]))
+    }
+
+    fn insert(&mut self, key: Value) -> usize {
+        if let Some(index) = self.lookup(&key) {
+            return index;
+        }
+        let index = self.values.len();
+        self.by_hash
+            .entry(Self::hash(&key))
+            .or_default()
+            .push(index);
+        self.values.push(key);
+        index
+    }
 }
 
 #[allow(clippy::result_large_err)]
@@ -3969,14 +4065,14 @@ impl<C: Connection> Session<C> {
 
     /// Batch load one-to-many relationships for multiple parent objects.
     ///
-    /// This populates `RelatedMany<Child>` where the child table has a foreign key column pointing
-    /// back to the parent. It runs a single query:
+    /// A multi-column child FK matches complete tuples in one query. For
+    /// hand-built collections, return the matching parent values in child FK
+    /// order as `Value::Array`. Derived collections with explicit `local_keys`
+    /// read those columns from the parent and retain the callback's primary
+    /// key as collection metadata. A NULL component loads an empty collection.
+    /// A scalar array-valued FK is bound as a single value.
     ///
-    /// `SELECT *, <fk_col> AS __parent_pk FROM <child_table> WHERE <fk_col> IN (...)`
-    ///
-    /// and then groups results per parent PK to populate each `RelatedMany`.
-    /// Missing parent aliases and child decoding failures leave all collections,
-    /// parent-key metadata, and the identity map unchanged.
+    /// All mappings and result rows are validated before publishing any cache.
     #[tracing::instrument(level = "debug", skip(self, cx, objects, accessor, parent_pk))]
     pub async fn load_one_to_many<P, Child, FA, FP>(
         &mut self,
@@ -3995,73 +4091,142 @@ impl<C: Connection> Session<C> {
         // this once per parent is the N+1 shape the detector reports.
         self.record_lazy_load(P::TABLE_NAME, Child::TABLE_NAME);
         // Collect parent PKs for objects that still need loading.
-        let mut pks: Vec<Value> = Vec::new();
-        let mut pk_by_index: Vec<(usize, Value)> = Vec::new();
-        let mut empty_parent_indices = Vec::new();
-        let mut fk_column = None;
-        for (idx, obj) in objects.iter_mut().enumerate() {
-            let pk = parent_pk(&*obj);
+        let dialect = self.connection.dialect();
+        let mut keys = CollectionBatchKeys::default();
+        let mut pending = Vec::new();
+        let mut mapping: Option<(&[&str], Vec<&str>)> = None;
+        for (index, obj) in objects.iter_mut().enumerate() {
+            let pk = parent_pk(obj);
             let related = accessor(obj);
             if related.is_loaded() {
                 continue;
             }
-
             if matches!(pk, Value::Null) {
-                // Defer even an unsaved parent's empty cache until the batch succeeds.
-                empty_parent_indices.push(idx);
+                pending.push((index, pk, None));
                 continue;
             }
-
             if related.is_many_to_many() {
                 return Outcome::Err(Error::Custom(
                     "use load_many_to_many_pk for a link-table relationship".to_string(),
                 ));
             }
-            let column = related.fk_column();
-            if column.is_empty() {
+            let local = related.local_columns();
+            let remote = related.fk_columns();
+            if let Some((previous_local, previous_remote)) = &mapping {
+                if *previous_local != local || previous_remote.as_slice() != remote {
+                    return Outcome::Err(Error::Custom(
+                        "load_one_to_many requires the same ordered column mapping for every parent".to_string(),
+                    ));
+                }
+            } else {
+                if remote.is_empty() || (!local.is_empty() && local.len() != remote.len()) {
+                    return Outcome::Err(Error::Custom(
+                        "load_one_to_many requires matching local and child foreign-key columns"
+                            .to_string(),
+                    ));
+                }
+                for columns in [local, remote] {
+                    for (i, column) in columns.iter().enumerate() {
+                        if column.is_empty()
+                            || columns[..i].iter().any(|other| {
+                                if dialect == sqlmodel_core::Dialect::Postgres {
+                                    other == column
+                                } else {
+                                    other.eq_ignore_ascii_case(column)
+                                }
+                            })
+                        {
+                            return Outcome::Err(Error::Custom(
+                                "load_one_to_many requires distinct named columns in each key tuple".to_string(),
+                            ));
+                        }
+                    }
+                }
+                mapping = Some((local, remote.to_vec()));
+            }
+            let width = remote.len();
+            let key = if local.is_empty() {
+                pk.clone()
+            } else {
+                let row = obj.to_row();
+                let mut values = Vec::with_capacity(width);
+                for column in local {
+                    let Some((_, value)) = row.iter().find(|(name, _)| name == column) else {
+                        return Outcome::Err(Error::Custom(format!(
+                            "load_one_to_many cannot find local column {column} on {}",
+                            P::TABLE_NAME
+                        )));
+                    };
+                    values.push(value.clone());
+                }
+                if width == 1 {
+                    values.remove(0)
+                } else {
+                    Value::Array(values)
+                }
+            };
+            let components = match &key {
+                Value::Array(values) if width > 1 && values.len() == width => values.as_slice(),
+                _ if width == 1 => std::slice::from_ref(&key),
+                _ => {
+                    return Outcome::Err(Error::Custom(format!(
+                        "load_one_to_many requires a tuple of {width} parent values"
+                    )));
+                }
+            };
+            if components.iter().any(|v| matches!(v, Value::Default)) {
                 return Outcome::Err(Error::Custom(
-                    "load_one_to_many requires one named child foreign-key column; use include and all_eager for a composite mapping".to_string(),
+                    "load_one_to_many received a DEFAULT lookup value".to_string(),
                 ));
             }
-            if fk_column.is_some_and(|previous| previous != column) {
-                return Outcome::Err(Error::Custom(
-                    "load_one_to_many requires the same child foreign-key column for every parent".to_string(),
-                ));
-            }
-            fk_column = Some(column);
-            pks.push(pk.clone());
-            pk_by_index.push((idx, pk));
+            let group = if components.iter().any(|v| matches!(v, Value::Null)) {
+                None
+            } else {
+                Some(keys.insert(key))
+            };
+            pending.push((index, pk, group));
         }
 
-        tracing::info!(
-            parent_model = std::any::type_name::<P>(),
-            related_model = std::any::type_name::<Child>(),
-            parent_count = objects.len(),
-            query_parent_count = pks.len(),
-            "Batch loading one-to-many relationships"
-        );
-
-        let Some(fk_column) = fk_column else {
-            for idx in empty_parent_indices {
-                let related = accessor(&mut objects[idx]);
-                related.set_parent_pk(Value::Null);
+        if keys.values.is_empty() {
+            for (index, pk, _) in pending {
+                let related = accessor(&mut objects[index]);
+                related.set_parent_pk(pk);
                 let _ = related.set_loaded(Vec::new());
             }
             return Outcome::Ok(0);
-        };
+        }
 
-        let dialect = self.connection.dialect();
-        let placeholders: Vec<String> = (1..=pks.len()).map(|i| dialect.placeholder(i)).collect();
-        let child_table = dialect.quote_table(Child::TABLE_NAME);
-        let fk_q = format!("{child_table}.{}", dialect.quote_identifier(fk_column));
-        let sql = format!(
-            "SELECT *, {fk_q} AS __parent_pk FROM {child_table} WHERE {fk_q} IN ({})",
-            placeholders.join(", ")
-        );
+        let (_, columns) = mapping.expect("concrete lookup keys have a validated column mapping");
+        let aliases: Vec<_> = (0..columns.len())
+            .map(|i| {
+                let mut alias = if columns.len() == 1 {
+                    "__parent_pk".to_string()
+                } else {
+                    format!("__parent_pk{i}")
+                };
+                while Child::fields()
+                    .iter()
+                    .any(|field| field.column_name.eq_ignore_ascii_case(&alias))
+                {
+                    alias.push('_');
+                }
+                alias
+            })
+            .collect();
+        let (sql, params) = match build_relationship_batch_select(
+            dialect,
+            Child::TABLE_NAME,
+            &columns,
+            &keys.values,
+            &aliases,
+        ) {
+            Ok(query) => query,
+            Err(error) => return Outcome::Err(error),
+        };
 
         tracing::trace!(sql = %sql, "One-to-many batch SQL");
 
-        let rows = match self.connection.query(cx, &sql, &pks).await {
+        let rows = match self.connection.query(cx, &sql, &params).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -4071,25 +4236,48 @@ impl<C: Connection> Session<C> {
         // Validate aliases and hydrate every child before publishing any result.
         let mut hydrated = Vec::with_capacity(rows.len());
         for row in &rows {
-            let parent_pk_value = match row.get_named::<Value>("__parent_pk") {
-                Ok(value) => value,
-                Err(error) => return Outcome::Err(error),
+            let mut values = Vec::with_capacity(aliases.len());
+            for alias in &aliases {
+                match row.get_named::<Value>(alias) {
+                    Ok(value) => values.push(value),
+                    Err(error) => return Outcome::Err(error),
+                }
+            }
+            let key = if values.len() == 1 {
+                values.remove(0)
+            } else {
+                Value::Array(values)
             };
-            let parent_pk_hash = hash_values(std::slice::from_ref(&parent_pk_value));
+            let Some(group) = keys.lookup(&key) else {
+                return Outcome::Err(Error::Custom(
+                    "one-to-many result does not match a requested parent tuple".to_string(),
+                ));
+            };
             let child = match Child::from_row(row) {
                 Ok(child) => child,
                 Err(error) => return Outcome::Err(error),
             };
-            hydrated.push((parent_pk_hash, child));
+            let pk_values = child.primary_key_value();
+            let key = if Child::PRIMARY_KEY.is_empty() {
+                None
+            } else {
+                match ObjectKey::try_from_pk::<Child>(&pk_values) {
+                    Ok(key) => Some(key),
+                    Err(error) => return Outcome::Err(error),
+                }
+            };
+            hydrated.push((group, child, pk_values, key));
         }
 
         // Group by parent PK and enroll the successfully decoded batch.
-        let mut by_parent: HashMap<u64, Vec<Child>> = HashMap::new();
-        for (parent_pk_hash, child) in hydrated {
-            // Add to session identity map so later `get()` calls can reuse loaded instances.
-            let pk_values = child.primary_key_value();
-            let key = ObjectKey::from_pk::<Child>(&pk_values);
-
+        let mut by_parent = vec![Vec::new(); keys.values.len()];
+        for (group, child, pk_values, key) in hydrated {
+            // A keyless projection can populate a collection, but cannot
+            // safely share a persistent identity with another result row.
+            let Some(key) = key else {
+                by_parent[group].push(child);
+                continue;
+            };
             self.identity_map.entry(key).or_insert_with(|| {
                 // Extract column data from the model while we have the concrete type
                 let row_data = child.to_row();
@@ -4118,20 +4306,15 @@ impl<C: Connection> Session<C> {
                 }
             });
 
-            by_parent.entry(parent_pk_hash).or_default().push(child);
+            by_parent[group].push(child);
         }
 
         // Populate each RelatedMany only after the entire result is valid.
-        for idx in empty_parent_indices {
-            let related = accessor(&mut objects[idx]);
-            related.set_parent_pk(Value::Null);
-            let _ = related.set_loaded(Vec::new());
-        }
         let mut loaded_count = 0;
-        for (idx, pk) in pk_by_index {
-            let pk_hash = hash_values(std::slice::from_ref(&pk));
-            // Don't `remove()` here: callers might pass the same parent more than once.
-            let children = by_parent.get(&pk_hash).cloned().unwrap_or_default();
+        for (idx, pk, group) in pending {
+            let children = group
+                .map(|group| by_parent[group].clone())
+                .unwrap_or_default();
             loaded_count += children.len();
 
             let related = accessor(&mut objects[idx]);
@@ -8265,6 +8448,97 @@ mod tests {
         assert!(teams[1].heroes.get().unwrap().is_empty());
         assert_eq!(teams[1].heroes.parent_pk(), Some(&Value::Null));
         assert!(!teams[0].heroes.is_loaded());
+    }
+
+    #[test]
+    fn collection_key_lookup_keeps_binding_types_while_matching_driver_values() {
+        let mut groups = CollectionBatchKeys::default();
+        let original = Value::Array(vec![Value::Bool(true), Value::Float(-0.0)]);
+        let stored = Value::Array(vec![Value::Int(1), Value::Double(0.0)]);
+        assert_eq!(groups.insert(original.clone()), 0);
+        assert_eq!(groups.lookup(&stored), Some(0));
+        assert_eq!(groups.insert(stored), 0);
+        assert_eq!(groups.values, vec![original]);
+    }
+
+    #[test]
+    fn one_to_many_composite_batches_validate_all_rows_and_bind_unique_tuples() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let mut teams: Vec<_> = [Some(1), Some(2), Some(1), None]
+            .into_iter()
+            .map(|id| TeamWithHeroes {
+                id,
+                heroes: sqlmodel_core::RelatedMany::with_key_columns(&[], &["team_id", "id"]),
+            })
+            .collect();
+        let key = |t: &TeamWithHeroes| {
+            Value::Array(vec![
+                t.id.map_or(Value::Null, Value::BigInt),
+                Value::Int(11),
+            ])
+        };
+        let good = Row::new(
+            vec![
+                "id".into(),
+                "team_id".into(),
+                "__parent_pk0".into(),
+                "__parent_pk1".into(),
+            ],
+            vec![
+                Value::Int(11),
+                Value::Int(1),
+                Value::Int(1),
+                Value::BigInt(11),
+            ],
+        );
+        for bad in [
+            Row::new(vec!["__parent_pk0".into()], vec![Value::Int(1)]),
+            Row::new(
+                vec!["__parent_pk0".into(), "__parent_pk1".into()],
+                vec![Value::Int(11), Value::Int(1)],
+            ),
+        ] {
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![good.clone(), bad]));
+            let result =
+                runtime.block_on(session.load_one_to_many(&cx, &mut teams, |t| &mut t.heroes, key));
+            assert!(matches!(result, Outcome::Err(_)));
+            assert_eq!(session.tracked_count(), 0);
+            assert!(
+                teams
+                    .iter()
+                    .all(|t| !t.heroes.is_loaded() && t.heroes.parent_pk().is_none())
+            );
+        }
+        state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![good]));
+        assert_eq!(
+            unwrap_outcome(runtime.block_on(session.load_one_to_many(
+                &cx,
+                &mut teams,
+                |t| &mut t.heroes,
+                key
+            ))),
+            2
+        );
+        assert_eq!(
+            teams.iter().map(|t| t.heroes.len()).collect::<Vec<_>>(),
+            [1, 0, 1, 0]
+        );
+        assert_eq!(teams[3].heroes.parent_pk(), Some(&key(&teams[3])));
+        let state = state.lock().unwrap();
+        let (sql, bindings) = state.queried.last().unwrap();
+        assert!(sql.contains(" OR ") && sql.contains(" AND "));
+        assert_eq!(
+            bindings,
+            &[
+                Value::BigInt(1),
+                Value::Int(11),
+                Value::BigInt(2),
+                Value::Int(11)
+            ]
+        );
     }
 
     #[test]

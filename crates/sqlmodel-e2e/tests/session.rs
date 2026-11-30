@@ -384,6 +384,8 @@ struct MappedCascadeParent {
     #[sqlmodel(relationship(model = "CascadeByCode", local_keys = ["code"],
         remote_key = "owner_code", cascade_delete))]
     by_code: RelatedMany<CascadeByCode>,
+    #[sqlmodel(relationship(model = "CodeProjection", local_keys = ["code"], remote_key = "owner_code"))]
+    codes: RelatedMany<CodeProjection>,
     #[sqlmodel(relationship(model = "CascadeByTuple", local_keys = ["parent_no", "tenant"],
         remote_keys = ["ref_no", "ref_tenant"], cascade_delete, passive_deletes))]
     by_tuple: RelatedMany<CascadeByTuple>,
@@ -408,6 +410,12 @@ struct CascadeByTuple {
     id: i64,
     ref_no: i64,
     ref_tenant: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_cascade_by_code")]
+struct CodeProjection {
+    owner_code: i64,
 }
 
 struct MappedCascades;
@@ -442,6 +450,84 @@ impl OwnedScenario for MappedCascades {
             d,
         )
         .unwrap();
+        let mirror = expect_outcome(
+            session
+                .get_by_pk::<MappedCascadeParent>(cx, &[2_i64.into(), 1_i64.into()])
+                .await,
+            d,
+        )
+        .unwrap();
+        let mut absent = parent.clone();
+        absent.tenant = 99;
+        let mut parents = vec![parent.clone(), mirror, parent.clone(), absent];
+        let loaded = expect_outcome(
+            session
+                .load_one_to_many(
+                    cx,
+                    &mut parents,
+                    |p| &mut p.by_tuple,
+                    |p| Value::Array(p.primary_key_value()),
+                )
+                .await,
+            d,
+        );
+        assert_eq!(loaded, 3, "{d}: includes the duplicate parent");
+        for (parent, expected) in parents.iter().zip([Some(10), Some(20), Some(10), None]) {
+            assert_eq!(parent.by_tuple.fk_columns(), &["ref_no", "ref_tenant"]);
+            assert_eq!(
+                parent.by_tuple.parent_pk(),
+                Some(&Value::Array(parent.primary_key_value()))
+            );
+            let children = parent.by_tuple.get().expect("loaded collection");
+            assert_eq!(
+                children.iter().map(|c| c.id).collect::<Vec<_>>(),
+                expected.into_iter().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_one_to_many(
+                        cx,
+                        &mut parents,
+                        |p| &mut p.by_tuple,
+                        |p| Value::Array(p.primary_key_value())
+                    )
+                    .await,
+                d
+            ),
+            0
+        );
+        let alternate_count = expect_outcome(
+            session
+                .load_one_to_many(
+                    cx,
+                    &mut parents[..2],
+                    |p| &mut p.by_code,
+                    |p| Value::Array(p.primary_key_value()),
+                )
+                .await,
+            d,
+        );
+        assert_eq!(alternate_count, 2, "{d}: match the parent's alternate code");
+        assert_eq!(parents[0].by_code.get().unwrap()[0].id, 30);
+        assert_eq!(parents[1].by_code.get().unwrap()[0].id, 20);
+        let tracked = session.tracked_count();
+        let projections = expect_outcome(
+            session
+                .load_one_to_many(
+                    cx,
+                    &mut parents[..2],
+                    |p| &mut p.codes,
+                    |p| Value::Array(p.primary_key_value()),
+                )
+                .await,
+            d,
+        );
+        assert_eq!(projections, 2);
+        assert_eq!(parents[0].codes.get().unwrap()[0].owner_code, 101);
+        assert_eq!(parents[1].codes.get().unwrap()[0].owner_code, 202);
+        assert_eq!(session.tracked_count(), tracked, "{d}: keyless projection");
         let mut doomed =
             expect_outcome(session.get::<CascadeByTuple>(cx, 10_i64).await, d).unwrap();
         let survivor = expect_outcome(session.get::<CascadeByTuple>(cx, 20_i64).await, d).unwrap();
@@ -823,7 +909,10 @@ impl OwnedScenario for SessionScenario {
                 .await,
             d,
         );
-        assert!(!fetched.books.is_loaded(), "{d}: collection starts unloaded");
+        assert!(
+            !fetched.books.is_loaded(),
+            "{d}: collection starts unloaded"
+        );
         assert_eq!(fetched.tags.link_table(), Some(&AUTHOR_TAGS));
         let mut parents = vec![fetched];
         let loaded_children = expect_outcome(
