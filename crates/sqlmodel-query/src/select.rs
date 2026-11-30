@@ -1532,15 +1532,19 @@ fn build_concrete_union_sql<Base: Model>(
         }
     }
 
-    // ORDER BY / LIMIT / OFFSET written after the last branch scope the whole
-    // union on all three dialects.
+    // A compound SELECT restricts ORDER BY to its output columns on SQLite
+    // and PostgreSQL. An outer SELECT permits arbitrary ordering expressions
+    // while retaining the complete union's projection and pagination.
     if !select.order_by.is_empty() {
+        sql = format!(
+            "SELECT * FROM ({sql}) AS {}",
+            dialect.quote_identifier("__sqlmodel_concrete"),
+        );
         sql.push_str(" ORDER BY ");
-        let param_offset = params.len();
         let order_strs: Vec<_> = select
             .order_by
             .iter()
-            .map(|o| o.build(dialect, &mut params, param_offset))
+            .map(|o| o.build(dialect, &mut params, 0))
             .collect();
         sql.push_str(&order_strs.join(", "));
     }
@@ -3000,13 +3004,13 @@ mod tests {
         // the whole union.
         assert_eq!(
             sql,
-            "SELECT \"managers\".\"id\" AS \"id\", \"managers\".\"name\" AS \"name\", \
+            "SELECT * FROM (SELECT \"managers\".\"id\" AS \"id\", \"managers\".\"name\" AS \"name\", \
              \"managers\".\"office\" AS \"office\", CAST(NULL AS BIGINT) AS \"badge\", \
              'managers' AS \"__type\" FROM \"managers\" WHERE \"name\" = ?1 \
              UNION ALL SELECT \"engineers\".\"id\" AS \"id\", \"engineers\".\"name\" AS \"name\", \
              CAST(NULL AS TEXT) AS \"office\", \"engineers\".\"badge\" AS \"badge\", \
-             'engineers' AS \"__type\" FROM \"engineers\" WHERE \"name\" = ?2 \
-             ORDER BY \"id\" ASC LIMIT 10"
+             'engineers' AS \"__type\" FROM \"engineers\" WHERE \"name\" = ?2) \
+             AS \"__sqlmodel_concrete\" ORDER BY \"id\" ASC LIMIT 10"
         );
         assert_eq!(
             params,
@@ -3015,6 +3019,40 @@ mod tests {
                 Value::Text("ada".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn concrete_union_orders_expressions_with_dense_bindings_in_every_dialect() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let query = Select::<ConcreteBase>::new()
+                .polymorphic_concrete2::<ConcreteManager, ConcreteEngineer>()
+                .filter(Expr::col("name").like("%a%"))
+                .order_by(Expr::col("name").eq("ada").desc())
+                .order_by(Expr::col("id").asc())
+                .limit(2)
+                .offset(1);
+            let (sql, params) = query.build_with_dialect(dialect);
+
+            assert!(sql.starts_with("SELECT * FROM (SELECT "), "{sql}");
+            assert!(
+                sql.contains(&format!(
+                    ") AS {} ORDER BY {} = {} DESC",
+                    dialect.quote_identifier("__sqlmodel_concrete"),
+                    dialect.quote_identifier("name"),
+                    dialect.placeholder(3),
+                )),
+                "{sql}"
+            );
+            assert!(sql.ends_with("LIMIT 2 OFFSET 1"), "{sql}");
+            assert_eq!(
+                params,
+                vec![
+                    Value::Text("%a%".to_string()),
+                    Value::Text("%a%".to_string()),
+                    Value::Text("ada".to_string()),
+                ]
+            );
+        }
     }
 
     #[test]

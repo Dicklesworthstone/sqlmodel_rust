@@ -1895,8 +1895,19 @@ impl Expr {
             } => {
                 let left_sql = left.build_with_dialect(dialect, params, offset);
                 let right_sql = right.build_with_dialect(dialect, params, offset);
+                if dialect == Dialect::Mysql {
+                    // MySQL's NULL-safe equality is <=>. Keep each operand
+                    // intact and evaluate/bind it once, including expressions
+                    // whose precedence is lower than the comparison.
+                    let equality = format!("(({left_sql}) <=> ({right_sql}))");
+                    return if *negated {
+                        equality
+                    } else {
+                        format!("(NOT {equality})")
+                    };
+                }
                 let not_str = if *negated { " NOT" } else { "" };
-                // Standard SQL syntax supported by PostgreSQL, SQLite 3.39+, MySQL 8.0.16+
+                // PostgreSQL and SQLite support the standard SQL spelling.
                 format!("{left_sql} IS{not_str} DISTINCT FROM {right_sql}")
             }
 
@@ -2709,6 +2720,64 @@ mod tests {
     }
 
     // ==================== Null Tests ====================
+
+    #[test]
+    fn null_safe_comparisons_use_dialect_syntax_and_bind_each_operand_once() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for negated in [false, true] {
+                let left = Expr::lit(7);
+                let expr = if negated {
+                    left.is_not_distinct_from(Expr::null())
+                } else {
+                    left.is_distinct_from(Expr::null())
+                };
+                let mut params = vec![Value::Text("outer parameter".to_string())];
+                let sql = expr.build_with_dialect(dialect, &mut params, 3);
+                let expected = match (dialect, negated) {
+                    (Dialect::Postgres, false) => "$5 IS DISTINCT FROM $6",
+                    (Dialect::Postgres, true) => "$5 IS NOT DISTINCT FROM $6",
+                    (Dialect::Sqlite, false) => "?5 IS DISTINCT FROM ?6",
+                    (Dialect::Sqlite, true) => "?5 IS NOT DISTINCT FROM ?6",
+                    (Dialect::Mysql, false) => "(NOT ((?) <=> (?)))",
+                    (Dialect::Mysql, true) => "((?) <=> (?))",
+                };
+                assert_eq!(sql, expected);
+                assert_eq!(
+                    params,
+                    vec![
+                        Value::Text("outer parameter".to_string()),
+                        Value::Int(7),
+                        Value::Null,
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mysql_null_safe_comparisons_preserve_boolean_operand_precedence() {
+        for negated in [false, true] {
+            let left = Expr::col("a").eq(1).or(Expr::col("b").eq(2));
+            let right = Expr::col("c").eq(3).and(Expr::col("d").eq(4));
+            let expr = if negated {
+                left.is_not_distinct_from(right)
+            } else {
+                left.is_distinct_from(right)
+            };
+            let mut params = Vec::new();
+            let sql = expr.build_with_dialect(Dialect::Mysql, &mut params, 0);
+            let expected = if negated {
+                "((`a` = ? OR `b` = ?) <=> (`c` = ? AND `d` = ?))"
+            } else {
+                "(NOT ((`a` = ? OR `b` = ?) <=> (`c` = ? AND `d` = ?)))"
+            };
+            assert_eq!(sql, expected);
+            assert_eq!(
+                params,
+                vec![Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4)]
+            );
+        }
+    }
 
     #[test]
     fn test_is_null() {

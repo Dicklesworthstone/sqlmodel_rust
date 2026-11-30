@@ -182,6 +182,29 @@ impl Scenario for ConcreteInheritance {
             })
             .collect();
         assert_eq!(ids, vec![4, 3, 2], "desc order across branches: {ids:?}");
+
+        // An expression in ORDER BY needs an outer SELECT around the UNION.
+        // Its parameter follows the separate filter binding in each branch.
+        let rows = expect_outcome(
+            select!(CtiContent)
+                .polymorphic_concrete2::<CtiArticle, CtiVideo>()
+                .filter(Expr::col("id").gt(1))
+                .order_by(Expr::col("title").eq("video-delta").desc())
+                .order_by(Expr::col("id").asc())
+                .limit(2)
+                .offset(1)
+                .all(cx, conn)
+                .await,
+            "polymorphic expression ordering and pagination",
+        );
+        let ids: Vec<i64> = rows
+            .iter()
+            .map(|row| match row {
+                PolymorphicConcrete2::C1(a) => a.id,
+                PolymorphicConcrete2::C2(v) => v.id,
+            })
+            .collect();
+        assert_eq!(ids, [2, 3], "expression ordering across branches");
     }
 }
 

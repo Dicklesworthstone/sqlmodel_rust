@@ -217,6 +217,57 @@ impl Scenario for Expressions {
             "{d}"
         );
 
+        // NULL-safe equality treats NULL as a value on every driver.
+        let weight = || Expr::col("weight");
+        for (label, expression, expected) in [
+            (
+                "not distinct from null",
+                weight().is_not_distinct_from(Expr::null()),
+                vec![2, 4],
+            ),
+            (
+                "distinct from null",
+                weight().is_distinct_from(Expr::null()),
+                vec![1, 3, 5, 6],
+            ),
+            (
+                "not distinct from value",
+                weight().is_not_distinct_from(10),
+                vec![1],
+            ),
+            (
+                "distinct from value",
+                weight().is_distinct_from(10),
+                vec![2, 3, 4, 5, 6],
+            ),
+            (
+                "null not distinct from column",
+                Expr::null().is_not_distinct_from(weight()),
+                vec![2, 4],
+            ),
+            (
+                "null distinct from column",
+                Expr::null().is_distinct_from(weight()),
+                vec![1, 3, 5, 6],
+            ),
+            (
+                "not distinct from self",
+                weight().is_not_distinct_from(weight()),
+                vec![1, 2, 3, 4, 5, 6],
+            ),
+            (
+                "distinct from self",
+                weight().is_distinct_from(weight()),
+                vec![],
+            ),
+        ] {
+            assert_eq!(
+                ids(cx, conn, select!(Item).filter(expression), label).await,
+                expected,
+                "{d}: {label}"
+            );
+        }
+
         // Pattern matching.
         assert_eq!(
             ids(
