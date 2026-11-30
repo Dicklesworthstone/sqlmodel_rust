@@ -416,15 +416,15 @@ async fn await_cancellable<T>(
             return Poll::Ready(outcome);
         }
         if cancelled.as_mut().poll(task_cx).is_ready() {
-            return Poll::Ready(Outcome::Cancelled(
-                cx.cancel_reason().unwrap_or_else(|| {
+            return Poll::Ready(Outcome::Cancelled(cx.cancel_reason().unwrap_or_else(
+                || {
                     if deadline.is_some_and(|deadline| cx.now() >= deadline) {
                         CancelReason::deadline()
                     } else {
                         CancelReason::user("PostgreSQL operation cancelled")
                     }
-                }),
-            ));
+                },
+            )));
         }
         Poll::Pending
     })

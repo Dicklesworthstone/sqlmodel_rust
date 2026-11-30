@@ -484,6 +484,47 @@ fn cancellation_sweep_builder_and_schema_ops_on_c_sqlite_memory() {
         .await;
 
         sweep(
+            "insert_many! execute with mixed generated keys",
+            &items,
+            Oracle::Snapshot,
+            items_state,
+            async |cx, conn| {
+                let rows = [
+                    item_of(99, "explicit"),
+                    Item {
+                        id: None,
+                        name: "generated".into(),
+                        owner: None,
+                    },
+                ];
+                insert_many!(&rows).execute(cx, conn).await.map(|_| ())
+            },
+        )
+        .await;
+
+        sweep(
+            "insert_many! RETURNING with mixed generated keys",
+            &items,
+            Oracle::Snapshot,
+            items_state,
+            async |cx, conn| {
+                let rows = [
+                    item_of(99, "explicit"),
+                    Item {
+                        id: None,
+                        name: "generated".into(),
+                        owner: None,
+                    },
+                ];
+                insert_many!(&rows)
+                    .execute_returning(cx, conn)
+                    .await
+                    .map(|_| ())
+            },
+        )
+        .await;
+
+        sweep(
             "select all",
             &items,
             Oracle::Snapshot,
@@ -937,6 +978,85 @@ fn session_with_retry_rejects_exactly_expired_budget_before_attempt_work() {
 }
 
 #[test]
+fn session_batch_writes_reject_an_exactly_expired_budget_before_begin() {
+    for operation in ["bulk insert", "bulk update", "relationships"] {
+        let clock = Arc::new(VirtualClock::new());
+        let mut runtime = LabRuntime::new(LabConfig::new(0x43_0052));
+        runtime
+            .state
+            .set_timer_driver(TimerDriverHandle::with_virtual_clock(Arc::clone(&clock)));
+        let region = runtime.state.create_root_region(Budget::INFINITE);
+        let deadline = Time::from_millis(50);
+        let completed = Arc::new(AtomicUsize::new(0));
+        let completion = Arc::clone(&completed);
+        let (task, _) = runtime
+            .state
+            .create_task(
+                region,
+                Budget::INFINITE.with_deadline(deadline),
+                async move {
+                    let cx = Cx::current().expect("lab task context");
+                    let conn = seeded_db(&Cx::for_testing(), &family_fixture()).await;
+                    let mut session = Session::new(CancelAt::new(conn, 0));
+                    let mut parents = [parent(1, "ann")];
+                    parents[0].tags.link(&Tag {
+                        id: 1,
+                        label: "rust".into(),
+                    });
+                    let link = LinkTableInfo::new("e2e_cancel_parent_tags", "parent_id", "tag_id");
+                    clock.advance_to(deadline);
+                    assert_eq!(cx.now(), deadline);
+                    assert!(!cx.is_cancel_requested());
+                    let outcome = match operation {
+                        "bulk insert" => session
+                            .bulk_insert(&cx, &[parent(99, "new")])
+                            .await
+                            .map(|_| ()),
+                        "bulk update" => session
+                            .bulk_update(&cx, &[parent(1, "changed")])
+                            .await
+                            .map(|_| ()),
+                        "relationships" => session
+                            .flush_related_many(
+                                &cx,
+                                &mut parents,
+                                |p| &mut p.tags,
+                                |p| Value::from(p.id),
+                                &link,
+                            )
+                            .await
+                            .map(|_| ()),
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        matches!(outcome, Outcome::Err(Error::Timeout)),
+                        "{operation}: {outcome:?}"
+                    );
+                    assert_eq!(
+                        session.connection().calls_made(),
+                        0,
+                        "{operation} must not BEGIN after expiry"
+                    );
+                    assert!(!session.in_transaction());
+                    assert!(
+                        parents[0].tags.has_pending_ops(),
+                        "expired writes retain pending links"
+                    );
+                    completion.store(1, Ordering::Release);
+                },
+            )
+            .expect("spawn batch deadline regression");
+        runtime.scheduler.lock().schedule(task, 0);
+        runtime.run_with_auto_advance();
+        assert_eq!(
+            completed.load(Ordering::Acquire),
+            1,
+            "{operation}: deadline assertions must finish"
+        );
+    }
+}
+
+#[test]
 fn cancellation_sweep_session_ops_on_c_sqlite_memory() {
     let rt = RuntimeBuilder::current_thread()
         .build()
@@ -944,6 +1064,57 @@ fn cancellation_sweep_session_ops_on_c_sqlite_memory() {
     rt.block_on(async {
         let family = family_fixture();
         let link = LinkTableInfo::new("e2e_cancel_parent_tags", "parent_id", "tag_id");
+
+        let items = items_fixture();
+        sweep_session("session chunked bulk insert", &items, items_state, async |s, cx| {
+            let rows = [item_of(99, "first chunk"), item_of(100, "second chunk")];
+            s.bulk_insert_with_batch_size(cx, &rows, 1).await.map(|_| ())
+        })
+        .await;
+
+        sweep_session("session mixed-shape bulk insert", &items, items_state, async |s, cx| {
+            let rows = [
+                item_of(99, "explicit"),
+                Item { id: None, name: "generated".into(), owner: None },
+            ];
+            s.bulk_insert(cx, &rows).await.map(|_| ())
+        })
+        .await;
+
+        sweep_session("session bulk update", &items, items_state, async |s, cx| {
+            let rows = [item_of(1, "first update"), item_of(2, "second update")];
+            s.bulk_update(cx, &rows).await.map(|_| ())
+        })
+        .await;
+
+        sweep_session("session relationship flush", &family, family_state, async |s, cx| {
+            let tag = Tag { id: 99, label: "new linked tag".into() };
+            s.add(&tag);
+            match s.flush(cx).await {
+                Outcome::Ok(()) => {}
+                other => return other,
+            }
+            let mut parents = [parent(1, "ann")];
+            parents[0].tags.link(&tag);
+            parents[0].tags.unlink(&Tag { id: 7, label: "old tag".into() });
+            let outcome = s
+                .flush_related_many(
+                    cx,
+                    &mut parents,
+                    |p| &mut p.tags,
+                    |p| Value::from(p.id),
+                    &link,
+                )
+                .await;
+            if outcome.is_ok() {
+                assert!(!parents[0].tags.has_pending_ops());
+            } else {
+                assert_eq!(parents[0].tags.pending_links(), vec![vec![Value::BigInt(99)]]);
+                assert_eq!(parents[0].tags.pending_unlinks(), vec![vec![Value::BigInt(7)]]);
+            }
+            outcome.map(|_| ())
+        })
+        .await;
 
         sweep_session("session get", &family, family_state, async |s, cx| {
             s.get::<Parent>(cx, 1).await.map(|_| ())

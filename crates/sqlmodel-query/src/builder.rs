@@ -14,7 +14,55 @@ use sqlmodel_core::{
     Connection, FieldInfo, InheritanceStrategy, Model, Row, TransactionOps, Value,
 };
 use std::collections::HashSet;
+use std::future::Future;
 use std::marker::PhantomData;
+
+/// Statement execution inside a transaction owned by the caller.
+///
+/// This interface deliberately has no transaction lifecycle operations. Typed
+/// transactions implement it automatically. Owners of a transaction begun
+/// through a connection (such as a Session) can provide a borrowing executor
+/// that enforces their budget and forwards statements without committing.
+///
+/// The caller must roll back its transaction after a failed or cancelled DML
+/// operation; this interface neither starts a transaction nor owns its cleanup.
+pub trait DmlExecutor {
+    /// Execute a statement and return its affected-row count.
+    fn execute_dml(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<u64, sqlmodel_core::Error>> + Send;
+
+    /// Execute a query and return its first row.
+    fn query_one_dml(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Option<Row>, sqlmodel_core::Error>> + Send;
+}
+
+impl<Tx: TransactionOps> DmlExecutor for Tx {
+    fn execute_dml(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<u64, sqlmodel_core::Error>> + Send {
+        TransactionOps::execute(self, cx, sql, params)
+    }
+
+    fn query_one_dml(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Option<Row>, sqlmodel_core::Error>> + Send {
+        TransactionOps::query_one(self, cx, sql, params)
+    }
+}
 
 fn is_joined_inheritance_child<M: Model>() -> bool {
     let inh = M::inheritance();
@@ -819,7 +867,13 @@ fn build_update_sql_for_table(
         let where_parts: Vec<String> = pk_cols
             .iter()
             .enumerate()
-            .map(|(i, col)| format!("{} = {}", col, dialect.placeholder(params.len() + i + 1)))
+            .map(|(i, col)| {
+                format!(
+                    "{} = {}",
+                    dialect.quote_identifier(col),
+                    dialect.placeholder(params.len() + i + 1)
+                )
+            })
             .collect();
         sql.push_str(" WHERE ");
         sql.push_str(&where_parts.join(" AND "));
@@ -840,7 +894,7 @@ fn extract_single_pk_i64(pk_vals: &[Value]) -> Option<i64> {
     }
 }
 
-async fn insert_joined_model_in_tx<Tx: TransactionOps, M: Model>(
+async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     tx: &Tx,
     cx: &Cx,
     dialect: Dialect,
@@ -891,7 +945,7 @@ async fn insert_joined_model_in_tx<Tx: TransactionOps, M: Model>(
             pk_values = ?effective_pk_vals,
             "joined DML statement"
         );
-        match tx.query_one(cx, &sql, &params).await {
+        match tx.query_one_dml(cx, &sql, &params).await {
             Outcome::Ok(Some(row)) => match row.get_as::<i64>(0) {
                 Ok(v) => inserted_id = Some(v),
                 Err(e) => return Outcome::Err(e),
@@ -920,7 +974,7 @@ async fn insert_joined_model_in_tx<Tx: TransactionOps, M: Model>(
             pk_values = ?effective_pk_vals,
             "joined DML statement"
         );
-        match tx.execute(cx, &sql, &params).await {
+        match tx.execute_dml(cx, &sql, &params).await {
             Outcome::Ok(_) => {}
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -933,7 +987,7 @@ async fn insert_joined_model_in_tx<Tx: TransactionOps, M: Model>(
                 Dialect::Mysql => "SELECT LAST_INSERT_ID()",
                 Dialect::Postgres => unreachable!(),
             };
-            match tx.query_one(cx, id_sql, &[]).await {
+            match tx.query_one_dml(cx, id_sql, &[]).await {
                 Outcome::Ok(Some(row)) => match row.get_as::<i64>(0) {
                     Ok(v) => inserted_id = Some(v),
                     Err(e) => return Outcome::Err(e),
@@ -982,7 +1036,7 @@ async fn insert_joined_model_in_tx<Tx: TransactionOps, M: Model>(
         pk_values = ?effective_pk_vals,
         "joined DML statement"
     );
-    match tx.execute(cx, &child_sql, &child_params).await {
+    match tx.execute_dml(cx, &child_sql, &child_params).await {
         Outcome::Ok(count) => Outcome::Ok((count, effective_pk_vals)),
         Outcome::Err(e) => Outcome::Err(e),
         Outcome::Cancelled(r) => Outcome::Cancelled(r),
@@ -2351,7 +2405,9 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         let rows: Vec<Vec<(&'static str, Value)>> =
             self.models.iter().map(|model| model.to_row()).collect();
 
-        // Determine which columns to insert (preserve field order)
+        // Preserve every explicitly supplied value, including NULL. Omitting
+        // an all-NULL column would substitute its server default and make the
+        // stored value depend on the other models in the batch.
         let insert_columns: Vec<_> = fields
             .iter()
             .filter_map(|field| {
@@ -2361,11 +2417,9 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 if field.auto_increment {
                     return Some(field.column_name);
                 }
-                let has_value = rows.iter().any(|row| {
-                    row.iter()
-                        .find(|(name, _)| name == &field.column_name)
-                        .is_some_and(|(_, v)| !matches!(v, Value::Null))
-                });
+                let has_value = rows
+                    .iter()
+                    .any(|row| row.iter().any(|(name, _)| *name == field.column_name));
                 if has_value {
                     Some(field.column_name)
                 } else {
@@ -2446,8 +2500,8 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         let rows: Vec<Vec<(&'static str, Value)>> =
             self.models.iter().map(|model| model.to_row()).collect();
 
-        // Determine which columns to insert
-        // Always include auto-increment fields, include non-null values seen in any row.
+        // NULL is a supplied value, not an instruction to use the server's
+        // default. Match the single-row insert's treatment of it.
         let insert_columns: Vec<_> = fields
             .iter()
             .filter_map(|field| {
@@ -2457,11 +2511,9 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 if field.auto_increment {
                     return Some(field.column_name);
                 }
-                let has_value = rows.iter().any(|row| {
-                    row.iter()
-                        .find(|(name, _)| name == &field.column_name)
-                        .is_some_and(|(_, v)| !matches!(v, Value::Null))
-                });
+                let has_value = rows
+                    .iter()
+                    .any(|row| row.iter().any(|(name, _)| *name == field.column_name));
                 if has_value {
                     Some(field.column_name)
                 } else {
@@ -2576,7 +2628,71 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         }
     }
 
+    /// Execute all inserts inside a transaction owned by the caller.
+    ///
+    /// Supports joined-table inheritance, including propagation of a generated
+    /// parent key to its child. The executor must refer to an active transaction
+    /// in the supplied dialect. This method never begins, commits, or rolls back
+    /// that transaction. After an error or cancellation the owner must roll back
+    /// all statements, including those from earlier chunks.
+    pub async fn execute_in_transaction<E: DmlExecutor>(
+        self,
+        cx: &Cx,
+        executor: &E,
+        dialect: Dialect,
+    ) -> Outcome<u64, sqlmodel_core::Error> {
+        if self.models.is_empty() {
+            return Outcome::Ok(0);
+        }
+
+        let mut total = 0_u64;
+        if is_joined_inheritance_child::<M>() {
+            if self.on_conflict.is_some() {
+                return Outcome::Err(sqlmodel_core::Error::Custom(
+                    "joined-table inheritance bulk insert does not support ON CONFLICT yet"
+                        .to_string(),
+                ));
+            }
+            let (parent_table, parent_fields) = match joined_parent_meta::<M>() {
+                Ok(metadata) => metadata,
+                Err(error) => return Outcome::Err(error),
+            };
+            for model in self.models {
+                match insert_joined_model_in_tx::<_, M>(
+                    executor,
+                    cx,
+                    dialect,
+                    model,
+                    parent_table,
+                    parent_fields,
+                )
+                .await
+                {
+                    Outcome::Ok((count, _)) => total += count,
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(info) => return Outcome::Panicked(info),
+                }
+            }
+        } else {
+            for (sql, params) in self.build_batches_with_dialect(dialect) {
+                match executor.execute_dml(cx, &sql, &params).await {
+                    Outcome::Ok(count) => total += count,
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(info) => return Outcome::Panicked(info),
+                }
+            }
+        }
+        Outcome::Ok(total)
+    }
+
     /// Execute the bulk INSERT and return rows affected.
+    ///
+    /// If defaults require more than one statement, the builder executes all
+    /// statements in one transaction. A statement failure or cancellation
+    /// before commit rolls back the entire batch instead of leaving a prefix
+    /// inserted. This path requires a connection without an active transaction.
     pub async fn execute<C: Connection>(
         self,
         cx: &Cx,
@@ -2651,11 +2767,38 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             return conn.execute(cx, sql, params).await;
         }
 
-        let outcome = conn.batch(cx, &batches).await;
-        outcome.map(|counts| counts.into_iter().sum())
+        let tx = match conn.begin(cx).await {
+            Outcome::Ok(tx) => tx,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        let mut total_inserted = 0;
+        for (sql, params) in &batches {
+            match tx.execute(cx, sql, params).await {
+                Outcome::Ok(count) => total_inserted += count,
+                Outcome::Err(e) => {
+                    tx_rollback_best_effort(tx, cx).await;
+                    return Outcome::Err(e);
+                }
+                Outcome::Cancelled(r) => {
+                    tx_rollback_best_effort(tx, cx).await;
+                    return Outcome::Cancelled(r);
+                }
+                Outcome::Panicked(p) => {
+                    tx_rollback_best_effort(tx, cx).await;
+                    return Outcome::Panicked(p);
+                }
+            }
+        }
+        tx.commit(cx).await.map(|()| total_inserted)
     }
 
     /// Execute the bulk INSERT with RETURNING and get the inserted rows.
+    ///
+    /// Multiple statements use one transaction, with the same rollback and
+    /// active-transaction requirements as [`Self::execute`]. Returned rows
+    /// are published to the caller only after that transaction commits.
     pub async fn execute_returning<C: Connection>(
         mut self,
         cx: &Cx,
@@ -2780,17 +2923,37 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             return Outcome::Ok(Vec::new());
         }
 
+        if batches.len() == 1 {
+            let (sql, params) = &batches[0];
+            return conn.query(cx, sql, params).await;
+        }
+
+        let tx = match conn.begin(cx).await {
+            Outcome::Ok(tx) => tx,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
         let mut all_rows = Vec::new();
-        for (sql, params) in batches {
-            match conn.query(cx, &sql, &params).await {
+        for (sql, params) in &batches {
+            match tx.query(cx, sql, params).await {
                 Outcome::Ok(mut rows) => all_rows.append(&mut rows),
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
+                Outcome::Err(e) => {
+                    tx_rollback_best_effort(tx, cx).await;
+                    return Outcome::Err(e);
+                }
+                Outcome::Cancelled(r) => {
+                    tx_rollback_best_effort(tx, cx).await;
+                    return Outcome::Cancelled(r);
+                }
+                Outcome::Panicked(p) => {
+                    tx_rollback_best_effort(tx, cx).await;
+                    return Outcome::Panicked(p);
+                }
             }
         }
 
-        Outcome::Ok(all_rows)
+        tx.commit(cx).await.map(|()| all_rows)
     }
 }
 
@@ -2987,6 +3150,116 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         (sql, params)
     }
 
+    #[allow(clippy::result_large_err)]
+    fn build_joined_model_update_batches(
+        &self,
+        dialect: Dialect,
+    ) -> Result<Vec<(String, Vec<Value>)>, sqlmodel_core::Error> {
+        if self.where_clause.is_some() || !self.explicit_sets.is_empty() {
+            return Err(sqlmodel_core::Error::Custom(
+                "joined-table inheritance update with a model supports model-based updates only; use UpdateBuilder::empty().set(...).filter(...) for explicit WHERE/SET"
+                    .to_string(),
+            ));
+        }
+        let model = self.model.ok_or_else(|| {
+            sqlmodel_core::Error::Custom(
+                "transactional joined-table update requires a model instance".to_string(),
+            )
+        })?;
+        let (parent_table, parent_fields) = joined_parent_meta::<M>()?;
+        let parent_row = model.joined_parent_row().ok_or_else(|| {
+            sqlmodel_core::Error::Custom(
+                "joined-table inheritance child missing joined_parent_row() implementation"
+                    .to_string(),
+            )
+        })?;
+        let pk_cols = M::PRIMARY_KEY;
+        let pk_vals = model.primary_key_value();
+        if pk_cols.is_empty()
+            || pk_cols.len() != pk_vals.len()
+            || pk_vals
+                .iter()
+                .any(|value| matches!(value, Value::Null | Value::Default))
+        {
+            return Err(sqlmodel_core::Error::Custom(
+                "joined-table inheritance update requires complete primary key values".to_string(),
+            ));
+        }
+
+        let writable = |fields: &[FieldInfo], column: &'static str| {
+            !pk_cols.contains(&column)
+                && fields.iter().any(|field| {
+                    field.column_name == column
+                        && !field.primary_key
+                        && !field.skip_update
+                        && !field.computed
+                })
+                && self
+                    .set_fields
+                    .as_ref()
+                    .is_none_or(|columns| columns.contains(&column))
+        };
+        let parent_sets: Vec<_> = parent_row
+            .into_iter()
+            .filter(|(column, _)| writable(parent_fields, column))
+            .collect();
+        let child_sets: Vec<_> = model
+            .to_row()
+            .into_iter()
+            .filter(|(column, _)| writable(M::fields(), column))
+            .collect();
+
+        let mut statements = Vec::new();
+        for (table, sets) in [(parent_table, parent_sets), (M::TABLE_NAME, child_sets)] {
+            let (sql, params) =
+                build_update_sql_for_table(dialect, table, pk_cols, &pk_vals, &sets);
+            if !sql.is_empty() {
+                statements.push((sql, params));
+            }
+        }
+        Ok(statements)
+    }
+
+    /// Execute an update inside a transaction owned by the caller.
+    ///
+    /// Normal models support the same filters and assignments as the builder.
+    /// Joined-table models support model-based updates and route writable
+    /// columns to both their parent and child tables. For explicit joined
+    /// WHERE/SET operations use the transaction-owning execute method.
+    ///
+    /// The executor must refer to an active transaction in the supplied
+    /// dialect. This method has no lifecycle effects; after an error or
+    /// cancellation the owner must roll back the transaction.
+    pub async fn execute_in_transaction<E: DmlExecutor>(
+        self,
+        cx: &Cx,
+        executor: &E,
+        dialect: Dialect,
+    ) -> Outcome<u64, sqlmodel_core::Error> {
+        let statements = if is_joined_inheritance_child::<M>() {
+            match self.build_joined_model_update_batches(dialect) {
+                Ok(statements) => statements,
+                Err(error) => return Outcome::Err(error),
+            }
+        } else {
+            let statement = self.build_with_dialect(dialect);
+            if statement.0.is_empty() {
+                return Outcome::Ok(0);
+            }
+            vec![statement]
+        };
+        let mut total = 0_u64;
+        for (sql, params) in statements {
+            match executor.execute_dml(cx, &sql, &params).await {
+                Outcome::Ok(count) => total = total.saturating_add(count),
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            }
+        }
+        Outcome::Ok(total)
+    }
+
     /// Execute the UPDATE and return rows affected.
     ///
     /// Joined-table inheritance semantics:
@@ -3139,135 +3412,39 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 };
             }
 
-            if self.where_clause.is_some() || !self.explicit_sets.is_empty() {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance update with a model supports model-based updates only; use UpdateBuilder::empty().set(...).filter(...) for explicit WHERE/SET"
-                        .to_string(),
-                ));
-            }
-
             let dialect = conn.dialect();
-            let Some(model) = self.model else {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "update called without model".to_string(),
-                ));
+            let statements = match self.build_joined_model_update_batches(dialect) {
+                Ok(statements) => statements,
+                Err(error) => return Outcome::Err(error),
             };
-            let inh = M::inheritance();
-            let Some(parent_table) = inh.parent else {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance child missing parent table metadata".to_string(),
-                ));
+            if statements.is_empty() {
+                return Outcome::Ok(0);
+            }
+            let tx = match conn.begin(cx).await {
+                Outcome::Ok(tx) => tx,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            let Some(parent_fields_fn) = inh.parent_fields_fn else {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance child missing parent_fields_fn metadata".to_string(),
-                ));
-            };
-            let parent_fields = parent_fields_fn();
-            let Some(parent_row) = model.joined_parent_row() else {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance child missing joined_parent_row() implementation"
-                        .to_string(),
-                ));
-            };
-
-            let pk_cols = M::PRIMARY_KEY;
-            let pk_vals = model.primary_key_value();
-
-            let tx_out = conn.begin(cx).await;
-            let tx = match tx_out {
-                Outcome::Ok(t) => t,
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
-            };
-
             let mut total = 0_u64;
-
-            // Parent update (base table).
-            let mut parent_sets: Vec<(&'static str, Value)> = Vec::new();
-            for f in parent_fields {
-                if f.primary_key || pk_cols.contains(&f.column_name) {
-                    continue;
-                }
-                if let Some((_, v)) = parent_row.iter().find(|(k, _)| *k == f.column_name) {
-                    parent_sets.push((f.column_name, v.clone()));
-                }
-            }
-            let (parent_sql, parent_params) =
-                build_update_sql_for_table(dialect, parent_table, pk_cols, &pk_vals, &parent_sets);
-            if !parent_sql.is_empty() {
-                tracing::debug!(
-                    target: "sqlmodel_query::inheritance",
-                    table = parent_table,
-                    op = "update",
-                    pk_values = ?pk_vals,
-                    "joined DML statement"
-                );
-                match tx.execute(cx, &parent_sql, &parent_params).await {
-                    Outcome::Ok(n) => total = total.saturating_add(n),
-                    Outcome::Err(e) => {
+            for (sql, params) in statements {
+                match tx.execute(cx, &sql, &params).await {
+                    Outcome::Ok(count) => total = total.saturating_add(count),
+                    Outcome::Err(error) => {
                         tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
+                        return Outcome::Err(error);
                     }
-                    Outcome::Cancelled(r) => {
+                    Outcome::Cancelled(reason) => {
                         tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
+                        return Outcome::Cancelled(reason);
                     }
-                    Outcome::Panicked(p) => {
+                    Outcome::Panicked(info) => {
                         tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
+                        return Outcome::Panicked(info);
                     }
                 }
             }
-
-            // Child update (child table).
-            let row = model.to_row();
-            let mut child_sets: Vec<(&'static str, Value)> = Vec::new();
-            for (name, value) in row {
-                if pk_cols.contains(&name) {
-                    continue;
-                }
-                if let Some(fields) = &self.set_fields
-                    && !fields.contains(&name)
-                {
-                    continue;
-                }
-                child_sets.push((name, value));
-            }
-            let (child_sql, child_params) =
-                build_update_sql_for_table(dialect, M::TABLE_NAME, pk_cols, &pk_vals, &child_sets);
-            if !child_sql.is_empty() {
-                tracing::debug!(
-                    target: "sqlmodel_query::inheritance",
-                    table = M::TABLE_NAME,
-                    op = "update",
-                    pk_values = ?pk_vals,
-                    "joined DML statement"
-                );
-                match tx.execute(cx, &child_sql, &child_params).await {
-                    Outcome::Ok(n) => total = total.saturating_add(n),
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-            }
-
-            match tx.commit(cx).await {
-                Outcome::Ok(()) => Outcome::Ok(total),
-                Outcome::Err(e) => Outcome::Err(e),
-                Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                Outcome::Panicked(p) => Outcome::Panicked(p),
-            }
+            tx.commit(cx).await.map(|()| total)
         } else {
             let (sql, params) = self.build_with_dialect(conn.dialect());
             if sql.is_empty() {
@@ -4304,6 +4481,146 @@ mod tests {
 
         fn is_new(&self) -> bool {
             self.id.is_none()
+        }
+    }
+
+    struct TestDefaulted {
+        id: i64,
+        note: Value,
+    }
+
+    impl Model for TestDefaulted {
+        const TABLE_NAME: &'static str = "defaulted";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+        fn fields() -> &'static [FieldInfo] {
+            static FIELDS: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("note", "note", SqlType::Text)
+                    .nullable(true)
+                    .default("'server-default'"),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![("id", Value::BigInt(self.id)), ("note", self.note.clone())]
+        }
+
+        fn from_row(_row: &Row) -> sqlmodel_core::Result<Self> {
+            Err(sqlmodel_core::Error::Custom(
+                "from_row not used in tests".to_string(),
+            ))
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![Value::BigInt(self.id)]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn bulk_insert_keeps_explicit_null_columns_in_every_dialect() {
+        let rows = [
+            TestDefaulted {
+                id: 1,
+                note: Value::Null,
+            },
+            TestDefaulted {
+                id: 2,
+                note: Value::Null,
+            },
+        ];
+        for (dialect, expected_sql) in [
+            (
+                Dialect::Postgres,
+                "INSERT INTO \"defaulted\" (\"id\", \"note\") VALUES ($1, $2), ($3, $4)",
+            ),
+            (
+                Dialect::Sqlite,
+                "INSERT INTO \"defaulted\" (\"id\", \"note\") VALUES (?1, ?2), (?3, ?4)",
+            ),
+            (
+                Dialect::Mysql,
+                "INSERT INTO `defaulted` (`id`, `note`) VALUES (?, ?), (?, ?)",
+            ),
+        ] {
+            let (sql, params) = InsertManyBuilder::new(&rows).build_with_dialect(dialect);
+            assert_eq!(sql, expected_sql);
+            assert_eq!(
+                params,
+                [Value::BigInt(1), Value::Null, Value::BigInt(2), Value::Null]
+            );
+
+            // Updating all supplied columns must also clear an existing note,
+            // not silently preserve it because the input column was omitted.
+            let (sql, params) = InsertManyBuilder::new(&rows)
+                .on_conflict_do_update(&[])
+                .build_with_dialect(dialect);
+            let assignment = if dialect == Dialect::Mysql {
+                "`note` = VALUES(`note`)"
+            } else {
+                "\"note\" = EXCLUDED.\"note\""
+            };
+            assert!(sql.contains(assignment), "{sql}");
+            assert_eq!(
+                params,
+                [Value::BigInt(1), Value::Null, Value::BigInt(2), Value::Null]
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_insert_distinguishes_explicit_null_from_default() {
+        let rows = [
+            TestDefaulted {
+                id: 1,
+                note: Value::Default,
+            },
+            TestDefaulted {
+                id: 2,
+                note: Value::Null,
+            },
+            TestDefaulted {
+                id: 3,
+                note: Value::Text("given".into()),
+            },
+        ];
+        let batches = InsertManyBuilder::new(&rows).build_batches_with_dialect(Dialect::Sqlite);
+        assert_eq!(
+            batches,
+            [
+                (
+                    "INSERT INTO \"defaulted\" (\"id\") VALUES (?1)".into(),
+                    vec![Value::BigInt(1)]
+                ),
+                (
+                    "INSERT INTO \"defaulted\" (\"id\", \"note\") VALUES (?1, ?2), (?3, ?4)".into(),
+                    vec![
+                        Value::BigInt(2),
+                        Value::Null,
+                        Value::BigInt(3),
+                        Value::Text("given".into())
+                    ]
+                ),
+            ]
+        );
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let (sql, params) = InsertManyBuilder::new(&rows).build_with_dialect(dialect);
+            assert!(sql.contains("DEFAULT"), "{sql}");
+            assert_eq!(
+                params,
+                [
+                    Value::BigInt(1),
+                    Value::BigInt(2),
+                    Value::Null,
+                    Value::BigInt(3),
+                    Value::Text("given".into())
+                ]
+            );
         }
     }
 

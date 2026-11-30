@@ -902,6 +902,28 @@ impl<T: Model> RelatedMany<T> {
         }
     }
 
+    /// Snapshot pending link operations without consuming them.
+    ///
+    /// Flushers can validate and execute the complete batch before acknowledging
+    /// its changes with [`Self::take_pending_links`]. A failed or interrupted
+    /// flush must leave these intents available for recovery.
+    #[must_use]
+    pub fn pending_links(&self) -> Vec<Vec<Value>> {
+        match self.pending_links.lock() {
+            Ok(pending) => pending.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Snapshot pending unlink operations without consuming them.
+    #[must_use]
+    pub fn pending_unlinks(&self) -> Vec<Vec<Value>> {
+        match self.pending_unlinks.lock() {
+            Ok(pending) => pending.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
     /// Get and clear pending link operations.
     ///
     /// Returns the PK values that should be INSERTed into the link table.

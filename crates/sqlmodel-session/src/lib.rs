@@ -90,6 +90,34 @@ fn enforce_budget(cx: &Cx) -> Outcome<(), Error> {
     Outcome::Ok(())
 }
 
+/// Borrow the Session's open transaction without transferring its lifecycle.
+/// Query builders can issue parent/child DML through this view, while commit,
+/// rollback, and recovery remain exclusively under Session control.
+struct SessionWriteExecutor<'a, C: Connection> {
+    connection: &'a C,
+}
+
+impl<C: Connection> sqlmodel_query::builder::DmlExecutor for SessionWriteExecutor<'_, C> {
+    async fn execute_dml(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<u64, Error> {
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome.map(|()| 0);
+        }
+        self.connection.execute(cx, sql, params).await
+    }
+
+    async fn query_one_dml(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> Outcome<Option<sqlmodel_core::Row>, Error> {
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome.map(|()| None);
+        }
+        self.connection.query_one(cx, sql, params).await
+    }
+}
+
 // ============================================================================
 // Session Events
 // ============================================================================
@@ -1552,6 +1580,27 @@ impl<C: Connection> Session<C> {
                     .to_string(),
             })
         })
+    }
+
+    /// Multi-statement writes share the Session's transaction. They must never
+    /// acquire a nested typed transaction or autocommit a successful prefix.
+    async fn ensure_write_transaction(&mut self, cx: &Cx) -> Outcome<(), Error> {
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome;
+        }
+        if let Some(error) = self.rollback_required_error() {
+            return Outcome::Err(error);
+        }
+        if self.in_transaction {
+            return Outcome::Ok(());
+        }
+        if !self.config.auto_begin {
+            return Outcome::Err(Error::Custom(
+                "Session batch writes require an active transaction; call begin() or enable auto_begin"
+                    .to_string(),
+            ));
+        }
+        self.begin(cx).await
     }
 
     /// Order actual pending rows, rather than rejecting every schema-level
@@ -3515,6 +3564,14 @@ impl<C: Connection> Session<C> {
     ///
     /// This method persists pending link and unlink operations that were tracked
     /// via `RelatedMany::link()` and `RelatedMany::unlink()` calls.
+    /// It uses the session transaction, beginning one when `auto_begin` is set.
+    /// With `auto_begin = false`, call [`Self::begin`] before flushing links.
+    /// No relationship intent is consumed until the complete batch succeeds.
+    /// If this flush fails or is interrupted during execution, roll back with a
+    /// live context before retrying; the collections retain the entire batch.
+    /// A successful flush acknowledges the collection's queues. A later session
+    /// rollback undoes the database changes but cannot restore caller-owned
+    /// queues; reload or requeue those relationships explicitly if needed.
     ///
     /// # Example
     ///
@@ -3571,6 +3628,7 @@ impl<C: Connection> Session<C> {
             return Outcome::Err(error);
         }
         let mut ops = Vec::new();
+        let mut collections = Vec::with_capacity(objects.len());
         let local_cols = link_table.local_cols();
         let remote_cols = link_table.remote_cols();
         if local_cols.is_empty() || remote_cols.is_empty() {
@@ -3579,9 +3637,21 @@ impl<C: Connection> Session<C> {
             ));
         }
 
-        // Collect pending operations from all objects
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome.map(|()| 0);
+        }
+
+        // Validate the whole batch without taking the caller's work. Keep the
+        // borrowed collections until acknowledgement so cancellation, an error,
+        // or dropping this future cannot lose either the prefix or the suffix.
         for obj in objects.iter_mut() {
             let parent_pk_values = parent_pk(obj);
+            let related = accessor(obj);
+            let pending_links = related.pending_links();
+            let pending_unlinks = related.pending_unlinks();
+            if pending_links.is_empty() && pending_unlinks.is_empty() {
+                continue;
+            }
             if parent_pk_values.len() != local_cols.len() {
                 return Outcome::Err(Error::Custom(format!(
                     "parent_pk len ({}) must match link_table local cols len ({})",
@@ -3589,16 +3659,30 @@ impl<C: Connection> Session<C> {
                     local_cols.len()
                 )));
             }
-            let related = accessor(obj);
-
+            if parent_pk_values
+                .iter()
+                .any(|value| matches!(value, Value::Null | Value::Default))
+            {
+                return Outcome::Err(Error::Custom(
+                    "relationship flush requires a complete parent primary key".to_string(),
+                ));
+            }
             // Collect pending links
-            for child_pk_values in related.take_pending_links() {
+            for child_pk_values in pending_links {
                 if child_pk_values.len() != remote_cols.len() {
                     return Outcome::Err(Error::Custom(format!(
                         "child pk len ({}) must match link_table remote cols len ({})",
                         child_pk_values.len(),
                         remote_cols.len()
                     )));
+                }
+                if child_pk_values
+                    .iter()
+                    .any(|value| matches!(value, Value::Null | Value::Default))
+                {
+                    return Outcome::Err(Error::Custom(
+                        "relationship flush requires a complete child primary key".to_string(),
+                    ));
                 }
                 ops.push(LinkTableOp::link_multi(
                     link_table.table_name.to_string(),
@@ -3610,13 +3694,21 @@ impl<C: Connection> Session<C> {
             }
 
             // Collect pending unlinks
-            for child_pk_values in related.take_pending_unlinks() {
+            for child_pk_values in pending_unlinks {
                 if child_pk_values.len() != remote_cols.len() {
                     return Outcome::Err(Error::Custom(format!(
                         "child pk len ({}) must match link_table remote cols len ({})",
                         child_pk_values.len(),
                         remote_cols.len()
                     )));
+                }
+                if child_pk_values
+                    .iter()
+                    .any(|value| matches!(value, Value::Null | Value::Default))
+                {
+                    return Outcome::Err(Error::Custom(
+                        "relationship flush requires a complete child primary key".to_string(),
+                    ));
                 }
                 ops.push(LinkTableOp::unlink_multi(
                     link_table.table_name.to_string(),
@@ -3626,10 +3718,20 @@ impl<C: Connection> Session<C> {
                     child_pk_values,
                 ));
             }
+            collections.push(related);
         }
 
         if ops.is_empty() {
             return Outcome::Ok(0);
+        }
+
+        // The caller must be able to roll back a partially executed batch. A
+        // raw autocommit prefix cannot be recovered safely by replaying links.
+        match self.ensure_write_transaction(cx).await {
+            Outcome::Ok(()) => {}
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
         }
 
         tracing::info!(
@@ -3647,7 +3749,27 @@ impl<C: Connection> Session<C> {
             "Flushing many-to-many relationship changes"
         );
 
-        flush::execute_link_table_ops(cx, &self.connection, &ops).await
+        // An in-flight statement may have reached the server before its future
+        // is dropped. Do not let the retained batch replay until rollback has
+        // removed every possible effect, including acknowledged earlier links.
+        self.rollback_required = true;
+        for op in &ops {
+            if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                return outcome.map(|()| 0);
+            }
+            match op.execute(cx, &self.connection).await {
+                Outcome::Ok(()) => {}
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            }
+        }
+        for related in collections {
+            related.take_pending_links();
+            related.take_pending_unlinks();
+        }
+        self.rollback_required = false;
+        Outcome::Ok(ops.len())
     }
 
     // ========================================================================
@@ -4121,6 +4243,10 @@ impl<C: Connection> Session<C> {
     ///
     /// Models are inserted in chunks of `batch_size` to avoid excessively
     /// large SQL statements. The default batch size is 1000.
+    /// All chunks participate in the same session transaction and remain
+    /// uncommitted until [`Self::commit`]. With `auto_begin = false`, begin the
+    /// transaction explicitly. After a failure or interruption, roll back
+    /// before retrying the complete batch.
     ///
     /// Returns the total number of rows inserted.
     pub async fn bulk_insert<M: Model + Clone + Send + Sync + 'static>(
@@ -4132,6 +4258,8 @@ impl<C: Connection> Session<C> {
     }
 
     /// Bulk insert with a custom batch size.
+    ///
+    /// Shares the transaction and recovery semantics of [`Self::bulk_insert`].
     pub async fn bulk_insert_with_batch_size<M: Model + Clone + Send + Sync + 'static>(
         &mut self,
         cx: &Cx,
@@ -4148,12 +4276,26 @@ impl<C: Connection> Session<C> {
             return Outcome::Ok(0);
         }
 
+        match self.ensure_write_transaction(cx).await {
+            Outcome::Ok(()) => {}
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        }
+
         let batch_size = batch_size.max(1);
         let mut total_inserted: u64 = 0;
+        self.rollback_required = true;
+        let dialect = self.connection.dialect();
+        let executor = SessionWriteExecutor {
+            connection: &self.connection,
+        };
 
         for chunk in models.chunks(batch_size) {
             let builder = sqlmodel_query::InsertManyBuilder::new(chunk);
-            match builder.execute(cx, &self.connection).await {
+            // Include joined-inheritance parent and child statements while the
+            // Session retains ownership of this transaction across every chunk.
+            match builder.execute_in_transaction(cx, &executor, dialect).await {
                 Outcome::Ok(count) => total_inserted += count,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -4161,6 +4303,7 @@ impl<C: Connection> Session<C> {
             }
         }
 
+        self.rollback_required = false;
         Outcome::Ok(total_inserted)
     }
 
@@ -4169,6 +4312,9 @@ impl<C: Connection> Session<C> {
     /// Each model is updated individually using its primary key, but
     /// all updates are executed in a single transaction without going
     /// through the identity map or change tracking.
+    /// The transaction remains open until [`Self::commit`]; an execution failure
+    /// or interruption requires [`Self::rollback`] before more writes run.
+    /// With `auto_begin = false`, begin the transaction explicitly.
     ///
     /// Returns the total number of rows updated.
     pub async fn bulk_update<M: Model + Clone + Send + Sync + 'static>(
@@ -4186,17 +4332,23 @@ impl<C: Connection> Session<C> {
             return Outcome::Ok(0);
         }
 
+        match self.ensure_write_transaction(cx).await {
+            Outcome::Ok(()) => {}
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        }
+
         let mut total_updated: u64 = 0;
+        self.rollback_required = true;
+        let dialect = self.connection.dialect();
+        let executor = SessionWriteExecutor {
+            connection: &self.connection,
+        };
 
         for model in models {
             let builder = sqlmodel_query::UpdateBuilder::new(model);
-            let (sql, params) = builder.build_with_dialect(self.connection.dialect());
-
-            if sql.is_empty() {
-                continue;
-            }
-
-            match self.connection.execute(cx, &sql, &params).await {
+            match builder.execute_in_transaction(cx, &executor, dialect).await {
                 Outcome::Ok(count) => total_updated += count,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -4204,6 +4356,7 @@ impl<C: Connection> Session<C> {
             }
         }
 
+        self.rollback_required = false;
         Outcome::Ok(total_updated)
     }
 }
@@ -4568,6 +4721,7 @@ mod tests {
         last_sql: Option<String>,
         execute_calls: usize,
         executed: Vec<(String, Vec<Value>)>,
+        execute_outcomes: std::collections::VecDeque<Outcome<u64, Error>>,
         insert_calls: usize,
         inserted: Vec<(String, Vec<Value>)>,
         insert_outcomes: std::collections::VecDeque<Outcome<i64, Error>>,
@@ -4713,7 +4867,7 @@ mod tests {
                     let outcome = match sql.as_str() {
                         "COMMIT" => guard.commit_error.take().map(Outcome::Err),
                         "ROLLBACK" => guard.rollback_outcome.take(),
-                        _ => None,
+                        _ => guard.execute_outcomes.pop_front(),
                     };
                     let advance_on_begin = if sql == "BEGIN" {
                         guard.advance_on_begin.take()
@@ -6728,6 +6882,7 @@ mod tests {
         parents[0].children.unlink(&child);
 
         rt.block_on(async {
+            unwrap_outcome(session.begin(&cx).await);
             let n = unwrap_outcome(
                 session
                     .flush_related_many_pk::<MmParentComposite, MmChildComposite, _, _>(
@@ -6743,9 +6898,10 @@ mod tests {
         });
 
         let guard = state.lock().expect("lock poisoned");
-        assert_eq!(guard.execute_calls, 2);
-        let (sql0, _params0) = &guard.executed[0];
-        let (sql1, _params1) = &guard.executed[1];
+        assert_eq!(guard.execute_calls, 3);
+        assert_eq!(guard.executed[0].0, "BEGIN");
+        let (sql0, _params0) = &guard.executed[1];
+        let (sql1, _params1) = &guard.executed[2];
 
         assert!(sql0.contains("INSERT INTO"));
         assert!(sql0.contains("mm_link"));
@@ -6760,6 +6916,372 @@ mod tests {
         assert!(sql1.contains("parent_id1"));
         assert!(sql1.contains("child_id2"));
         assert!(sql1.contains("$1") && sql1.contains("$4"));
+    }
+
+    fn pending_relationship_batch() -> (sqlmodel_core::LinkTableInfo, Vec<MmParentComposite>) {
+        let link = sqlmodel_core::LinkTableInfo::composite(
+            "mm_link",
+            &["parent_id1", "parent_id2"],
+            &["child_id1", "child_id2"],
+        );
+        let parents: Vec<_> = [(1, 2), (3, 4)]
+            .into_iter()
+            .map(|(id1, id2)| MmParentComposite {
+                id1,
+                id2,
+                children: sqlmodel_core::RelatedMany::with_link_table(link),
+            })
+            .collect();
+        for parent in &parents {
+            parent.children.link(&MmChildComposite { id1: 7, id2: 9 });
+            parent
+                .children
+                .unlink(&MmChildComposite { id1: 8, id2: 10 });
+        }
+        (link, parents)
+    }
+
+    async fn flush_composite_links(
+        session: &mut Session<MockConnection>,
+        cx: &Cx,
+        parents: &mut [MmParentComposite],
+        link: &sqlmodel_core::LinkTableInfo,
+    ) -> Outcome<usize, Error> {
+        session
+            .flush_related_many_pk(
+                cx,
+                parents,
+                |parent| &mut parent.children,
+                |parent| vec![Value::BigInt(parent.id1), Value::BigInt(parent.id2)],
+                link,
+            )
+            .await
+    }
+
+    fn assert_relationship_batch_pending(parents: &[MmParentComposite]) {
+        for parent in parents {
+            assert_eq!(
+                parent.children.pending_links(),
+                vec![vec![Value::BigInt(7), Value::BigInt(9)]]
+            );
+            assert_eq!(
+                parent.children.pending_unlinks(),
+                vec![vec![Value::BigInt(8), Value::BigInt(10)]]
+            );
+        }
+    }
+
+    #[test]
+    fn relationship_flush_validates_every_parent_before_consuming_or_writing() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for invalid in [Vec::new(), vec![Value::BigInt(3), Value::Null]] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let (link, mut parents) = pending_relationship_batch();
+            rt.block_on(async {
+                let outcome = session
+                    .flush_related_many_pk(
+                        &cx,
+                        &mut parents,
+                        |parent| &mut parent.children,
+                        |parent| {
+                            if parent.id1 == 3 {
+                                invalid.clone()
+                            } else {
+                                vec![Value::BigInt(parent.id1), Value::BigInt(parent.id2)]
+                            }
+                        },
+                        &link,
+                    )
+                    .await;
+                assert!(matches!(outcome, Outcome::Err(_)));
+            });
+            assert_relationship_batch_pending(&parents);
+            assert_eq!(state.lock().unwrap().execute_calls, 0);
+            assert!(!session.in_transaction());
+            assert!(!session.rollback_required);
+        }
+    }
+
+    #[test]
+    fn relationship_flush_keeps_work_when_child_shape_or_transaction_is_invalid() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::with_config(
+            MockConnection::new(Arc::clone(&state)),
+            SessionConfig {
+                auto_begin: false,
+                ..SessionConfig::default()
+            },
+        );
+        let (link, mut parents) = pending_relationship_batch();
+        rt.block_on(async {
+            let wrong_shape = sqlmodel_core::LinkTableInfo::composite(
+                "mm_link",
+                &["parent_id1", "parent_id2"],
+                &["child_id"],
+            );
+            assert!(matches!(
+                flush_composite_links(&mut session, &cx, &mut parents, &wrong_shape).await,
+                Outcome::Err(_)
+            ));
+            assert_relationship_batch_pending(&parents);
+            assert!(matches!(
+                flush_composite_links(&mut session, &cx, &mut parents, &link).await,
+                Outcome::Err(_)
+            ));
+            assert_relationship_batch_pending(&parents);
+            assert_eq!(state.lock().unwrap().execute_calls, 0);
+            unwrap_outcome(session.begin(&cx).await);
+            assert_eq!(
+                unwrap_outcome(flush_composite_links(&mut session, &cx, &mut parents, &link).await),
+                4
+            );
+            assert!(
+                parents
+                    .iter()
+                    .all(|parent| !parent.children.has_pending_ops())
+            );
+            assert!(session.in_transaction());
+            unwrap_outcome(session.rollback(&cx).await);
+        });
+    }
+
+    #[test]
+    fn interrupted_relationship_flush_keeps_the_whole_batch_until_rollback() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for completed in 0..4 {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let (link, mut parents) = pending_relationship_batch();
+            rt.block_on(async { unwrap_outcome(session.begin(&cx).await) });
+            suspend_execute_after(&state, completed);
+            let mut flush = Box::pin(flush_composite_links(
+                &mut session,
+                &cx,
+                &mut parents,
+                &link,
+            ));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(flush.as_mut().poll(&mut context).is_pending());
+            drop(flush);
+
+            assert_relationship_batch_pending(&parents);
+            assert!(session.rollback_required);
+            assert_eq!(state.lock().unwrap().executed.len(), completed);
+            state.lock().unwrap().stall_execute_at = None;
+            rt.block_on(async {
+                assert_retry_recovery_error(
+                    &flush_composite_links(&mut session, &cx, &mut parents, &link).await,
+                );
+                assert_eq!(state.lock().unwrap().executed.len(), completed);
+                unwrap_outcome(session.rollback(&cx).await);
+                assert_relationship_batch_pending(&parents);
+                assert_eq!(
+                    unwrap_outcome(
+                        flush_composite_links(&mut session, &cx, &mut parents, &link).await
+                    ),
+                    4
+                );
+                assert!(
+                    parents
+                        .iter()
+                        .all(|parent| !parent.children.has_pending_ops())
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn relationship_flush_retains_links_and_unlinks_on_every_failure_outcome() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for failure in [
+            RetryTerminal::Error,
+            RetryTerminal::Cancelled,
+            RetryTerminal::Panicked,
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let (link, mut parents) = pending_relationship_batch();
+            rt.block_on(async {
+                unwrap_outcome(session.begin(&cx).await);
+                state.lock().unwrap().execute_outcomes = [
+                    Outcome::Ok(1),
+                    retry_terminal(failure, "relationship write interrupted"),
+                ]
+                .into_iter()
+                .collect();
+                assert_retry_terminal(
+                    flush_composite_links(&mut session, &cx, &mut parents, &link).await,
+                    failure,
+                    "relationship write interrupted",
+                );
+                assert_relationship_batch_pending(&parents);
+                assert!(session.rollback_required);
+                assert_retry_recovery_error(&session.commit(&cx).await);
+                unwrap_outcome(session.rollback(&cx).await);
+                assert_eq!(
+                    unwrap_outcome(
+                        flush_composite_links(&mut session, &cx, &mut parents, &link).await
+                    ),
+                    4
+                );
+            });
+            assert!(
+                parents
+                    .iter()
+                    .all(|parent| !parent.children.has_pending_ops())
+            );
+        }
+    }
+
+    async fn run_bulk_write(
+        session: &mut Session<MockConnection>,
+        cx: &Cx,
+        models: &[Team],
+        update: bool,
+    ) -> Outcome<u64, Error> {
+        if update {
+            session.bulk_update(cx, models).await
+        } else {
+            session.bulk_insert_with_batch_size(cx, models, 1).await
+        }
+    }
+
+    #[test]
+    fn bulk_writes_begin_once_and_leave_commit_to_the_session() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for update in [false, true] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let models = [retry_team(1), retry_team(2), retry_team(3)];
+            rt.block_on(async {
+                unwrap_outcome(run_bulk_write(&mut session, &cx, &models, update).await);
+                assert!(session.in_transaction());
+                assert!(!session.rollback_required);
+                let calls = state.lock().unwrap().executed.clone();
+                assert_eq!(calls.len(), 4);
+                assert_eq!(calls[0].0, "BEGIN");
+                assert!(calls[1..].iter().all(|(sql, _)| {
+                    sql.starts_with(if update { "UPDATE " } else { "INSERT INTO " })
+                }));
+                unwrap_outcome(run_bulk_write(&mut session, &cx, &[retry_team(4)], update).await);
+                assert_eq!(
+                    state
+                        .lock()
+                        .unwrap()
+                        .executed
+                        .iter()
+                        .filter(|(sql, _)| sql == "BEGIN")
+                        .count(),
+                    1,
+                    "an active Session transaction must be reused"
+                );
+                unwrap_outcome(session.rollback(&cx).await);
+            });
+        }
+    }
+
+    #[test]
+    fn bulk_writes_require_explicit_transaction_when_auto_begin_is_disabled() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for update in [false, true] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::with_config(
+                MockConnection::new(Arc::clone(&state)),
+                SessionConfig {
+                    auto_begin: false,
+                    ..SessionConfig::default()
+                },
+            );
+            rt.block_on(async {
+                assert!(matches!(
+                    run_bulk_write(&mut session, &cx, &[retry_team(1)], update).await,
+                    Outcome::Err(_)
+                ));
+                assert_eq!(state.lock().unwrap().execute_calls, 0);
+                assert_eq!(
+                    unwrap_outcome(run_bulk_write(&mut session, &cx, &[], update).await),
+                    0
+                );
+                assert_eq!(state.lock().unwrap().execute_calls, 0);
+                unwrap_outcome(session.begin(&cx).await);
+                unwrap_outcome(run_bulk_write(&mut session, &cx, &[retry_team(1)], update).await);
+                unwrap_outcome(session.rollback(&cx).await);
+            });
+        }
+    }
+
+    #[test]
+    fn dropped_bulk_write_requires_rollback_before_replay() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for update in [false, true] {
+            for completed in 0..3 {
+                let state = Arc::new(Mutex::new(MockState::default()));
+                let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+                let models = [retry_team(1), retry_team(2), retry_team(3)];
+                rt.block_on(async { unwrap_outcome(session.begin(&cx).await) });
+                suspend_execute_after(&state, completed);
+                let mut write = Box::pin(run_bulk_write(&mut session, &cx, &models, update));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(write.as_mut().poll(&mut context).is_pending());
+                drop(write);
+                assert!(session.rollback_required);
+                assert_eq!(state.lock().unwrap().executed.len(), completed);
+                state.lock().unwrap().stall_execute_at = None;
+                rt.block_on(async {
+                    assert_retry_recovery_error(
+                        &run_bulk_write(&mut session, &cx, &models, update).await,
+                    );
+                    assert_eq!(state.lock().unwrap().executed.len(), completed);
+                    unwrap_outcome(session.rollback(&cx).await);
+                    unwrap_outcome(run_bulk_write(&mut session, &cx, &models, update).await);
+                    assert!(!session.rollback_required);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn failed_bulk_write_requires_rollback_for_every_outcome() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for update in [false, true] {
+            for failure in [
+                RetryTerminal::Error,
+                RetryTerminal::Cancelled,
+                RetryTerminal::Panicked,
+            ] {
+                let state = Arc::new(Mutex::new(MockState::default()));
+                let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+                let models = [retry_team(1), retry_team(2), retry_team(3)];
+                rt.block_on(async {
+                    unwrap_outcome(session.begin(&cx).await);
+                    state.lock().unwrap().execute_outcomes = [
+                        Outcome::Ok(1),
+                        retry_terminal(failure, "bulk write interrupted"),
+                    ]
+                    .into_iter()
+                    .collect();
+                    assert_retry_terminal(
+                        run_bulk_write(&mut session, &cx, &models, update).await,
+                        failure,
+                        "bulk write interrupted",
+                    );
+                    assert!(session.rollback_required);
+                    assert_retry_recovery_error(&session.commit(&cx).await);
+                    unwrap_outcome(session.rollback(&cx).await);
+                    unwrap_outcome(run_bulk_write(&mut session, &cx, &models, update).await);
+                });
+            }
+        }
     }
 
     #[test]

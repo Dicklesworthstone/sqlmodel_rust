@@ -217,15 +217,15 @@ async fn await_cancellable<T>(
             return Poll::Ready(outcome);
         }
         if cancelled.as_mut().poll(task_cx).is_ready() {
-            return Poll::Ready(Outcome::Cancelled(
-                cx.cancel_reason().unwrap_or_else(|| {
+            return Poll::Ready(Outcome::Cancelled(cx.cancel_reason().unwrap_or_else(
+                || {
                     if deadline.is_some_and(|deadline| cx.now() >= deadline) {
                         CancelReason::deadline()
                     } else {
                         CancelReason::user("MySQL operation cancelled")
                     }
-                }),
-            ));
+                },
+            )));
         }
         Poll::Pending
     })
@@ -3287,11 +3287,12 @@ mod tests {
 
     fn read_startup_packet(stream: &mut StdTcpStream, sequence: u8) -> Vec<u8> {
         let mut header = [0; 4];
-        stream.read_exact(&mut header).expect("startup packet header");
+        stream
+            .read_exact(&mut header)
+            .expect("startup packet header");
         assert_eq!(header[3], sequence, "startup packet sequence");
-        let length = usize::from(header[0])
-            | (usize::from(header[1]) << 8)
-            | (usize::from(header[2]) << 16);
+        let length =
+            usize::from(header[0]) | (usize::from(header[1]) << 8) | (usize::from(header[2]) << 16);
         assert!(length <= 65_536, "bounded scripted packet");
         let mut payload = vec![0; length];
         stream
@@ -3413,7 +3414,9 @@ mod tests {
     fn connect_cancelled_context_never_opens_a_socket() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-        listener.set_nonblocking(true).expect("nonblocking listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
         let cx = runtime.request_cx_with_budget(Budget::INFINITE);
         cx.cancel_with(CancelKind::User, Some("cancel before connect"));
         let config = MySqlConfig::new()
@@ -3494,24 +3497,29 @@ mod tests {
                     read_startup_packet(stream, 3),
                     auth::caching_sha2_password("test-password", SWITCH_NONCE)
                 );
-                write_startup_packet(
-                    stream,
-                    4,
-                    &[0x01, auth::caching_sha2::FAST_AUTH_SUCCESS],
-                );
+                write_startup_packet(stream, 4, &[0x01, auth::caching_sha2::FAST_AUTH_SUCCESS]);
                 write_startup_packet(stream, 5, &ok_payload(IDLE_STATUS));
                 assert_eq!(read_startup_packet(stream, 0), [Command::Quit as u8]);
             });
             let cx = runtime.request_cx_with_budget(Budget::INFINITE);
             runtime.block_on(async {
                 // localhost may resolve to IPv6 first; this peer is IPv4 only.
-                let connection = ok(MySqlAsyncConnection::connect(&cx, config.host("localhost")).await);
+                let connection =
+                    ok(MySqlAsyncConnection::connect(&cx, config.host("localhost")).await);
                 assert_eq!(connection.state, ConnectionState::Ready);
-                let capabilities = connection.server_caps.as_ref().expect("server capabilities");
-                assert_eq!(capabilities.auth_plugin, auth::plugins::CACHING_SHA2_PASSWORD);
+                let capabilities = connection
+                    .server_caps
+                    .as_ref()
+                    .expect("server capabilities");
+                assert_eq!(
+                    capabilities.auth_plugin,
+                    auth::plugins::CACHING_SHA2_PASSWORD
+                );
                 assert_eq!(capabilities.auth_data, SWITCH_NONCE);
                 connection.close_async(&cx).await.expect("close connection");
-                server.join().expect("server observed successful authentication");
+                server
+                    .join()
+                    .expect("server observed successful authentication");
             });
         }
     }
@@ -3523,7 +3531,11 @@ mod tests {
             let (config, server) = startup_peer(move |stream| {
                 write_startup_packet(stream, 0, &greeting_payload(false));
                 assert!(read_startup_packet(stream, 1).len() > 32);
-                let reply = if malformed { vec![0x00] } else { error_payload() };
+                let reply = if malformed {
+                    vec![0x00]
+                } else {
+                    error_payload()
+                };
                 write_startup_packet(stream, 2, &reply);
             });
             let cx = runtime.request_cx_with_budget(Budget::INFINITE);
@@ -3536,7 +3548,9 @@ mod tests {
                     }
                     other => panic!("malformed={malformed}: unexpected connect result {other:?}"),
                 }
-                server.join().expect("server observed rejected startup cleanup");
+                server
+                    .join()
+                    .expect("server observed rejected startup cleanup");
             });
         }
     }
@@ -3556,8 +3570,8 @@ mod tests {
                 write_startup_packet(stream, 5, &ok_payload(IDLE_STATUS));
                 assert_eq!(read_startup_packet(stream, 0), [Command::Quit as u8]);
             });
-            let connection =
-                crate::connection::MySqlConnection::connect(config).expect("authenticate sync client");
+            let connection = crate::connection::MySqlConnection::connect(config)
+                .expect("authenticate sync client");
             assert!(connection.is_ready());
             assert_eq!(connection.affected_rows(), 1);
             connection.close().expect("close sync connection");
@@ -3601,11 +3615,13 @@ mod tests {
                         assert!(error.message.contains("scripted statement error"));
                     }
                     Err(Error::Protocol(_)) if !authentication_error => {}
-                    other => panic!(
-                        "after_fast_auth={after_fast_auth}: invalid auth result {other:?}"
-                    ),
+                    other => {
+                        panic!("after_fast_auth={after_fast_auth}: invalid auth result {other:?}")
+                    }
                 }
-                server.join().expect("server observed rejected sync startup");
+                server
+                    .join()
+                    .expect("server observed rejected sync startup");
             }
         }
     }

@@ -538,3 +538,204 @@ fn every_query_builder_operation_executes_on_every_available_driver() {
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 }
+
+#[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+#[sqlmodel(table = "e2e_ops_bulk_values")]
+struct BulkValue {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(unique, sql_type = "VARCHAR(80)")]
+    name: String,
+    #[sqlmodel(nullable, sql_type = "VARCHAR(80)", default = "'server-default'")]
+    note: Option<String>,
+}
+
+fn bulk_value(id: Option<i64>, name: &str, note: Option<&str>) -> BulkValue {
+    BulkValue {
+        id,
+        name: name.into(),
+        note: note.map(str::to_owned),
+    }
+}
+
+async fn bulk_values<C: Connection>(cx: &Cx, conn: &C) -> Vec<BulkValue> {
+    expect_outcome(
+        select!(BulkValue)
+            .order_by(Expr::col("id").asc())
+            .all(cx, conn)
+            .await,
+        "read bulk values",
+    )
+}
+
+struct BulkValueSemantics;
+
+impl Scenario for BulkValueSemantics {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let table = driver.dialect().quote_table(BulkValue::TABLE_NAME);
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await,
+            &format!("{d}: drop stale bulk table"),
+        );
+        for sql in SchemaBuilder::new()
+            .dialect(driver.dialect())
+            .create_table::<BulkValue>()
+            .build()
+        {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, &format!("{d}: bulk ddl"));
+        }
+
+        // Prove the server really has a non-NULL default. Explicit NULL must
+        // override it, just as a single-row insert does.
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {table} (name) VALUES ('default-probe')"),
+                &[],
+            )
+            .await,
+            &format!("{d}: seed default probe"),
+        );
+        assert_eq!(
+            bulk_values(cx, conn).await[0].note.as_deref(),
+            Some("server-default"),
+            "{d}"
+        );
+
+        let nulls = [
+            bulk_value(Some(10), "null-a", None),
+            bulk_value(Some(11), "null-b", None),
+        ];
+        assert_eq!(
+            expect_outcome(
+                insert_many!(&nulls).execute(cx, conn).await,
+                &format!("{d}: all-NULL bulk")
+            ),
+            2,
+            "{d}",
+        );
+        let mixed = [
+            bulk_value(Some(12), "mixed-null", None),
+            bulk_value(Some(13), "mixed-text", Some("custom")),
+        ];
+        expect_outcome(
+            insert_many!(&mixed).execute(cx, conn).await,
+            &format!("{d}: mixed NULL bulk"),
+        );
+        expect_outcome(
+            insert!(&bulk_value(Some(14), "single-null", None))
+                .execute(cx, conn)
+                .await,
+            &format!("{d}: single NULL control"),
+        );
+        let stored = bulk_values(cx, conn).await;
+        for row in stored
+            .iter()
+            .filter(|row| matches!(row.id, Some(10..=12 | 14)))
+        {
+            assert_eq!(row.note, None, "{d}: {} must retain NULL", row.name);
+        }
+        assert_eq!(stored.len(), 6, "{d}: every intended row inserted");
+
+        // The same all-NULL column must remain part of an all-columns upsert:
+        // dropping it from the INSERT would also omit it from DO UPDATE SET.
+        expect_outcome(
+            insert_many!(&[bulk_value(Some(13), "mixed-text", None)])
+                .on_conflict_do_update(&[])
+                .execute(cx, conn)
+                .await,
+            &format!("{d}: clear existing value in bulk upsert"),
+        );
+        let before = bulk_values(cx, conn).await;
+        assert_eq!(
+            before
+                .iter()
+                .find(|row| row.id == Some(13))
+                .expect("upsert row")
+                .note,
+            None,
+            "{d}"
+        );
+
+        // The generated second key changes the SQLite column shape. Its
+        // duplicate name must fail after the first statement, and neither
+        // execute API may leave that first statement committed.
+        let conflicting = [
+            bulk_value(Some(1000), "duplicate-in-batch", None),
+            bulk_value(None, "duplicate-in-batch", None),
+        ];
+        let outcome = insert_many!(&conflicting).execute(cx, conn).await;
+        assert!(
+            matches!(outcome, Outcome::Err(_)),
+            "{d}: duplicate batch should fail: {outcome:?}"
+        );
+        assert_eq!(
+            bulk_values(cx, conn).await,
+            before,
+            "{d}: execute must roll back the full bulk insert"
+        );
+        if driver.supports_returning() {
+            let outcome = insert_many!(&conflicting).execute_returning(cx, conn).await;
+            assert!(
+                matches!(outcome, Outcome::Err(_)),
+                "{d}: duplicate RETURNING batch should fail: {outcome:?}"
+            );
+            assert_eq!(
+                bulk_values(cx, conn).await,
+                before,
+                "{d}: RETURNING must roll back the full bulk insert"
+            );
+        } else {
+            eprintln!(
+                "{d}: bulk RETURNING failure case not exercised (server has no INSERT RETURNING)"
+            );
+        }
+
+        // Exercise both successful commit paths after rollback, including
+        // the row collection path for a multi-statement RETURNING operation.
+        let successful = [
+            bulk_value(Some(2000), "explicit-success", None),
+            bulk_value(None, "generated-success", None),
+        ];
+        assert_eq!(
+            expect_outcome(
+                insert_many!(&successful).execute(cx, conn).await,
+                &format!("{d}: multi-shape commit")
+            ),
+            2,
+            "{d}",
+        );
+        assert_eq!(bulk_values(cx, conn).await.len(), before.len() + 2, "{d}");
+        if driver.supports_returning() {
+            let returning = [
+                bulk_value(Some(3000), "explicit-returning", None),
+                bulk_value(None, "generated-returning", None),
+            ];
+            let rows = expect_outcome(
+                insert_many!(&returning).execute_returning(cx, conn).await,
+                &format!("{d}: multi-shape RETURNING commit"),
+            );
+            let mut names: Vec<String> = rows
+                .iter()
+                .map(|row| row.get_named("name").expect("returned name"))
+                .collect();
+            names.sort();
+            assert_eq!(names, ["explicit-returning", "generated-returning"], "{d}");
+            assert_eq!(bulk_values(cx, conn).await.len(), before.len() + 4, "{d}");
+        }
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+            &format!("{d}: cleanup bulk table"),
+        );
+    }
+}
+
+#[test]
+fn bulk_inserts_preserve_nulls_and_rollback_failed_batches() {
+    let cx = Cx::for_testing();
+    let ran = run_on_every_driver(&cx, &BulkValueSemantics);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+}

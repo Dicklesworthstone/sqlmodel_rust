@@ -164,6 +164,38 @@ struct GeneratedOnly {
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_bulk_parents", inheritance = "joined")]
+struct BulkParent {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    name: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_bulk_children", inherits = "BulkParent")]
+struct BulkChild {
+    #[sqlmodel(parent)]
+    parent: BulkParent,
+    #[sqlmodel(primary_key)]
+    id: Option<i64>,
+    #[sqlmodel(unique)]
+    detail: String,
+}
+
+impl BulkChild {
+    fn new(id: Option<i64>, name: &str, detail: &str) -> Self {
+        Self {
+            parent: BulkParent {
+                id,
+                name: name.to_string(),
+            },
+            id,
+            detail: detail.to_string(),
+        }
+    }
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "e2e_session_order_roots")]
 struct OrderedRoot {
     #[sqlmodel(primary_key)]
@@ -683,6 +715,392 @@ impl OwnedScenario for SessionScenario {
     }
 }
 
+/// Bulk methods must share the Session transaction across chunks and rows.
+struct BulkTransactions;
+
+impl OwnedScenario for BulkTransactions {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        fresh_tables(cx, &conn, driver).await;
+        let authors_table = dialect.quote_identifier(<Author as Model>::TABLE_NAME);
+        let tags_table = dialect.quote_identifier(<Tag as Model>::TABLE_NAME);
+        let mut s = Session::new(conn);
+        let authors = [Author::new(1, "Ann", None), Author::new(2, "Bob", None)];
+
+        assert_eq!(
+            expect_outcome(
+                s.bulk_insert_with_batch_size(cx, &authors, 1).await,
+                "bulk insert"
+            ),
+            2,
+            "{d}"
+        );
+        assert!(
+            s.in_transaction(),
+            "{d}: chunked inserts must remain uncommitted"
+        );
+        assert_eq!(
+            count(cx, s.connection(), &authors_table, "inserted authors").await,
+            2
+        );
+        expect_outcome(s.rollback(cx).await, "rollback whole bulk insert");
+        assert_eq!(
+            count(
+                cx,
+                s.connection(),
+                &authors_table,
+                "authors after bulk rollback"
+            )
+            .await,
+            0,
+            "{d}: rollback must remove every chunk"
+        );
+        expect_outcome(
+            s.bulk_insert(cx, &authors).await,
+            "seed authors with bulk insert",
+        );
+        expect_outcome(s.commit(cx).await, "commit author seed");
+
+        // The first chunk succeeds before the second conflicts with an existing
+        // primary key. Neither that prefix nor a retry may become durable.
+        let conflict = [
+            Author::new(3, "prefix", None),
+            Author::new(2, "duplicate", None),
+        ];
+        let outcome = s.bulk_insert_with_batch_size(cx, &conflict, 1).await;
+        assert!(
+            matches!(outcome, Outcome::Err(_)),
+            "{d}: duplicate key must fail"
+        );
+        assert!(
+            matches!(s.commit(cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == TransactionErrorKind::RollbackRequired),
+            "{d}: partial bulk insert cannot commit"
+        );
+        expect_outcome(s.rollback(cx).await, "rollback failed bulk insert");
+        assert_eq!(
+            count(
+                cx,
+                s.connection(),
+                &authors_table,
+                "authors after failed bulk insert"
+            )
+            .await,
+            2,
+            "{d}: the successful prefix must be rolled back"
+        );
+
+        let books = [
+            book(1, 1, "First", "isbn-1"),
+            book(2, 2, "Second", "isbn-2"),
+        ];
+        expect_outcome(s.bulk_insert(cx, &books).await, "seed books");
+        expect_outcome(s.commit(cx).await, "commit books");
+        let conflicting_updates = [
+            book(1, 1, "uncommitted first", "same-isbn"),
+            book(2, 2, "uncommitted second", "same-isbn"),
+        ];
+        assert!(
+            matches!(
+                s.bulk_update(cx, &conflicting_updates).await,
+                Outcome::Err(_)
+            ),
+            "{d}: the second UPDATE must fail its unique constraint"
+        );
+        expect_outcome(s.rollback(cx).await, "rollback failed bulk update");
+        let restored = expect_outcome(
+            select!(Book)
+                .order_by(Expr::col("id").asc())
+                .all(cx, s.connection())
+                .await,
+            "books after bulk rollback",
+        );
+        assert_eq!(
+            restored
+                .iter()
+                .map(|row| (row.title.as_str(), row.isbn.as_str()))
+                .collect::<Vec<_>>(),
+            [("First", "isbn-1"), ("Second", "isbn-2")],
+            "{d}: a later failed UPDATE must not leave an autocommitted prefix"
+        );
+
+        // Joining an existing transaction must not acquire a nested typed
+        // transaction or commit unrelated work owned by the caller.
+        expect_outcome(s.begin(cx).await, "explicit session BEGIN");
+        expect_outcome(
+            insert!(&Tag::new(9, "also uncommitted"))
+                .execute(cx, s.connection())
+                .await,
+            "write before bulk methods",
+        );
+        let extra = [
+            Author::new(3, "third", None),
+            Author::new(4, "fourth", None),
+        ];
+        expect_outcome(
+            s.bulk_insert_with_batch_size(cx, &extra, 1).await,
+            "bulk into active transaction",
+        );
+        let changed = [
+            book(1, 1, "Changed", "isbn-1"),
+            book(2, 2, "Changed too", "isbn-2"),
+        ];
+        expect_outcome(
+            s.bulk_update(cx, &changed).await,
+            "updates in active transaction",
+        );
+        expect_outcome(s.rollback(cx).await, "rollback caller-owned transaction");
+        assert_eq!(
+            count(
+                cx,
+                s.connection(),
+                &authors_table,
+                "authors after outer rollback"
+            )
+            .await,
+            2
+        );
+        assert_eq!(
+            count(cx, s.connection(), &tags_table, "tags after outer rollback").await,
+            0
+        );
+        let restored = expect_outcome(
+            select!(Book)
+                .order_by(Expr::col("id").asc())
+                .all(cx, s.connection())
+                .await,
+            "books after outer rollback",
+        );
+        assert_eq!(
+            restored
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            ["First", "Second"],
+            "{d}: bulk methods must leave an existing transaction under caller control"
+        );
+
+        let generated = dialect.quote_identifier(<GeneratedRecord as Model>::TABLE_NAME);
+        expect_outcome(
+            s.connection()
+                .execute(cx, &format!("DROP TABLE IF EXISTS {generated}"), &[])
+                .await,
+            "drop stale generated bulk table",
+        );
+        for statement in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<GeneratedRecord>()
+            .build()
+        {
+            expect_outcome(
+                s.connection().execute(cx, &statement, &[]).await,
+                "create generated bulk table",
+            );
+        }
+        let mut explicit = GeneratedRecord::new("explicit identity");
+        explicit.id = Some(100);
+        let mixed = [explicit, GeneratedRecord::new("generated identity")];
+        expect_outcome(s.begin(cx).await, "BEGIN before mixed bulk shapes");
+        assert_eq!(
+            expect_outcome(s.bulk_insert(cx, &mixed).await, "mixed bulk shapes"),
+            2
+        );
+        expect_outcome(s.rollback(cx).await, "rollback mixed bulk shapes");
+        assert_eq!(
+            count(
+                cx,
+                s.connection(),
+                &generated,
+                "generated rows after rollback"
+            )
+            .await,
+            0,
+            "{d}: both generated-key shapes share the existing session transaction"
+        );
+
+        // Joined inheritance expands one model into parent and child writes.
+        // Generated IDs, every chunk, and both sides of an UPDATE must remain
+        // in the same transaction owned by the Session.
+        let parents = dialect.quote_identifier(<BulkParent as Model>::TABLE_NAME);
+        let children = dialect.quote_identifier(<BulkChild as Model>::TABLE_NAME);
+        for table in [&children, &parents] {
+            expect_outcome(
+                s.connection()
+                    .execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                    .await,
+                "drop stale joined bulk table",
+            );
+        }
+        for statement in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<BulkParent>()
+            .create_table::<BulkChild>()
+            .build()
+        {
+            expect_outcome(
+                s.connection().execute(cx, &statement, &[]).await,
+                "create joined bulk tables",
+            );
+        }
+        let joined = [
+            BulkChild::new(None, "first", "one"),
+            BulkChild::new(Some(99), "second", "two"),
+        ];
+        expect_outcome(s.begin(cx).await, "BEGIN before joined bulk insert");
+        assert_eq!(
+            expect_outcome(
+                s.bulk_insert_with_batch_size(cx, &joined, 1).await,
+                "joined bulk insert in caller transaction",
+            ),
+            2,
+            "{d}: joined models must not silently become an empty SQL batch"
+        );
+        assert!(
+            s.in_transaction(),
+            "{d}: joined bulk insert must not commit"
+        );
+        assert_eq!(
+            count(cx, s.connection(), &parents, "joined parents").await,
+            2
+        );
+        assert_eq!(
+            count(cx, s.connection(), &children, "joined children").await,
+            2
+        );
+        expect_outcome(s.rollback(cx).await, "rollback joined bulk insert");
+        assert_eq!(
+            count(cx, s.connection(), &parents, "rolled back parents").await,
+            0
+        );
+        assert_eq!(
+            count(cx, s.connection(), &children, "rolled back children").await,
+            0
+        );
+
+        expect_outcome(s.bulk_insert(cx, &joined).await, "seed joined bulk rows");
+        expect_outcome(s.commit(cx).await, "commit joined bulk seed");
+        let joined_sql = format!(
+            "SELECT p.id, p.name, c.detail FROM {parents} p \
+             JOIN {children} c ON p.id = c.id ORDER BY p.name"
+        );
+        let seeded = expect_outcome(
+            s.connection().query(cx, &joined_sql, &[]).await,
+            "read joined bulk seed",
+        );
+        assert_eq!(
+            seeded.len(),
+            2,
+            "{d}: generated parent IDs must reach child rows"
+        );
+        let first_id = seeded[0].get_as::<i64>(0).expect("first joined id");
+        let second_id = seeded[1].get_as::<i64>(0).expect("second joined id");
+        assert_eq!(second_id, 99, "{d}");
+        let joined_updates = [
+            BulkChild::new(Some(first_id), "changed first", "changed one"),
+            BulkChild::new(Some(second_id), "changed second", "changed two"),
+        ];
+        assert_eq!(
+            expect_outcome(
+                s.bulk_update(cx, &joined_updates).await,
+                "joined bulk updates"
+            ),
+            4,
+            "{d}: update counts include parent and child rows"
+        );
+        let updated = expect_outcome(
+            s.connection().query(cx, &joined_sql, &[]).await,
+            "read updated parent and child values",
+        );
+        assert_eq!(
+            updated[0].get_as::<String>(1).expect("parent name"),
+            "changed first"
+        );
+        assert_eq!(
+            updated[0].get_as::<String>(2).expect("child detail"),
+            "changed one"
+        );
+        expect_outcome(s.rollback(cx).await, "rollback joined bulk update");
+        let restored = expect_outcome(
+            s.connection().query(cx, &joined_sql, &[]).await,
+            "read restored parent and child values",
+        );
+        assert_eq!(
+            restored[0].get_as::<String>(1).expect("parent name"),
+            "first"
+        );
+        assert_eq!(
+            restored[0].get_as::<String>(2).expect("child detail"),
+            "one"
+        );
+
+        // A later child constraint failure must roll back earlier children and
+        // the new parent inserted immediately before the failing child.
+        let joined_conflict = [
+            BulkChild::new(Some(200), "prefix parent", "prefix child"),
+            BulkChild::new(Some(201), "would be orphan", "two"),
+        ];
+        assert!(
+            matches!(
+                s.bulk_insert_with_batch_size(cx, &joined_conflict, 1).await,
+                Outcome::Err(_)
+            ),
+            "{d}: conflicting joined child must fail"
+        );
+        assert!(
+            matches!(s.commit(cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == TransactionErrorKind::RollbackRequired),
+            "{d}: a failed joined bulk insert cannot commit its parents"
+        );
+        expect_outcome(s.rollback(cx).await, "rollback joined child failure");
+        assert_eq!(
+            count(cx, s.connection(), &parents, "parents after child failure").await,
+            2
+        );
+        assert_eq!(
+            count(
+                cx,
+                s.connection(),
+                &children,
+                "children after child failure"
+            )
+            .await,
+            2
+        );
+
+        let joined_conflicting_updates = [
+            BulkChild::new(Some(first_id), "uncommitted first", "collision"),
+            BulkChild::new(Some(second_id), "uncommitted second", "collision"),
+        ];
+        assert!(
+            matches!(
+                s.bulk_update(cx, &joined_conflicting_updates).await,
+                Outcome::Err(_)
+            ),
+            "{d}: later joined child UPDATE must fail"
+        );
+        expect_outcome(s.rollback(cx).await, "rollback failed joined bulk update");
+        let restored = expect_outcome(
+            s.connection().query(cx, &joined_sql, &[]).await,
+            "joined rows after failed update rollback",
+        );
+        assert_eq!(
+            restored
+                .iter()
+                .map(|row| (
+                    row.get_as::<String>(1).expect("parent name"),
+                    row.get_as::<String>(2).expect("child detail"),
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("first".to_string(), "one".to_string()),
+                ("second".to_string(), "two".to_string())
+            ],
+            "{d}: both parent and child UPDATE prefixes must be rolled back"
+        );
+    }
+}
+
 /// Relationships, lifecycle events, `merge`, and session-side cascades on a
 /// real database. The link table has plain foreign keys, so deleting an author
 /// succeeds only if the session removes that author's link rows first.
@@ -765,6 +1183,107 @@ impl OwnedScenario for Relations {
                 "after_commit"
             ],
             "{d}: commit flushes first and fires every event once, in order"
+        );
+
+        // A relationship batch must not autocommit a successful prefix or
+        // consume the caller's pending work when a later link fails. Seed one
+        // conflicting link so the first INSERT succeeds and the second fails.
+        expect_outcome(
+            insert!(&AuthorTag {
+                author_id: 1,
+                tag_id: 1
+            })
+            .execute(cx, s.connection())
+            .await,
+            &format!("{d}: seed conflicting relationship"),
+        );
+        ann.tags.link(&sql);
+        ann.tags.link(&rust);
+        ann.tags.unlink(&orm);
+        let failed = s
+            .flush_related_many(
+                cx,
+                std::slice::from_mut(&mut ann),
+                |a| &mut a.tags,
+                |a| Value::from(a.id),
+                &AUTHOR_TAGS,
+            )
+            .await;
+        assert!(
+            matches!(failed, Outcome::Err(_)),
+            "{d}: duplicate link must fail"
+        );
+        assert!(
+            s.in_transaction(),
+            "{d}: relationship writes need rollback ownership"
+        );
+        assert_eq!(
+            ann.tags.pending_links().len(),
+            2,
+            "{d}: retain the complete link batch"
+        );
+        assert_eq!(
+            ann.tags.pending_unlinks().len(),
+            1,
+            "{d}: retain the unsent unlink"
+        );
+        assert!(
+            matches!(s.commit(cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == TransactionErrorKind::RollbackRequired),
+            "{d}: do not commit or replay a partial relationship batch"
+        );
+        expect_outcome(
+            s.rollback(cx).await,
+            &format!("{d}: rollback partial links"),
+        );
+        assert_eq!(
+            count(cx, s.connection(), &links, "links after partial rollback").await,
+            1,
+            "{d}: only the preexisting link survives rollback"
+        );
+        expect_outcome(
+            s.connection()
+                .execute(cx, &format!("DELETE FROM {links}"), &[])
+                .await,
+            &format!("{d}: remove the conflicting link before retry"),
+        );
+        assert_eq!(
+            expect_outcome(
+                s.flush_related_many(
+                    cx,
+                    std::slice::from_mut(&mut ann),
+                    |a| &mut a.tags,
+                    |a| Value::from(a.id),
+                    &AUTHOR_TAGS,
+                )
+                .await,
+                &format!("{d}: retry retained relationship batch"),
+            ),
+            3
+        );
+        assert!(
+            !ann.tags.has_pending_ops(),
+            "{d}: acknowledge the complete batch"
+        );
+        assert_eq!(
+            count(cx, s.connection(), &links, "retried links").await,
+            2,
+            "{d}"
+        );
+        expect_outcome(
+            s.rollback(cx).await,
+            &format!("{d}: rollback successful link flush"),
+        );
+        assert_eq!(
+            count(
+                cx,
+                s.connection(),
+                &links,
+                "links after successful flush rollback"
+            )
+            .await,
+            0,
+            "{d}: even a successful relationship flush remains uncommitted"
         );
 
         // Many-to-many: relate in memory, persist the link rows explicitly.
@@ -957,6 +1476,10 @@ impl OwnedScenario for Relations {
 fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     let cx = Cx::for_testing();
     let ran = run_owned_on_every_driver(&cx, &SessionScenario);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
+    let ran = run_owned_on_every_driver(&cx, &BulkTransactions);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
