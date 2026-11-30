@@ -593,8 +593,8 @@ fn micros_to_time_string(micros: i64) -> String {
 
 /// Convert microseconds since Unix epoch to timestamp string.
 fn micros_to_timestamp_string(micros: i64) -> String {
-    let days = micros / (86_400 * 1_000_000);
-    let day_micros = micros % (86_400 * 1_000_000);
+    let days = micros.div_euclid(86_400_000_000);
+    let day_micros = micros.rem_euclid(86_400_000_000);
 
     let date = days_to_date_string(days as i32);
     let time = micros_to_time_string(day_micros);

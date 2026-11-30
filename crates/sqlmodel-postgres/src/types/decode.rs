@@ -364,37 +364,50 @@ pub fn parse_time_string(s: &str) -> Result<i64, Error> {
     Ok(micros)
 }
 
-/// Parse a timestamp string.
+/// Parse an ISO PostgreSQL timestamp, applying any numeric UTC offset.
 ///
 /// Returns microseconds since Unix epoch.
 pub fn parse_timestamp_string(s: &str) -> Result<i64, Error> {
-    // Handle formats: "YYYY-MM-DD HH:MM:SS[.ffffff]" or "YYYY-MM-DDTHH:MM:SS[.ffffff]"
-    let s = s.replace('T', " ");
-
-    // Remove timezone suffix if present
-    let s = if let Some(pos) = s.find('+') {
-        &s[..pos]
-    } else if let Some(pos) = s.rfind('-') {
-        // Check if this is date separator or timezone
-        if pos > 10 { &s[..pos] } else { &s }
+    let (date, time) = s.split_once([' ', 'T']).unwrap_or((s, "00:00:00"));
+    let days = parse_date_string(date)?;
+    let (time, offset) = if let Some(time) = time.strip_suffix('Z') {
+        (time, 0)
+    } else if let Some(start) = time.find(['+', '-']) {
+        (&time[..start], utc_offset_seconds(&time[start..])?)
     } else {
-        &s
+        (time, 0)
     };
+    let micros = i128::from(days) * 86_400_000_000 + i128::from(parse_time_string(time)?)
+        - i128::from(offset) * 1_000_000;
+    i64::try_from(micros).map_err(|_| type_error("timestamp within Unix microsecond range", s))
+}
 
-    let parts: Vec<&str> = s.split(' ').collect();
-    if parts.len() != 2 {
-        // Try just date
-        if parts.len() == 1 {
-            let days = parse_date_string(parts[0])?;
-            return Ok(i64::from(days) * 86_400 * 1_000_000);
+// PostgreSQL's ISO output uses +HH, +HH:MM, or (for historical time zones)
+// +HH:MM:SS. Also accept the equivalent compact forms in text input.
+fn utc_offset_seconds(zone: &str) -> Result<i32, Error> {
+    let invalid = || type_error("numeric time zone offset", zone);
+    let digits = |a: u8, b: u8| {
+        (a.is_ascii_digit() && b.is_ascii_digit())
+            .then(|| i32::from(a - b'0') * 10 + i32::from(b - b'0'))
+            .ok_or_else(invalid)
+    };
+    let (hours, minutes, seconds) = match zone.as_bytes()[1..] {
+        [a, b] => (digits(a, b)?, 0, 0),
+        [a, b, b':', c, d] | [a, b, c, d] => (digits(a, b)?, digits(c, d)?, 0),
+        [a, b, b':', c, d, b':', e, f] | [a, b, c, d, e, f] => {
+            (digits(a, b)?, digits(c, d)?, digits(e, f)?)
         }
-        return Err(type_error("timestamp", s));
+        _ => return Err(invalid()),
+    };
+    if hours > 15 || minutes > 59 || seconds > 59 {
+        return Err(invalid());
     }
-
-    let days = parse_date_string(parts[0])?;
-    let time_micros = parse_time_string(parts[1])?;
-
-    Ok(i64::from(days) * 86_400 * 1_000_000 + time_micros)
+    let offset = hours * 3600 + minutes * 60 + seconds;
+    Ok(if zone.starts_with('-') {
+        -offset
+    } else {
+        offset
+    })
 }
 
 // ==================== Value Decoding ====================
@@ -737,6 +750,29 @@ mod tests {
         assert_eq!(parse_date_string("2000-01-01").unwrap(), 10_957);
         // 1970-01-01 is day 0
         assert_eq!(parse_date_string("1970-01-01").unwrap(), 0);
+    }
+
+    #[test]
+    fn timestamp_offsets_and_pre_epoch_values_preserve_the_instant() {
+        for input in [
+            "1970-01-01 05:30:00+05:30",
+            "1969-12-31 20:00:00-04",
+            "1970-01-01 00:19:32+00:19:32",
+            "1969-12-31T20:30:00-0330",
+            "1970-01-01T00:00:00Z",
+        ] {
+            assert_eq!(parse_timestamp_string(input).unwrap(), 0, "{input}");
+        }
+        for offset in ["+02:60", "+16:00", "+xy", "-03:04:60"] {
+            assert!(parse_timestamp_string(&format!("1970-01-01 00:00:00{offset}")).is_err());
+        }
+        for value in [Value::Timestamp(-1), Value::TimestampTz(-86_400_000_001)] {
+            let (bytes, oid) = super::super::encode_value(&value, Format::Text).unwrap();
+            assert_eq!(
+                decode_value(oid, Some(&bytes), Format::Text).unwrap(),
+                value
+            );
+        }
     }
 
     #[test]

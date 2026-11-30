@@ -70,6 +70,37 @@ fn postgres_connect_select_1() {
 
 #[test]
 #[ignore = "requires SQLMODEL_TEST_POSTGRES_URL (run with -- --ignored)"]
+fn postgres_timestamps_preserve_instants_in_a_non_utc_session() {
+    let cfg = common::require_postgres_integration_config();
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = rt.request_cx_with_budget(Budget::INFINITE);
+    rt.block_on(async {
+        let conn = unwrap_outcome(SharedPgConnection::connect(&cx, cfg).await);
+        unwrap_outcome(
+            conn.execute(&cx, "SET TIME ZONE 'Asia/Kathmandu'", &[])
+                .await,
+        );
+        let values = [
+            Value::TimestampTz(-1),
+            Value::TimestampTz(1_700_000_000_123_456),
+            Value::Timestamp(-1),
+        ];
+        let rows = unwrap_outcome(
+            conn.query(
+                &cx,
+                "SELECT $1::timestamptz, $2::timestamptz, $3::timestamp",
+                &values,
+            )
+            .await,
+        );
+        for (index, expected) in values.iter().enumerate() {
+            assert_eq!(rows[0].get(index), Some(expected));
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires SQLMODEL_TEST_POSTGRES_URL (run with -- --ignored)"]
 fn postgres_array_bindings_round_trip_through_queries_and_prepared_statements() {
     let cfg = common::require_postgres_integration_config();
     let rt = RuntimeBuilder::current_thread().build().expect("runtime");
