@@ -1579,7 +1579,7 @@ fn normalize_type(sql_type: &str, dialect: Dialect) -> String {
                 upper
             }
         }
-        Dialect::Postgres => normalize_postgres_type(sql_type, &upper),
+        Dialect::Postgres => crate::expected::normalize_postgres_type(sql_type, &upper),
         Dialect::Mysql => {
             // Integer display widths (`TINYINT(1)`, `INT(11)`) are presentation
             // hints MySQL 8 still reports for `BOOLEAN` and legacy DDL; they
@@ -1593,55 +1593,6 @@ fn normalize_type(sql_type: &str, dialect: Dialect) -> String {
             }
         }
     }
-}
-
-fn normalize_postgres_type(sql_type: &str, upper: &str) -> String {
-    // PostgreSQL stores one array type per element, independent of declared dimensions.
-    let mut element = if sql_type.contains('"') { sql_type.trim() } else { upper.trim() };
-    let mut array_suffix = "";
-    while let Some((base, bound)) = element.strip_suffix(']').and_then(|s| s.rsplit_once('[')) {
-        if !bound.trim().bytes().all(|b| b.is_ascii_digit()) {
-            break;
-        }
-        element = base.trim_end();
-        array_suffix = "[]";
-    }
-    if element.contains('"') {
-        return format!("{element}{array_suffix}");
-    }
-    let parts = crate::introspect::split_type_modifier(element);
-    let name = parts.as_ref().map_or(element, |(base, _)| base.as_str());
-    let canonical = match name {
-        "INT" | "INT4" | "SERIAL" | "SERIAL4" => "INTEGER",
-        "INT8" | "BIGSERIAL" | "SERIAL8" => "BIGINT",
-        "INT2" | "SMALLSERIAL" | "SERIAL2" => "SMALLINT",
-        "FLOAT4" => "REAL",
-        "FLOAT8" => "DOUBLE PRECISION",
-        "BOOL" => "BOOLEAN",
-        "CHARACTER VARYING" => "VARCHAR",
-        "CHARACTER" => "CHAR",
-        "BPCHAR" if parts.is_some() => "CHAR",
-        "DECIMAL" => "NUMERIC",
-        "BIT VARYING" => "VARBIT",
-        "TIMESTAMP WITHOUT TIME ZONE" => "TIMESTAMP",
-        "TIMESTAMP WITH TIME ZONE" => "TIMESTAMPTZ",
-        "TIME WITHOUT TIME ZONE" => "TIME",
-        "TIME WITH TIME ZONE" => "TIMETZ",
-        other => other,
-    };
-    let mut result = canonical.to_owned();
-    if let Some((_, modifier)) = &parts {
-        result.push('(');
-        result.extend(modifier.chars().filter(|c| !c.is_whitespace()));
-        if canonical == "NUMERIC" && !modifier.contains(',') {
-            result.push_str(",0");
-        }
-        result.push(')');
-    } else if matches!(canonical, "CHAR" | "BIT") {
-        result.push_str("(1)");
-    }
-    result.push_str(array_suffix);
-    result
 }
 
 // ============================================================================
@@ -2605,7 +2556,10 @@ mod tests {
             ("timestamp(3) with time zone[]", "TIMESTAMPTZ(3)[]"),
             ("time(2) without time zone[]", "TIME(2)[]"),
         ] {
-            assert!(changes(reported, declared).is_empty(), "{reported} vs {declared}");
+            assert!(
+                changes(reported, declared).is_empty(),
+                "{reported} vs {declared}"
+            );
         }
         for (reported, declared) in [
             ("int4[]", "INT8[]"),
@@ -2616,7 +2570,13 @@ mod tests {
             ("timestamp(3) with time zone[]", "TIMESTAMPTZ(4)[]"),
             (r#""Mood"[]"#, r#""MOOD"[]"#),
         ] {
-            assert!(matches!(changes(reported, declared).as_slice(), [SchemaOperation::AlterColumnType { .. }]), "{reported} vs {declared}");
+            assert!(
+                matches!(
+                    changes(reported, declared).as_slice(),
+                    [SchemaOperation::AlterColumnType { .. }]
+                ),
+                "{reported} vs {declared}"
+            );
         }
     }
 

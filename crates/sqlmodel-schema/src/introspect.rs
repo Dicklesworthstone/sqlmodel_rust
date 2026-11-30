@@ -103,7 +103,6 @@ impl ParsedSqlType {
 
         // Parse base type and parameters
         if let Some((base_type, params)) = split_type_modifier(type_str) {
-
             // Check if it's precision,scale or just length
             if params.contains(',') {
                 let parts: Vec<&str> = params.split(',').collect();
@@ -2047,7 +2046,12 @@ mod tests {
 
     #[test]
     fn test_build_postgres_type_array() {
-        for formatted in ["integer[]", "character varying(7)[]", "numeric(12,3)[]", r#""Mood"[]"#] {
+        for formatted in [
+            "integer[]",
+            "character varying(7)[]",
+            "numeric(12,3)[]",
+            r#""Mood"[]"#,
+        ] {
             assert_eq!(build_postgres_type(formatted, None, None, None), formatted);
         }
 

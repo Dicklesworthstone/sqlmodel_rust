@@ -328,21 +328,7 @@ pub fn normalize_sql_type(sql_type: &str, dialect: Dialect) -> String {
                 upper
             }
         }
-        Dialect::Postgres => {
-            // PostgreSQL type normalizations
-            match upper.as_str() {
-                "INT" | "INT4" => "INTEGER".to_string(),
-                "INT8" => "BIGINT".to_string(),
-                "INT2" => "SMALLINT".to_string(),
-                "FLOAT4" => "REAL".to_string(),
-                "FLOAT8" => "DOUBLE PRECISION".to_string(),
-                "BOOL" => "BOOLEAN".to_string(),
-                "SERIAL" => "INTEGER".to_string(), // Serial is INTEGER with sequence
-                "BIGSERIAL" => "BIGINT".to_string(),
-                "SMALLSERIAL" => "SMALLINT".to_string(),
-                _ => upper,
-            }
-        }
+        Dialect::Postgres => normalize_postgres_type(sql_type, &upper),
         Dialect::Mysql => {
             // MySQL type normalizations
             match upper.as_str() {
@@ -352,6 +338,60 @@ pub fn normalize_sql_type(sql_type: &str, dialect: Dialect) -> String {
             }
         }
     }
+}
+
+/// Canonical form shared by schema consumers and migration comparisons.
+pub(crate) fn normalize_postgres_type(sql_type: &str, upper: &str) -> String {
+    // PostgreSQL stores one array type per element, independent of declared dimensions.
+    let mut element = if sql_type.contains('"') {
+        sql_type.trim()
+    } else {
+        upper.trim()
+    };
+    let mut array_suffix = "";
+    while let Some((base, bound)) = element.strip_suffix(']').and_then(|s| s.rsplit_once('[')) {
+        if !bound.trim().bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        element = base.trim_end();
+        array_suffix = "[]";
+    }
+    if element.contains('"') {
+        return format!("{element}{array_suffix}");
+    }
+    let parts = crate::introspect::split_type_modifier(element);
+    let name = parts.as_ref().map_or(element, |(base, _)| base.as_str());
+    let canonical = match name {
+        "INT" | "INT4" | "SERIAL" | "SERIAL4" => "INTEGER",
+        "INT8" | "BIGSERIAL" | "SERIAL8" => "BIGINT",
+        "INT2" | "SMALLSERIAL" | "SERIAL2" => "SMALLINT",
+        "FLOAT4" => "REAL",
+        "FLOAT8" => "DOUBLE PRECISION",
+        "BOOL" => "BOOLEAN",
+        "CHARACTER VARYING" => "VARCHAR",
+        "CHARACTER" => "CHAR",
+        "BPCHAR" if parts.is_some() => "CHAR",
+        "DECIMAL" => "NUMERIC",
+        "BIT VARYING" => "VARBIT",
+        "TIMESTAMP WITHOUT TIME ZONE" => "TIMESTAMP",
+        "TIMESTAMP WITH TIME ZONE" => "TIMESTAMPTZ",
+        "TIME WITHOUT TIME ZONE" => "TIME",
+        "TIME WITH TIME ZONE" => "TIMETZ",
+        other => other,
+    };
+    let mut result = canonical.to_owned();
+    if let Some((_, modifier)) = &parts {
+        result.push('(');
+        result.extend(modifier.chars().filter(|c| !c.is_whitespace()));
+        if canonical == "NUMERIC" && !modifier.contains(',') {
+            result.push_str(",0");
+        }
+        result.push(')');
+    } else if matches!(canonical, "CHAR" | "BIT") {
+        result.push_str("(1)");
+    }
+    result.push_str(array_suffix);
+    result
 }
 
 // ============================================================================
@@ -534,6 +574,21 @@ mod tests {
         );
         assert_eq!(normalize_sql_type("BOOL", Dialect::Postgres), "BOOLEAN");
         assert_eq!(normalize_sql_type("SERIAL", Dialect::Postgres), "INTEGER");
+        for (reported, declared) in [
+            ("int4[]", "INTEGER[]"),
+            ("float8[][]", "DOUBLE PRECISION[]"),
+            ("character varying(7)[]", "VARCHAR(7)[]"),
+            ("numeric(12, 3)[]", "DECIMAL(12,3)[]"),
+        ] {
+            assert_eq!(
+                normalize_sql_type(reported, Dialect::Postgres),
+                normalize_sql_type(declared, Dialect::Postgres),
+            );
+        }
+        assert_ne!(
+            normalize_sql_type("varchar(7)[]", Dialect::Postgres),
+            normalize_sql_type("varchar(8)[]", Dialect::Postgres),
+        );
     }
 
     #[test]
