@@ -874,3 +874,174 @@ fn sqlite_table_rebuild_preserves_incoming_and_self_references() {
     let ran = run_on_drivers(&cx, &drivers, &ReferencedTableRebuild);
     assert_eq!(ran.len(), 3, "{ran:?}");
 }
+
+/// Explicit AUTOINCREMENT remembers deleted IDs. An ordinary rowid alias
+/// deliberately does not; rebuilding must preserve both allocation modes.
+struct AutoincrementTableRebuild;
+
+impl Scenario for AutoincrementTableRebuild {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        for (explicit, empty) in [(false, false), (false, true), (true, false), (true, true)] {
+            // Apostrophes distinguish identifier quoting from sequence-name
+            // string-literal quoting in the generated preservation statements.
+            let table = unique_table("e2e_allocator's_rows");
+            let quoted = Dialect::Sqlite.quote_identifier(&table);
+            let history = unique_table("e2e_allocator_history");
+            let allocator = if explicit { " AUTOINCREMENT" } else { "" };
+            for sql in [
+                format!(
+                    "CREATE TABLE {quoted} (id INTEGER PRIMARY KEY{allocator}, name TEXT NOT NULL)"
+                ),
+                format!("INSERT INTO {quoted} VALUES (1, 'survivor'), (42, 'deleted')"),
+                format!(
+                    "DELETE FROM {quoted}{}",
+                    if empty { "" } else { " WHERE id=42" }
+                ),
+            ] {
+                expect_outcome(conn.execute(cx, &sql, &[]).await, &format!("{d}: {sql}"));
+            }
+
+            let introspector = Introspector::new(Dialect::Sqlite);
+            let before = expect_outcome(
+                introspector.table_info(cx, conn, &table).await,
+                &format!("{d}: inspect allocator before rebuild"),
+            );
+            assert!(before.has_auto_pk(), "{d}: both key modes auto-assign");
+            assert_eq!(before.sqlite_autoincrement, explicit, "{d}");
+            assert_eq!(before.has_sqlite_autoincrement(), explicit, "{d}");
+            let operation = SchemaOperation::AlterColumnNullable {
+                table: table.clone(),
+                column: before.column("name").unwrap().clone(),
+                from_nullable: false,
+                to_nullable: true,
+                table_info: Some(before),
+            };
+            let ddl = generator_for_dialect(Dialect::Sqlite);
+            let mut migration =
+                Migration::from_operations(&[operation], &*ddl, "preserve rowid allocator");
+            migration.id = "0001_allocator".into();
+
+            // A failure after rebuilding must restore the schema, rows, and
+            // original sequence together, with no applied history entry.
+            let mut failing = migration.clone();
+            failing
+                .up
+                .push_str(";\nSELECT __sqlmodel_allocator_failure__();");
+            let failing_runner = MigrationRunner::new(vec![failing]).table_name(&history);
+            assert!(
+                matches!(failing_runner.migrate(cx, conn).await, Outcome::Err(_)),
+                "{d}: planted failure must reject the migration"
+            );
+            assert_eq!(
+                count(cx, conn, &history, "failed allocator history").await,
+                0,
+                "{d}"
+            );
+            let restored = expect_outcome(
+                introspector.table_info(cx, conn, &table).await,
+                &format!("{d}: inspect failed rebuild restoration"),
+            );
+            assert!(!restored.column("name").unwrap().nullable, "{d}");
+            assert_eq!(restored.sqlite_autoincrement, explicit, "{d}");
+            if explicit {
+                let rows = expect_outcome(
+                    conn.query(
+                        cx,
+                        "SELECT seq FROM sqlite_sequence WHERE name=?1",
+                        &[Value::Text(table.clone())],
+                    )
+                    .await,
+                    &format!("{d}: original high-water mark after failed rebuild"),
+                );
+                assert_eq!(rows.len(), 1, "{d}");
+                assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 42, "{d}");
+            }
+
+            let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+            for (phase, expected_explicit_id) in [("apply", 43), ("rollback", 44)] {
+                if phase == "apply" {
+                    assert_eq!(
+                        expect_outcome(runner.migrate(cx, conn).await, &format!("{d}: apply")),
+                        vec!["0001_allocator"],
+                        "{d}"
+                    );
+                } else {
+                    assert_eq!(
+                        expect_outcome(runner.rollback(cx, conn).await, &format!("{d}: rollback")),
+                        Some("0001_allocator".to_string()),
+                        "{d}"
+                    );
+                }
+                let after = expect_outcome(
+                    introspector.table_info(cx, conn, &table).await,
+                    &format!("{d}: {phase}: introspect"),
+                );
+                assert_eq!(after.sqlite_autoincrement, explicit, "{d}: {phase}");
+                assert_eq!(
+                    after.column("name").unwrap().nullable,
+                    phase == "apply",
+                    "{d}"
+                );
+                assert_eq!(
+                    count(cx, conn, &quoted, "surviving allocator rows").await,
+                    if empty { 0 } else { 1 },
+                    "{d}: {phase}"
+                );
+                expect_outcome(
+                    conn.execute(
+                        cx,
+                        &format!("INSERT INTO {quoted} (name) VALUES ('probe')"),
+                        &[],
+                    )
+                    .await,
+                    &format!("{d}: {phase}: allocate a fresh ID"),
+                );
+                let rows = expect_outcome(
+                    conn.query(
+                        cx,
+                        &format!("SELECT id FROM {quoted} WHERE name='probe'"),
+                        &[],
+                    )
+                    .await,
+                    &format!("{d}: {phase}: read allocated ID"),
+                );
+                let expected = if explicit {
+                    expected_explicit_id
+                } else if empty {
+                    1
+                } else {
+                    2
+                };
+                assert_eq!(rows[0].get_as::<i64>(0).unwrap(), expected, "{d}: {phase}");
+                expect_outcome(
+                    conn.execute(cx, &format!("DELETE FROM {quoted} WHERE name='probe'"), &[])
+                        .await,
+                    &format!("{d}: {phase}: remove newly issued ID"),
+                );
+            }
+            for name in [&table, &history] {
+                expect_outcome(
+                    conn.execute(
+                        cx,
+                        &format!("DROP TABLE {}", Dialect::Sqlite.quote_identifier(name)),
+                        &[],
+                    )
+                    .await,
+                    &format!("{d}: cleanup {name}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sqlite_table_rebuild_preserves_autoincrement_history_and_plain_rowid_reuse() {
+    let cx = Cx::for_testing();
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() == Dialect::Sqlite)
+        .collect();
+    let ran = run_on_drivers(&cx, &drivers, &AutoincrementTableRebuild);
+    assert_eq!(ran.len(), 3, "{ran:?}");
+}

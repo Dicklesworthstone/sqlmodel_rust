@@ -1350,6 +1350,7 @@ mod tests {
             check_constraints: Vec::new(),
             indexes: Vec::new(),
             comment: None,
+            sqlite_autoincrement: false,
         };
 
         let ops = vec![crate::diff::SchemaOperation::CreateTable(table)];

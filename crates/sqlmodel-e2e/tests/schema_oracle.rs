@@ -648,6 +648,7 @@ fn generate_table(rng: &mut Lcg, _case: usize, name: &str) -> TableInfo {
         check_constraints: Vec::new(),
         indexes,
         comment: None,
+        sqlite_autoincrement: false,
     }
 }
 

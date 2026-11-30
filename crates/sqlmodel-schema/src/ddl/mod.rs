@@ -115,8 +115,8 @@ fn format_column_def(col: &ColumnInfo, dialect: Dialect) -> String {
     // Auto-increment handling varies by dialect
     match dialect {
         Dialect::Sqlite => {
-            // SQLite: INTEGER PRIMARY KEY implies AUTOINCREMENT
-            // Explicit AUTOINCREMENT keyword is rarely needed
+            // Rowid assignment and explicit AUTOINCREMENT are distinct.
+            // The table generator preserves the latter using TableInfo.
         }
         Dialect::Mysql => {
             if col.auto_increment {
@@ -206,13 +206,24 @@ fn generate_create_table_with_if_not_exists(
 
     let mut parts = Vec::new();
 
+    let sqlite_autoincrement_pk = if dialect == Dialect::Sqlite && table.has_sqlite_autoincrement()
+    {
+        Some(table.primary_key[0].as_str())
+    } else {
+        None
+    };
+
     // Column definitions
     for col in &table.columns {
-        parts.push(format!("  {}", format_column_def(col, dialect)));
+        let mut definition = format_column_def(col, dialect);
+        if sqlite_autoincrement_pk == Some(col.name.as_str()) {
+            definition.push_str(" PRIMARY KEY AUTOINCREMENT");
+        }
+        parts.push(format!("  {definition}"));
     }
 
     // Primary key constraint (if not embedded in column definition)
-    if !table.primary_key.is_empty() {
+    if !table.primary_key.is_empty() && sqlite_autoincrement_pk.is_none() {
         let pk_cols: Vec<String> = table
             .primary_key
             .iter()
@@ -428,6 +439,7 @@ mod tests {
             check_constraints: Vec::new(),
             indexes: Vec::new(),
             comment: None,
+            sqlite_autoincrement: false,
         }
     }
 

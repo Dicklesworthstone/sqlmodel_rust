@@ -57,6 +57,7 @@ pub fn user_table_info() -> TableInfo {
             primary: false,
         }],
         comment: None,
+        sqlite_autoincrement: false,
     }
 }
 
@@ -89,6 +90,7 @@ pub fn posts_table_info() -> TableInfo {
             primary: false,
         }],
         comment: None,
+        sqlite_autoincrement: false,
     }
 }
 

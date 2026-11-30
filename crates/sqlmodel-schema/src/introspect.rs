@@ -199,6 +199,11 @@ pub struct TableInfo {
     pub indexes: Vec<IndexInfo>,
     /// Table comment (if any)
     pub comment: Option<String>,
+    /// Whether SQLite declared the primary key with explicit `AUTOINCREMENT`.
+    ///
+    /// This is distinct from `ColumnInfo::auto_increment`, which also reports
+    /// implicit rowid assignment for an ordinary `INTEGER PRIMARY KEY`.
+    pub sqlite_autoincrement: bool,
 }
 
 impl TableInfo {
@@ -213,6 +218,16 @@ impl TableInfo {
             && self
                 .column(&self.primary_key[0])
                 .is_some_and(|c| c.auto_increment)
+    }
+
+    /// Whether this table retains SQLite's non-reusing rowid allocator.
+    /// Changing or removing the integer primary key removes that allocator.
+    pub fn has_sqlite_autoincrement(&self) -> bool {
+        self.sqlite_autoincrement
+            && self.has_auto_pk()
+            && self
+                .column(&self.primary_key[0])
+                .is_some_and(|column| column.sql_type.trim().eq_ignore_ascii_case("INTEGER"))
     }
 }
 
@@ -402,12 +417,13 @@ impl Introspector {
             Dialect::Postgres => (unique_constraints, indexes),
         };
 
-        let check_constraints = match self.check_constraints(cx, conn, table_name).await {
-            Outcome::Ok(checks) => checks,
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
-        };
+        let (check_constraints, sqlite_autoincrement) =
+            match self.table_constraints(cx, conn, table_name).await {
+                Outcome::Ok(constraints) => constraints,
+                Outcome::Err(e) => return Outcome::Err(e),
+                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+                Outcome::Panicked(p) => return Outcome::Panicked(p),
+            };
 
         let comment = match self.table_comment(cx, conn, table_name).await {
             Outcome::Ok(comment) => comment,
@@ -425,6 +441,7 @@ impl Introspector {
             check_constraints,
             indexes,
             comment,
+            sqlite_autoincrement,
         })
     }
 
@@ -745,25 +762,31 @@ impl Introspector {
     // Foreign Key Introspection
     // ========================================================================
 
-    async fn check_constraints<C: Connection>(
+    async fn table_constraints<C: Connection>(
         &self,
         cx: &Cx,
         conn: &C,
         table_name: &str,
-    ) -> Outcome<Vec<CheckConstraintInfo>, Error> {
+    ) -> Outcome<(Vec<CheckConstraintInfo>, bool), Error> {
         match self.dialect {
-            Dialect::Sqlite => self.sqlite_check_constraints(cx, conn, table_name).await,
-            Dialect::Postgres => self.postgres_check_constraints(cx, conn, table_name).await,
-            Dialect::Mysql => self.mysql_check_constraints(cx, conn, table_name).await,
+            Dialect::Sqlite => self.sqlite_table_constraints(cx, conn, table_name).await,
+            Dialect::Postgres => self
+                .postgres_check_constraints(cx, conn, table_name)
+                .await
+                .map(|checks| (checks, false)),
+            Dialect::Mysql => self
+                .mysql_check_constraints(cx, conn, table_name)
+                .await
+                .map(|checks| (checks, false)),
         }
     }
 
-    async fn sqlite_check_constraints<C: Connection>(
+    async fn sqlite_table_constraints<C: Connection>(
         &self,
         cx: &Cx,
         conn: &C,
         table_name: &str,
-    ) -> Outcome<Vec<CheckConstraintInfo>, Error> {
+    ) -> Outcome<(Vec<CheckConstraintInfo>, bool), Error> {
         let sql = "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1";
         let rows = match conn
             .query(
@@ -787,8 +810,11 @@ impl Introspector {
         });
 
         match create_sql {
-            Some(sql) => Outcome::Ok(extract_sqlite_check_constraints(&sql)),
-            None => Outcome::Ok(Vec::new()),
+            Some(sql) => Outcome::Ok((
+                extract_sqlite_check_constraints(&sql),
+                sqlite_uses_autoincrement(&sql),
+            )),
+            None => Outcome::Ok((Vec::new(), false)),
         }
     }
 
@@ -1431,6 +1457,10 @@ fn mark_sqlite_rowid_alias(columns: &mut [ColumnInfo]) {
     }
 }
 
+fn sqlite_uses_autoincrement(create_table_sql: &str) -> bool {
+    sqlite_tokens(create_table_sql).any(|(_, token)| token.eq_ignore_ascii_case("AUTOINCREMENT"))
+}
+
 fn extract_sqlite_check_constraints(create_table_sql: &str) -> Vec<CheckConstraintInfo> {
     let tokens: Vec<_> = sqlite_tokens(create_table_sql).collect();
     let mut checks = Vec::new();
@@ -1656,11 +1686,44 @@ mod tests {
             check_constraints: Vec::new(),
             indexes: Vec::new(),
             comment: None,
+            sqlite_autoincrement: false,
         };
 
         assert!(table.column("id").is_some());
         assert!(table.column("nonexistent").is_none());
         assert!(table.has_auto_pk());
+        assert!(!table.has_sqlite_autoincrement());
+        let mut explicit = table;
+        explicit.sqlite_autoincrement = true;
+        assert!(explicit.has_sqlite_autoincrement());
+        let mut other = explicit.columns[0].clone();
+        other.name = "replacement".to_string();
+        other.auto_increment = false;
+        explicit.columns.push(other);
+        explicit.primary_key = vec!["replacement".to_string()];
+        assert!(!explicit.has_sqlite_autoincrement());
+        explicit.primary_key.clear();
+        assert!(!explicit.has_sqlite_autoincrement());
+    }
+
+    #[test]
+    fn sqlite_explicit_autoincrement_ignores_quoted_text_and_comments() {
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT)",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY /* allocator */ autoincrement)",
+        ] {
+            assert!(sqlite_uses_autoincrement(sql), "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT DEFAULT 'AUTOINCREMENT')",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY /* AUTOINCREMENT */)",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY -- AUTOINCREMENT\n)",
+            "CREATE TABLE \"AUTOINCREMENT\" (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, [AUTOINCREMENT] TEXT)",
+        ] {
+            assert!(!sqlite_uses_autoincrement(sql), "{sql}");
+        }
     }
 
     #[test]

@@ -353,6 +353,27 @@ fn sqlite_recreate_table(
         quote_identifier(table_name, Dialect::Sqlite)
     ));
 
+    if new_table.has_sqlite_autoincrement() {
+        // Copying surviving rows alone forgets IDs that were already issued
+        // and then deleted. Preserve the allocator's high-water mark before
+        // DROP removes the original sqlite_sequence row. RENAME will move
+        // the replacement's sequence entry to the public table name.
+        let old_name = table_name.replace('\'', "''");
+        let new_name = replacement_name.replace('\'', "''");
+        stmts.push(format!(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, \
+             COALESCE((SELECT seq FROM sqlite_sequence WHERE name = '{old_name}'), 0)) \
+             WHERE name = '{new_name}'"
+        ));
+        // An empty table may not have a replacement sequence row yet.
+        stmts.push(format!(
+            "INSERT INTO sqlite_sequence (name, seq) \
+             SELECT '{new_name}', seq FROM sqlite_sequence \
+             WHERE name = '{old_name}' AND NOT EXISTS \
+             (SELECT 1 FROM sqlite_sequence WHERE name = '{new_name}')"
+        ));
+    }
+
     stmts.push(generate_drop_table(table_name, Dialect::Sqlite));
     stmts.push(generate_rename_table(
         replacement_name,
@@ -687,6 +708,7 @@ mod tests {
             check_constraints: Vec::new(),
             indexes: Vec::new(),
             comment: None,
+            sqlite_autoincrement: false,
         }
     }
 
@@ -885,6 +907,46 @@ mod tests {
 
         assert_eq!(stmts.len(), 1);
         assert!(stmts[0].contains("RENAME COLUMN"));
+    }
+
+    #[test]
+    fn rebuild_preserves_only_explicit_autoincrement_and_escapes_sequence_names() {
+        let mut table = make_table(
+            "owner's_records",
+            vec![
+                make_column("id", "INTEGER", false),
+                make_column("name", "TEXT", false),
+            ],
+            vec!["id"],
+        );
+        table.columns[0].auto_increment = true;
+        for explicit in [false, true] {
+            table.sqlite_autoincrement = explicit;
+            let stmts = sqlite_alter_column_nullable_recreate(&table, "name", true);
+            let create = stmts
+                .iter()
+                .find(|sql| sql.starts_with("CREATE TABLE"))
+                .unwrap();
+            assert_eq!(create.contains("AUTOINCREMENT"), explicit);
+            let sequence: Vec<_> = stmts
+                .iter()
+                .enumerate()
+                .filter(|(_, sql)| sql.contains("sqlite_sequence"))
+                .collect();
+            assert_eq!(sequence.len(), if explicit { 2 } else { 0 });
+            let drop = stmts
+                .iter()
+                .position(|sql| sql.starts_with("DROP TABLE"))
+                .unwrap();
+            for (index, sql) in sequence {
+                assert!(index < drop, "sequence must be copied before DROP: {sql}");
+                assert!(sql.contains("name = 'owner''s_records'"), "{sql}");
+            }
+            if explicit {
+                assert_eq!(create.matches("PRIMARY KEY").count(), 1);
+                assert!(create.contains("\"id\" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT"));
+            }
+        }
     }
 
     #[test]
