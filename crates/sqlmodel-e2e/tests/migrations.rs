@@ -203,8 +203,59 @@ impl Scenario for Migrations {
             );
         }
 
+        // A generated migration that drops data cannot undo only its rename
+        // and then erase the history of both operations.
+        let obsolete = unique_table("e2e_mig_obsolete");
+        let renamed = unique_table("e2e_mig_renamed");
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("CREATE TABLE {} (id INTEGER)", q(&obsolete)),
+                &[],
+            )
+            .await,
+            "create obsolete table",
+        );
+        let mut irreversible = Migration::from_operations(
+            &[
+                SchemaOperation::DropTable(obsolete),
+                SchemaOperation::RenameTable {
+                    from: gadgets.clone(),
+                    to: renamed.clone(),
+                },
+            ],
+            &*generator_for_dialect(driver.dialect()),
+            "remove obsolete table and rename gadgets",
+        );
+        irreversible.id = "0004_irreversible".into();
+        let mut migrations = runner_migrations(&widgets, &gadgets, &q);
+        migrations.push(irreversible);
+        let runner = MigrationRunner::new(migrations).table_name(&tracking);
+        expect_outcome(
+            runner.migrate(cx, conn).await,
+            "apply irreversible migration",
+        );
+        match runner.rollback(cx, conn).await {
+            Outcome::Err(error) => {
+                assert!(error.to_string().contains("has no inverse"), "{d}: {error}")
+            }
+            other => panic!("{d}: expected irreversible migration error, got {other:?}"),
+        }
+        assert_eq!(
+            recorded_ids(cx, conn, &tracking)
+                .await
+                .last()
+                .map(String::as_str),
+            Some("0004_irreversible")
+        );
+        expect_outcome(
+            conn.query(cx, &format!("SELECT id FROM {}", q(&renamed)), &[])
+                .await,
+            "the reversible portion of a refused rollback must not run",
+        );
+
         // cleanup
-        for t in [&gadgets, &widgets, &tracking] {
+        for t in [&renamed, &widgets, &tracking] {
             expect_outcome(
                 conn.execute(cx, &format!("DROP TABLE {}", q(t)), &[]).await,
                 &format!("{d}: drop {t}"),

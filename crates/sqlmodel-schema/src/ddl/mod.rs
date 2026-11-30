@@ -16,6 +16,10 @@ pub use sqlite::SqliteDdlGenerator;
 /// hand-written scripts that intentionally commit between statements.
 pub(crate) const SQLITE_REBUILD_BEGIN: &str = "BEGIN /* sqlmodel:sqlite-rebuild:v1 */";
 
+/// Kept in the generated script so exporting and reloading a migration retain
+/// the failure. Standalone execution also fails before changing the schema.
+pub(crate) const IRREVERSIBLE_DOWN: &str = "SELECT __sqlmodel_no_automatic_rollback__()";
+
 use crate::diff::SchemaOperation;
 use crate::introspect::{
     ColumnInfo, Dialect, ForeignKeyInfo, IndexInfo, TableInfo, UniqueConstraintInfo,
@@ -39,13 +43,17 @@ pub trait DdlGenerator {
     /// Generate rollback DDL statements (inverse operations).
     ///
     /// Returns statements in reverse order, suitable for undoing the original operations.
-    /// Operations without an inverse (like DROP TABLE) are skipped.
+    /// If an operation lacks an inverse, emit a single refusal instead of a
+    /// partial down script that would leave the schema ahead of its history.
     fn generate_rollback(&self, ops: &[SchemaOperation]) -> Vec<String> {
-        ops.iter()
-            .rev()
-            .filter_map(|op| op.inverse())
-            .flat_map(|op| self.generate(&op))
-            .collect()
+        let mut statements = Vec::new();
+        for op in ops.iter().rev() {
+            let Some(inverse) = op.inverse() else {
+                return vec![IRREVERSIBLE_DOWN.to_owned()];
+            };
+            statements.extend(self.generate(&inverse));
+        }
+        statements
     }
 }
 

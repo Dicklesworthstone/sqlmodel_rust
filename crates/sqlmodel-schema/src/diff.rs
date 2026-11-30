@@ -264,7 +264,20 @@ impl SchemaOperation {
                     table_info: self.table_info_after(),
                 })
             }
-            SchemaOperation::DropForeignKey { .. } => None,
+            SchemaOperation::DropForeignKey {
+                table,
+                name,
+                table_info,
+            } => table_info
+                .as_ref()?
+                .foreign_keys
+                .iter()
+                .find(|fk| fk_effective_name(table, fk) == *name)
+                .map(|fk| SchemaOperation::AddForeignKey {
+                    table: table.clone(),
+                    fk: fk.clone(),
+                    table_info: self.table_info_after(),
+                }),
             SchemaOperation::AddUnique {
                 table, constraint, ..
             } => Some(SchemaOperation::DropUnique {
@@ -272,7 +285,20 @@ impl SchemaOperation {
                 name: unique_effective_name(table, constraint),
                 table_info: self.table_info_after(),
             }),
-            SchemaOperation::DropUnique { .. } => None,
+            SchemaOperation::DropUnique {
+                table,
+                name,
+                table_info,
+            } => table_info
+                .as_ref()?
+                .unique_constraints
+                .iter()
+                .find(|constraint| unique_effective_name(table, constraint) == *name)
+                .map(|constraint| SchemaOperation::AddUnique {
+                    table: table.clone(),
+                    constraint: constraint.clone(),
+                    table_info: self.table_info_after(),
+                }),
             SchemaOperation::CreateIndex { table, index } => Some(SchemaOperation::DropIndex {
                 table: table.clone(),
                 name: index.name.clone(),

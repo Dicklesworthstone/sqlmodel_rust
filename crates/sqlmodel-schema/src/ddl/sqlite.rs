@@ -27,11 +27,15 @@ impl DdlGenerator for SqliteDdlGenerator {
                 // For SQLite, implement UNIQUE constraints via named UNIQUE indexes so they can
                 // be dropped later without requiring table recreation.
                 let mut base = table.clone();
-                base.unique_constraints.clear();
+                keep_inline_uniques(&mut base);
 
                 let mut stmts = vec![generate_create_table(&base, Dialect::Sqlite)];
 
-                for uk in &table.unique_constraints {
+                for uk in table
+                    .unique_constraints
+                    .iter()
+                    .filter(|uk| !is_inline_unique(uk))
+                {
                     let cols: Vec<String> = uk
                         .columns
                         .iter()
@@ -203,6 +207,31 @@ impl DdlGenerator for SqliteDdlGenerator {
 
             // Unique Constraints
             SchemaOperation::AddUnique {
+                table,
+                constraint,
+                table_info,
+            } if is_inline_unique(constraint) => {
+                // SQLite owns sqlite_autoindex_* names. Restoring this kind
+                // of UNIQUE requires an inline clause on a rebuilt table.
+                if let Some(snapshot) = table_info {
+                    let mut restored = snapshot.clone();
+                    restored.unique_constraints.push(constraint.clone());
+                    let cols: Vec<_> = restored
+                        .columns
+                        .iter()
+                        .map(|col| quote_identifier(&col.name, Dialect::Sqlite))
+                        .collect();
+                    let replacement =
+                        format!("__sqlmodel_new_{}_add_unique", sanitize_temp_ident(table));
+                    sqlite_recreate_table(&restored, &replacement, &cols, &cols)
+                } else {
+                    vec![format!(
+                        "SELECT __sqlmodel_error__('SQLite ADD UNIQUE autoindex requires table_info: {}')",
+                        sanitize_temp_ident(table)
+                    )]
+                }
+            }
+            SchemaOperation::AddUnique {
                 table, constraint, ..
             } => {
                 // SQLite: Create a unique index instead
@@ -276,6 +305,21 @@ fn sanitize_temp_ident(s: &str) -> String {
     out
 }
 
+fn is_inline_unique(constraint: &UniqueConstraintInfo) -> bool {
+    constraint
+        .name
+        .as_deref()
+        .is_some_and(|name| name.starts_with("sqlite_autoindex_"))
+}
+
+fn keep_inline_uniques(table: &mut TableInfo) {
+    table.unique_constraints.retain(is_inline_unique);
+    for constraint in &mut table.unique_constraints {
+        // The autoindex name identifies the backing index, not the SQL constraint.
+        constraint.name = None;
+    }
+}
+
 fn sqlite_recreate_table(
     new_table: &TableInfo,
     replacement_name: &str,
@@ -284,11 +328,11 @@ fn sqlite_recreate_table(
 ) -> Vec<String> {
     let table_name = new_table.name.as_str();
 
-    // For SQLite we intentionally implement unique constraints via named unique indexes
-    // (not table-level UNIQUE constraints) so we can DROP them later without table recreation.
+    // Rebuild constraint-backed autoindexes inline. Independently named
+    // indexes are created after the old table relinquishes their names.
     let mut create_table = new_table.clone();
     create_table.name = replacement_name.to_string();
-    create_table.unique_constraints.clear();
+    keep_inline_uniques(&mut create_table);
 
     // Never rename the original table out of the way. Since SQLite 3.26,
     // RENAME rewrites incoming foreign keys even with foreign_keys=OFF,
@@ -316,7 +360,11 @@ fn sqlite_recreate_table(
         Dialect::Sqlite,
     ));
 
-    for uk in &new_table.unique_constraints {
+    for uk in new_table
+        .unique_constraints
+        .iter()
+        .filter(|uk| !is_inline_unique(uk))
+    {
         let cols: Vec<String> = uk
             .columns
             .iter()
@@ -959,6 +1007,76 @@ mod tests {
 
         let stmts = ddl.generate_all(&ops);
         assert_eq!(stmts.len(), 2);
+    }
+
+    #[test]
+    fn rollback_restores_foreign_keys_and_constraint_backed_uniqueness() {
+        let mut table = make_table(
+            "children",
+            vec![
+                make_column("id", "INTEGER", false),
+                make_column("parent", "INTEGER", false),
+            ],
+            vec!["id"],
+        );
+        table.foreign_keys.push(ForeignKeyInfo {
+            name: None,
+            column: "parent".into(),
+            foreign_table: "parents".into(),
+            foreign_column: "id".into(),
+            on_delete: Some("CASCADE".into()),
+            on_update: None,
+        });
+        table.unique_constraints.push(UniqueConstraintInfo {
+            name: Some("sqlite_autoindex_children_1".into()),
+            columns: vec!["parent".into()],
+        });
+        let fk_drop = SchemaOperation::DropForeignKey {
+            table: table.name.clone(),
+            name: "fk_children_parent".into(),
+            table_info: Some(table),
+        };
+        let Some(SchemaOperation::AddForeignKey {
+            fk,
+            table_info: Some(after_fk),
+            ..
+        }) = fk_drop.inverse()
+        else {
+            panic!("missing FK inverse");
+        };
+        assert!(after_fk.foreign_keys.is_empty());
+        assert_eq!(fk.on_delete.as_deref(), Some("CASCADE"));
+        let unique_drop = SchemaOperation::DropUnique {
+            table: after_fk.name.clone(),
+            name: "sqlite_autoindex_children_1".into(),
+            table_info: Some(after_fk),
+        };
+        let ddl = SqliteDdlGenerator;
+        let down = ddl.generate_rollback(&[fk_drop, unique_drop]).join(";\n");
+        assert!(down.contains("UNIQUE (\"parent\")"), "{down}");
+        assert!(
+            down.contains("REFERENCES \"parents\"(\"id\") ON DELETE CASCADE"),
+            "{down}"
+        );
+        assert!(
+            !down.contains("CREATE UNIQUE INDEX \"sqlite_autoindex_"),
+            "{down}"
+        );
+    }
+
+    #[test]
+    fn missing_inverse_never_emits_a_partial_rollback() {
+        let rename = SchemaOperation::RenameTable {
+            from: "old".into(),
+            to: "new".into(),
+        };
+        let drop = SchemaOperation::DropTable("removed".into());
+        for ops in [[drop.clone(), rename.clone()], [rename, drop]] {
+            assert_eq!(
+                SqliteDdlGenerator.generate_rollback(&ops),
+                [super::super::IRREVERSIBLE_DOWN]
+            );
+        }
     }
 
     #[test]

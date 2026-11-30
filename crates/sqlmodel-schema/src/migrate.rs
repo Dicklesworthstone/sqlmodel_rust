@@ -6,7 +6,7 @@
 //! - Running migrations against a database
 //! - Tracking applied migrations
 
-use crate::ddl::{DdlGenerator, SQLITE_REBUILD_BEGIN};
+use crate::ddl::{DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN};
 use crate::diff::SchemaOperation;
 use asupersync::{Cx, Outcome};
 use sqlmodel_core::{
@@ -762,6 +762,15 @@ impl MigrationRunner {
         let direction_kind = direction;
         let direction = direction.name();
         let statements = split_statements(script);
+        if matches!(direction_kind, ScriptDirection::Down)
+            && statements
+                .iter()
+                .any(|s| without_leading_comments(s).trim() == IRREVERSIBLE_DOWN)
+        {
+            return Outcome::Err(Error::Custom(format!(
+                "migration `{id}` cannot be rolled back automatically: at least one schema operation has no inverse"
+            )));
+        }
         let rebuild_body = if conn.dialect() == sqlmodel_core::Dialect::Sqlite {
             match sqlite_rebuild_body(&statements) {
                 Ok(body) => body,
