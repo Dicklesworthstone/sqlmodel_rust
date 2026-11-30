@@ -1400,25 +1400,18 @@ impl PgAsyncConnection {
     ) -> Outcome<PgQueryResult, Error> {
         let mut param_values = Vec::with_capacity(params.len());
 
-        for (i, v) in params.iter().enumerate() {
+        for v in params {
             if matches!(v, Value::Null) {
                 param_values.push(None);
                 continue;
             }
+            // Bind uses text format, and Parse has already established the
+            // destination types. The Value's default Parse OID need not match:
+            // text can bind to VARCHAR and integer widths can differ. Let the
+            // server's type input functions enforce syntax, range and domain
+            // constraints instead of rejecting otherwise valid values here.
             match encode_value(v, Format::Text) {
-                Ok((bytes, oid)) => {
-                    let expected = meta.param_type_oids.get(i).copied().unwrap_or(0);
-                    if expected != 0 && expected != oid {
-                        return Outcome::Err(query_error_msg(
-                            format!(
-                                "Prepared statement param {} expects type OID {}, got {}",
-                                i + 1,
-                                expected,
-                                oid
-                            ),
-                            QueryErrorKind::Database,
-                        ));
-                    }
+                Ok((bytes, _)) => {
                     param_values.push(Some(bytes));
                 }
                 Err(e) => return Outcome::Err(e),
@@ -3110,6 +3103,194 @@ mod tests {
                 server.join().expect("server observed connection cleanup");
             });
         }
+    }
+
+    #[test]
+    fn prepared_text_bindings_follow_server_types_and_preserve_server_errors() {
+        const SQL: &str =
+            "INSERT INTO bound_values (label, number) VALUES ($1, $2) RETURNING number";
+
+        fn send_frame(stream: &mut ServerStream, tag: u8, payload: &[u8]) {
+            let mut frame = vec![tag];
+            frame.extend_from_slice(&u32::try_from(payload.len() + 4).unwrap().to_be_bytes());
+            frame.extend_from_slice(payload);
+            stream
+                .write_all(&frame)
+                .expect("write scripted backend frame");
+        }
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let config = PgConfig::new("127.0.0.1", "test", "test")
+            .port(listener.local_addr().unwrap().port())
+            .ssl_mode(SslMode::Disable);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let (_, startup) = read_server_frame(&mut stream, false);
+            assert!(startup.starts_with(&PROTOCOL_VERSION.to_be_bytes()));
+            stream
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .unwrap();
+
+            let (tag, parse) = read_server_frame(&mut stream, true);
+            assert_eq!(tag, Some(b'P'));
+            let name_end = parse.iter().position(|byte| *byte == 0).unwrap();
+            let statement_name = &parse[..name_end];
+            assert_eq!(
+                &parse[name_end + 1..name_end + 1 + SQL.len()],
+                SQL.as_bytes()
+            );
+            assert_eq!(&parse[name_end + 1 + SQL.len()..], &[0, 0, 0]);
+            let (tag, describe) = read_server_frame(&mut stream, true);
+            assert_eq!(tag, Some(b'D'));
+            let mut expected_describe = vec![b'S'];
+            expected_describe.extend_from_slice(statement_name);
+            expected_describe.push(0);
+            assert_eq!(describe, expected_describe);
+            assert_eq!(read_server_frame(&mut stream, true), (Some(b'S'), vec![]));
+
+            let mut row_description = vec![0, 1];
+            row_description.extend_from_slice(b"number\0");
+            row_description.extend_from_slice(&0_u32.to_be_bytes());
+            row_description.extend_from_slice(&0_u16.to_be_bytes());
+            row_description.extend_from_slice(&crate::types::oid::INT4.to_be_bytes());
+            row_description.extend_from_slice(&4_i16.to_be_bytes());
+            row_description.extend_from_slice(&(-1_i32).to_be_bytes());
+            row_description.extend_from_slice(&0_u16.to_be_bytes());
+            let mut parameter_description = vec![0, 2];
+            parameter_description.extend_from_slice(&crate::types::oid::VARCHAR.to_be_bytes());
+            parameter_description.extend_from_slice(&crate::types::oid::INT4.to_be_bytes());
+            send_frame(&mut stream, b'1', &[]);
+            send_frame(&mut stream, b't', &parameter_description);
+            send_frame(&mut stream, b'T', &row_description);
+            send_frame(&mut stream, b'Z', b"I");
+
+            for (case, (label, number)) in [
+                (Some("first"), "7"),
+                (Some("invalid"), "not-an-integer"),
+                (None, "42"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (tag, bind) = read_server_frame(&mut stream, true);
+                assert_eq!(tag, Some(b'B'), "case {case} must reach the server");
+                let mut expected = vec![0]; // unnamed portal
+                expected.extend_from_slice(statement_name);
+                expected.push(0);
+                expected.extend_from_slice(&1_u16.to_be_bytes());
+                expected.extend_from_slice(&0_u16.to_be_bytes()); // one text format for all params
+                expected.extend_from_slice(&2_u16.to_be_bytes());
+                for value in [label, Some(number)] {
+                    if let Some(value) = value {
+                        expected
+                            .extend_from_slice(&i32::try_from(value.len()).unwrap().to_be_bytes());
+                        expected.extend_from_slice(value.as_bytes());
+                    } else {
+                        expected.extend_from_slice(&(-1_i32).to_be_bytes());
+                    }
+                }
+                expected.extend_from_slice(&0_u16.to_be_bytes()); // text results
+                assert_eq!(bind, expected, "case {case}: exact text Bind payload");
+                assert_eq!(
+                    read_server_frame(&mut stream, true),
+                    (Some(b'D'), b"P\0".to_vec())
+                );
+                assert_eq!(
+                    read_server_frame(&mut stream, true),
+                    (Some(b'E'), vec![0; 5])
+                );
+                assert_eq!(read_server_frame(&mut stream, true), (Some(b'S'), vec![]));
+                if case == 1 {
+                    send_frame(
+                        &mut stream,
+                        b'E',
+                        b"SERROR\0C22P02\0Minvalid input syntax for type integer\0Dscripted type detail\0\0",
+                    );
+                } else {
+                    send_frame(&mut stream, b'2', &[]);
+                    send_frame(&mut stream, b'T', &row_description);
+                    let mut row = vec![0, 1];
+                    row.extend_from_slice(&i32::try_from(number.len()).unwrap().to_be_bytes());
+                    row.extend_from_slice(number.as_bytes());
+                    send_frame(&mut stream, b'D', &row);
+                    send_frame(&mut stream, b'C', b"INSERT 0 1\0");
+                }
+                send_frame(&mut stream, b'Z', b"I");
+            }
+            assert_eq!(read_server_frame(&mut stream, true), (Some(b'X'), vec![]));
+            assert_peer_closed(&mut stream);
+        });
+
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        runtime.block_on(async {
+            let connection = match SharedPgConnection::connect(&cx, config).await {
+                Outcome::Ok(connection) => connection,
+                other => panic!("connect: {other:?}"),
+            };
+            let statement = match connection.prepare(&cx, SQL).await {
+                Outcome::Ok(statement) => statement,
+                other => panic!("prepare: {other:?}"),
+            };
+            assert_eq!(statement.param_count(), 2);
+            assert!(matches!(
+                connection.query_prepared(&cx, &statement, &[Value::Null]).await,
+                Outcome::Err(Error::Query(error)) if error.message.contains("expects 2 params")
+            ));
+            assert!(matches!(
+                connection.execute_prepared(&cx, &statement, &[]).await,
+                Outcome::Err(Error::Query(error)) if error.message.contains("expects 2 params")
+            ));
+
+            let rows = match connection
+                .query_prepared(
+                    &cx,
+                    &statement,
+                    &[Value::Text("first".into()), Value::BigInt(7)],
+                )
+                .await
+            {
+                Outcome::Ok(rows) => rows,
+                other => panic!("text and integer-width compatible Bind: {other:?}"),
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<i64>("number").unwrap(), 7);
+
+            let rejected = connection
+                .query_prepared(
+                    &cx,
+                    &statement,
+                    &[
+                        Value::Text("invalid".into()),
+                        Value::Text("not-an-integer".into()),
+                    ],
+                )
+                .await;
+            let Outcome::Err(Error::Query(error)) = rejected else {
+                panic!("invalid typed input must retain the server error: {rejected:?}");
+            };
+            assert_eq!(error.sqlstate.as_deref(), Some("22P02"));
+            assert_eq!(error.message, "invalid input syntax for type integer");
+            assert_eq!(error.detail.as_deref(), Some("scripted type detail"));
+
+            assert!(
+                matches!(
+                    connection
+                        .execute_prepared(&cx, &statement, &[Value::Null, Value::SmallInt(42)])
+                        .await,
+                    Outcome::Ok(1)
+                ),
+                "a drained server type error must preserve prepared statement reuse"
+            );
+            connection.close(&cx).await.unwrap();
+        });
+        server.join().expect("scripted typed Bind exchange");
     }
 
     #[test]

@@ -330,6 +330,126 @@ fn postgres_insert_and_select_roundtrip() {
 
 #[test]
 #[ignore = "requires SQLMODEL_TEST_POSTGRES_URL (run with -- --ignored)"]
+fn postgres_prepared_bindings_accept_compatible_values_and_reject_invalid_typed_input() {
+    let cfg = common::require_postgres_integration_config();
+    let rt = RuntimeBuilder::current_thread()
+        .build()
+        .expect("create asupersync runtime");
+    let cx = Cx::for_testing();
+
+    rt.block_on(async {
+        let conn = unwrap_outcome(SharedPgConnection::connect(&cx, cfg).await);
+        unwrap_outcome(
+            conn.execute(
+                &cx,
+                "CREATE TEMP TABLE prepared_text_bindings (\
+                 label VARCHAR(8), code CHAR(2), small_number SMALLINT, number INTEGER, \
+                 wide_number BIGINT, amount NUMERIC(10, 2), payload JSON, optional_number INTEGER)",
+                &[],
+            )
+            .await,
+        );
+        let insert = unwrap_outcome(
+            conn.prepare(
+                &cx,
+                "INSERT INTO prepared_text_bindings VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                 RETURNING label, code, small_number, number, wide_number, \
+                 amount::text AS amount_text, payload::text AS payload_text, optional_number",
+            )
+            .await,
+        );
+        assert_eq!(insert.param_count(), 8);
+        let params = vec![
+            Value::Text("original".into()),
+            Value::Text("ab".into()),
+            Value::BigInt(123),
+            Value::SmallInt(456),
+            Value::Int(789),
+            Value::Decimal("12.50".into()),
+            Value::Json(serde_json::json!({"prepared": true})),
+            Value::Null,
+        ];
+        let rows = unwrap_outcome(conn.query_prepared(&cx, &insert, &params).await);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.get_named::<String>("label").unwrap(), "original");
+        assert_eq!(row.get_named::<String>("code").unwrap(), "ab");
+        assert_eq!(row.get_named::<i64>("small_number").unwrap(), 123);
+        assert_eq!(row.get_named::<i64>("number").unwrap(), 456);
+        assert_eq!(row.get_named::<i64>("wide_number").unwrap(), 789);
+        assert_eq!(row.get_named::<String>("amount_text").unwrap(), "12.50");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &row.get_named::<String>("payload_text").unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({"prepared": true})
+        );
+        assert_eq!(
+            row.get_named::<Option<i64>>("optional_number").unwrap(),
+            None
+        );
+
+        let update = unwrap_outcome(
+            conn.prepare(
+                &cx,
+                "UPDATE prepared_text_bindings SET label = $1 WHERE number = $2",
+            )
+            .await,
+        );
+        assert_eq!(
+            unwrap_outcome(
+                conn.execute_prepared(
+                    &cx,
+                    &update,
+                    &[Value::Text("updated".into()), Value::BigInt(456)],
+                )
+                .await
+            ),
+            1
+        );
+        let select = unwrap_outcome(
+            conn.prepare(
+                &cx,
+                "SELECT label FROM prepared_text_bindings WHERE number = $1",
+            )
+            .await,
+        );
+
+        for (index, value, sqlstate) in [
+            (2, Value::BigInt(32_768), "22003"),
+            (3, Value::Text("not-an-integer".into()), "22P02"),
+            (0, Value::Text("longer than eight".into()), "22001"),
+        ] {
+            let mut invalid = params.clone();
+            invalid[index] = value;
+            let rejected = conn.query_prepared(&cx, &insert, &invalid).await;
+            let Outcome::Err(Error::Query(error)) = rejected else {
+                panic!("invalid typed input must produce a PostgreSQL error: {rejected:?}");
+            };
+            assert_eq!(error.sqlstate.as_deref(), Some(sqlstate));
+            let rows = unwrap_outcome(
+                conn.query_prepared(&cx, &select, &[Value::BigInt(456)])
+                    .await,
+            );
+            assert_eq!(rows.len(), 1, "a rejected INSERT must not persist a row");
+            assert_eq!(rows[0].get_named::<String>("label").unwrap(), "updated");
+        }
+        assert!(matches!(
+            conn.execute_prepared(&cx, &update, &[Value::Text("short".into())]).await,
+            Outcome::Err(Error::Query(error)) if error.sqlstate.is_none()
+        ));
+        let rows = unwrap_outcome(
+            conn.query(&cx, "SELECT COUNT(*) FROM prepared_text_bindings", &[])
+                .await,
+        );
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 1);
+        conn.close(&cx).await.unwrap();
+    });
+}
+
+#[test]
+#[ignore = "requires SQLMODEL_TEST_POSTGRES_URL (run with -- --ignored)"]
 fn postgres_transaction_rollback_discards_changes() {
     let cfg = common::require_postgres_integration_config();
 
