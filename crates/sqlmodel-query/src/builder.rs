@@ -303,7 +303,11 @@ fn split_explicit_joined_sets<M: Model>(
 
 /// Match exactly one complete model identity. The public SQL builders are
 /// infallible, so an instance without a usable identity must match zero rows.
-fn model_key_predicate(columns: &[&str], values: Vec<Value>, table: Option<&str>) -> Expr {
+fn model_key_predicate(
+    columns: &[&str],
+    values: Vec<Value>,
+    table: Option<(&str, Dialect)>,
+) -> Expr {
     if columns.len() != values.len()
         || values
             .iter()
@@ -316,7 +320,13 @@ fn model_key_predicate(columns: &[&str], values: Vec<Value>, table: Option<&str>
         .zip(values)
         .map(|(&column, value)| {
             let expr = match table {
-                Some(table) => Expr::qualified(table, column),
+                // Model table names may include a schema. The expression API's
+                // qualifier is a single name (including aliases with dots).
+                Some((table, dialect)) => Expr::raw(format!(
+                    "{}.{}",
+                    dialect.quote_table(table),
+                    dialect.quote_identifier(column)
+                )),
                 None => Expr::col(column),
             };
             expr.eq(value)
@@ -3266,7 +3276,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         let filter = Where::new(model_key_predicate(
             pk_cols,
             pk_vals.clone(),
-            Some(M::TABLE_NAME),
+            Some((M::TABLE_NAME, dialect)),
         ));
         Ok(JoinedModelUpdate {
             target: build_joined_pk_select_sql::<M>(dialect, Some(&filter), 0)?,
@@ -3928,7 +3938,7 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 Where::new(model_key_predicate(
                     M::PRIMARY_KEY,
                     m.primary_key_value(),
-                    Some(M::TABLE_NAME),
+                    Some((M::TABLE_NAME, dialect)),
                 ))
             })
         });
@@ -4940,6 +4950,23 @@ mod tests {
                 )
             );
             assert_eq!(params, values);
+            let qualified = Where::new(model_key_predicate(
+                &["order"],
+                vec![Value::Int(1)],
+                Some(("school.students", dialect)),
+            ));
+            let (sql, params) = qualified.build_with_dialect(dialect, 0);
+            assert_eq!(
+                sql,
+                format!(
+                    "{}.{}.{} = {}",
+                    dialect.quote_identifier("school"),
+                    dialect.quote_identifier("students"),
+                    dialect.quote_identifier("order"),
+                    dialect.placeholder(1)
+                )
+            );
+            assert_eq!(params, [Value::Int(1)]);
         }
     }
 
