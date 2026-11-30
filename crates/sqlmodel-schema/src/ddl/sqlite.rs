@@ -297,7 +297,7 @@ fn sqlite_recreate_table(
     // drop the original and give the replacement its final name.
     let mut stmts = vec![
         "PRAGMA foreign_keys=OFF".to_string(),
-        "BEGIN".to_string(),
+        super::SQLITE_REBUILD_BEGIN.to_string(),
         super::generate_create_table_with_if_not_exists(&create_table, Dialect::Sqlite, false),
     ];
 

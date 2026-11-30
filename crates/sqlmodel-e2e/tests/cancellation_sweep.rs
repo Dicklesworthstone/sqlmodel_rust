@@ -42,7 +42,10 @@ use sqlmodel_core::{
     Lazy, LinkTableInfo, RelatedMany, RetryPolicy, TransactionOptions, retry_transaction,
 };
 use sqlmodel_e2e::expect_outcome;
-use sqlmodel_schema::{Migration, MigrationRunner, create_all};
+use sqlmodel_schema::diff::SchemaOperation;
+use sqlmodel_schema::{
+    Introspector, Migration, MigrationRunner, create_all, generator_for_dialect,
+};
 use sqlmodel_sqlite::SqliteConnection;
 
 // ---------------------------------------------------------------------------
@@ -274,6 +277,59 @@ async fn schema_state(cx: &Cx, conn: &SqliteConnection) -> Vec<String> {
     rows.iter()
         .map(|r| r.get_as::<String>(0).expect("table name"))
         .collect()
+}
+
+fn rebuild_fixture(foreign_keys: bool, applied: bool) -> Fixture {
+    let mut fixture = Fixture {
+        ddl: vec![
+            if foreign_keys {
+                "PRAGMA foreign_keys=ON"
+            } else {
+                "PRAGMA foreign_keys=OFF"
+            },
+            if applied {
+                "CREATE TABLE e2e_cancel_rebuild (id INTEGER PRIMARY KEY, name TEXT)"
+            } else {
+                "CREATE TABLE e2e_cancel_rebuild (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
+            },
+            "CREATE TABLE e2e_cancel_rebuild_child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES e2e_cancel_rebuild(id))",
+            "CREATE TABLE _sqlmodel_migrations (id VARCHAR(255) PRIMARY KEY, description TEXT NOT NULL, applied_at BIGINT NOT NULL, checksum VARCHAR(64) NOT NULL DEFAULT '')",
+        ],
+        seed: vec![
+            "INSERT INTO e2e_cancel_rebuild VALUES (1, 'retained')",
+            "INSERT INTO e2e_cancel_rebuild_child VALUES (1, 1)",
+        ],
+    };
+    if applied {
+        // An empty checksum is the supported pre-checksum history format.
+        fixture.seed.push(
+            "INSERT INTO _sqlmodel_migrations VALUES ('001_rebuild', 'relax nullability', 1, '')",
+        );
+    }
+    fixture
+}
+
+async fn rebuild_state(cx: &Cx, conn: &SqliteConnection) -> Vec<String> {
+    let mut state = Vec::new();
+    for sql in [
+        "PRAGMA foreign_keys",
+        "SELECT type, name, sql FROM sqlite_master ORDER BY type, name",
+        "SELECT * FROM e2e_cancel_rebuild ORDER BY id",
+        "SELECT * FROM e2e_cancel_rebuild_child ORDER BY id",
+        "SELECT * FROM _sqlmodel_migrations ORDER BY id",
+        "PRAGMA foreign_key_check",
+    ] {
+        let rows = expect_outcome(conn.query(cx, sql, &[]).await, "snapshot rebuild state");
+        state.push(sql.to_string());
+        for row in rows {
+            state.push(format!("{:?}", row.iter().collect::<Vec<_>>()));
+        }
+    }
+    // A leaked transaction can leave the same visible rows as the snapshot.
+    // Verify the connection can begin another transaction after cleanup too.
+    let tx = expect_outcome(conn.begin(cx).await, "begin after rebuild cleanup");
+    expect_outcome(tx.rollback(cx).await, "rollback cleanup probe");
+    state
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +618,53 @@ fn cancellation_sweep_builder_and_schema_ops_on_c_sqlite_memory() {
             async |cx, conn| runner.migrate(cx, conn).await.map(|_| ()),
         )
         .await;
+    });
+}
+
+#[test]
+fn cancellation_sweep_generated_sqlite_rebuild_apply_and_rollback() {
+    let rt = RuntimeBuilder::current_thread()
+        .build()
+        .expect("asupersync runtime");
+    rt.block_on(async {
+        let template_cx = Cx::for_testing();
+        let template = seeded_db(&template_cx, &rebuild_fixture(true, false)).await;
+        let table = expect_outcome(
+            Introspector::new(Dialect::Sqlite)
+                .table_info(&template_cx, &template, "e2e_cancel_rebuild")
+                .await,
+            "introspect cancellation template",
+        );
+        let operation = SchemaOperation::AlterColumnNullable {
+            table: table.name.clone(),
+            column: table.column("name").expect("name column").clone(),
+            from_nullable: false,
+            to_nullable: true,
+            table_info: Some(table),
+        };
+        let ddl = generator_for_dialect(Dialect::Sqlite);
+        let mut migration = Migration::from_operations(&[operation], &*ddl, "relax nullability");
+        migration.id = "001_rebuild".into();
+        let runner = MigrationRunner::new(vec![migration]);
+
+        for foreign_keys in [false, true] {
+            sweep(
+                &format!("generated rebuild apply, foreign_keys={foreign_keys}"),
+                &rebuild_fixture(foreign_keys, false),
+                Oracle::Snapshot,
+                rebuild_state,
+                async |cx, conn| runner.migrate(cx, conn).await.map(|_| ()),
+            )
+            .await;
+            sweep(
+                &format!("generated rebuild rollback, foreign_keys={foreign_keys}"),
+                &rebuild_fixture(foreign_keys, true),
+                Oracle::Snapshot,
+                rebuild_state,
+                async |cx, conn| runner.rollback(cx, conn).await.map(|_| ()),
+            )
+            .await;
+        }
     });
 }
 

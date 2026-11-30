@@ -11,6 +11,11 @@ pub use mysql::MysqlDdlGenerator;
 pub use postgres::PostgresDdlGenerator;
 pub use sqlite::SqliteDdlGenerator;
 
+/// Marks transaction envelopes owned by the SQLite DDL generator. The runner
+/// may combine these into one guarded transaction without changing arbitrary
+/// hand-written scripts that intentionally commit between statements.
+pub(crate) const SQLITE_REBUILD_BEGIN: &str = "BEGIN /* sqlmodel:sqlite-rebuild:v1 */";
+
 use crate::diff::SchemaOperation;
 use crate::introspect::{
     ColumnInfo, Dialect, ForeignKeyInfo, IndexInfo, TableInfo, UniqueConstraintInfo,

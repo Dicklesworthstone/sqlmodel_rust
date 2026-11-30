@@ -13,9 +13,12 @@ use asupersync::Cx;
 use sqlmodel::prelude::*;
 use sqlmodel_e2e::{
     ConnectionPair, DriverUnderTest, Scenario, expect_outcome, open_connection_pair,
-    run_on_every_driver, unique_table,
+    run_on_drivers, run_on_every_driver, unique_table,
 };
-use sqlmodel_schema::MigrationStatus;
+use sqlmodel_schema::diff::SchemaOperation;
+use sqlmodel_schema::{
+    ForeignKeyInfo, Introspector, MigrationStatus, TableInfo, generator_for_dialect,
+};
 
 struct Migrations;
 
@@ -254,6 +257,384 @@ async fn recorded_ids<C: Connection>(cx: &Cx, conn: &C, tracking: &str) -> Vec<S
     rows.iter()
         .map(|r| r.get_as::<String>(0).unwrap())
         .collect()
+}
+
+async fn sqlite_foreign_keys<C: Connection>(cx: &Cx, conn: &C) -> i64 {
+    let rows = expect_outcome(
+        conn.query(cx, "PRAGMA foreign_keys", &[]).await,
+        "read foreign_keys setting",
+    );
+    rows[0]
+        .get_as::<i64>(0)
+        .expect("foreign_keys is an integer")
+}
+
+/// Compare the database's schema, rows, history, and connection setting after
+/// failed migrations. This also detects replacement tables that leaked out of
+/// the guard, instead of merely asking the runner whether it recorded an id.
+async fn sqlite_rebuild_snapshot<C: Connection>(cx: &Cx, conn: &C, tables: &[&str]) -> Vec<String> {
+    let mut snapshot = vec![format!(
+        "foreign_keys={}",
+        sqlite_foreign_keys(cx, conn).await
+    )];
+    let schema = expect_outcome(
+        conn.query(
+            cx,
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+            &[],
+        )
+        .await,
+        "snapshot complete schema",
+    );
+    for row in schema {
+        snapshot.push(format!("schema: {:?}", row.iter().collect::<Vec<_>>()));
+    }
+    for table in tables {
+        let rows = expect_outcome(
+            conn.query(cx, &format!("SELECT * FROM {table} ORDER BY id"), &[])
+                .await,
+            "snapshot table rows",
+        );
+        for row in rows {
+            snapshot.push(format!("{table}: {:?}", row.iter().collect::<Vec<_>>()));
+        }
+    }
+    snapshot
+}
+
+fn default_rebuild(table: TableInfo) -> SchemaOperation {
+    SchemaOperation::AlterColumnDefault {
+        table: table.name.clone(),
+        column: "name".into(),
+        from_default: None,
+        to_default: Some("'new default'".into()),
+        table_info: Some(table),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RebuildFailure {
+    Copy,
+    LaterStatement,
+    History,
+    HistoryForeignKey,
+    ForeignKeyCheck,
+}
+
+struct RebuildFailures;
+
+impl Scenario for RebuildFailures {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        for enabled in [false, true] {
+            for failure in [
+                RebuildFailure::Copy,
+                RebuildFailure::LaterStatement,
+                RebuildFailure::History,
+                RebuildFailure::HistoryForeignKey,
+                RebuildFailure::ForeignKeyCheck,
+            ] {
+                let context = format!("{d}: foreign_keys={enabled}: {failure:?}");
+                let parents = unique_table("e2e_atomic_parents");
+                let items = unique_table("e2e_atomic_items");
+                let history = unique_table("e2e_atomic_history");
+                let parent_id = if matches!(failure, RebuildFailure::ForeignKeyCheck) {
+                    999
+                } else {
+                    1
+                };
+                for sql in [
+                    format!("PRAGMA foreign_keys={}", if enabled { "ON" } else { "OFF" }),
+                    format!("CREATE TABLE {parents} (id INTEGER PRIMARY KEY)"),
+                    format!(
+                        "CREATE TABLE {items} (id INTEGER PRIMARY KEY, name TEXT, parent_id INTEGER)"
+                    ),
+                    format!("INSERT INTO {parents} VALUES (1)"),
+                    format!("INSERT INTO {items} VALUES (1, 'kept', {parent_id}), (2, NULL, 1)"),
+                ] {
+                    expect_outcome(conn.execute(cx, &sql, &[]).await, &context);
+                }
+                let table = expect_outcome(
+                    Introspector::new(Dialect::Sqlite)
+                        .table_info(cx, conn, &items)
+                        .await,
+                    &context,
+                );
+                let operation = match failure {
+                    RebuildFailure::Copy => SchemaOperation::AlterColumnNullable {
+                        table: items.clone(),
+                        column: table.column("name").expect("name column").clone(),
+                        from_nullable: true,
+                        to_nullable: false,
+                        table_info: Some(table),
+                    },
+                    RebuildFailure::ForeignKeyCheck => SchemaOperation::AddForeignKey {
+                        table: items.clone(),
+                        fk: ForeignKeyInfo {
+                            name: None,
+                            column: "parent_id".into(),
+                            foreign_table: parents.clone(),
+                            foreign_column: "id".into(),
+                            on_delete: None,
+                            on_update: None,
+                        },
+                        table_info: Some(table),
+                    },
+                    _ => default_rebuild(table),
+                };
+                let ddl = generator_for_dialect(Dialect::Sqlite);
+                let mut migration =
+                    Migration::from_operations(&[operation], &*ddl, "atomic rebuild failure");
+                migration.id = "0001_rebuild".into();
+                if matches!(failure, RebuildFailure::LaterStatement) {
+                    migration.up.push_str(&format!(
+                        "\nINSERT INTO {} (id) VALUES (1);",
+                        unique_table("e2e_atomic_missing")
+                    ));
+                }
+                if matches!(
+                    failure,
+                    RebuildFailure::History | RebuildFailure::HistoryForeignKey
+                ) {
+                    // The body can finish, but recording its id cannot. DDL
+                    // must still roll back together with all copied rows.
+                    // FK validation must include the history write itself.
+                    let constraint = if matches!(failure, RebuildFailure::History) {
+                        "CHECK (id <> '0001_rebuild')".to_string()
+                    } else {
+                        format!("REFERENCES {parents}(id)")
+                    };
+                    expect_outcome(
+                        conn.execute(
+                            cx,
+                            &format!(
+                                "CREATE TABLE {history} (id VARCHAR(255) PRIMARY KEY \
+                                 {constraint}, description TEXT NOT NULL, \
+                                 applied_at BIGINT NOT NULL, checksum VARCHAR(64) NOT NULL DEFAULT '')"
+                            ),
+                            &[],
+                        )
+                        .await,
+                        &context,
+                    );
+                }
+                let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+                expect_outcome(runner.init(cx, conn).await, &context);
+                let before = sqlite_rebuild_snapshot(cx, conn, &[&parents, &items, &history]).await;
+                match runner.migrate(cx, conn).await {
+                    Outcome::Err(error) => {
+                        if matches!(
+                            failure,
+                            RebuildFailure::ForeignKeyCheck | RebuildFailure::HistoryForeignKey
+                        ) {
+                            assert!(
+                                error.to_string().contains("foreign_key_check"),
+                                "{context}: validation error must identify foreign_key_check: {error}"
+                            );
+                        }
+                    }
+                    other => panic!("{context}: expected migration failure, got {other:?}"),
+                }
+                assert_eq!(
+                    sqlite_rebuild_snapshot(cx, conn, &[&parents, &items, &history]).await,
+                    before,
+                    "{context}: failed rebuild must restore schema, data, history, and FK setting"
+                );
+                let tx = expect_outcome(conn.begin(cx).await, &context);
+                expect_outcome(tx.rollback(cx).await, &context);
+                for table in [&items, &parents, &history] {
+                    expect_outcome(
+                        conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                        &context,
+                    );
+                }
+            }
+        }
+    }
+}
+
+struct MultipleRebuilds;
+
+impl Scenario for MultipleRebuilds {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        for enabled in [false, true] {
+            let first = unique_table("e2e_multi_first");
+            let second = unique_table("e2e_multi_second");
+            let audit = unique_table("e2e_multi_audit");
+            let history = unique_table("e2e_multi_history");
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("PRAGMA foreign_keys={}", if enabled { "ON" } else { "OFF" }),
+                    &[],
+                )
+                .await,
+                d,
+            );
+            let mut operations = Vec::new();
+            for table in [&first, &second] {
+                expect_outcome(
+                    conn.execute(
+                        cx,
+                        &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, name TEXT)"),
+                        &[],
+                    )
+                    .await,
+                    d,
+                );
+                expect_outcome(
+                    conn.execute(cx, &format!("INSERT INTO {table} VALUES (1, 'kept')"), &[])
+                        .await,
+                    d,
+                );
+                operations.push(default_rebuild(expect_outcome(
+                    Introspector::new(Dialect::Sqlite)
+                        .table_info(cx, conn, table)
+                        .await,
+                    d,
+                )));
+            }
+            let ddl = generator_for_dialect(Dialect::Sqlite);
+            let mut migration = Migration::from_operations(&operations, &*ddl, "two rebuilds");
+            migration.id = "0001_multi".into();
+            migration.up.push_str(&format!(
+                "\nCREATE TABLE {audit} (id INTEGER PRIMARY KEY);\nINSERT INTO {audit} VALUES (1);"
+            ));
+            migration.down.push_str(&format!("\nDROP TABLE {audit};"));
+            let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+            assert_eq!(
+                expect_outcome(runner.migrate(cx, conn).await, d),
+                vec!["0001_multi"]
+            );
+            assert_eq!(
+                sqlite_foreign_keys(cx, conn).await,
+                i64::from(enabled),
+                "{d}"
+            );
+            assert_eq!(recorded_ids(cx, conn, &history).await, vec!["0001_multi"]);
+            for table in [&first, &second] {
+                let info = expect_outcome(
+                    Introspector::new(Dialect::Sqlite)
+                        .table_info(cx, conn, table)
+                        .await,
+                    d,
+                );
+                assert_eq!(
+                    info.column("name").unwrap().default.as_deref(),
+                    Some("'new default'"),
+                    "{d}"
+                );
+                let rows = expect_outcome(
+                    conn.query(cx, &format!("SELECT name FROM {table}"), &[])
+                        .await,
+                    d,
+                );
+                assert_eq!(rows[0].get_as::<String>(0).unwrap(), "kept", "{d}");
+            }
+            assert!(
+                expect_outcome(runner.migrate(cx, conn).await, d).is_empty(),
+                "{d}: idempotent rerun"
+            );
+            assert_eq!(
+                sqlite_foreign_keys(cx, conn).await,
+                i64::from(enabled),
+                "{d}: rerun setting"
+            );
+            assert_eq!(
+                expect_outcome(runner.rollback(cx, conn).await, d).as_deref(),
+                Some("0001_multi")
+            );
+            assert_eq!(
+                sqlite_foreign_keys(cx, conn).await,
+                i64::from(enabled),
+                "{d}: rollback setting"
+            );
+            assert!(recorded_ids(cx, conn, &history).await.is_empty(), "{d}");
+            for table in [&first, &second] {
+                let info = expect_outcome(
+                    Introspector::new(Dialect::Sqlite)
+                        .table_info(cx, conn, table)
+                        .await,
+                    d,
+                );
+                assert!(
+                    info.column("name").unwrap().default.is_none(),
+                    "{d}: rollback default"
+                );
+            }
+            let audit_rows = expect_outcome(
+                conn.query(
+                    cx,
+                    "SELECT name FROM sqlite_master WHERE name = ?",
+                    &[Value::Text(audit)],
+                )
+                .await,
+                d,
+            );
+            assert!(audit_rows.is_empty(), "{d}: rollback ordinary statement");
+            for table in [&first, &second, &history] {
+                expect_outcome(
+                    conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                    d,
+                );
+            }
+        }
+
+        // Explicit custom boundaries retain their semantics, including a
+        // commit before a later failure. The leading comment must not cause
+        // the runner to mistakenly nest another transaction around this SQL.
+        let custom = unique_table("e2e_custom_committed");
+        let history = unique_table("e2e_custom_history");
+        let runner = MigrationRunner::new(vec![Migration::new(
+            "0001_custom",
+            "explicit transaction boundaries",
+            format!(
+                "-- deliberately self-managed\nBEGIN; CREATE TABLE {custom} (id INTEGER PRIMARY KEY); \
+                 COMMIT; INSERT INTO {} (id) VALUES (1);",
+                unique_table("e2e_custom_missing")
+            ),
+            "",
+        )]).table_name(&history);
+        assert!(
+            matches!(runner.migrate(cx, conn).await, Outcome::Err(_)),
+            "{d}"
+        );
+        expect_outcome(
+            conn.query(cx, &format!("SELECT id FROM {custom}"), &[])
+                .await,
+            d,
+        );
+        assert!(recorded_ids(cx, conn, &history).await.is_empty(), "{d}");
+        for table in [&custom, &history] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                d,
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_rebuild_failures_restore_schema_data_history_and_foreign_keys() {
+    let cx = Cx::for_testing();
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() == Dialect::Sqlite)
+        .collect();
+    let ran = run_on_drivers(&cx, &drivers, &RebuildFailures);
+    assert_eq!(ran.len(), 3, "{ran:?}");
+}
+
+#[test]
+fn sqlite_generated_rebuilds_apply_and_rollback_as_one_migration() {
+    let cx = Cx::for_testing();
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() == Dialect::Sqlite)
+        .collect();
+    let ran = run_on_drivers(&cx, &drivers, &MultipleRebuilds);
+    assert_eq!(ran.len(), 3, "{ran:?}");
 }
 
 /// Two runners on two connections race to apply the same migrations. Exactly

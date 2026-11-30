@@ -6,7 +6,7 @@
 //! - Running migrations against a database
 //! - Tracking applied migrations
 
-use crate::ddl::DdlGenerator;
+use crate::ddl::{DdlGenerator, SQLITE_REBUILD_BEGIN};
 use crate::diff::SchemaOperation;
 use asupersync::{Cx, Outcome};
 use sqlmodel_core::{
@@ -258,17 +258,115 @@ pub fn split_statements(sql: &str) -> Vec<String> {
 }
 
 /// Whether a top-level statement starts, commits, or rolls back a
-/// transaction itself (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`). A `BEGIN`
+/// transaction itself. A `BEGIN`
 /// inside a dollar-quoted function body is not a top-level statement and
 /// does not count.
 fn statement_controls_transaction(statement: &str) -> bool {
-    let first = statement
-        .trim_start()
-        .split(|c: char| c.is_whitespace() || c == ';')
+    matches!(
+        statement_keyword(statement).as_str(),
+        "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" | "START"
+    )
+}
+
+/// Remove leading comments for statement classification, without changing the
+/// SQL sent to the driver. In particular, a comment before BEGIN must not make
+/// a deliberately self-managed script acquire another transaction.
+fn without_leading_comments(mut statement: &str) -> &str {
+    loop {
+        statement = statement.trim_start();
+        if let Some(comment) = statement.strip_prefix("--") {
+            statement = comment.find(['\r', '\n']).map_or("", |end| &comment[end..]);
+        } else if statement.starts_with("/*") {
+            let bytes = statement.as_bytes();
+            let mut i = 2;
+            let mut depth = 1;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            statement = &statement[i..];
+        } else {
+            return statement;
+        }
+    }
+}
+
+fn statement_keyword(statement: &str) -> String {
+    without_leading_comments(statement)
+        .split(|c: char| !c.is_ascii_alphabetic())
         .next()
         .unwrap_or("")
-        .to_ascii_uppercase();
-    matches!(first.as_str(), "BEGIN" | "COMMIT" | "END" | "ROLLBACK")
+        .to_ascii_uppercase()
+}
+
+/// Strip only explicitly marked generator envelopes, keeping each body's
+/// original statement index for diagnostics. Several rebuilds and ordinary
+/// DDL statements become one migration transaction. Unmarked scripts retain
+/// their transaction boundaries; malformed marked scripts fail before SQL.
+fn sqlite_rebuild_body(statements: &[String]) -> Result<Option<Vec<(usize, &str)>>, &'static str> {
+    if !statements
+        .iter()
+        .any(|statement| without_leading_comments(statement).trim_end() == SQLITE_REBUILD_BEGIN)
+    {
+        return Ok(None);
+    }
+
+    let mut body = Vec::new();
+    let mut i = 0;
+    while i < statements.len() {
+        let statement = without_leading_comments(&statements[i]).trim_end();
+        if statement.eq_ignore_ascii_case("PRAGMA foreign_keys=OFF")
+            && statements.get(i + 1).is_some_and(|next| {
+                without_leading_comments(next).trim_end() == SQLITE_REBUILD_BEGIN
+            })
+        {
+            i += 2;
+            let body_start = i;
+            while i < statements.len()
+                && !without_leading_comments(&statements[i])
+                    .trim_end()
+                    .eq_ignore_ascii_case("COMMIT")
+            {
+                if statement_controls_transaction(&statements[i])
+                    || statement_keyword(&statements[i]) == "PRAGMA"
+                {
+                    return Err("unexpected transaction or PRAGMA statement inside a rebuild");
+                }
+                body.push((i, statements[i].as_str()));
+                i += 1;
+            }
+            if i == body_start {
+                return Err("empty rebuild body");
+            }
+            if i == statements.len()
+                || !statements.get(i + 1).is_some_and(|next| {
+                    without_leading_comments(next)
+                        .trim_end()
+                        .eq_ignore_ascii_case("PRAGMA foreign_keys=ON")
+                })
+            {
+                return Err("rebuild must end with COMMIT followed by PRAGMA foreign_keys=ON");
+            }
+            i += 2;
+        } else {
+            if statement_controls_transaction(statement) || statement_keyword(statement) == "PRAGMA"
+            {
+                return Err(
+                    "unmarked transaction or PRAGMA statement mixed with generated rebuilds",
+                );
+            }
+            body.push((i, statements[i].as_str()));
+            i += 1;
+        }
+    }
+    Ok(Some(body))
 }
 
 /// Which script of a migration to run.
@@ -664,12 +762,32 @@ impl MigrationRunner {
         let direction_kind = direction;
         let direction = direction.name();
         let statements = split_statements(script);
-        // A script that manages its own transaction (SQLite table recreation
-        // emits `PRAGMA foreign_keys=OFF; BEGIN; ...; COMMIT; PRAGMA
-        // foreign_keys=ON`) runs as written: nesting it in another transaction
-        // fails at its BEGIN, and the PRAGMA has no effect inside one. Its
-        // tracking row is then written after the script, outside it.
-        let owns_transaction = statements.iter().any(|s| statement_controls_transaction(s));
+        let rebuild_body = if conn.dialect() == sqlmodel_core::Dialect::Sqlite {
+            match sqlite_rebuild_body(&statements) {
+                Ok(body) => body,
+                Err(reason) => {
+                    return Outcome::Err(Error::Custom(format!(
+                        "migration `{id}` {direction} has an invalid generated SQLite rebuild envelope: {reason}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let sqlite_rebuild = rebuild_body.is_some();
+        let executable = rebuild_body.unwrap_or_else(|| {
+            statements
+                .iter()
+                .enumerate()
+                .map(|(index, statement)| (index, statement.as_str()))
+                .collect()
+        });
+        // Only the generator's marked envelopes are absorbed. Hand-written
+        // self-managed scripts still run as written, recording history after
+        // their own transaction boundaries.
+        let owns_transaction = executable
+            .iter()
+            .any(|(_, statement)| statement_controls_transaction(statement));
         if conn.dialect().supports_transactional_ddl() && !owns_transaction {
             // On SQLite take the write lock at BEGIN (IMMEDIATE) so two
             // runners serialize here instead of conflicting at COMMIT.
@@ -678,7 +796,15 @@ impl MigrationRunner {
             } else {
                 TransactionOptions::default()
             };
-            let tx = match conn.begin_with_options(cx, options).await {
+            let transaction = if sqlite_rebuild {
+                // The driver owns FK suppression and restoration. Its guard
+                // restores the original setting even if this future is dropped
+                // or cancellation prevents an explicit rollback from running.
+                conn.begin_schema_change(cx).await
+            } else {
+                conn.begin_with_options(cx, options).await
+            };
+            let tx = match transaction {
                 Outcome::Ok(tx) => tx,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -714,10 +840,9 @@ impl MigrationRunner {
                 ScriptDirection::Down => !recorded,
             };
             if already_done {
-                let _ = tx.rollback(cx).await;
-                return Outcome::Ok(false);
+                return tx.rollback(cx).await.map(|()| false);
             }
-            for (index, statement) in statements.iter().enumerate() {
+            for &(index, statement) in &executable {
                 match tx.execute(cx, statement, &[]).await {
                     Outcome::Ok(_) => {}
                     Outcome::Err(e) => {
@@ -749,12 +874,51 @@ impl MigrationRunner {
                     return Outcome::Panicked(p);
                 }
             }
+            if sqlite_rebuild {
+                // Validate after every write, including any custom history
+                // table constraints or triggers, while rollback is possible.
+                let check = "PRAGMA foreign_key_check";
+                match tx.query(cx, check, &[]).await {
+                    Outcome::Ok(rows) if rows.is_empty() => {}
+                    Outcome::Ok(rows) => {
+                        let _ = tx.rollback(cx).await;
+                        return Outcome::Err(migration_error(
+                            id,
+                            direction,
+                            statements.len(),
+                            check,
+                            Error::Custom(format!(
+                                "SQLite foreign_key_check reported {} violation(s)",
+                                rows.len()
+                            )),
+                        ));
+                    }
+                    Outcome::Err(error) => {
+                        let _ = tx.rollback(cx).await;
+                        return Outcome::Err(migration_error(
+                            id,
+                            direction,
+                            statements.len(),
+                            check,
+                            error,
+                        ));
+                    }
+                    Outcome::Cancelled(reason) => {
+                        let _ = tx.rollback(cx).await;
+                        return Outcome::Cancelled(reason);
+                    }
+                    Outcome::Panicked(payload) => {
+                        let _ = tx.rollback(cx).await;
+                        return Outcome::Panicked(payload);
+                    }
+                }
+            }
             return tx.commit(cx).await.map(|()| true);
         }
 
         // No transactional DDL (MySQL): statements before a failure stay
         // applied and no tracking row is written; see `migrate`.
-        for (index, statement) in statements.iter().enumerate() {
+        for &(index, statement) in &executable {
             match conn.execute(cx, statement, &[]).await {
                 Outcome::Ok(_) => {}
                 Outcome::Err(e) => {
@@ -897,6 +1061,14 @@ impl MigrationRunner {
     /// migration again from its first statement. Write MySQL migrations so each
     /// statement can be repeated (`CREATE TABLE IF NOT EXISTS`, `DROP ... IF
     /// EXISTS`) or keep one DDL statement per migration.
+    ///
+    /// Newly generated SQLite rebuild envelopes carry an ownership marker.
+    /// All their bodies, ordinary statements in the same migration, the
+    /// foreign-key validation, and the tracking row share one transaction.
+    /// The driver restores the connection's original foreign-key setting on
+    /// commit, error, cancellation, or dropped futures. Unmarked hand-written
+    /// transaction scripts retain their own boundaries and record history
+    /// after the script; the runner does not reinterpret legacy SQL as owned.
     ///
     /// Refuses to run while any applied migration is
     /// [`MigrationStatus::Drifted`].
@@ -1353,6 +1525,11 @@ mod tests {
             "END",
             "ROLLBACK",
             "  Begin;",
+            "-- runner must keep this boundary\nBEGIN IMMEDIATE",
+            "/* outer /* nested */ comment */ COMMIT",
+            "SAVEPOINT custom_step",
+            "RELEASE custom_step",
+            "START TRANSACTION",
         ] {
             assert!(statement_controls_transaction(s), "{s}");
         }
@@ -1363,6 +1540,73 @@ mod tests {
             "SELECT 'BEGIN'",
         ] {
             assert!(!statement_controls_transaction(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn generated_rebuilds_share_one_body_with_original_statement_indices() {
+        let script = format!(
+            "CREATE TABLE audit (id INT);\n\
+             -- first generated rebuild\nPRAGMA foreign_keys=OFF;\n\
+             {SQLITE_REBUILD_BEGIN};\n\
+             CREATE TABLE replacement_a (id INT);\n\
+             COMMIT;\nPRAGMA foreign_keys=ON;\n\
+             INSERT INTO audit VALUES (1);\n\
+             PRAGMA foreign_keys=OFF;\n{SQLITE_REBUILD_BEGIN};\n\
+             CREATE TABLE replacement_b (id INT);\n\
+             COMMIT;\nPRAGMA foreign_keys=ON;"
+        );
+        let statements = split_statements(&script);
+        assert_eq!(
+            sqlite_rebuild_body(&statements).unwrap().unwrap(),
+            vec![
+                (0, "CREATE TABLE audit (id INT)"),
+                (3, "CREATE TABLE replacement_a (id INT)"),
+                (6, "INSERT INTO audit VALUES (1)"),
+                (9, "CREATE TABLE replacement_b (id INT)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unmarked_self_managed_scripts_are_not_reclassified_as_rebuilds() {
+        for script in [
+            "PRAGMA foreign_keys=OFF; BEGIN; CREATE TABLE t (id INT); COMMIT; PRAGMA foreign_keys=ON;",
+            "-- custom boundaries\nBEGIN; SELECT 1; COMMIT; BEGIN; SELECT 2; COMMIT;",
+            "SELECT 'BEGIN /* sqlmodel:sqlite-rebuild:v1 */';",
+            "/* BEGIN /* sqlmodel:sqlite-rebuild:v1 */ */ SELECT 1;",
+        ] {
+            assert_eq!(
+                sqlite_rebuild_body(&split_statements(script)),
+                Ok(None),
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_marked_rebuilds_are_rejected_before_execution() {
+        for script in [
+            format!("{SQLITE_REBUILD_BEGIN}; SELECT 1; COMMIT; PRAGMA foreign_keys=ON"),
+            format!(
+                "PRAGMA foreign_keys=OFF; {SQLITE_REBUILD_BEGIN}; COMMIT; PRAGMA foreign_keys=ON"
+            ),
+            format!("PRAGMA foreign_keys=OFF; {SQLITE_REBUILD_BEGIN}; SELECT 1"),
+            format!("PRAGMA foreign_keys=OFF; {SQLITE_REBUILD_BEGIN}; SELECT 1; COMMIT"),
+            format!(
+                "PRAGMA foreign_keys=OFF; {SQLITE_REBUILD_BEGIN}; SAVEPOINT nested; COMMIT; PRAGMA foreign_keys=ON"
+            ),
+            format!(
+                "PRAGMA foreign_keys=OFF; {SQLITE_REBUILD_BEGIN}; PRAGMA foreign_keys=ON; COMMIT; PRAGMA foreign_keys=ON"
+            ),
+            format!(
+                "PRAGMA foreign_keys=OFF; {SQLITE_REBUILD_BEGIN}; SELECT 1; COMMIT; PRAGMA foreign_keys=ON; BEGIN; SELECT 2; COMMIT"
+            ),
+        ] {
+            assert!(
+                sqlite_rebuild_body(&split_statements(&script)).is_err(),
+                "{script}"
+            );
         }
     }
 
