@@ -43,6 +43,85 @@ struct Student {
     grade: String,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "notes")]
+struct Note {
+    body: String,
+}
+
+#[test]
+fn instance_dml_cannot_target_unidentified_rows_or_an_absent_subtype() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in SchemaBuilder::new()
+            .create_table::<Note>()
+            .create_table::<Person>()
+            .create_table::<Student>()
+            .build()
+        {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        unwrap_outcome(
+            conn.execute(&cx, "INSERT INTO notes VALUES ('one'), ('two')", &[])
+                .await,
+        );
+        let keyless = Note {
+            body: "changed".into(),
+        };
+        assert_eq!(
+            unwrap_outcome(update!(&keyless).execute(&cx, &conn).await),
+            0
+        );
+        assert!(
+            unwrap_outcome(
+                DeleteBuilder::from_model(&keyless)
+                    .execute_returning(&cx, &conn)
+                    .await
+            )
+            .is_empty()
+        );
+        let notes = unwrap_outcome(
+            conn.query(&cx, "SELECT body FROM notes ORDER BY body", &[])
+                .await,
+        );
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].get_as::<String>(0).unwrap(), "one");
+        assert_eq!(notes[1].get_as::<String>(0).unwrap(), "two");
+
+        let person = Person {
+            id: None,
+            name: "parent only".into(),
+        };
+        let id = unwrap_outcome(insert!(&person).execute(&cx, &conn).await);
+        let absent = Student {
+            id: Some(id),
+            person,
+            grade: "C".into(),
+        };
+        assert_eq!(
+            unwrap_outcome(DeleteBuilder::from_model(&absent).execute(&cx, &conn).await),
+            0
+        );
+        assert!(
+            unwrap_outcome(
+                DeleteBuilder::from_model(&absent)
+                    .execute_returning(&cx, &conn)
+                    .await
+            )
+            .is_empty()
+        );
+        let survivor = unwrap_outcome(
+            select!(Person)
+                .filter(Expr::col("id").eq(id))
+                .one(&cx, &conn)
+                .await,
+        );
+        assert_eq!(survivor.name, "parent only");
+    });
+}
+
 #[test]
 fn sqlite_joined_inheritance_dml_inserts_updates_deletes_base_and_child() {
     let rt = RuntimeBuilder::current_thread()

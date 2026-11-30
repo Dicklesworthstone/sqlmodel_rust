@@ -220,6 +220,9 @@ fn build_joined_pk_select_sql<M: Model>(
         params.extend(where_params);
     }
 
+    if dialect != Dialect::Sqlite {
+        sql.push_str(" FOR UPDATE");
+    }
     Ok((sql, params))
 }
 
@@ -298,6 +301,30 @@ fn split_explicit_joined_sets<M: Model>(
     Ok((parent_sets, child_sets))
 }
 
+/// Match exactly one complete model identity. The public SQL builders are
+/// infallible, so an instance without a usable identity must match zero rows.
+fn model_key_predicate(columns: &[&str], values: Vec<Value>, table: Option<&str>) -> Expr {
+    if columns.len() != values.len()
+        || values
+            .iter()
+            .any(|v| matches!(v, Value::Null | Value::Default))
+    {
+        return Expr::raw("1 = 0");
+    }
+    columns
+        .iter()
+        .zip(values)
+        .map(|(&column, value)| {
+            let expr = match table {
+                Some(table) => Expr::qualified(table, column),
+                None => Expr::col(column),
+            };
+            expr.eq(value)
+        })
+        .reduce(Expr::and)
+        .unwrap_or_else(|| Expr::raw("1 = 0"))
+}
+
 /// The WHERE fragment (without the keyword) an UPDATE or DELETE uses: the
 /// explicit filter with any single-table-inheritance discriminator folded in,
 /// or, for a model instance, its primary key (plus the discriminator). Shared
@@ -309,45 +336,23 @@ fn dml_where_fragment<M: Model>(
     model: Option<&M>,
     param_offset: usize,
 ) -> (String, Vec<Value>) {
-    let sti = crate::select::sti_discriminator_filter::<M>();
-    let where_clause = match (where_clause, &sti) {
-        (Some(w), Some(d)) => Some(w.clone().and(d.clone())),
-        (Some(w), None) => Some(w.clone()),
-        (None, Some(d)) if model.is_none() => Some(Where::new(d.clone())),
-        _ => None,
+    let where_clause = where_clause.cloned().or_else(|| {
+        model.map(|m| {
+            Where::new(model_key_predicate(
+                M::PRIMARY_KEY,
+                m.primary_key_value(),
+                None,
+            ))
+        })
+    });
+    let predicate = match (where_clause, crate::select::sti_discriminator_filter::<M>()) {
+        (Some(w), Some(d)) => Some(w.and(d)),
+        (None, Some(d)) => Some(Where::new(d)),
+        (w, None) => w,
     };
-    if let Some(where_clause) = where_clause {
-        return where_clause.build_with_dialect(dialect, param_offset);
-    }
-    let Some(model) = model else {
-        return (String::new(), Vec::new());
-    };
-    let mut params = Vec::new();
-    let mut conditions = Vec::new();
-    for (i, (col, value)) in M::PRIMARY_KEY
-        .iter()
-        .zip(model.primary_key_value())
-        .enumerate()
-    {
-        conditions.push(format!(
-            "{} = {}",
-            dialect.quote_identifier(col),
-            dialect.placeholder(param_offset + i + 1)
-        ));
-        params.push(value);
-    }
-    if conditions.is_empty() {
-        return (String::new(), params);
-    }
-    let mut sql = conditions.join(" AND ");
-    if let Some(d) = sti {
-        let (d_sql, d_params) =
-            Where::new(d).build_with_dialect(dialect, param_offset + params.len());
-        sql.push_str(" AND ");
-        sql.push_str(&d_sql);
-        params.extend(d_params);
-    }
-    (sql, params)
+    predicate.map_or_else(Default::default, |w| {
+        w.build_with_dialect(dialect, param_offset)
+    })
 }
 
 fn build_pk_in_where(
@@ -363,7 +368,7 @@ fn build_pk_in_where(
     }
 
     if pk_cols.len() == 1 {
-        let col = pk_cols[0];
+        let col = dialect.quote_identifier(pk_cols[0]);
         let mut placeholders = Vec::new();
         for vals in pk_values {
             if vals.len() != 1 {
@@ -376,7 +381,7 @@ fn build_pk_in_where(
     }
 
     // Composite PK: (a,b) IN ((..),(..))
-    let cols_tuple = format!("({})", pk_cols.join(", "));
+    let cols_tuple = format!("({})", quoted_list(dialect, pk_cols));
     let mut groups = Vec::new();
     for vals in pk_values {
         if vals.len() != pk_cols.len() {
@@ -858,27 +863,14 @@ fn build_update_sql_for_table(
         return (String::new(), Vec::new());
     }
 
-    let mut sql = format!(
-        "UPDATE {} SET {}",
+    let (predicate, key_params) = Where::new(model_key_predicate(pk_cols, pk_vals.to_vec(), None))
+        .build_with_dialect(dialect, params.len());
+    let sql = format!(
+        "UPDATE {} SET {} WHERE {predicate}",
         dialect.quote_table(table),
         set_clauses.join(", ")
     );
-    if !pk_cols.is_empty() && pk_cols.len() == pk_vals.len() {
-        let where_parts: Vec<String> = pk_cols
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                format!(
-                    "{} = {}",
-                    dialect.quote_identifier(col),
-                    dialect.placeholder(params.len() + i + 1)
-                )
-            })
-            .collect();
-        sql.push_str(" WHERE ");
-        sql.push_str(&where_parts.join(" AND "));
-        params.extend_from_slice(pk_vals);
-    }
+    params.extend(key_params);
 
     (sql, params)
 }
@@ -3980,6 +3972,26 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
         (sql, params)
     }
 
+    async fn select_joined_keys<Tx: TransactionOps>(
+        &self,
+        tx: &Tx,
+        cx: &Cx,
+        dialect: Dialect,
+    ) -> Outcome<Vec<Vec<Value>>, sqlmodel_core::Error> {
+        // A parent can outlive a child, or belong to another subtype. Even a
+        // supplied model ID must still exist in this child table.
+        let filter = self.where_clause.clone().or_else(|| {
+            self.model.map(|m| {
+                Where::new(model_key_predicate(
+                    M::PRIMARY_KEY,
+                    m.primary_key_value(),
+                    Some(M::TABLE_NAME),
+                ))
+            })
+        });
+        select_joined_pk_values_in_tx::<_, M>(tx, cx, dialect, filter.as_ref()).await
+    }
+
     /// Execute the DELETE and return rows affected.
     ///
     /// Joined-table inheritance semantics:
@@ -4005,42 +4017,19 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
 
-            let pk_values = if let Some(where_clause) = self.where_clause.as_ref() {
-                match select_joined_pk_values_in_tx::<_, M>(&tx, cx, dialect, Some(where_clause))
-                    .await
-                {
-                    Outcome::Ok(v) => v,
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
+            let pk_values = match self.select_joined_keys(&tx, cx, dialect).await {
+                Outcome::Ok(keys) => keys,
+                Outcome::Err(e) => {
+                    tx_rollback_best_effort(tx, cx).await;
+                    return Outcome::Err(e);
                 }
-            } else if let Some(model) = self.model {
-                vec![model.primary_key_value()]
-            } else {
-                // Explicit WHERE omitted: delete all joined-child rows (child + matching parent rows).
-                match select_joined_pk_values_in_tx::<_, M>(&tx, cx, dialect, None).await {
-                    Outcome::Ok(v) => v,
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
+                Outcome::Cancelled(r) => {
+                    tx_rollback_best_effort(tx, cx).await;
+                    return Outcome::Cancelled(r);
+                }
+                Outcome::Panicked(p) => {
+                    tx_rollback_best_effort(tx, cx).await;
+                    return Outcome::Panicked(p);
                 }
             };
 
@@ -4151,41 +4140,19 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
 
-            let pk_values = if let Some(where_clause) = self.where_clause.as_ref() {
-                match select_joined_pk_values_in_tx::<_, M>(&tx, cx, dialect, Some(where_clause))
-                    .await
-                {
-                    Outcome::Ok(v) => v,
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
+            let pk_values = match self.select_joined_keys(&tx, cx, dialect).await {
+                Outcome::Ok(keys) => keys,
+                Outcome::Err(e) => {
+                    tx_rollback_best_effort(tx, cx).await;
+                    return Outcome::Err(e);
                 }
-            } else if let Some(model) = self.model {
-                vec![model.primary_key_value()]
-            } else {
-                match select_joined_pk_values_in_tx::<_, M>(&tx, cx, dialect, None).await {
-                    Outcome::Ok(v) => v,
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
+                Outcome::Cancelled(r) => {
+                    tx_rollback_best_effort(tx, cx).await;
+                    return Outcome::Cancelled(r);
+                }
+                Outcome::Panicked(p) => {
+                    tx_rollback_best_effort(tx, cx).await;
+                    return Outcome::Panicked(p);
                 }
             };
 
@@ -4997,6 +4964,40 @@ mod tests {
             .build_with_dialect(Dialect::Postgres);
 
         assert!(sql.ends_with(" RETURNING *"));
+    }
+
+    #[test]
+    fn instance_predicates_require_a_complete_key_in_every_dialect() {
+        let columns = ["order", "number"];
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            for values in [
+                vec![],
+                vec![Value::Int(1)],
+                vec![Value::Int(1), Value::Null],
+                vec![Value::Int(1), Value::Default],
+                vec![Value::Int(1), Value::Int(2), Value::Int(3)],
+            ] {
+                let filter = Where::new(model_key_predicate(&columns, values, None));
+                assert_eq!(
+                    filter.build_with_dialect(dialect, 2),
+                    ("1 = 0".into(), vec![])
+                );
+            }
+            let values = vec![Value::Int(1), Value::Int(2)];
+            let filter = Where::new(model_key_predicate(&columns, values.clone(), None));
+            let (sql, params) = filter.build_with_dialect(dialect, 2);
+            assert_eq!(
+                sql,
+                format!(
+                    "{} = {} AND {} = {}",
+                    dialect.quote_identifier("order"),
+                    dialect.placeholder(3),
+                    dialect.quote_identifier("number"),
+                    dialect.placeholder(4)
+                )
+            );
+            assert_eq!(params, values);
+        }
     }
 
     #[test]
