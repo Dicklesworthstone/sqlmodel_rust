@@ -366,18 +366,12 @@ impl Introspector {
         conn: &C,
         table_name: &str,
     ) -> Outcome<TableInfo, Error> {
-        let columns = match self.columns(cx, conn, table_name).await {
+        let mut columns = match self.columns(cx, conn, table_name).await {
             Outcome::Ok(cols) => cols,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-
-        let primary_key: Vec<String> = columns
-            .iter()
-            .filter(|c| c.primary_key)
-            .map(|c| c.name.clone())
-            .collect();
 
         let foreign_keys = match self.foreign_keys(cx, conn, table_name).await {
             Outcome::Ok(fks) => fks,
@@ -392,6 +386,31 @@ impl Introspector {
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
+
+        // Column declaration order and primary-key order are independent.
+        // Reconstructing PRIMARY KEY (b, a) as (a, b) also changes the meaning
+        // of SQLite REFERENCES parent clauses that omit the target columns.
+        let primary_key = if self.dialect == Dialect::Postgres {
+            match self.postgres_primary_key(cx, conn, table_name).await {
+                Outcome::Ok(key) => key,
+                Outcome::Err(e) => return Outcome::Err(e),
+                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+                Outcome::Panicked(p) => return Outcome::Panicked(p),
+            }
+        } else if let Some(index) = indexes.iter().find(|index| index.primary) {
+            index.columns.clone()
+        } else {
+            // SQLite INTEGER PRIMARY KEY is the rowid alias and has no
+            // backing index. A single column has no ordering ambiguity.
+            columns
+                .iter()
+                .filter(|column| column.primary_key)
+                .map(|column| column.name.clone())
+                .collect()
+        };
+        for column in &mut columns {
+            column.primary_key = primary_key.contains(&column.name);
+        }
 
         let unique_constraints = match self.dialect {
             Dialect::Postgres => match self.postgres_unique_constraints(cx, conn, table_name).await
@@ -648,7 +667,7 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let mut columns: Vec<ColumnInfo> = rows
+        let columns: Vec<ColumnInfo> = rows
             .iter()
             .filter_map(|row| {
                 let name = row.get_named::<String>("column_name").ok()?;
@@ -682,16 +701,22 @@ impl Introspector {
                     parsed_type,
                     nullable: nullable_str == "YES",
                     default,
-                    primary_key: false, // filled in below
+                    primary_key: false, // filled in by table_info
                     auto_increment,
                     comment: comment.filter(|s| !s.is_empty()),
                 })
             })
             .collect();
 
-        // Primary-key membership. `TableInfo::primary_key` is derived from this
-        // flag; until 2026-09 nothing set it on PostgreSQL, so every table
-        // introspected as keyless and `schema_diff` kept re-adding the key.
+        Outcome::Ok(columns)
+    }
+
+    async fn postgres_primary_key<C: Connection>(
+        &self,
+        cx: &Cx,
+        conn: &C,
+        table_name: &str,
+    ) -> Outcome<Vec<String>, Error> {
         let pk_sql = "SELECT kcu.column_name
                       FROM information_schema.table_constraints tc
                       JOIN information_schema.key_column_usage kcu
@@ -715,15 +740,14 @@ impl Introspector {
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-        for row in &pk_rows {
-            if let Ok(pk_column) = row.get_named::<String>("column_name")
-                && let Some(column) = columns.iter_mut().find(|c| c.name == pk_column)
-            {
-                column.primary_key = true;
-            }
+        match pk_rows
+            .iter()
+            .map(|row| row.get_named::<String>("column_name"))
+            .collect::<Result<Vec<_>, Error>>()
+        {
+            Ok(columns) => Outcome::Ok(columns),
+            Err(error) => Outcome::Err(error),
         }
-
-        Outcome::Ok(columns)
     }
 
     async fn mysql_columns<C: Connection>(
@@ -1260,15 +1284,21 @@ impl Introspector {
             let info_sql = format!("PRAGMA index_info({})", quote_sqlite_identifier(&name));
             let info_rows = match conn.query(cx, &info_sql, &[]).await {
                 Outcome::Ok(r) => r,
-                Outcome::Err(_) => continue,
+                Outcome::Err(error) => return Outcome::Err(error),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
 
-            let columns: Vec<String> = info_rows
+            let mut ordered_columns: Vec<_> = info_rows
                 .iter()
-                .filter_map(|r| r.get_named::<String>("name").ok())
+                .filter_map(|row| {
+                    let name = row.get_named::<String>("name").ok()?;
+                    let ordinal = row.get_named::<i64>("seqno").ok()?;
+                    Some((ordinal, name))
+                })
                 .collect();
+            ordered_columns.sort_by_key(|(ordinal, _)| *ordinal);
+            let columns = ordered_columns.into_iter().map(|(_, name)| name).collect();
 
             indexes.push(IndexInfo {
                 name,

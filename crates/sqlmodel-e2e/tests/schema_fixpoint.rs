@@ -1045,3 +1045,134 @@ fn sqlite_table_rebuild_preserves_autoincrement_history_and_plain_rowid_reuse() 
     let ran = run_on_drivers(&cx, &drivers, &AutoincrementTableRebuild);
     assert_eq!(ran.len(), 3, "{ran:?}");
 }
+
+/// The declaration order (a, b) differs from the key order (b, a). Losing that
+/// order during introspection changes implicit SQLite reference targets when
+/// an unrelated column migration reconstructs the parent table.
+struct OrderedCompositePrimaryKey;
+
+impl Scenario for OrderedCompositePrimaryKey {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let parent = unique_table("e2e_ordered_pk_parent");
+        let child = unique_table("e2e_ordered_pk_child");
+        let history = unique_table("e2e_ordered_pk_history");
+        let parent_q = dialect.quote_identifier(&parent);
+        let child_q = dialect.quote_identifier(&child);
+        let target_columns = if dialect == Dialect::Sqlite {
+            expect_outcome(
+                conn.execute(cx, "PRAGMA foreign_keys=ON", &[]).await,
+                &format!("{d}: enforce ordered references"),
+            );
+            ""
+        } else {
+            "(b, a)"
+        };
+        for sql in [
+            format!(
+                "CREATE TABLE {parent_q} (a INTEGER NOT NULL, b INTEGER NOT NULL, \
+                 label VARCHAR(40) NOT NULL, PRIMARY KEY (b, a))"
+            ),
+            format!(
+                "CREATE TABLE {child_q} (parent_b INTEGER NOT NULL, parent_a INTEGER NOT NULL, \
+                 FOREIGN KEY (parent_b, parent_a) REFERENCES {parent_q}{target_columns} \
+                 ON DELETE CASCADE)"
+            ),
+            format!("INSERT INTO {parent_q} VALUES (1, 2, 'original')"),
+            format!("INSERT INTO {child_q} VALUES (2, 1)"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, &format!("{d}: {sql}"));
+        }
+
+        let introspector = Introspector::new(dialect);
+        let before = expect_outcome(
+            introspector.table_info(cx, conn, &parent).await,
+            &format!("{d}: inspect declared key order"),
+        );
+        assert_eq!(before.primary_key, ["b", "a"], "{d}: key order");
+        assert_eq!(
+            before
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "label"],
+            "{d}: column order stays independent"
+        );
+        assert!(before.column("a").unwrap().primary_key, "{d}");
+        assert!(before.column("b").unwrap().primary_key, "{d}");
+        assert!(!before.column("label").unwrap().primary_key, "{d}");
+
+        let operation = SchemaOperation::AlterColumnNullable {
+            table: parent.clone(),
+            column: before.column("label").unwrap().clone(),
+            from_nullable: false,
+            to_nullable: true,
+            table_info: Some(before),
+        };
+        let ddl = generator_for_dialect(dialect);
+        let mut migration =
+            Migration::from_operations(&[operation], &*ddl, "preserve composite key order");
+        migration.id = "0001_ordered_key".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        for apply in [true, false] {
+            if apply {
+                expect_outcome(runner.migrate(cx, conn).await, &format!("{d}: apply"));
+            } else {
+                expect_outcome(runner.rollback(cx, conn).await, &format!("{d}: rollback"));
+            }
+            let after = expect_outcome(
+                introspector.table_info(cx, conn, &parent).await,
+                &format!("{d}: inspect migrated key order"),
+            );
+            assert_eq!(after.primary_key, ["b", "a"], "{d}: apply={apply}");
+            assert_eq!(after.column("label").unwrap().nullable, apply, "{d}");
+            assert!(
+                matches!(
+                    conn.execute(cx, &format!("INSERT INTO {child_q} VALUES (1, 2)"), &[])
+                        .await,
+                    Outcome::Err(_)
+                ),
+                "{d}: the reversed tuple must remain an invalid reference"
+            );
+            expect_outcome(
+                conn.execute(cx, &format!("INSERT INTO {child_q} VALUES (2, 1)"), &[])
+                    .await,
+                &format!("{d}: original reference order still accepted"),
+            );
+        }
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("DELETE FROM {parent_q} WHERE a=1 AND b=2"),
+                &[],
+            )
+            .await,
+            &format!("{d}: cascade through ordered composite key"),
+        );
+        assert_eq!(
+            count(cx, conn, &child_q, "ordered-key cascade").await,
+            0,
+            "{d}"
+        );
+        for name in [&child, &parent, &history] {
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("DROP TABLE {}", dialect.quote_identifier(name)),
+                    &[],
+                )
+                .await,
+                &format!("{d}: cleanup {name}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn composite_primary_key_order_survives_introspection_and_migration() {
+    let cx = Cx::for_testing();
+    let ran = run_on_every_driver(&cx, &OrderedCompositePrimaryKey);
+    assert!(ran.len() >= 3, "{ran:?}");
+}
