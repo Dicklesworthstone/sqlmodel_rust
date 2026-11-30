@@ -2983,6 +2983,60 @@ pub struct UpdateBuilder<'a, M: Model> {
     returning: bool,
 }
 
+struct JoinedModelUpdate {
+    target: (String, Vec<Value>),
+    statements: Vec<(String, Vec<Value>)>,
+    key: Vec<Value>,
+}
+
+impl JoinedModelUpdate {
+    /// None means that no fields were writable or the requested child did
+    /// not exist. A matching but unchanged MySQL row can yield Some(0).
+    async fn apply<E: DmlExecutor>(
+        &self,
+        cx: &Cx,
+        executor: &E,
+    ) -> Outcome<Option<u64>, sqlmodel_core::Error> {
+        if self.statements.is_empty() {
+            return Outcome::Ok(None);
+        }
+        match executor
+            .query_one_dml(cx, &self.target.0, &self.target.1)
+            .await
+        {
+            Outcome::Ok(Some(_)) => {}
+            Outcome::Ok(None) => return Outcome::Ok(None),
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        }
+        let mut total = 0_u64;
+        for (sql, params) in &self.statements {
+            match executor.execute_dml(cx, sql, params).await {
+                Outcome::Ok(count) => total = total.saturating_add(count),
+                Outcome::Err(e) => return Outcome::Err(e),
+                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+                Outcome::Panicked(p) => return Outcome::Panicked(p),
+            }
+        }
+        Outcome::Ok(Some(total))
+    }
+}
+
+async fn finish_dml_transaction<Tx: TransactionOps, T>(
+    tx: Tx,
+    cx: &Cx,
+    result: Outcome<T, sqlmodel_core::Error>,
+) -> Outcome<T, sqlmodel_core::Error> {
+    match result {
+        Outcome::Ok(value) => tx.commit(cx).await.map(|()| value),
+        failure => {
+            tx_rollback_best_effort(tx, cx).await;
+            failure
+        }
+    }
+}
+
 impl<'a, M: Model> UpdateBuilder<'a, M> {
     /// Create a new UPDATE builder for the given model instance.
     pub fn new(model: &'a M) -> Self {
@@ -3143,10 +3197,10 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
     }
 
     #[allow(clippy::result_large_err)]
-    fn build_joined_model_update_batches(
+    fn build_joined_model_update(
         &self,
         dialect: Dialect,
-    ) -> Result<Vec<(String, Vec<Value>)>, sqlmodel_core::Error> {
+    ) -> Result<JoinedModelUpdate, sqlmodel_core::Error> {
         if self.where_clause.is_some() || !self.explicit_sets.is_empty() {
             return Err(sqlmodel_core::Error::Custom(
                 "joined-table inheritance update with a model supports model-based updates only; use UpdateBuilder::empty().set(...).filter(...) for explicit WHERE/SET"
@@ -3209,7 +3263,16 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 statements.push((sql, params));
             }
         }
-        Ok(statements)
+        let filter = Where::new(model_key_predicate(
+            pk_cols,
+            pk_vals.clone(),
+            Some(M::TABLE_NAME),
+        ));
+        Ok(JoinedModelUpdate {
+            target: build_joined_pk_select_sql::<M>(dialect, Some(&filter), 0)?,
+            statements,
+            key: pk_vals,
+        })
     }
 
     /// Execute an update inside a transaction owned by the caller.
@@ -3228,28 +3291,20 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         executor: &E,
         dialect: Dialect,
     ) -> Outcome<u64, sqlmodel_core::Error> {
-        let statements = if is_joined_inheritance_child::<M>() {
-            match self.build_joined_model_update_batches(dialect) {
-                Ok(statements) => statements,
-                Err(error) => return Outcome::Err(error),
-            }
-        } else {
-            let statement = self.build_with_dialect(dialect);
-            if statement.0.is_empty() {
-                return Outcome::Ok(0);
-            }
-            vec![statement]
-        };
-        let mut total = 0_u64;
-        for (sql, params) in statements {
-            match executor.execute_dml(cx, &sql, &params).await {
-                Outcome::Ok(count) => total = total.saturating_add(count),
-                Outcome::Err(error) => return Outcome::Err(error),
-                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                Outcome::Panicked(info) => return Outcome::Panicked(info),
-            }
+        if is_joined_inheritance_child::<M>() {
+            return match self.build_joined_model_update(dialect) {
+                Ok(update) => update
+                    .apply(cx, executor)
+                    .await
+                    .map(Option::unwrap_or_default),
+                Err(error) => Outcome::Err(error),
+            };
         }
-        Outcome::Ok(total)
+        let (sql, params) = self.build_with_dialect(dialect);
+        if sql.is_empty() {
+            return Outcome::Ok(0);
+        }
+        executor.execute_dml(cx, &sql, &params).await
     }
 
     /// Execute the UPDATE and return rows affected.
@@ -3405,11 +3460,11 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             }
 
             let dialect = conn.dialect();
-            let statements = match self.build_joined_model_update_batches(dialect) {
-                Ok(statements) => statements,
+            let update = match self.build_joined_model_update(dialect) {
+                Ok(update) => update,
                 Err(error) => return Outcome::Err(error),
             };
-            if statements.is_empty() {
+            if update.statements.is_empty() {
                 return Outcome::Ok(0);
             }
             let tx = match conn.begin(cx).await {
@@ -3418,25 +3473,8 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            let mut total = 0_u64;
-            for (sql, params) in statements {
-                match tx.execute(cx, &sql, &params).await {
-                    Outcome::Ok(count) => total = total.saturating_add(count),
-                    Outcome::Err(error) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(error);
-                    }
-                    Outcome::Cancelled(reason) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(reason);
-                    }
-                    Outcome::Panicked(info) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(info);
-                    }
-                }
-            }
-            tx.commit(cx).await.map(|()| total)
+            let result = update.apply(cx, &tx).await.map(Option::unwrap_or_default);
+            finish_dml_transaction(tx, cx, result).await
         } else {
             let (sql, params) = self.build_with_dialect(conn.dialect());
             if sql.is_empty() {
@@ -3623,137 +3661,42 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 };
             }
 
-            if self.where_clause.is_some() || !self.explicit_sets.is_empty() {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance update_returning with a model supports model-based updates only; use UpdateBuilder::empty().set(...).filter(...) for explicit WHERE/SET"
-                        .to_string(),
-                ));
-            }
-
             let dialect = conn.dialect();
-            let Some(model) = self.model else {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "update_returning called without model".to_string(),
-                ));
+            let update = match self.build_joined_model_update(dialect) {
+                Ok(update) => update,
+                Err(e) => return Outcome::Err(e),
             };
-            let inh = M::inheritance();
-            let Some(parent_table) = inh.parent else {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance child missing parent table metadata".to_string(),
-                ));
-            };
-            let Some(parent_fields_fn) = inh.parent_fields_fn else {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance child missing parent_fields_fn metadata".to_string(),
-                ));
-            };
-            let parent_fields = parent_fields_fn();
-            let Some(parent_row) = model.joined_parent_row() else {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance child missing joined_parent_row() implementation"
-                        .to_string(),
-                ));
-            };
-
-            let pk_cols = M::PRIMARY_KEY;
-            let pk_vals = model.primary_key_value();
-
-            let tx_out = conn.begin(cx).await;
-            let tx = match tx_out {
-                Outcome::Ok(t) => t,
+            if update.statements.is_empty() {
+                return Outcome::Ok(Vec::new());
+            }
+            let tx = match conn.begin(cx).await {
+                Outcome::Ok(tx) => tx,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-
-            // Parent update (base table) - execute only.
-            let mut parent_sets: Vec<(&'static str, Value)> = Vec::new();
-            for f in parent_fields {
-                if f.primary_key || pk_cols.contains(&f.column_name) {
-                    continue;
+            let result = match update.apply(cx, &tx).await {
+                Outcome::Ok(Some(_)) => {
+                    // Preserve the public child-row shape of UPDATE RETURNING,
+                    // including when only a parent column was requested.
+                    let (predicate, params) = build_pk_in_where(
+                        dialect,
+                        M::PRIMARY_KEY,
+                        std::slice::from_ref(&update.key),
+                        0,
+                    );
+                    let sql = format!(
+                        "SELECT * FROM {} WHERE {predicate}",
+                        dialect.quote_table(M::TABLE_NAME)
+                    );
+                    tx.query(cx, &sql, &params).await
                 }
-                if let Some((_, v)) = parent_row.iter().find(|(k, _)| *k == f.column_name) {
-                    parent_sets.push((f.column_name, v.clone()));
-                }
-            }
-            let (parent_sql, parent_params) =
-                build_update_sql_for_table(dialect, parent_table, pk_cols, &pk_vals, &parent_sets);
-            if !parent_sql.is_empty() {
-                tracing::debug!(
-                    target: "sqlmodel_query::inheritance",
-                    table = parent_table,
-                    op = "update",
-                    pk_values = ?pk_vals,
-                    "joined DML statement"
-                );
-                match tx.execute(cx, &parent_sql, &parent_params).await {
-                    Outcome::Ok(_) => {}
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-            }
-
-            // Child update with RETURNING *.
-            let row = model.to_row();
-            let mut child_sets: Vec<(&'static str, Value)> = Vec::new();
-            for (name, value) in row {
-                if pk_cols.contains(&name) {
-                    continue;
-                }
-                if let Some(fields) = &self.set_fields
-                    && !fields.contains(&name)
-                {
-                    continue;
-                }
-                child_sets.push((name, value));
-            }
-            let (mut child_sql, child_params) =
-                build_update_sql_for_table(dialect, M::TABLE_NAME, pk_cols, &pk_vals, &child_sets);
-            if child_sql.is_empty() {
-                tx_rollback_best_effort(tx, cx).await;
-                return Outcome::Ok(Vec::new());
-            }
-            child_sql.push_str(" RETURNING *");
-
-            tracing::debug!(
-                target: "sqlmodel_query::inheritance",
-                table = M::TABLE_NAME,
-                op = "update",
-                pk_values = ?pk_vals,
-                "joined DML statement"
-            );
-            let rows = match tx.query(cx, &child_sql, &child_params).await {
-                Outcome::Ok(rows) => rows,
-                Outcome::Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
-                }
-                Outcome::Cancelled(r) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Cancelled(r);
-                }
-                Outcome::Panicked(p) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Panicked(p);
-                }
-            };
-
-            match tx.commit(cx).await {
-                Outcome::Ok(()) => Outcome::Ok(rows),
+                Outcome::Ok(None) => Outcome::Ok(Vec::new()),
                 Outcome::Err(e) => Outcome::Err(e),
                 Outcome::Cancelled(r) => Outcome::Cancelled(r),
                 Outcome::Panicked(p) => Outcome::Panicked(p),
-            }
+            };
+            finish_dml_transaction(tx, cx, result).await
         } else if conn.dialect() == Dialect::Mysql {
             // MySQL has no RETURNING: snapshot the matching keys, update, and
             // re-read those rows, all inside one transaction.

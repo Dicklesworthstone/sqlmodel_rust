@@ -95,11 +95,27 @@ fn instance_dml_cannot_target_unidentified_rows_or_an_absent_subtype() {
             name: "parent only".into(),
         };
         let id = unwrap_outcome(insert!(&person).execute(&cx, &conn).await);
-        let absent = Student {
+        let mut absent = Student {
             id: Some(id),
             person,
             grade: "C".into(),
         };
+        absent.person.name = "must not overwrite parent".into();
+        assert_eq!(
+            unwrap_outcome(update!(&absent).execute(&cx, &conn).await),
+            0
+        );
+        assert!(unwrap_outcome(update!(&absent).execute_returning(&cx, &conn).await).is_empty());
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        assert_eq!(
+            unwrap_outcome(
+                update!(&absent)
+                    .execute_in_transaction(&cx, &tx, conn.dialect())
+                    .await
+            ),
+            0
+        );
+        unwrap_outcome(sqlmodel_core::TransactionOps::commit(tx, &cx).await);
         assert_eq!(
             unwrap_outcome(DeleteBuilder::from_model(&absent).execute(&cx, &conn).await),
             0
@@ -215,6 +231,43 @@ fn sqlite_joined_inheritance_dml_inserts_updates_deletes_base_and_child() {
             .await,
         );
         assert_eq!(students2[0].get_as::<String>(0).unwrap(), "B");
+
+        let selective = Student {
+            id: Some(id),
+            person: Person {
+                id: Some(id),
+                name: "parent selected".into(),
+            },
+            grade: "child selected".into(),
+        };
+        let returned = unwrap_outcome(
+            update!(&selective)
+                .set_only(&["name"])
+                .execute_returning(&cx, &conn)
+                .await,
+        );
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].get_named::<String>("grade").unwrap(), "B");
+        let mut child_only = selective.clone();
+        child_only.person.name = "unselected".into();
+        let returned = unwrap_outcome(
+            update!(&child_only)
+                .set_only(&["grade"])
+                .execute_returning(&cx, &conn)
+                .await,
+        );
+        assert_eq!(returned.len(), 1);
+        assert_eq!(
+            returned[0].get_named::<String>("grade").unwrap(),
+            "child selected"
+        );
+        let saved = unwrap_outcome(
+            select!(Person)
+                .filter(Expr::col("id").eq(id))
+                .one(&cx, &conn)
+                .await,
+        );
+        assert_eq!(saved.name, "parent selected");
 
         // UPDATE joined child (explicit WHERE/SET): base+child table targeting with qualification.
         let updated_explicit = unwrap_outcome(
