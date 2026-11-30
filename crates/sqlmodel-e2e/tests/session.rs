@@ -159,7 +159,7 @@ impl GeneratedRecord {
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "e2e_session_generated_only")]
 struct GeneratedOnly {
-    #[sqlmodel(primary_key, auto_increment)]
+    #[sqlmodel(primary_key, auto_increment, skip_insert)]
     id: Option<i64>,
 }
 
@@ -327,6 +327,26 @@ impl OwnedScenario for SessionScenario {
             .unwrap_or_else(|| panic!("{d}: author 2 missing"));
         assert_eq!(loaded.name, "Bob", "{d}");
         assert_eq!(loaded.email.as_deref(), Some("bob@example.com"), "{d}");
+
+        // The documented get/edit/add/commit path must update both a loaded
+        // row and an expired row without overwriting an unrelated column.
+        let mut edited_ann = ann.clone();
+        edited_ann.email = Some("ann@example.com".into());
+        let mut edited_bob = loaded.clone();
+        edited_bob.name = "Bobby".into();
+        s.add_all([&edited_ann, &edited_bob]);
+        assert_eq!(s.pending_dirty_count(), 2, "{d}: both edits queued");
+        expect_outcome(s.commit(cx).await, &format!("{d}: commit re-added clones"));
+        assert_eq!(
+            name_and_email(cx, s.connection(), &authors, 1).await,
+            ("Ann".into(), Some("ann@example.com".into())),
+            "{d}"
+        );
+        assert_eq!(
+            name_and_email(cx, s.connection(), &authors, 2).await,
+            ("Bobby".into(), Some("bob@example.com".into())),
+            "{d}"
+        );
 
         // rollback discards a flushed-but-uncommitted insert.
         let cy = Author::new(3, "Cy", None);
@@ -1745,6 +1765,9 @@ impl OwnedScenario for GeneratedKeys {
             one_id, two_id,
             "{d}: default-only inserts generate distinct keys"
         );
+        let hydrated = session.tracked::<GeneratedOnly>(&one).unwrap();
+        assert_eq!(session.add(&hydrated), one, "{d}: reuse the assigned ID");
+        assert_eq!(session.pending_new_count(), 0, "{d}: no duplicate insert");
         expect_outcome(session.commit(cx).await, "commit default-only inserts");
         assert_eq!(
             count(cx, session.connection(), &only_table, "default-only rows").await,

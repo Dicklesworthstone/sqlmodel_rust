@@ -737,60 +737,67 @@ impl<C: Connection> Session<C> {
     // Object Tracking
     // ========================================================================
 
-    /// Add a new object to the session.
+    /// Queue a new object for insertion or register edits to a tracked row.
     ///
-    /// The object will be INSERTed on the next `flush()` call.
+    /// Adding a model with a tracked primary key replaces the session's clone.
+    /// Flush updates columns changed since its database snapshot. Re-adding a
+    /// deleted or detached clone reattaches it.
     ///
     /// Returns a token for [`Self::tracked`], which retrieves the session's
     /// cloned model, including its generated key after flush. The supplied
     /// object itself is never mutated. Each call with an incomplete primary
     /// key queues a distinct clone, even when their field values are identical.
-    /// Calls with a complete primary key keep the existing identity semantics.
     pub fn add<M: Model + Clone + Send + Sync + Serialize + 'static>(
         &mut self,
         obj: &M,
     ) -> ObjectKey {
         let pk_values = obj.primary_key_value();
-        let key = if pk_values.is_empty()
-            || pk_values
-                .iter()
-                .any(|v| matches!(v, Value::Null | Value::Default))
-            || M::fields()
+        let key = ObjectKey::from_pk::<M>(&pk_values);
+
+        if let Some(tracked) = self.identity_map.get_mut(&key) {
+            tracked.object = Box::new(obj.clone());
+            (tracked.column_names, tracked.values) = obj.to_row().into_iter().unzip();
+            tracked.pk_values = pk_values;
+
+            if tracked.state == ObjectState::Deleted {
+                self.pending_delete.retain(|pending| *pending != key);
+            }
+            if let Some(snapshot) = &tracked.original_state {
+                let changed = serde_json::to_vec(&tracked.values).ok().as_ref() != Some(snapshot);
+                if changed {
+                    tracked.state = ObjectState::Persistent;
+                    tracked.expired_attributes = None;
+                    if !self.pending_dirty.contains(&key) {
+                        self.pending_dirty.push(key);
+                    }
+                } else {
+                    self.pending_dirty.retain(|pending| *pending != key);
+                    // An unchanged clone of an expired row still needs a reload.
+                    if tracked.state != ObjectState::Expired {
+                        tracked.state = ObjectState::Persistent;
+                        tracked.expired_attributes = None;
+                    }
+                }
+            } else {
+                tracked.state = ObjectState::New;
+                if !self.pending_new.contains(&key) {
+                    self.pending_new.push(key);
+                }
+            }
+            return tracked.insert_tracking.map_or(key, |insert| insert.key);
+        }
+
+        // An untracked insert-skipped generated key cannot identify the future
+        // row. The database assigns its actual identity during flush.
+        let key = if !key.is_transient()
+            && M::fields()
                 .iter()
                 .any(|field| field.primary_key && field.auto_increment && field.skip_insert)
         {
             ObjectKey::transient::<M>()
         } else {
-            ObjectKey::from_pk::<M>(&pk_values)
+            key
         };
-
-        // If already tracked, update the object and its values
-        if let Some(tracked) = self.identity_map.get_mut(&key) {
-            tracked.object = Box::new(obj.clone());
-
-            // Update stored values to match the new object state
-            let row_data = obj.to_row();
-            tracked.column_names = row_data.iter().map(|(name, _)| *name).collect();
-            tracked.values = row_data.into_iter().map(|(_, v)| v).collect();
-            tracked.pk_values = obj.primary_key_value();
-
-            if tracked.state == ObjectState::Deleted {
-                // Un-delete: remove from pending_delete and restore state
-                self.pending_delete.retain(|k| k != &key);
-
-                if tracked.original_state.is_some() {
-                    // Was previously persisted - restore to Persistent (will need UPDATE if changed)
-                    tracked.state = ObjectState::Persistent;
-                } else {
-                    // Was never persisted - restore to New and schedule for INSERT
-                    tracked.state = ObjectState::New;
-                    if !self.pending_new.contains(&key) {
-                        self.pending_new.push(key);
-                    }
-                }
-            }
-            return tracked.insert_tracking.map_or(key, |insert| insert.key);
-        }
 
         // Extract column data from the model while we have the concrete type
         let row_data = obj.to_row();
@@ -4654,6 +4661,59 @@ mod tests {
         );
         assert_eq!(session.tracked::<GeneratedTeam>(&bulk[1]), Some(team));
         assert_eq!(session.pending_new_count(), 3);
+    }
+
+    #[test]
+    fn adding_a_loaded_clone_tracks_net_edits_and_restores_withdrawn_writes() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        rt.block_on(async {
+            let team = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+            let mut edited = team.clone();
+            edited.name = "Changed".into();
+            let key = session.add(&edited);
+            assert_eq!(session.pending_dirty_count(), 1);
+            assert_eq!(session.add(&edited), key);
+            assert_eq!(session.pending_dirty_count(), 1);
+            session.add(&team);
+            assert_eq!(session.pending_dirty_count(), 0);
+            assert!(!session.is_modified(&team));
+
+            session.delete(&team);
+            assert_eq!(session.add(&edited), key);
+            assert_eq!(session.pending_delete_count(), 0);
+            unwrap_outcome(session.commit(&cx).await);
+            assert!(session.is_expired(&edited));
+            session.add(&edited);
+            assert!(session.is_expired(&edited));
+
+            session.expunge(&edited);
+            session.add(&team);
+            unwrap_outcome(session.commit(&cx).await);
+
+            let queued = Team {
+                id: Some(44),
+                name: "Reattached new row".into(),
+            };
+            session.add(&queued);
+            session.expunge(&queued);
+            session.add(&queued);
+            unwrap_outcome(session.commit(&cx).await);
+        });
+        let guard = state.lock().unwrap();
+        let writes: Vec<_> = guard
+            .executed
+            .iter()
+            .filter(|(sql, _)| sql.starts_with("UPDATE") || sql.starts_with("INSERT"))
+            .collect();
+        assert_eq!(writes.len(), 3);
+        assert!(writes[0].0.starts_with("UPDATE"));
+        assert_eq!(writes[0].1[0], Value::Text("Changed".into()));
+        assert!(writes[1].0.starts_with("UPDATE"));
+        assert_eq!(writes[1].1[0], Value::Text("Avengers".into()));
+        assert!(writes[2].0.starts_with("INSERT"));
     }
 
     #[test]
