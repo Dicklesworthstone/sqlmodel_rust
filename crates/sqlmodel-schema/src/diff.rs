@@ -1004,8 +1004,17 @@ fn diff_column_details(
         }
     }
 
-    // Default change
-    if current.default != expected.default {
+    // PostgreSQL exposes a serial generator as a nextval default. Removing it
+    // to match an auto-increment model would disable future key generation.
+    let sequence_supplies_key = dialect == Dialect::Postgres
+        && current.auto_increment
+        && (expected.auto_increment || crate::ddl::postgres_is_serial(&expected.sql_type))
+        && expected.default.is_none()
+        && current
+            .default
+            .as_deref()
+            .is_some_and(|d| d.starts_with("nextval("));
+    if current.default != expected.default && !sequence_supplies_key {
         diff.add_op(SchemaOperation::AlterColumnDefault {
             table: table.to_string(),
             column: col.clone(),
@@ -1464,9 +1473,9 @@ fn normalize_type(sql_type: &str, dialect: Dialect) -> String {
                 .split_once('(')
                 .map_or((upper.as_str(), None), |(base, rest)| (base, Some(rest)));
             let canonical = match base.trim() {
-                "INT" | "INT4" | "SERIAL" => "INTEGER",
-                "INT8" | "BIGSERIAL" => "BIGINT",
-                "INT2" | "SMALLSERIAL" => "SMALLINT",
+                "INT" | "INT4" | "SERIAL" | "SERIAL4" => "INTEGER",
+                "INT8" | "BIGSERIAL" | "SERIAL8" => "BIGINT",
+                "INT2" | "SMALLSERIAL" | "SERIAL2" => "SMALLINT",
                 "FLOAT4" => "REAL",
                 "FLOAT8" => "DOUBLE PRECISION",
                 "BOOL" => "BOOLEAN",
@@ -1553,6 +1562,49 @@ mod tests {
             table_info: Some(table),
         };
         assert!(drop.inverse().is_none());
+    }
+
+    #[test]
+    fn postgres_keeps_serial_defaults_for_generated_keys() {
+        let mut id = make_column("id", "BIGINT", false);
+        id.auto_increment = true;
+        id.default = Some("nextval('heroes_id_seq'::regclass)".into());
+        let current = make_table("heroes", vec![id.clone()]);
+        id.default = None;
+        let mut diff = SchemaDiff::default();
+        diff_column_details(
+            &current,
+            &current.columns[0],
+            &id,
+            Dialect::Postgres,
+            &mut diff,
+        );
+        assert!(diff.is_empty());
+        id.auto_increment = false;
+        id.sql_type = "SERIAL8".into();
+        diff_column_details(
+            &current,
+            &current.columns[0],
+            &id,
+            Dialect::Postgres,
+            &mut diff,
+        );
+        assert!(diff.is_empty());
+        id.sql_type = "BIGINT".into();
+        diff_column_details(
+            &current,
+            &current.columns[0],
+            &id,
+            Dialect::Postgres,
+            &mut diff,
+        );
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [SchemaOperation::AlterColumnDefault {
+                to_default: None,
+                ..
+            }]
+        ));
     }
 
     /// The inverse of a recreate-based operation carries the table as it is
