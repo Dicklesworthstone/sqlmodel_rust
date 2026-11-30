@@ -96,8 +96,6 @@ pub enum SchemaOperation {
     },
 
     // Foreign Keys
-    /// This change to a named composite key requires an explicit migration.
-    UnsupportedCompositeForeignKey { table: String, name: String },
     /// Add a foreign key constraint.
     AddForeignKey {
         table: String,
@@ -182,8 +180,7 @@ impl SchemaOperation {
             SchemaOperation::CreateTable(table) => {
                 Some(SchemaOperation::DropTable(table.name.clone()))
             }
-            SchemaOperation::DropTable(_)
-            | SchemaOperation::UnsupportedCompositeForeignKey { .. } => None,
+            SchemaOperation::DropTable(_) => None,
             SchemaOperation::RenameTable { from, to } => Some(SchemaOperation::RenameTable {
                 from: to.clone(),
                 to: from.clone(),
@@ -324,8 +321,7 @@ impl SchemaOperation {
             SchemaOperation::CreateTable(t) => Some(&t.name),
             SchemaOperation::DropTable(name) => Some(name),
             SchemaOperation::RenameTable { from, .. } => Some(from),
-            SchemaOperation::UnsupportedCompositeForeignKey { table, .. }
-            | SchemaOperation::AddColumn { table, .. }
+            SchemaOperation::AddColumn { table, .. }
             | SchemaOperation::DropColumn { table, .. }
             | SchemaOperation::AlterColumnType { table, .. }
             | SchemaOperation::AlterColumnNullable { table, .. }
@@ -359,7 +355,6 @@ impl SchemaOperation {
         // 12. Add foreign keys
         // 13. Drop tables (last, after FK removal)
         match self {
-            SchemaOperation::UnsupportedCompositeForeignKey { .. } => 0,
             SchemaOperation::DropForeignKey { .. } => 1,
             SchemaOperation::DropIndex { .. } => 2,
             SchemaOperation::DropUnique { .. } => 3,
@@ -847,8 +842,7 @@ fn sqlite_apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
         }
         SchemaOperation::CreateTable(_)
         | SchemaOperation::DropTable(_)
-        | SchemaOperation::RenameTable { .. }
-        | SchemaOperation::UnsupportedCompositeForeignKey { .. } => {}
+        | SchemaOperation::RenameTable { .. } => {}
     }
 }
 
@@ -1010,17 +1004,8 @@ fn diff_column_details(
         }
     }
 
-    // PostgreSQL exposes a serial generator as a nextval default. Removing it
-    // to match an auto-increment model would disable future key generation.
-    let sequence_supplies_key = dialect == Dialect::Postgres
-        && current.auto_increment
-        && (expected.auto_increment || crate::ddl::postgres_is_serial(&expected.sql_type))
-        && expected.default.is_none()
-        && current
-            .default
-            .as_deref()
-            .is_some_and(|d| d.starts_with("nextval("));
-    if current.default != expected.default && !sequence_supplies_key {
+    // Default change
+    if current.default != expected.default {
         diff.add_op(SchemaOperation::AlterColumnDefault {
             table: table.to_string(),
             column: col.clone(),
@@ -1059,20 +1044,6 @@ fn diff_primary_key(current_table: &TableInfo, expected_pk: &[String], diff: &mu
     }
 }
 
-/// Catalog rows belonging to a named composite key, in constraint ordinal order.
-pub(crate) fn named_composite_keys(
-    keys: &[ForeignKeyInfo],
-) -> std::collections::BTreeMap<&str, Vec<&ForeignKeyInfo>> {
-    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for key in keys {
-        if let Some(name) = key.name.as_deref() {
-            groups.entry(name).or_default().push(key);
-        }
-    }
-    groups.retain(|_, members| members.len() > 1);
-    groups
-}
-
 /// Compare foreign keys.
 fn diff_foreign_keys(
     current_table: &TableInfo,
@@ -1082,65 +1053,11 @@ fn diff_foreign_keys(
 ) {
     let table = current_table.name.as_str();
     let current = current_table.foreign_keys.as_slice();
-    let existing_groups = named_composite_keys(current);
-    let wanted_groups = named_composite_keys(expected);
-    for (&name, members) in &existing_groups {
-        if let Some(wanted) = wanted_groups.get(name)
-            && members.len() == wanted.len()
-            && members
-                .iter()
-                .zip(wanted)
-                .all(|(a, b)| a.column == b.column && fk_matches(dialect, a, b))
-        {
-            continue;
-        }
-        if expected.iter().any(|fk| {
-            fk.name.as_deref() == Some(name)
-                || members.iter().any(|member| member.column == fk.column)
-        }) {
-            diff.add_op(SchemaOperation::UnsupportedCompositeForeignKey {
-                table: table.to_owned(),
-                name: name.to_owned(),
-            });
-            return;
-        }
-        diff.add_op(SchemaOperation::DropForeignKey {
-            table: table.to_owned(),
-            name: name.to_owned(),
-            table_info: Some(current_table.clone()),
-        });
-    }
-    if let Some(name) = wanted_groups
-        .keys()
-        .find(|name| !existing_groups.contains_key(**name))
-    {
-        diff.add_op(SchemaOperation::UnsupportedCompositeForeignKey {
-            table: table.to_owned(),
-            name: (*name).to_owned(),
-        });
-        return;
-    }
-
-    // Compare scalar constraints separately: the name of a scalar constraint
-    // may be generated by the server and differ from the model metadata.
-    let current_map: HashMap<&str, &ForeignKeyInfo> = current
-        .iter()
-        .filter(|fk| {
-            !fk.name
-                .as_deref()
-                .is_some_and(|n| existing_groups.contains_key(n))
-        })
-        .map(|fk| (fk.column.as_str(), fk))
-        .collect();
-    let expected_map: HashMap<&str, &ForeignKeyInfo> = expected
-        .iter()
-        .filter(|fk| {
-            !fk.name
-                .as_deref()
-                .is_some_and(|n| wanted_groups.contains_key(n))
-        })
-        .map(|fk| (fk.column.as_str(), fk))
-        .collect();
+    // Build maps by column (since names may differ or be auto-generated)
+    let current_map: HashMap<&str, &ForeignKeyInfo> =
+        current.iter().map(|fk| (fk.column.as_str(), fk)).collect();
+    let expected_map: HashMap<&str, &ForeignKeyInfo> =
+        expected.iter().map(|fk| (fk.column.as_str(), fk)).collect();
 
     // New foreign keys
     for (col, fk) in &expected_map {
@@ -1275,25 +1192,11 @@ fn diff_indexes(
     dialect: Dialect,
     diff: &mut SchemaDiff,
 ) {
-    let composite_keys = named_composite_keys(foreign_keys);
     let implicit_fk_index = |index: &IndexInfo| {
         dialect == Dialect::Mysql
             && !index.unique
-            && !expected.iter().any(|declared| declared.name == index.name)
-            && ((index.columns.len() == 1
-                && foreign_keys.iter().any(|fk| {
-                    fk.column == index.columns[0]
-                        && !fk
-                            .name
-                            .as_deref()
-                            .is_some_and(|name| composite_keys.contains_key(name))
-                }))
-                || composite_keys.values().any(|members| {
-                    members
-                        .iter()
-                        .map(|fk| fk.column.as_str())
-                        .eq(index.columns.iter().map(String::as_str))
-                }))
+            && index.columns.len() == 1
+            && foreign_keys.iter().any(|fk| fk.column == index.columns[0])
     };
     // Skip primary key indexes as they're handled separately
     let current_filtered: Vec<_> = current
@@ -1439,12 +1342,6 @@ fn table_signature(table: &TableInfo, dialect: Dialect) -> String {
         .collect();
     fks.sort();
     parts.push(format!("fks={}", fks.join("|")));
-    // Scalar and composite references can share all individual column pairs.
-    // A guessed rename must retain the grouping and the order of each key.
-    for (name, group) in named_composite_keys(&table.foreign_keys) {
-        let ordinals: Vec<_> = group.iter().map(|fk| fk.column.as_str()).collect();
-        parts.push(format!("composite_fk={name}:{ordinals:?}"));
-    }
 
     let mut uniques: Vec<String> = table
         .unique_constraints
@@ -1567,9 +1464,9 @@ fn normalize_type(sql_type: &str, dialect: Dialect) -> String {
                 .split_once('(')
                 .map_or((upper.as_str(), None), |(base, rest)| (base, Some(rest)));
             let canonical = match base.trim() {
-                "INT" | "INT4" | "SERIAL" | "SERIAL4" => "INTEGER",
-                "INT8" | "BIGSERIAL" | "SERIAL8" => "BIGINT",
-                "INT2" | "SMALLSERIAL" | "SERIAL2" => "SMALLINT",
+                "INT" | "INT4" | "SERIAL" => "INTEGER",
+                "INT8" | "BIGSERIAL" => "BIGINT",
+                "INT2" | "SMALLSERIAL" => "SMALLINT",
                 "FLOAT4" => "REAL",
                 "FLOAT8" => "DOUBLE PRECISION",
                 "BOOL" => "BOOLEAN",
@@ -1638,105 +1535,6 @@ mod tests {
     }
 
     #[test]
-    fn named_composite_foreign_keys_are_created_and_dropped_as_one_constraint() {
-        use crate::ddl::{UNSUPPORTED_COMPOSITE_FK, generator_for_dialect};
-        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
-            let mut children = make_table(
-                "children",
-                vec![
-                    make_column("x", "INTEGER", false),
-                    make_column("y", "INTEGER", false),
-                ],
-            );
-            for (column, target) in [("y", "k1"), ("x", "k2")] {
-                children.foreign_keys.push(ForeignKeyInfo {
-                    name: Some("pair_fk".into()),
-                    column: column.into(),
-                    foreign_table: "parents".into(),
-                    foreign_column: target.into(),
-                    on_delete: Some("CASCADE".into()),
-                    on_update: None,
-                });
-            }
-            let ddl = generator_for_dialect(dialect);
-            let create = ddl
-                .generate(&SchemaOperation::CreateTable(children.clone()))
-                .join(" ");
-            let quote = |s: &str| {
-                if dialect == Dialect::Mysql {
-                    format!("`{s}`")
-                } else {
-                    format!("\"{s}\"")
-                }
-            };
-            assert!(
-                create.contains(&format!(
-                    "CONSTRAINT {} FOREIGN KEY ({}, {}) REFERENCES {}({}, {}) ON DELETE CASCADE",
-                    quote("pair_fk"),
-                    quote("y"),
-                    quote("x"),
-                    quote("parents"),
-                    quote("k1"),
-                    quote("k2")
-                )),
-                "{create}"
-            );
-            assert_eq!(create.matches("FOREIGN KEY").count(), 1);
-            let mut current = DatabaseSchema::new(dialect);
-            current.tables.insert("children".into(), children.clone());
-            assert!(schema_diff(&current, &current).is_empty());
-            if dialect == Dialect::Mysql {
-                let model = current.clone();
-                current
-                    .tables
-                    .get_mut("children")
-                    .unwrap()
-                    .indexes
-                    .push(IndexInfo {
-                        name: "pair_fk".into(),
-                        columns: vec!["y".into(), "x".into()],
-                        unique: false,
-                        primary: false,
-                        index_type: Some("BTREE".into()),
-                    });
-                assert!(
-                    schema_diff(&current, &model).is_empty(),
-                    "keep MySQL's FK supporting index"
-                );
-            }
-
-            let mut expected = current.clone();
-            expected
-                .tables
-                .get_mut("children")
-                .unwrap()
-                .foreign_keys
-                .clear();
-            let diff = schema_diff(&current, &expected);
-            assert!(
-                matches!(diff.operations.as_slice(), [SchemaOperation::DropForeignKey { name, .. }] if name == "pair_fk")
-            );
-            let mut changed = children.clone();
-            changed.foreign_keys[1].foreign_column = "other".into();
-            let mut partial = children.clone();
-            partial.foreign_keys.pop();
-            for t in [changed, partial] {
-                expected.tables.insert("children".into(), t);
-                let mut diff = schema_diff(&current, &expected);
-                assert!(
-                    matches!(diff.operations.as_slice(), [SchemaOperation::UnsupportedCompositeForeignKey { name, .. }] if name == "pair_fk")
-                );
-                diff.operations
-                    .insert(0, SchemaOperation::DropTable("must_survive".into()));
-                assert_eq!(
-                    ddl.generate_all(&diff.operations),
-                    [UNSUPPORTED_COMPOSITE_FK]
-                );
-            }
-        }
-    }
-
-    #[test]
     fn composite_foreign_key_drop_has_no_single_column_inverse() {
         let mut table = make_table("lines", vec![]);
         for column in ["order_id", "line_no"] {
@@ -1755,49 +1553,6 @@ mod tests {
             table_info: Some(table),
         };
         assert!(drop.inverse().is_none());
-    }
-
-    #[test]
-    fn postgres_keeps_serial_defaults_for_generated_keys() {
-        let mut id = make_column("id", "BIGINT", false);
-        id.auto_increment = true;
-        id.default = Some("nextval('heroes_id_seq'::regclass)".into());
-        let current = make_table("heroes", vec![id.clone()]);
-        id.default = None;
-        let mut diff = SchemaDiff::default();
-        diff_column_details(
-            &current,
-            &current.columns[0],
-            &id,
-            Dialect::Postgres,
-            &mut diff,
-        );
-        assert!(diff.is_empty());
-        id.auto_increment = false;
-        id.sql_type = "SERIAL8".into();
-        diff_column_details(
-            &current,
-            &current.columns[0],
-            &id,
-            Dialect::Postgres,
-            &mut diff,
-        );
-        assert!(diff.is_empty());
-        id.sql_type = "BIGINT".into();
-        diff_column_details(
-            &current,
-            &current.columns[0],
-            &id,
-            Dialect::Postgres,
-            &mut diff,
-        );
-        assert!(matches!(
-            diff.operations.as_slice(),
-            [SchemaOperation::AlterColumnDefault {
-                to_default: None,
-                ..
-            }]
-        ));
     }
 
     /// The inverse of a recreate-based operation carries the table as it is

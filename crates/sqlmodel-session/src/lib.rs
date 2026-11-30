@@ -632,9 +632,6 @@ pub struct Session<C: Connection> {
     /// Objects whose INSERT ran inside the current transaction. A rollback
     /// makes them transient again (their rows are gone); a commit forgets them.
     inserted_in_transaction: std::collections::HashSet<ObjectKey>,
-    /// First database snapshot displaced by an acknowledged UPDATE in this
-    /// transaction. Subsequent flushes compare against the latest write.
-    pre_update_snapshots: HashMap<ObjectKey, Vec<u8>>,
     /// Configuration.
     config: SessionConfig,
     /// N+1 query detection tracker (optional).
@@ -681,7 +678,6 @@ impl<C: Connection> Session<C> {
             pending_delete: Vec::new(),
             pending_dirty: Vec::new(),
             inserted_in_transaction: std::collections::HashSet::new(),
-            pre_update_snapshots: HashMap::new(),
             config,
             n1_tracker: None,
             event_callbacks: SessionEventCallbacks::default(),
@@ -1554,6 +1550,173 @@ impl<C: Connection> Session<C> {
         })
     }
 
+    /// Order actual pending rows, rather than rejecting every schema-level
+    /// cycle. NULL references and references to existing rows need no edge;
+    /// self-referential trees still require parents before their children.
+    #[allow(clippy::result_large_err)]
+    fn ordered_pending(
+        &self,
+        keys: &[ObjectKey],
+        state: ObjectState,
+        children_first: bool,
+    ) -> Result<Vec<ObjectKey>, Error> {
+        use std::borrow::Cow;
+        use std::collections::HashSet;
+
+        let objects: Vec<_> = keys
+            .iter()
+            .filter_map(|key| {
+                self.identity_map
+                    .get(key)
+                    .filter(|tracked| tracked.state == state)
+                    .map(|tracked| (*key, tracked))
+            })
+            .collect();
+        // A modified clone may have a different FK from the stored row. A
+        // DELETE acts on the database snapshot, not the unflushed new value.
+        let rows: Vec<Cow<'_, [Value]>> = objects
+            .iter()
+            .map(|(_, tracked)| {
+                if children_first
+                    && let Some(snapshot) = tracked
+                        .original_state
+                        .as_deref()
+                        .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(bytes).ok())
+                {
+                    return Cow::Owned(snapshot);
+                }
+                Cow::Borrowed(tracked.values.as_slice())
+            })
+            .collect();
+        let referenced_columns: HashSet<_> = objects
+            .iter()
+            .flat_map(|(_, tracked)| tracked.fields)
+            .filter_map(|field| field.foreign_key?.rsplit_once('.'))
+            .collect();
+        // Index only referenced columns; large unrelated TEXT/BLOB values do
+        // not need cloning or hashing. Keep candidates to confirm hash matches.
+        let mut candidates: HashMap<(&str, &str, u64), Vec<(usize, usize)>> = HashMap::new();
+        for (index, (_, tracked)) in objects.iter().enumerate() {
+            for (column_index, (&column, value)) in tracked
+                .column_names
+                .iter()
+                .zip(rows[index].iter())
+                .enumerate()
+            {
+                if !referenced_columns.contains(&(tracked.table_name, column))
+                    || matches!(value, Value::Null | Value::Default)
+                    || (!children_first
+                        && tracked.fields.iter().any(|field| {
+                            field.column_name == column && (field.skip_insert || field.computed)
+                        }))
+                {
+                    continue;
+                }
+                candidates
+                    .entry((
+                        tracked.table_name,
+                        column,
+                        hash_values(std::slice::from_ref(value)),
+                    ))
+                    .or_default()
+                    .push((index, column_index));
+            }
+        }
+
+        let mut outgoing = vec![Vec::new(); objects.len()];
+        let mut required = vec![Vec::new(); objects.len()];
+        let mut cascading = vec![Vec::new(); objects.len()];
+        for (child, (_, tracked)) in objects.iter().enumerate() {
+            for field in tracked.fields {
+                let Some((parent_table, parent_column)) = field
+                    .foreign_key
+                    .and_then(|foreign_key| foreign_key.rsplit_once('.'))
+                else {
+                    continue;
+                };
+                if !children_first && (field.skip_insert || field.computed) {
+                    continue;
+                }
+                let Some(column_index) = tracked
+                    .column_names
+                    .iter()
+                    .position(|&column| column == field.column_name)
+                else {
+                    continue;
+                };
+                let Some(value) = rows[child].get(column_index) else {
+                    continue;
+                };
+                if matches!(value, Value::Null | Value::Default) {
+                    continue;
+                }
+                let lookup = (
+                    parent_table,
+                    parent_column,
+                    hash_values(std::slice::from_ref(value)),
+                );
+                let Some(parents) = candidates.get(&lookup) else {
+                    continue;
+                };
+                for &(parent, parent_column_index) in parents {
+                    // One row referring to itself is handled by a single
+                    // INSERT or DELETE and needs no ordering edge.
+                    if parent == child {
+                        continue;
+                    }
+                    let parent_value = &rows[parent][parent_column_index];
+                    let same_value = match (value.as_i64(), parent_value.as_i64()) {
+                        (Some(left), Some(right)) => left == right,
+                        _ => value == parent_value,
+                    };
+                    if !same_value {
+                        continue;
+                    }
+                    let (before, after) = if children_first {
+                        (child, parent)
+                    } else {
+                        (parent, child)
+                    };
+                    if !outgoing[before].contains(&after) {
+                        outgoing[before].push(after);
+                    }
+                    let database_managed = children_first
+                        && (matches!(
+                            field.on_delete,
+                            Some(sqlmodel_core::ReferentialAction::Cascade)
+                        ) || (field.nullable
+                            && matches!(
+                                field.on_delete,
+                                Some(sqlmodel_core::ReferentialAction::SetNull)
+                            )));
+                    if !database_managed && !required[before].contains(&after) {
+                        required[before].push(after);
+                    }
+                    if children_first
+                        && matches!(
+                            field.on_delete,
+                            Some(sqlmodel_core::ReferentialAction::Cascade)
+                        )
+                        && !cascading[before].contains(&after)
+                    {
+                        cascading[before].push(after);
+                    }
+                }
+            }
+        }
+        let tables: Vec<_> = objects
+            .iter()
+            .map(|(_, tracked)| tracked.table_name)
+            .collect();
+        let ranks = if children_first {
+            flush::delete_dependency_ranks(&tables, &outgoing, &required, &cascading)?
+        } else {
+            flush::dependency_ranks(&tables, &outgoing)?
+        };
+        let mut order: Vec<_> = (0..objects.len()).collect();
+        order.sort_by_key(|&index| ranks[index]);
+        Ok(order.into_iter().map(|index| objects[index].0).collect())
+    }
     /// Begin a transaction in the session's configured [`TransactionMode`].
     ///
     /// The statement is chosen per dialect (`BEGIN`, `BEGIN CONCURRENT`,
@@ -1601,6 +1764,14 @@ impl<C: Connection> Session<C> {
     /// configuration begins one automatically; with `auto_begin = false`, call
     /// [`Self::begin`] first. This allows recovery when an INSERT is interrupted
     /// before its generated ID is acknowledged.
+    ///
+    /// Pending INSERTs and DELETEs are ordered by their concrete foreign-key
+    /// values declared in model field metadata, including self-referential
+    /// trees. INSERT parents run first; DELETE children run first. Database-
+    /// managed DELETE cycles retain all external child dependencies, while
+    /// unresolvable required cycles fail before BEGIN or any write.
+    /// Foreign keys must already contain their target values. Flush a parent
+    /// that needs a generated key before assigning its ID to a new child.
     pub async fn flush(&mut self, cx: &Cx) -> Outcome<(), Error> {
         // A flush requested under an already-cancelled `Cx` must not touch the
         // database: the pending changes stay pending so a later flush with a
@@ -1625,6 +1796,16 @@ impl<C: Connection> Session<C> {
             return Outcome::Err(e);
         }
 
+        // Plan both write groups before starting a transaction or performing
+        // any DELETE. A cycle in later INSERTs must not partially apply a flush.
+        let deletes = match self.ordered_pending(&self.pending_delete, ObjectState::Deleted, true) {
+            Ok(keys) => keys,
+            Err(error) => return Outcome::Err(error),
+        };
+        let inserts = match self.ordered_pending(&self.pending_new, ObjectState::New, false) {
+            Ok(keys) => keys,
+            Err(error) => return Outcome::Err(error),
+        };
         // Auto-begin transaction if configured
         if self.config.auto_begin && !self.in_transaction {
             match self.begin(cx).await {
@@ -1661,7 +1842,6 @@ impl<C: Connection> Session<C> {
         // 1. Execute DELETEs first (to respect FK constraints), including explicit cascades.
         // Keep the queue owned by the session across every await. Dropping this
         // future must not discard work that has not completed.
-        let deletes = self.pending_delete.clone();
 
         // Cascade planning: use relationship metadata on each deleted parent to proactively
         // delete dependent rows (and clean up link tables) when `passive_deletes` is not set.
@@ -2106,7 +2286,6 @@ impl<C: Connection> Session<C> {
         self.pending_delete.clear();
 
         // 2. Execute INSERTs
-        let inserts = self.pending_new.clone();
         for key in &inserts {
             let mut persisted_key = *key;
             if let Some(tracked) = self.identity_map.get_mut(key) {
@@ -2288,13 +2467,8 @@ impl<C: Connection> Session<C> {
 
                 match self.connection.execute(cx, &sql, &params).await {
                     Outcome::Ok(_) => {
-                        let previous = tracked.original_state.replace(current_state);
-                        if self.in_transaction
-                            && !self.inserted_in_transaction.contains(key)
-                            && let Some(snapshot) = previous
-                        {
-                            self.pre_update_snapshots.entry(*key).or_insert(snapshot);
-                        }
+                        // Update original_state to current state
+                        tracked.original_state = Some(current_state);
                     }
                     Outcome::Err(e) => return Outcome::Err(e),
                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -2374,9 +2548,8 @@ impl<C: Connection> Session<C> {
             }
         }
 
-        // The database has acknowledged these writes.
+        // Committed: the inserts are durable, nothing to undo any more.
         self.inserted_in_transaction.clear();
-        self.pre_update_snapshots.clear();
 
         // Expire objects if configured
         if self.config.expire_on_commit {
@@ -2581,7 +2754,6 @@ impl<C: Connection> Session<C> {
         } else {
             self.identity_map.clear();
             self.inserted_in_transaction.clear();
-            self.pre_update_snapshots.clear();
             self.pending_new.clear();
             self.pending_delete.clear();
             self.pending_dirty.clear();
@@ -2633,14 +2805,6 @@ impl<C: Connection> Session<C> {
         self.pending_new.clear();
         self.pending_delete.clear();
         self.pending_dirty.clear();
-
-        // Keep expired clones available to callers with insertion tokens, but
-        // compare any re-submitted edits to the state before the first UPDATE.
-        for (key, snapshot) in self.pre_update_snapshots.drain() {
-            if let Some(tracked) = self.identity_map.get_mut(&key) {
-                tracked.original_state = Some(snapshot);
-            }
-        }
 
         // Objects inserted inside the rolled-back transaction have no row any
         // more: they become transient again (dropped from the map), so adding
@@ -4219,6 +4383,85 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct DependencyRow<const LEVEL: u8> {
+        id: i64,
+        parent_id: Option<i32>,
+    }
+
+    impl<const LEVEL: u8> Model for DependencyRow<LEVEL> {
+        const TABLE_NAME: &'static str = match LEVEL {
+            0 => "dependency_roots",
+            1 => "dependency_branches",
+            2 => "dependency_leaves",
+            _ => "dependency_nodes",
+        };
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            use sqlmodel_core::{FieldInfo, SqlType};
+            match LEVEL {
+                0 => &[
+                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer).nullable(true),
+                ],
+                1 => &[
+                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
+                        .nullable(true)
+                        .foreign_key("dependency_roots.id"),
+                ],
+                2 => &[
+                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
+                        .nullable(true)
+                        .foreign_key("dependency_branches.id"),
+                ],
+                3 => &[
+                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
+                        .nullable(true)
+                        .foreign_key("dependency_nodes.id"),
+                ],
+                4 => &[
+                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
+                        .nullable(true)
+                        .foreign_key("dependency_nodes.id")
+                        .on_delete(sqlmodel_core::ReferentialAction::Cascade),
+                ],
+                _ => &[
+                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
+                        .nullable(true)
+                        .foreign_key("dependency_nodes.id")
+                        .on_delete(sqlmodel_core::ReferentialAction::SetNull),
+                ],
+            }
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("id", Value::BigInt(self.id)),
+                ("parent_id", self.parent_id.map_or(Value::Null, Value::Int)),
+            ]
+        }
+
+        fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self {
+                id: row.get_named("id")?,
+                parent_id: row.get_named("parent_id")?,
+            })
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![Value::BigInt(self.id)]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
     /// Two non-key columns, so a test can tell "the changed column" from
     /// "every column".
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4866,6 +5109,205 @@ mod tests {
         });
     }
 
+    #[test]
+    fn session_flush_orders_foreign_key_rows_and_delete_snapshots() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let root = DependencyRow::<0> {
+            id: 1,
+            parent_id: None,
+        };
+        let mut branch = DependencyRow::<1> {
+            id: 2,
+            parent_id: Some(1),
+        };
+        let leaf = DependencyRow::<2> {
+            id: 3,
+            parent_id: Some(2),
+        };
+        session.add(&leaf);
+        session.add(&branch);
+        session.add(&root);
+
+        rt.block_on(async {
+            unwrap_outcome(session.flush(&cx).await);
+            let inserts: Vec<_> = state
+                .lock()
+                .unwrap()
+                .executed
+                .iter()
+                .filter(|(sql, _)| sql.starts_with("INSERT"))
+                .map(|(_, params)| params[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(inserts, [1, 2, 3]);
+
+            // The database still refers to root 1. The pending edit is withdrawn
+            // by delete(), so ordering must use the previous stored snapshot.
+            branch.parent_id = None;
+            session.mark_dirty(&branch);
+            session.delete(&root);
+            session.delete(&branch);
+            session.delete(&leaf);
+            unwrap_outcome(session.flush(&cx).await);
+            let deletes: Vec<_> = state
+                .lock()
+                .unwrap()
+                .executed
+                .iter()
+                .filter(|(sql, _)| sql.starts_with("DELETE"))
+                .map(|(_, params)| params[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(deletes, [3, 2, 1]);
+            assert_eq!(session.tracked_count(), 0);
+        });
+    }
+
+    #[test]
+    fn session_flush_orders_self_references_without_rejecting_null_or_same_row_links() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        for row in [
+            DependencyRow::<3> {
+                id: 3,
+                parent_id: Some(2),
+            },
+            DependencyRow::<3> {
+                id: 1,
+                parent_id: None,
+            },
+            DependencyRow::<3> {
+                id: 2,
+                parent_id: Some(1),
+            },
+            DependencyRow::<3> {
+                id: 4,
+                parent_id: Some(4),
+            },
+        ] {
+            session.add(&row);
+        }
+        rt.block_on(async { unwrap_outcome(session.flush(&cx).await) });
+        let inserts: Vec<_> = state
+            .lock()
+            .unwrap()
+            .executed
+            .iter()
+            .filter(|(sql, _)| sql.starts_with("INSERT"))
+            .map(|(_, params)| params[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(inserts, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn session_flush_rejects_row_cycles_before_begin_or_pending_deletes() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let existing = DependencyRow::<3> {
+            id: 1,
+            parent_id: None,
+        };
+        session.add(&existing);
+        rt.block_on(async { unwrap_outcome(session.commit(&cx).await) });
+        session.delete(&existing);
+        session.add(&DependencyRow::<3> {
+            id: 2,
+            parent_id: Some(3),
+        });
+        session.add(&DependencyRow::<3> {
+            id: 3,
+            parent_id: Some(2),
+        });
+        state.lock().unwrap().executed.clear();
+
+        rt.block_on(async {
+            assert!(matches!(session.flush(&cx).await,
+                Outcome::Err(Error::Custom(message)) if message.contains("dependency cycle")));
+        });
+        assert!(state.lock().unwrap().executed.is_empty());
+        assert!(!session.in_transaction());
+        assert_eq!(session.pending_new_count(), 2);
+        assert_eq!(session.pending_delete_count(), 1);
+    }
+
+    #[test]
+    fn session_flush_allows_database_managed_delete_cycles() {
+        fn exercise<const LEVEL: u8>() {
+            let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+            let cx = Cx::for_testing();
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                for (id, parent) in [(1_i64, 2_i32), (2_i64, 1_i32)] {
+                    state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+                        vec!["id".to_string(), "parent_id".to_string()],
+                        vec![Value::BigInt(id), Value::Int(parent)],
+                    )]));
+                    let row = unwrap_outcome(session.get::<DependencyRow<LEVEL>>(&cx, id).await)
+                        .expect("existing cyclic row");
+                    session.delete(&row);
+                }
+                unwrap_outcome(session.flush(&cx).await);
+            });
+            assert_eq!(session.pending_delete_count(), 0);
+            assert_eq!(session.tracked_count(), 0);
+            assert_eq!(
+                state
+                    .lock()
+                    .unwrap()
+                    .executed
+                    .iter()
+                    .filter(|(sql, _)| sql.starts_with("DELETE"))
+                    .count(),
+                2
+            );
+        }
+        exercise::<4>(); // ON DELETE CASCADE
+        exercise::<5>(); // ON DELETE SET NULL
+    }
+
+    #[test]
+    fn dropped_ordered_flush_retains_only_unacknowledged_dependency_rows() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState {
+            // BEGIN and root INSERT succeed; branch INSERT suspends.
+            stall_execute_at: Some(3),
+            ..MockState::default()
+        }));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        session.add(&DependencyRow::<2> {
+            id: 3,
+            parent_id: Some(2),
+        });
+        session.add(&DependencyRow::<1> {
+            id: 2,
+            parent_id: Some(1),
+        });
+        session.add(&DependencyRow::<0> {
+            id: 1,
+            parent_id: None,
+        });
+        drop_pending_flush(&mut session, &cx);
+        assert_eq!(session.pending_new_count(), 2);
+        state.lock().unwrap().stall_execute_at = None;
+        rt.block_on(async { unwrap_outcome(session.flush(&cx).await) });
+        let inserts: Vec<_> = state
+            .lock()
+            .unwrap()
+            .executed
+            .iter()
+            .filter(|(sql, _)| sql.starts_with("INSERT"))
+            .map(|(_, params)| params[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(inserts, [1, 2, 3]);
+        assert_eq!(session.pending_new_count(), 0);
+    }
     #[test]
     fn failed_generated_insert_keeps_prefix_and_blocks_replay_until_rollback() {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
@@ -6582,59 +7024,6 @@ mod tests {
             updates[0].1,
             vec![Value::Text("blue".into()), Value::BigInt(7)]
         );
-    }
-
-    #[test]
-    fn rollback_restores_the_first_update_snapshot_for_reattachment() {
-        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
-        let cx = Cx::for_testing();
-        for rollback_on_commit in [false, true] {
-            let state = Arc::new(Mutex::new(MockState::default()));
-            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
-            rt.block_on(async {
-                let mut durable = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
-                durable.name = "Committed".into();
-                session.add(&durable);
-                unwrap_outcome(session.commit(&cx).await);
-                let mut edited = durable.clone();
-                for name in ["First flush", "Last flush"] {
-                    edited.name = name.into();
-                    session.add(&edited);
-                    unwrap_outcome(session.flush(&cx).await);
-                }
-
-                if rollback_on_commit {
-                    state.lock().unwrap().commit_error =
-                        Some(Error::Transaction(sqlmodel_core::error::TransactionError {
-                            kind: TransactionErrorKind::AlreadyRolledBack,
-                            message: "transaction rolled back".into(),
-                        }));
-                    assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
-                } else {
-                    state.lock().unwrap().rollback_outcome =
-                        Some(Outcome::Err(Error::Custom("rollback failed".into())));
-                    assert!(matches!(session.rollback(&cx).await, Outcome::Err(_)));
-                    unwrap_outcome(session.rollback(&cx).await);
-                }
-
-                session.add(&durable);
-                assert_eq!(session.pending_dirty_count(), 0);
-                session.add(&edited);
-                assert_eq!(session.pending_dirty_count(), 1);
-                unwrap_outcome(session.commit(&cx).await);
-            });
-            let guard = state.lock().unwrap();
-            let updates: Vec<_> = guard
-                .executed
-                .iter()
-                .filter(|(sql, _)| sql.starts_with("UPDATE"))
-                .map(|(_, params)| params[0].clone())
-                .collect();
-            assert_eq!(
-                updates,
-                ["Committed", "First flush", "Last flush", "Last flush"].map(Value::from)
-            );
-        }
     }
 
     /// An object inserted inside a transaction that is rolled back has no row

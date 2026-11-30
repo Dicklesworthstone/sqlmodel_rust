@@ -22,9 +22,6 @@ impl DdlGenerator for PostgresDdlGenerator {
         tracing::debug!(dialect = "postgres", op = ?op, "Generating DDL");
 
         let statements = match op {
-            SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
-                vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
-            }
             // Tables
             SchemaOperation::CreateTable(table) => {
                 let mut stmts = vec![generate_create_table(table, Dialect::Postgres)];

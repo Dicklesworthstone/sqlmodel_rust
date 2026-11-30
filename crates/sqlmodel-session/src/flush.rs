@@ -12,6 +12,183 @@ use asupersync::{Cx, Outcome};
 use sqlmodel_core::{Connection, Dialect, Error, Model, TransactionOps, Value, quote_ident};
 use std::collections::HashMap;
 
+/// Stable topological ranks shared by table plans and Session's concrete rows.
+/// Each edge runs from the operation that must execute first to its dependent.
+#[allow(clippy::result_large_err)]
+pub(crate) fn dependency_ranks(
+    tables: &[&str],
+    outgoing: &[Vec<usize>],
+) -> Result<Vec<usize>, Error> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let mut incoming = vec![0usize; tables.len()];
+    for edges in outgoing {
+        for &after in edges {
+            incoming[after] += 1;
+        }
+    }
+    let mut ready: BinaryHeap<_> = incoming
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &count)| (count == 0).then_some(Reverse(index)))
+        .collect();
+    let mut ranks = vec![usize::MAX; tables.len()];
+    let mut emitted = 0;
+    while let Some(Reverse(next)) = ready.pop() {
+        ranks[next] = emitted;
+        emitted += 1;
+        for &after in &outgoing[next] {
+            incoming[after] -= 1;
+            if incoming[after] == 0 {
+                ready.push(Reverse(after));
+            }
+        }
+    }
+    if emitted != tables.len() {
+        let mut blocked = Vec::new();
+        for (index, &table) in tables.iter().enumerate() {
+            if ranks[index] == usize::MAX && !blocked.contains(&table) {
+                blocked.push(table);
+            }
+        }
+        return Err(Error::Custom(format!(
+            "dependency cycle prevents flush ordering for tables: {}",
+            blocked.join(", ")
+        )));
+    }
+    Ok(ranks)
+}
+
+/// Order DELETEs while preserving dependencies around database-managed cycles.
+///
+/// Condensing the complete graph keeps every external child before every member
+/// of its dependent component. Only CASCADE/nullable SET NULL edges within one
+/// component may be relaxed; required internal edges must still form a DAG.
+#[allow(clippy::result_large_err)]
+pub(crate) fn delete_dependency_ranks(
+    tables: &[&str],
+    outgoing: &[Vec<usize>],
+    required: &[Vec<usize>],
+    cascading: &[Vec<usize>],
+) -> Result<Vec<usize>, Error> {
+    if let Ok(ranks) = dependency_ranks(tables, outgoing) {
+        return Ok(ranks);
+    }
+
+    // Iterative Kosaraju avoids overflowing the stack for large pending graphs.
+    let mut visited = vec![false; tables.len()];
+    let mut finished = Vec::with_capacity(tables.len());
+    for start in 0..tables.len() {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut stack = vec![(start, 0)];
+        while let Some((node, next_edge)) = stack.last_mut() {
+            if *next_edge == outgoing[*node].len() {
+                finished.push(*node);
+                stack.pop();
+                continue;
+            }
+            let next = outgoing[*node][*next_edge];
+            *next_edge += 1;
+            if !visited[next] {
+                visited[next] = true;
+                stack.push((next, 0));
+            }
+        }
+    }
+    let mut reverse = vec![Vec::new(); tables.len()];
+    for (before, edges) in outgoing.iter().enumerate() {
+        for &after in edges {
+            reverse[after].push(before);
+        }
+    }
+    let mut component = vec![usize::MAX; tables.len()];
+    let mut groups = Vec::new();
+    for start in finished.into_iter().rev() {
+        if component[start] != usize::MAX {
+            continue;
+        }
+        let group = groups.len();
+        let mut nodes = Vec::new();
+        let mut stack = vec![start];
+        component[start] = group;
+        while let Some(node) = stack.pop() {
+            nodes.push(node);
+            for &next in &reverse[node] {
+                if component[next] == usize::MAX {
+                    component[next] = group;
+                    stack.push(next);
+                }
+            }
+        }
+        nodes.sort_unstable();
+        groups.push(nodes);
+    }
+
+    // Components, and rows within each component, retain first-seen priority.
+    groups.sort_by_key(|nodes| nodes[0]);
+    let mut local_position = vec![0; tables.len()];
+    for (group, nodes) in groups.iter().enumerate() {
+        for (position, &node) in nodes.iter().enumerate() {
+            component[node] = group;
+            local_position[node] = position;
+        }
+    }
+    let mut group_edges = vec![Vec::new(); groups.len()];
+    for (before, edges) in outgoing.iter().enumerate() {
+        for &after in edges {
+            let from = component[before];
+            let to = component[after];
+            if from != to && !group_edges[from].contains(&to) {
+                group_edges[from].push(to);
+            }
+        }
+    }
+    let group_tables: Vec<_> = groups.iter().map(|nodes| tables[nodes[0]]).collect();
+    let group_ranks = dependency_ranks(&group_tables, &group_edges)?;
+    let mut group_order: Vec<_> = (0..groups.len()).collect();
+    group_order.sort_by_key(|&group| group_ranks[group]);
+
+    let mut ranks = vec![usize::MAX; tables.len()];
+    let mut emitted = 0;
+    for group in group_order {
+        let nodes = &groups[group];
+        let local_tables: Vec<_> = nodes.iter().map(|&node| tables[node]).collect();
+        let mut local_edges = vec![Vec::new(); nodes.len()];
+        for (position, &node) in nodes.iter().enumerate() {
+            // If removing A cascades into B, every required predecessor of B
+            // must precede A too. Otherwise pruning the optional B -> A edge
+            // could cascade-delete B while its restrictive children remain.
+            // Reaching the prerequisite itself ends that path: deleting it
+            // already removes its outgoing reference before its own cascade.
+            let mut seen = vec![false; nodes.len()];
+            let mut stack = required[node].clone();
+            while let Some(after) = stack.pop() {
+                if component[after] != group || after == node {
+                    continue;
+                }
+                let target = local_position[after];
+                if std::mem::replace(&mut seen[target], true) {
+                    continue;
+                }
+                local_edges[position].push(target);
+                stack.extend(cascading[after].iter().copied());
+            }
+        }
+        let local_ranks = dependency_ranks(&local_tables, &local_edges)?;
+        let mut local_order = nodes.clone();
+        local_order.sort_by_key(|&node| local_ranks[local_position[node]]);
+        for node in local_order {
+            ranks[node] = emitted;
+            emitted += 1;
+        }
+    }
+    Ok(ranks)
+}
+
 /// The statement operations shared by a connection and an acquired transaction.
 trait FlushExecutor {
     fn dialect(&self) -> Dialect;
@@ -606,7 +783,6 @@ impl FlushOrderer {
         }
 
         let mut outgoing = vec![Vec::new(); tables.len()];
-        let mut incoming = vec![0usize; tables.len()];
         for (child, &table) in tables.iter().enumerate() {
             if let Some(parents) = self.dependencies.get(table) {
                 for &parent in parents {
@@ -622,35 +798,12 @@ impl FlushOrderer {
                     // They represent one ordering edge, not several blockers.
                     if !outgoing[before].contains(&after) {
                         outgoing[before].push(after);
-                        incoming[after] += 1;
                     }
                 }
             }
         }
 
-        let mut emitted = vec![false; tables.len()];
-        let mut ranks = vec![0usize; tables.len()];
-        for rank in 0..tables.len() {
-            // Kahn's algorithm with a deterministic first-seen tie-break.
-            let Some(next) =
-                (0..tables.len()).find(|&index| !emitted[index] && incoming[index] == 0)
-            else {
-                let blocked: Vec<_> = tables
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, &table)| (!emitted[index]).then_some(table))
-                    .collect();
-                return Err(Error::Custom(format!(
-                    "dependency cycle prevents flush ordering for tables: {}",
-                    blocked.join(", ")
-                )));
-            };
-            emitted[next] = true;
-            ranks[next] = rank;
-            for &after in &outgoing[next] {
-                incoming[after] -= 1;
-            }
-        }
+        let ranks = dependency_ranks(&tables, &outgoing)?;
 
         // Stable sorting preserves row order within each table, including
         // heterogeneous INSERT column shapes that will form separate batches.
@@ -1607,6 +1760,60 @@ mod tests {
         );
         assert_eq!(FlushPlan::batch_by_table(&plan.inserts).len(), 4);
         assert_eq!(FlushPlan::batch_by_table(&plan.deletes).len(), 4);
+    }
+
+    #[test]
+    fn database_managed_delete_cycles_keep_external_dependencies() {
+        // The two cycle rows may cascade-delete one another. Their restrictive
+        // child must still be deleted before either one, not merely before row 0.
+        let ranks = delete_dependency_ranks(
+            &["cycle_a", "cycle_b", "restrictive_child"],
+            &[vec![1], vec![0], vec![0]],
+            &[vec![], vec![], vec![0]],
+            &[vec![1], vec![0], vec![]],
+        )
+        .unwrap();
+        assert_eq!(ranks, [1, 2, 0]);
+    }
+
+    #[test]
+    fn acyclic_cascades_keep_restrictive_grandchildren_before_parents() {
+        // Root deletion cascades to the middle row, whose child is RESTRICT.
+        // Omitting managed edges globally would incorrectly put root first.
+        let ranks = delete_dependency_ranks(
+            &["root", "cascade_child", "restrictive_grandchild"],
+            &[vec![], vec![0], vec![1]],
+            &[vec![], vec![], vec![1]],
+            &[vec![], vec![0], vec![]],
+        )
+        .unwrap();
+        assert_eq!(ranks, [2, 1, 0]);
+    }
+
+    #[test]
+    fn delete_cycle_relaxation_preserves_required_internal_order() {
+        let tables = ["first", "second"];
+        let edges = [vec![1], vec![0]];
+        let ranks =
+            delete_dependency_ranks(&tables, &edges, &[vec![1], vec![]], &[vec![], vec![0]])
+                .unwrap();
+        assert_eq!(ranks, [0, 1]);
+        assert!(delete_dependency_ranks(&tables, &edges, &edges, &[vec![], vec![]]).is_err());
+    }
+
+    #[test]
+    fn delete_cycle_cascades_wait_for_internal_restrictive_predecessors() {
+        // Removing A cascades to B. B also references the prerequisite with
+        // CASCADE, making all three one component. The prerequisite's RESTRICT
+        // reference to B must disappear before A can trigger that cascade.
+        let ranks = delete_dependency_ranks(
+            &["a", "b", "prerequisite"],
+            &[vec![1], vec![0, 2], vec![1]],
+            &[vec![], vec![], vec![1]],
+            &[vec![1], vec![0, 2], vec![]],
+        )
+        .unwrap();
+        assert_eq!(ranks, [1, 2, 0]);
     }
 
     #[test]

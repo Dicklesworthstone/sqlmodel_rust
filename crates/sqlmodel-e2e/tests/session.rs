@@ -163,6 +163,74 @@ struct GeneratedOnly {
     id: Option<i64>,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_order_roots")]
+struct OrderedRoot {
+    #[sqlmodel(primary_key)]
+    id: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_order_branches")]
+struct OrderedBranch {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "e2e_session_order_roots.id")]
+    root_id: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_order_leaves")]
+struct OrderedLeaf {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "e2e_session_order_branches.id")]
+    branch_id: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_order_nodes")]
+struct OrderedNode {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(nullable, foreign_key = "e2e_session_order_nodes.id")]
+    parent_id: Option<i64>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_order_cascades")]
+struct OrderedCascadeNode {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(
+        nullable,
+        foreign_key = "e2e_session_order_cascades.id",
+        on_delete = "CASCADE"
+    )]
+    parent_id: Option<i64>,
+    #[sqlmodel(
+        nullable,
+        foreign_key = "e2e_session_order_cascades.id",
+        on_delete = "CASCADE"
+    )]
+    other_parent_id: Option<i64>,
+    #[sqlmodel(
+        nullable,
+        foreign_key = "e2e_session_order_cascades.id",
+        on_delete = "RESTRICT"
+    )]
+    restrict_id: Option<i64>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_order_cascade_leaves")]
+struct OrderedCascadeLeaf {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "e2e_session_order_cascades.id", on_delete = "RESTRICT")]
+    parent_id: i64,
+}
+
 /// A hand-written model lets individual rows request a database DEFAULT while
 /// retaining ordinary Rust field names for automatic dirty detection.
 #[derive(Debug, Clone, Serialize)]
@@ -346,27 +414,6 @@ impl OwnedScenario for SessionScenario {
             name_and_email(cx, s.connection(), &authors, 2).await,
             ("Bobby".into(), Some("bob@example.com".into())),
             "{d}"
-        );
-
-        // Retry an identical edit after two flushed versions are rolled back.
-        // A raw read observes the stored value without refreshing the Session.
-        for name in ["First tentative edit", "Final tentative edit"] {
-            edited_bob.name = name.into();
-            s.add(&edited_bob);
-            expect_outcome(s.flush(cx).await, d);
-        }
-        expect_outcome(s.rollback(cx).await, d);
-        assert_eq!(
-            name_and_email(cx, s.connection(), &authors, 2).await.0,
-            "Bobby",
-            "{d}"
-        );
-        s.add(&edited_bob);
-        expect_outcome(s.commit(cx).await, d);
-        assert_eq!(
-            name_and_email(cx, s.connection(), &authors, 2).await.0,
-            "Final tentative edit",
-            "{d}: identical rolled-back edit must reach the database"
         );
 
         // rollback discards a flushed-but-uncommitted insert.
@@ -915,6 +962,243 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     let ran = run_owned_on_every_driver(&cx, &StandaloneUnitOfWork);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
+    let ran = run_owned_on_every_driver(&cx, &ForeignKeyOrdering);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+}
+
+/// Exercise the primary Session path with immediate FK constraints and queues
+/// deliberately opposed to database dependency order. No cascade masks ordering.
+struct ForeignKeyOrdering;
+
+impl OwnedScenario for ForeignKeyOrdering {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let roots = dialect.quote_table(OrderedRoot::TABLE_NAME);
+        let branches = dialect.quote_table(OrderedBranch::TABLE_NAME);
+        let leaves = dialect.quote_table(OrderedLeaf::TABLE_NAME);
+        let nodes = dialect.quote_table(OrderedNode::TABLE_NAME);
+        let cascades = dialect.quote_table(OrderedCascadeNode::TABLE_NAME);
+        let cascade_leaves = dialect.quote_table(OrderedCascadeLeaf::TABLE_NAME);
+        for table in [
+            &leaves,
+            &branches,
+            &roots,
+            &nodes,
+            &cascade_leaves,
+            &cascades,
+        ] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                    .await,
+                d,
+            );
+        }
+        if dialect == Dialect::Sqlite {
+            expect_outcome(conn.execute(cx, "PRAGMA foreign_keys = ON", &[]).await, d);
+        }
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<OrderedRoot>()
+            .create_table::<OrderedBranch>()
+            .create_table::<OrderedLeaf>()
+            .create_table::<OrderedNode>()
+            .create_table::<OrderedCascadeNode>()
+            .create_table::<OrderedCascadeLeaf>()
+            .build()
+        {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+
+        let root = OrderedRoot { id: 1 };
+        let mut branch = OrderedBranch { id: 2, root_id: 1 };
+        let leaf = OrderedLeaf {
+            id: 3,
+            branch_id: 2,
+        };
+        let tree = [
+            OrderedNode {
+                id: 1,
+                parent_id: None,
+            },
+            OrderedNode {
+                id: 2,
+                parent_id: Some(1),
+            },
+            OrderedNode {
+                id: 3,
+                parent_id: Some(2),
+            },
+        ];
+        let mut session = Session::new(CapturingConnection::new(conn));
+        session.add(&leaf);
+        session.add(&branch);
+        session.add(&root);
+        for node in tree.iter().rev() {
+            session.add(node);
+        }
+        expect_outcome(
+            session.commit(cx).await,
+            &format!("{d}: reversed FK inserts"),
+        );
+        for table in [&roots, &branches, &leaves] {
+            assert_eq!(
+                count(cx, session.connection(), table, d).await,
+                1,
+                "{d}: {table}"
+            );
+        }
+        assert_eq!(
+            count(cx, session.connection(), &nodes, d).await,
+            3,
+            "{d}: tree rows"
+        );
+
+        // A database-managed DELETE cycle is legal. Seed and load it directly
+        // so Session's INSERT cycle check is not involved in this witness.
+        for id in [1_i64, 2_i64, 3_i64] {
+            expect_outcome(
+                insert!(&OrderedCascadeNode {
+                    id,
+                    parent_id: None,
+                    other_parent_id: None,
+                    restrict_id: None,
+                })
+                .execute(cx, session.connection())
+                .await,
+                d,
+            );
+        }
+        expect_outcome(
+            session
+                .connection()
+                .execute(
+                    cx,
+                    &format!(
+                        "UPDATE {cascades} SET \
+                         parent_id = CASE id WHEN 1 THEN 2 WHEN 2 THEN 1 ELSE NULL END, \
+                         other_parent_id = CASE id WHEN 2 THEN 3 ELSE NULL END, \
+                         restrict_id = CASE id WHEN 3 THEN 2 ELSE NULL END"
+                    ),
+                    &[],
+                )
+                .await,
+            d,
+        );
+        expect_outcome(
+            insert!(&OrderedCascadeLeaf {
+                id: 9,
+                parent_id: 2
+            })
+            .execute(cx, session.connection())
+            .await,
+            d,
+        );
+        for id in [1_i64, 2_i64, 3_i64] {
+            let row = expect_outcome(session.get::<OrderedCascadeNode>(cx, id).await, d)
+                .expect("existing cascade-cycle row");
+            session.delete(&row);
+        }
+        // Queue the restrictive grandchild last. It must precede the whole
+        // component. Within the cycle, row 3 must precede row 1: deleting row 1
+        // cascades to row 2, which row 3 still references with RESTRICT.
+        let cascade_leaf = expect_outcome(session.get::<OrderedCascadeLeaf>(cx, 9_i64).await, d)
+            .expect("restrictive cascade grandchild");
+        session.delete(&cascade_leaf);
+        expect_outcome(
+            session.commit(cx).await,
+            &format!("{d}: managed delete cycle"),
+        );
+        assert_eq!(
+            count(cx, session.connection(), &cascade_leaves, d).await,
+            0,
+            "{d}: restrictive grandchild removed first"
+        );
+        assert_eq!(
+            count(cx, session.connection(), &cascades, d).await,
+            0,
+            "{d}: cascade cycle removed"
+        );
+
+        // A cycle in later INSERT work must not run an earlier pending DELETE,
+        // and it must not open a transaction just to discover the bad plan.
+        session.delete(&root);
+        session.add(&OrderedNode {
+            id: 4,
+            parent_id: Some(5),
+        });
+        session.add(&OrderedNode {
+            id: 5,
+            parent_id: Some(4),
+        });
+        session.connection().clear();
+        assert!(
+            matches!(session.flush(cx).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("dependency cycle")),
+            "{d}: concrete row cycle rejected"
+        );
+        assert!(
+            session.connection().statements().is_empty(),
+            "{d}: no preflight side effects"
+        );
+        assert!(!session.in_transaction(), "{d}: no BEGIN for invalid plan");
+        assert_eq!(
+            count(cx, session.connection(), &roots, d).await,
+            1,
+            "{d}: root retained"
+        );
+        expect_outcome(session.rollback(cx).await, d);
+
+        // The unflushed FK edit must not hide the database's dependency when
+        // delete() withdraws that update. Use the stored snapshot for ordering.
+        branch.root_id = 999;
+        session.mark_dirty(&branch);
+        session.delete(&root);
+        session.delete(&branch);
+        session.delete(&leaf);
+        for node in &tree {
+            session.delete(node);
+        }
+        expect_outcome(
+            session.commit(cx).await,
+            &format!("{d}: reversed FK deletes"),
+        );
+        for table in [&leaves, &branches, &roots, &nodes] {
+            assert_eq!(
+                count(cx, session.connection(), table, d).await,
+                0,
+                "{d}: {table}"
+            );
+        }
+
+        // An orphan write proves that the scenario ran with real FK checking.
+        let orphan = format!("INSERT INTO {branches} (id, root_id) VALUES (9, 999)");
+        assert!(
+            matches!(
+                session.connection().execute(cx, &orphan, &[]).await,
+                Outcome::Err(_)
+            ),
+            "{d}: FK enforcement witness"
+        );
+        for table in [
+            &leaves,
+            &branches,
+            &roots,
+            &nodes,
+            &cascade_leaves,
+            &cascades,
+        ] {
+            expect_outcome(
+                session
+                    .connection()
+                    .execute(cx, &format!("DROP TABLE {table}"), &[])
+                    .await,
+                d,
+            );
+        }
+    }
 }
 
 /// Independent of the async runtime's deadline machinery. Completing a case

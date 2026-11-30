@@ -1040,33 +1040,26 @@ impl Introspector {
         conn: &C,
         table_name: &str,
     ) -> Outcome<Vec<ForeignKeyInfo>, Error> {
-        // Both attribute arrays are ordered by the constraint declaration.
-        // Unnest them together to preserve pairs, even for non-PK targets.
-        let sql = "SELECT c.conname AS constraint_name,
-                       src_col.attname AS column_name,
-                       dst.relname AS foreign_table_name,
-                       dst_col.attname AS foreign_column_name,
-                       CASE c.confdeltype
-                         WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT'
-                         WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL'
-                         WHEN 'd' THEN 'SET DEFAULT' END AS delete_rule,
-                       CASE c.confupdtype
-                         WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT'
-                         WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL'
-                         WHEN 'd' THEN 'SET DEFAULT' END AS update_rule
-                   FROM pg_catalog.pg_constraint c
-                   JOIN pg_catalog.pg_class src ON src.oid = c.conrelid
-                   JOIN pg_catalog.pg_namespace ns ON ns.oid = src.relnamespace
-                   JOIN pg_catalog.pg_class dst ON dst.oid = c.confrelid
-                   CROSS JOIN LATERAL unnest(c.conkey, c.confkey)
-                       WITH ORDINALITY AS pair(src_num, dst_num, ord)
-                   JOIN pg_catalog.pg_attribute src_col ON src_col.attrelid = src.oid
-                       AND src_col.attnum = pair.src_num
-                   JOIN pg_catalog.pg_attribute dst_col ON dst_col.attrelid = dst.oid
-                       AND dst_col.attnum = pair.dst_num
-                   WHERE c.contype = 'f' AND ns.nspname = current_schema()
-                       AND src.relname = $1
-                   ORDER BY c.conname, pair.ord";
+        let sql = "SELECT
+                       tc.constraint_name,
+                       kcu.column_name,
+                       ccu.table_name AS foreign_table_name,
+                       ccu.column_name AS foreign_column_name,
+                       rc.delete_rule,
+                       rc.update_rule
+                   FROM information_schema.table_constraints AS tc
+                   JOIN information_schema.key_column_usage AS kcu
+                       ON tc.constraint_name = kcu.constraint_name
+                       AND tc.table_schema = kcu.table_schema
+                   JOIN information_schema.constraint_column_usage AS ccu
+                       ON ccu.constraint_name = tc.constraint_name
+                       AND ccu.table_schema = tc.table_schema
+                   JOIN information_schema.referential_constraints AS rc
+                       ON rc.constraint_name = tc.constraint_name
+                       AND rc.constraint_schema = tc.table_schema
+                   WHERE tc.constraint_type = 'FOREIGN KEY'
+                       AND tc.table_name = $1
+                       AND tc.table_schema = current_schema()";
 
         let rows = match conn
             .query(
@@ -1126,11 +1119,9 @@ impl Introspector {
                    JOIN information_schema.referential_constraints AS rc
                        ON rc.constraint_name = kcu.constraint_name
                        AND rc.constraint_schema = kcu.constraint_schema
-                       AND rc.table_name = kcu.table_name
                    WHERE kcu.table_schema = DATABASE()
                        AND kcu.table_name = ?
-                       AND kcu.referenced_table_name IS NOT NULL
-                   ORDER BY kcu.constraint_name, kcu.ordinal_position";
+                       AND kcu.referenced_table_name IS NOT NULL";
 
         let rows = match conn
             .query(

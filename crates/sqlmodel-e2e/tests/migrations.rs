@@ -26,9 +26,6 @@ impl Scenario for Migrations {
     async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
         let d = driver.name();
         let q = |name: &str| driver.dialect().quote_identifier(name);
-        if driver.dialect() != Dialect::Sqlite {
-            check_composite_catalog(cx, conn, driver.dialect()).await;
-        }
         let widgets = unique_table("e2e_mig_widgets");
         let gadgets = unique_table("e2e_mig_gadgets");
         let tracking = unique_table("e2e_mig_history");
@@ -264,69 +261,6 @@ impl Scenario for Migrations {
                 &format!("{d}: drop {t}"),
             );
         }
-    }
-}
-
-// The source declaration deliberately uses the opposite order to the child
-// table's physical columns. A name-based join of the two catalogs produces
-// four combinations instead of the two actual pairs.
-async fn check_composite_catalog<C: Connection>(cx: &Cx, conn: &C, dialect: Dialect) {
-    let parent = unique_table("e2e_fk_parent");
-    let child = unique_table("e2e_fk_child");
-    let key = unique_table("e2e_pair_fk");
-    for sql in [
-        format!(
-            "CREATE TABLE {parent} (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, PRIMARY KEY (k1, k2))"
-        ),
-        format!(
-            "CREATE TABLE {child} (x INTEGER, y INTEGER, CONSTRAINT {key} FOREIGN KEY (y, x) REFERENCES {parent}(k1, k2) ON DELETE CASCADE)"
-        ),
-    ] {
-        expect_outcome(conn.execute(cx, &sql, &[]).await, "create composite key");
-    }
-    let info = expect_outcome(
-        Introspector::new(dialect)
-            .table_info(cx, conn, &child)
-            .await,
-        "read composite key",
-    );
-    let pairs: Vec<_> = info
-        .foreign_keys
-        .iter()
-        .map(|fk| {
-            assert_eq!(fk.name.as_deref(), Some(key.as_str()));
-            assert_eq!(fk.on_delete.as_deref(), Some("CASCADE"));
-            (fk.column.as_str(), fk.foreign_column.as_str())
-        })
-        .collect();
-    assert_eq!(pairs, [("y", "k1"), ("x", "k2")]);
-
-    let mut current = sqlmodel_schema::DatabaseSchema::new(dialect);
-    current.tables.insert(child.clone(), info);
-    let mut expected = current.clone();
-    expected
-        .tables
-        .get_mut(&child)
-        .unwrap()
-        .foreign_keys
-        .clear();
-    let diff = sqlmodel_schema::diff::schema_diff(&current, &expected);
-    assert!(
-        matches!(diff.operations.as_slice(), [SchemaOperation::DropForeignKey { name, .. }] if name == &key)
-    );
-    for sql in generator_for_dialect(dialect).generate_all(&diff.operations) {
-        expect_outcome(conn.execute(cx, &sql, &[]).await, "drop composite key");
-    }
-    expect_outcome(
-        conn.execute(cx, &format!("INSERT INTO {child} VALUES (1, 2)"), &[])
-            .await,
-        "drop permits unmatched pair",
-    );
-    for table in [child, parent] {
-        expect_outcome(
-            conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
-            "clean up composite key",
-        );
     }
 }
 

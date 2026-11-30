@@ -100,66 +100,6 @@ impl Scenario for Expressions {
             );
         }
 
-        // JSON object labels are literal values, including path punctuation.
-        let doc = Expr::lit(
-            r#"{"a.b":{"O'Neil":"match"},"a":{"b":"other"},"q\"\\key":null,"items":["first","last"]}"#,
-        );
-        let doc = if dialect == Dialect::Postgres {
-            doc.cast("TEXT").cast("JSONB")
-        } else {
-            doc
-        };
-        for (case, predicate, expected) in [
-            (
-                "nested literal keys",
-                doc.clone().json_path_text(&["a.b", "O'Neil"]).eq("match"),
-                true,
-            ),
-            (
-                "quoted null key",
-                doc.clone().json_has_key("q\"\\key"),
-                true,
-            ),
-            (
-                "all present",
-                doc.clone().json_has_all_keys(&["a.b", "q\"\\key"]),
-                true,
-            ),
-            (
-                "any present",
-                doc.clone().json_has_any_key(&["absent", "q\"\\key"]),
-                true,
-            ),
-            (
-                "missing member of set",
-                doc.clone().json_has_all_keys(&["a.b", "absent"]),
-                false,
-            ),
-            (
-                "empty path selects root",
-                doc.clone().json_path(&[]).json_has_key("a.b"),
-                true,
-            ),
-            (
-                "distinct from nested path",
-                doc.clone().json_has_key("a.b.O'Neil"),
-                false,
-            ),
-            ("all empty", doc.clone().json_has_all_keys(&[]), true),
-            ("any empty", doc.clone().json_has_any_key(&[]), false),
-            (
-                "last array element",
-                doc.json_get("items").json_get_text_index(-1).eq("last"),
-                true,
-            ),
-        ] {
-            let mut params = Vec::new();
-            let predicate_sql = predicate.build_with_dialect(dialect, &mut params, 0);
-            let sql = format!("SELECT {predicate_sql}");
-            let rows = expect_outcome(conn.query(cx, &sql, &params).await, case);
-            assert_eq!(rows[0].get_as::<bool>(0).unwrap(), expected, "{d}: {case}");
-        }
-
         // Comparisons.
         let price = || Expr::col("price");
         assert_eq!(
