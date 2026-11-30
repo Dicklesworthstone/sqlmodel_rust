@@ -1293,3 +1293,115 @@ fn composite_primary_key_order_survives_introspection_and_migration() {
     let ran = run_on_every_driver(&cx, &OrderedCompositePrimaryKey);
     assert!(ran.len() >= 3, "{ran:?}");
 }
+
+struct ColumnCollations;
+
+impl Scenario for ColumnCollations {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let parent = unique_table("collated_parent");
+        let child = unique_table("collated_child");
+        let history = unique_table("collated_history");
+        for sql in [
+            "PRAGMA foreign_keys=ON".to_owned(),
+            format!(
+                "CREATE TABLE {parent} (tenant INTEGER NOT NULL, \
+                     code TEXT COLLATE NOCASE CHECK(length(code COLLATE RTRIM) > 0), \
+                     name TEXT COLLATE /* declaration */ [NOCASE] NOT NULL UNIQUE, \
+                     tag TEXT COLLATE RTRIM NOT NULL, note TEXT NOT NULL, \
+                     PRIMARY KEY(tenant, code COLLATE BINARY), UNIQUE(tenant, tag COLLATE BINARY))"
+            ),
+            format!("CREATE TABLE {child} (name TEXT REFERENCES {parent}(name) ON UPDATE CASCADE)"),
+            format!(
+                "INSERT INTO {parent} VALUES (1,'A','Alpha','tag','n'), (1,'a','Beta','tag ','n')"
+            ),
+            format!("INSERT INTO {child} VALUES ('aLpHa')"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let inspect = Introspector::new(Dialect::Sqlite);
+        let snapshot = expect_outcome(inspect.table_info(cx, conn, &parent).await, d);
+        assert_eq!(
+            snapshot.column("code").unwrap().sqlite_collation.as_deref(),
+            Some("NOCASE")
+        );
+        assert_eq!(
+            snapshot.column("tag").unwrap().sqlite_collation.as_deref(),
+            Some("RTRIM")
+        );
+        assert!(snapshot.column("note").unwrap().sqlite_collation.is_none());
+        let change = SchemaOperation::AlterColumnNullable {
+            table: parent.clone(),
+            column: snapshot.column("note").unwrap().clone(),
+            from_nullable: false,
+            to_nullable: true,
+            table_info: Some(snapshot),
+        };
+        let ddl = generator_for_dialect(Dialect::Sqlite);
+        let migration =
+            Migration::from_operations(&[change], &*ddl, "preserve declared collations");
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        for up in [true, false] {
+            if up {
+                expect_outcome(runner.migrate(cx, conn).await, d);
+            } else {
+                expect_outcome(runner.rollback(cx, conn).await, d);
+            }
+            let rows = expect_outcome(
+                conn.query(
+                    cx,
+                    &format!("SELECT count(*) FROM {parent} WHERE code='A' AND tag='tag'"),
+                    &[],
+                )
+                .await,
+                d,
+            );
+            assert_eq!(
+                rows[0].get_as::<i64>(0).unwrap(),
+                2,
+                "{d}: column comparisons"
+            );
+            let sql = format!("INSERT INTO {parent} VALUES (2,'q','ALPHA','different','n')");
+            assert!(
+                matches!(conn.execute(cx, &sql, &[]).await, Outcome::Err(_)),
+                "{d}: inherited UNIQUE collation"
+            );
+            expect_outcome(
+                conn.execute(cx, &format!("INSERT INTO {child} VALUES ('ALPHA')"), &[])
+                    .await,
+                d,
+            );
+            let sql = format!("INSERT INTO {child} VALUES ('absent')");
+            assert!(
+                matches!(conn.execute(cx, &sql, &[]).await, Outcome::Err(_)),
+                "{d}: unknown FK"
+            );
+        }
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("UPDATE {parent} SET name='Renamed' WHERE name='alpha'"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        let rows = expect_outcome(
+            conn.query(
+                cx,
+                &format!("SELECT count(*) FROM {child} WHERE name='Renamed'"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 3, "{d}: cascade updates");
+    }
+}
+
+#[test]
+fn sqlite_column_and_key_collations_survive_rebuild_and_rollback() {
+    let cx = Cx::for_testing();
+    let drivers = [DriverUnderTest::CSqliteMemory];
+    assert_eq!(run_on_drivers(&cx, &drivers, &ColumnCollations).len(), 1);
+}

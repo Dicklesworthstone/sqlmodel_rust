@@ -20,6 +20,7 @@ fn col(
         name: name.to_string(),
         sql_type: sql_type.to_string(),
         parsed_type: ParsedSqlType::parse(sql_type),
+        sqlite_collation: None,
         nullable,
         default: default.map(String::from),
         primary_key: pk,
@@ -50,6 +51,7 @@ pub fn user_table_info() -> TableInfo {
         unique_constraints: Vec::new(),
         check_constraints: Vec::new(),
         indexes: vec![IndexInfo {
+            sqlite_key_collations: Vec::new(),
             name: "idx_users_email".to_string(),
             sqlite_terms: None,
             columns: vec!["email".to_string()],
@@ -84,6 +86,7 @@ pub fn posts_table_info() -> TableInfo {
         unique_constraints: Vec::new(),
         check_constraints: Vec::new(),
         indexes: vec![IndexInfo {
+            sqlite_key_collations: Vec::new(),
             name: "idx_posts_user".to_string(),
             sqlite_terms: None,
             columns: vec!["user_id".to_string()],

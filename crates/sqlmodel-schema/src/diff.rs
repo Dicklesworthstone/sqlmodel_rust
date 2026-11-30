@@ -1638,6 +1638,7 @@ mod tests {
             name: name.to_string(),
             sql_type: sql_type.to_string(),
             parsed_type: ParsedSqlType::parse(sql_type),
+            sqlite_collation: None,
             nullable,
             default: None,
             primary_key: false,
@@ -1731,6 +1732,7 @@ mod tests {
                     .unwrap()
                     .indexes
                     .push(IndexInfo {
+                        sqlite_key_collations: Vec::new(),
                         name: "pair_fk".into(),
                         sqlite_terms: None,
                         columns: vec!["y".into(), "x".into()],
@@ -1928,6 +1930,7 @@ mod tests {
     #[test]
     fn mysql_implicit_foreign_key_index_is_not_a_difference() {
         let fk_index = IndexInfo {
+            sqlite_key_collations: Vec::new(),
             name: "team_id".to_string(),
             sqlite_terms: None,
             columns: vec!["team_id".to_string()],
@@ -2420,6 +2423,7 @@ mod tests {
         expected_table
             .unique_constraints
             .push(UniqueConstraintInfo {
+                sqlite_key_collations: Vec::new(),
                 name: Some("uk_heroes_name".to_string()),
                 columns: vec!["name".to_string()],
             });
@@ -2451,6 +2455,7 @@ mod tests {
         let mut expected = DatabaseSchema::new(Dialect::Sqlite);
         let mut heroes = make_table("heroes", vec![make_column("name", "TEXT", false)]);
         heroes.indexes.push(IndexInfo {
+            sqlite_key_collations: Vec::new(),
             name: "idx_heroes_name".to_string(),
             sqlite_terms: None,
             columns: vec!["name".to_string()],

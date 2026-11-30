@@ -169,6 +169,9 @@ pub struct UniqueConstraintInfo {
     pub name: Option<String>,
     /// Columns in the constraint
     pub columns: Vec<String>,
+    /// SQLite collation overrides in key ordinal order. Empty when all terms
+    /// inherit their column's collation.
+    pub sqlite_key_collations: Vec<Option<String>>,
 }
 
 /// Check constraint information.
@@ -240,6 +243,8 @@ pub struct ColumnInfo {
     pub sql_type: String,
     /// Parsed SQL type with extracted metadata
     pub parsed_type: ParsedSqlType,
+    /// Collation explicitly declared on this SQLite column, if any.
+    pub sqlite_collation: Option<String>,
     /// Whether the column is nullable
     pub nullable: bool,
     /// Default value expression
@@ -294,6 +299,9 @@ pub struct IndexInfo {
     /// an explicitly created index that cannot be represented by column names
     /// alone. The index and table names are deliberately outside this fragment.
     pub sqlite_terms: Option<String>,
+    /// Per-term collation overrides for constraint-backed SQLite indexes,
+    /// which have no standalone CREATE INDEX statement in the catalog.
+    pub sqlite_key_collations: Vec<Option<String>>,
     /// Whether this is a unique index
     pub unique: bool,
     /// Index type (BTREE, HASH, GIN, GIST, etc.)
@@ -384,7 +392,34 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let indexes = match self.indexes(cx, conn, table_name).await {
+        let sqlite_catalog = if self.dialect == Dialect::Sqlite {
+            match sqlite_table_catalog(cx, conn, table_name).await {
+                Outcome::Ok(catalog) => catalog,
+                Outcome::Err(e) => return Outcome::Err(e),
+                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+                Outcome::Panicked(p) => return Outcome::Panicked(p),
+            }
+        } else {
+            None
+        };
+        let sqlite_sql = sqlite_catalog
+            .as_ref()
+            .map_or("", |catalog| catalog.table_sql.as_str());
+        if self.dialect == Dialect::Sqlite {
+            set_sqlite_column_collations(sqlite_sql, &mut columns);
+        }
+        let indexes = match self.dialect {
+            Dialect::Sqlite => match &sqlite_catalog {
+                Some(catalog) => {
+                    self.sqlite_indexes(cx, conn, table_name, catalog, &columns)
+                        .await
+                }
+                None => Outcome::Ok(Vec::new()),
+            },
+            Dialect::Postgres => self.postgres_indexes(cx, conn, table_name).await,
+            Dialect::Mysql => self.mysql_indexes(cx, conn, table_name).await,
+        };
+        let indexes = match indexes {
             Outcome::Ok(idxs) => idxs,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -444,6 +479,7 @@ impl Introspector {
                         uks.push(UniqueConstraintInfo {
                             name: Some(idx.name.clone()),
                             columns: idx.columns.clone(),
+                            sqlite_key_collations: idx.sqlite_key_collations.clone(),
                         });
                     } else {
                         idxs.push(idx);
@@ -454,13 +490,18 @@ impl Introspector {
             Dialect::Postgres => (unique_constraints, indexes),
         };
 
-        let (check_constraints, sqlite_autoincrement) =
-            match self.table_constraints(cx, conn, table_name).await {
-                Outcome::Ok(constraints) => constraints,
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
-            };
+        let checks = match self.dialect {
+            Dialect::Sqlite => Outcome::Ok(extract_sqlite_check_constraints(sqlite_sql)),
+            Dialect::Postgres => self.postgres_check_constraints(cx, conn, table_name).await,
+            Dialect::Mysql => self.mysql_check_constraints(cx, conn, table_name).await,
+        };
+        let check_constraints = match checks {
+            Outcome::Ok(checks) => checks,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        let sqlite_autoincrement = sqlite_uses_autoincrement(sqlite_sql);
 
         let comment = match self.table_comment(cx, conn, table_name).await {
             Outcome::Ok(comment) => comment,
@@ -536,6 +577,7 @@ impl Introspector {
         for (name, mut cols) in map {
             cols.sort_by_key(|(ord, _)| *ord);
             out.push(UniqueConstraintInfo {
+                sqlite_key_collations: Vec::new(),
                 name: Some(name),
                 columns: cols.into_iter().map(|(_, c)| c).collect(),
             });
@@ -618,6 +660,7 @@ impl Introspector {
                     name,
                     sql_type,
                     parsed_type,
+                    sqlite_collation: None,
                     nullable: notnull == 0 && pk == 0,
                     default: dflt_value,
                     primary_key: pk > 0,
@@ -703,6 +746,7 @@ impl Introspector {
                     name,
                     sql_type,
                     parsed_type,
+                    sqlite_collation: None,
                     nullable: nullable_str == "YES",
                     default,
                     primary_key: false, // filled in by table_info
@@ -788,6 +832,7 @@ impl Introspector {
                     name,
                     sql_type,
                     parsed_type,
+                    sqlite_collation: None,
                     nullable: null == "YES",
                     default,
                     primary_key: key == "PRI",
@@ -803,62 +848,6 @@ impl Introspector {
     // ========================================================================
     // Foreign Key Introspection
     // ========================================================================
-
-    async fn table_constraints<C: Connection>(
-        &self,
-        cx: &Cx,
-        conn: &C,
-        table_name: &str,
-    ) -> Outcome<(Vec<CheckConstraintInfo>, bool), Error> {
-        match self.dialect {
-            Dialect::Sqlite => self.sqlite_table_constraints(cx, conn, table_name).await,
-            Dialect::Postgres => self
-                .postgres_check_constraints(cx, conn, table_name)
-                .await
-                .map(|checks| (checks, false)),
-            Dialect::Mysql => self
-                .mysql_check_constraints(cx, conn, table_name)
-                .await
-                .map(|checks| (checks, false)),
-        }
-    }
-
-    async fn sqlite_table_constraints<C: Connection>(
-        &self,
-        cx: &Cx,
-        conn: &C,
-        table_name: &str,
-    ) -> Outcome<(Vec<CheckConstraintInfo>, bool), Error> {
-        let sql = "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1";
-        let rows = match conn
-            .query(
-                cx,
-                sql,
-                &[sqlmodel_core::Value::Text(table_name.to_string())],
-            )
-            .await
-        {
-            Outcome::Ok(rows) => rows,
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
-        };
-
-        let create_sql = rows.iter().find_map(|row| {
-            row.get_named::<String>("sql").ok().or_else(|| {
-                row.get(0)
-                    .and_then(|value| value.as_str().map(ToString::to_string))
-            })
-        });
-
-        match create_sql {
-            Some(sql) => Outcome::Ok((
-                extract_sqlite_check_constraints(&sql),
-                sqlite_uses_autoincrement(&sql),
-            )),
-            None => Outcome::Ok((Vec::new(), false)),
-        }
-    }
 
     async fn postgres_check_constraints<C: Connection>(
         &self,
@@ -1247,26 +1236,19 @@ impl Introspector {
     // ========================================================================
 
     /// Get indexes for a table.
-    async fn indexes<C: Connection>(
-        &self,
-        cx: &Cx,
-        conn: &C,
-        table_name: &str,
-    ) -> Outcome<Vec<IndexInfo>, Error> {
-        match self.dialect {
-            Dialect::Sqlite => self.sqlite_indexes(cx, conn, table_name).await,
-            Dialect::Postgres => self.postgres_indexes(cx, conn, table_name).await,
-            Dialect::Mysql => self.mysql_indexes(cx, conn, table_name).await,
-        }
-    }
-
     async fn sqlite_indexes<C: Connection>(
         &self,
         cx: &Cx,
         conn: &C,
         table_name: &str,
+        catalog: &SqliteTableCatalog,
+        table_columns: &[ColumnInfo],
     ) -> Outcome<Vec<IndexInfo>, Error> {
-        let sql = format!("PRAGMA index_list({})", quote_sqlite_identifier(table_name));
+        let schema = &catalog.schema;
+        let sql = format!(
+            "PRAGMA {schema}.index_list({})",
+            quote_sqlite_identifier(table_name)
+        );
         let rows = match conn.query(cx, &sql, &[]).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -1274,15 +1256,15 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        if rows.is_empty() {
-            return Outcome::Ok(Vec::new());
-        }
-        let (schema, definitions) = match sqlite_index_definitions(cx, conn, table_name).await {
-            Outcome::Ok(catalog) => catalog,
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
-        };
+        let inherited: HashMap<_, _> = table_columns
+            .iter()
+            .filter_map(|column| {
+                column
+                    .sqlite_collation
+                    .as_deref()
+                    .map(|collation| (column.name.as_str(), collation))
+            })
+            .collect();
         let mut indexes = Vec::with_capacity(rows.len());
         for row in &rows {
             let name = match row.get_named::<String>("name") {
@@ -1296,9 +1278,16 @@ impl Introspector {
             let origin = row.get_named::<String>("origin").ok().unwrap_or_default();
             let primary = origin == "pk";
 
-            // Get column info for this index
+            // Autoindexes have no CREATE INDEX entry. Their indexed columns can
+            // override the table column's declared collation (including BINARY).
+            let autoindex = name.starts_with("sqlite_autoindex_");
+            let pragma = if autoindex {
+                "index_xinfo"
+            } else {
+                "index_info"
+            };
             let info_sql = format!(
-                "PRAGMA {schema}.index_info({})",
+                "PRAGMA {schema}.{pragma}({})",
                 quote_sqlite_identifier(&name)
             );
             let info_rows = match conn.query(cx, &info_sql, &[]).await {
@@ -1310,22 +1299,51 @@ impl Introspector {
 
             let mut ordered_columns = Vec::new();
             for row in info_rows {
-                match (
+                if autoindex {
+                    match row.get_named::<i64>("key") {
+                        Ok(0) => continue, // Auxiliary rowid or WITHOUT ROWID locator.
+                        Ok(_) => {}
+                        Err(e) => return Outcome::Err(e),
+                    }
+                }
+                let (ordinal, column) = match (
                     row.get_named::<i64>("seqno"),
                     row.get_named::<Option<String>>("name"),
                 ) {
-                    (Ok(ordinal), Ok(Some(column))) => ordered_columns.push((ordinal, column)),
-                    // SQLite reports a NULL name for an expression term.
-                    (Ok(_), Ok(None)) => {}
+                    (Ok(ordinal), Ok(Some(column))) => (ordinal, column),
+                    (Ok(_), Ok(None)) => continue, // Expression stored in the catalog SQL.
                     (Err(e), _) | (_, Err(e)) => return Outcome::Err(e),
-                }
+                };
+                let collation = if autoindex {
+                    let collation = match row.get_named::<String>("coll") {
+                        Ok(value) => value,
+                        Err(e) => return Outcome::Err(e),
+                    };
+                    let default = inherited.get(column.as_str()).copied().unwrap_or("BINARY");
+                    (!collation.eq_ignore_ascii_case(default)).then_some(collation)
+                } else {
+                    None
+                };
+                ordered_columns.push((ordinal, column, collation));
             }
-            ordered_columns.sort_by_key(|(ordinal, _)| *ordinal);
-            let columns: Vec<_> = ordered_columns.into_iter().map(|(_, name)| name).collect();
-            let sqlite_terms = if name.starts_with("sqlite_autoindex_") {
+            if autoindex && ordered_columns.is_empty() {
+                return Outcome::Err(Error::Custom(format!(
+                    "Missing key columns for SQLite index {name:?}"
+                )));
+            }
+            ordered_columns.sort_by_key(|(ordinal, _, _)| *ordinal);
+            let (columns, mut sqlite_key_collations): (Vec<_>, Vec<_>) = ordered_columns
+                .into_iter()
+                .map(|(_, name, collation)| (name, collation))
+                .unzip();
+            if sqlite_key_collations.iter().all(Option::is_none) {
+                sqlite_key_collations.clear();
+            }
+            let sqlite_terms = if autoindex {
                 None
             } else {
-                let Some(terms) = definitions
+                let Some(terms) = catalog
+                    .index_sql
                     .get(&name)
                     .and_then(|sql| sqlite_index_terms(sql))
                 else {
@@ -1340,6 +1358,7 @@ impl Introspector {
                 name,
                 columns,
                 sqlite_terms,
+                sqlite_key_collations,
                 unique,
                 index_type: None, // SQLite doesn't expose index type
                 primary,
@@ -1416,6 +1435,7 @@ impl Introspector {
                 .entry(name.clone())
                 .and_modify(|idx| idx.columns.push(column.clone()))
                 .or_insert_with(|| IndexInfo {
+                    sqlite_key_collations: Vec::new(),
                     name,
                     columns: vec![column],
                     sqlite_terms: None,
@@ -1476,6 +1496,7 @@ impl Introspector {
             .map(|(name, mut acc)| {
                 acc.columns.sort_by_key(|(seq, _)| *seq);
                 IndexInfo {
+                    sqlite_key_collations: Vec::new(),
                     name,
                     columns: acc.columns.into_iter().map(|(_, col)| col).collect(),
                     sqlite_terms: None,
@@ -1581,6 +1602,41 @@ fn sqlite_uses_autoincrement(create_table_sql: &str) -> bool {
     sqlite_tokens(create_table_sql).any(|(_, token)| token.eq_ignore_ascii_case("AUTOINCREMENT"))
 }
 
+/// PRAGMA table_info reports the column type but omits its COLLATE clause.
+/// Only a top-level clause in this column's own declaration sets its default
+/// collation. Comparisons inside CHECK/default/generated expressions and terms
+/// inside table-level UNIQUE or PRIMARY KEY declarations have separate scopes.
+fn set_sqlite_column_collations(sql: &str, columns: &mut [ColumnInfo]) {
+    let mut tokens = sqlite_tokens(sql).map(|(_, token)| token);
+    if !tokens.any(|token| token == "(") {
+        return;
+    }
+    let mut depth = 0;
+    let mut column = None;
+    let mut collations = HashMap::new();
+    while let Some(token) = tokens.next() {
+        match token {
+            "(" => depth += 1,
+            ")" if depth == 0 => break,
+            ")" => depth -= 1,
+            "," if depth == 0 => column = None,
+            _ if depth == 0 && column.is_none() => column = Some(token),
+            _ if depth == 0 && token.eq_ignore_ascii_case("COLLATE") => {
+                if let (Some(name), Some(collation)) = (column, tokens.next()) {
+                    collations.insert(
+                        sqlite_constraint_name(name),
+                        sqlite_constraint_name(collation),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    for column in columns {
+        column.sqlite_collation = collations.remove(&column.name);
+    }
+}
+
 fn extract_sqlite_check_constraints(create_table_sql: &str) -> Vec<CheckConstraintInfo> {
     let tokens: Vec<_> = sqlite_tokens(create_table_sql).collect();
     let mut checks = Vec::new();
@@ -1684,14 +1740,20 @@ fn sqlite_tokens(input: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// Resolve the same unqualified table as PRAGMA index_list. The catalog and
+struct SqliteTableCatalog {
+    schema: String,
+    table_sql: String,
+    index_sql: HashMap<String, String>,
+}
+
+/// Resolve the same unqualified table as PRAGMA table_info. The catalog and
 /// subsequent index_info reads must come from that database: different schemas
 /// can contain identically named indexes with different definitions.
-async fn sqlite_index_definitions<C: Connection>(
+async fn sqlite_table_catalog<C: Connection>(
     cx: &Cx,
     conn: &C,
     table: &str,
-) -> Outcome<(String, HashMap<String, String>), Error> {
+) -> Outcome<Option<SqliteTableCatalog>, Error> {
     let databases = match conn.query(cx, "PRAGMA database_list", &[]).await {
         Outcome::Ok(rows) => rows,
         Outcome::Err(e) => return Outcome::Err(e),
@@ -1715,8 +1777,8 @@ async fn sqlite_index_definitions<C: Connection>(
             format!("{schema}.sqlite_master")
         };
         let sql = format!(
-            "SELECT name, sql FROM {catalog} WHERE type IN ('index', 'table') \
-                           AND tbl_name=?1 COLLATE NOCASE AND sql IS NOT NULL"
+            "SELECT type, name, sql FROM {catalog} WHERE type IN ('index', 'table', 'view') \
+             AND tbl_name=?1 COLLATE NOCASE AND sql IS NOT NULL"
         );
         let rows = match conn
             .query(cx, &sql, &[sqlmodel_core::Value::Text(table.to_owned())])
@@ -1728,24 +1790,31 @@ async fn sqlite_index_definitions<C: Connection>(
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
         if !rows.is_empty() {
-            let mut definitions = HashMap::with_capacity(rows.len());
+            let mut entry = SqliteTableCatalog {
+                schema,
+                table_sql: String::new(),
+                index_sql: HashMap::new(),
+            };
             for row in rows {
                 match (
+                    row.get_named::<String>("type"),
                     row.get_named::<String>("name"),
                     row.get_named::<String>("sql"),
                 ) {
-                    (Ok(name), Ok(sql)) => {
-                        definitions.insert(name, sql);
-                    }
-                    (Err(e), _) | (_, Err(e)) => return Outcome::Err(e),
+                    (Ok(kind), Ok(name), Ok(sql)) => match kind.as_str() {
+                        "table" => entry.table_sql = sql,
+                        "index" => {
+                            entry.index_sql.insert(name, sql);
+                        }
+                        _ => {} // A shadowing view has no table constraints or indexes.
+                    },
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Outcome::Err(e),
                 }
             }
-            return Outcome::Ok((schema, definitions));
+            return Outcome::Ok(Some(entry));
         }
     }
-    Outcome::Err(Error::Custom(format!(
-        "Missing SQLite catalog for indexed table {table:?}"
-    )))
+    Outcome::Ok(None)
 }
 
 /// Extract the portion of a catalog CREATE INDEX statement following its
@@ -1883,6 +1952,7 @@ mod tests {
                 name: "id".to_string(),
                 sql_type: "INTEGER".to_string(),
                 parsed_type: ParsedSqlType::parse("INTEGER"),
+                sqlite_collation: None,
                 nullable: false,
                 default: None,
                 primary_key: true,
@@ -2041,6 +2111,7 @@ mod tests {
             name: name.into(),
             sql_type: ty.into(),
             parsed_type: ParsedSqlType::parse(ty),
+            sqlite_collation: None,
             nullable: !pk,
             default: None,
             primary_key: pk,

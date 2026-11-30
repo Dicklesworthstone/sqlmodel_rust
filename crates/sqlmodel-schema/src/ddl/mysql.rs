@@ -213,6 +213,7 @@ mod tests {
             name: name.to_string(),
             sql_type: sql_type.to_string(),
             parsed_type: ParsedSqlType::parse(sql_type),
+            sqlite_collation: None,
             nullable,
             default: None,
             primary_key: false,
@@ -266,6 +267,7 @@ mod tests {
             vec!["id"],
         );
         table.indexes.push(IndexInfo {
+            sqlite_key_collations: Vec::new(),
             name: "idx_heroes_name".to_string(),
             sqlite_terms: None,
             columns: vec!["name".to_string()],
@@ -469,6 +471,7 @@ mod tests {
         let op = SchemaOperation::AddUnique {
             table: "heroes".to_string(),
             constraint: UniqueConstraintInfo {
+                sqlite_key_collations: Vec::new(),
                 name: Some("uk_heroes_name".to_string()),
                 columns: vec!["name".to_string()],
             },
@@ -501,6 +504,7 @@ mod tests {
         let op = SchemaOperation::CreateIndex {
             table: "heroes".to_string(),
             index: IndexInfo {
+                sqlite_key_collations: Vec::new(),
                 name: "idx_heroes_name".to_string(),
                 sqlite_terms: None,
                 columns: vec!["name".to_string()],

@@ -85,6 +85,7 @@ pub fn table_schema_from_fields(
             name: field.column_name.to_string(),
             sql_type: sql_type.clone(),
             parsed_type: ParsedSqlType::parse(&sql_type),
+            sqlite_collation: None,
             // A primary-key column is NOT NULL by definition, whatever the Rust
             // field type says: `id: Option<i64>` is the idiomatic "assigned by
             // the database" key, not a nullable column.
@@ -118,6 +119,7 @@ pub fn table_schema_from_fields(
         // Extract unique constraint if present (and not part of PK)
         if field.unique && !field.primary_key {
             unique_constraints.push(UniqueConstraintInfo {
+                sqlite_key_collations: Vec::new(),
                 name: Some(format!("uk_{}_{}", table_name, field.column_name)),
                 columns: vec![field.column_name.to_string()],
             });
@@ -126,6 +128,7 @@ pub fn table_schema_from_fields(
         // Extract index if present
         if let Some(idx_name) = field.index {
             indexes.push(IndexInfo {
+                sqlite_key_collations: Vec::new(),
                 name: idx_name.to_string(),
                 sqlite_terms: None,
                 columns: vec![field.column_name.to_string()],

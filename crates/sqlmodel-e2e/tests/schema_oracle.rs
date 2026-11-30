@@ -596,6 +596,7 @@ fn generate_table(rng: &mut Lcg, _case: usize, name: &str) -> TableInfo {
         name: "id".to_owned(),
         sql_type: "INTEGER".to_owned(),
         parsed_type: ParsedSqlType::parse("INTEGER"),
+        sqlite_collation: None,
         nullable: false,
         default: None,
         primary_key: true,
@@ -621,6 +622,7 @@ fn generate_table(rng: &mut Lcg, _case: usize, name: &str) -> TableInfo {
         let col_name = format!("{name}_c{c}");
         if indexable && rng.below(3) == 0 {
             indexes.push(IndexInfo {
+                sqlite_key_collations: Vec::new(),
                 name: format!("idx_{col_name}"),
                 sqlite_terms: None,
                 columns: vec![col_name.clone()],
@@ -633,6 +635,7 @@ fn generate_table(rng: &mut Lcg, _case: usize, name: &str) -> TableInfo {
             name: col_name,
             sql_type: sql_type.to_owned(),
             parsed_type: ParsedSqlType::parse(sql_type),
+            sqlite_collation: None,
             nullable,
             default,
             primary_key: false,
@@ -707,6 +710,7 @@ async fn run_generated_batch<C: Connection>(
                 name: format!("{}_extra", table.name),
                 sql_type: "VARCHAR(64)".to_owned(),
                 parsed_type: sqlmodel_schema::ParsedSqlType::parse("VARCHAR(64)"),
+                sqlite_collation: None,
                 nullable: true,
                 default: None,
                 primary_key: false,
@@ -714,6 +718,7 @@ async fn run_generated_batch<C: Connection>(
                 comment: None,
             });
             widened.indexes.push(sqlmodel_schema::IndexInfo {
+                sqlite_key_collations: Vec::new(),
                 name: format!("idx_{}_extra", table.name),
                 sqlite_terms: None,
                 columns: vec![format!("{}_extra", table.name)],

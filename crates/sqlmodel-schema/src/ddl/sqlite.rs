@@ -39,11 +39,11 @@ impl DdlGenerator for SqliteDdlGenerator {
                     .iter()
                     .filter(|uk| !is_inline_unique(uk))
                 {
-                    let cols: Vec<String> = uk
-                        .columns
-                        .iter()
-                        .map(|c| quote_identifier(c, Dialect::Sqlite))
-                        .collect();
+                    let cols = super::format_key_columns(
+                        &uk.columns,
+                        &uk.sqlite_key_collations,
+                        Dialect::Sqlite,
+                    );
                     let name = uk
                         .name
                         .clone()
@@ -52,7 +52,7 @@ impl DdlGenerator for SqliteDdlGenerator {
                         "CREATE UNIQUE INDEX {} ON {}({})",
                         quote_identifier(&name, Dialect::Sqlite),
                         quote_identifier(&table.name, Dialect::Sqlite),
-                        cols.join(", ")
+                        cols
                     ));
                 }
 
@@ -238,11 +238,11 @@ impl DdlGenerator for SqliteDdlGenerator {
                 table, constraint, ..
             } => {
                 // SQLite: Create a unique index instead
-                let cols: Vec<String> = constraint
-                    .columns
-                    .iter()
-                    .map(|c| quote_identifier(c, Dialect::Sqlite))
-                    .collect();
+                let cols = super::format_key_columns(
+                    &constraint.columns,
+                    &constraint.sqlite_key_collations,
+                    Dialect::Sqlite,
+                );
                 let name = constraint
                     .name
                     .clone()
@@ -251,7 +251,7 @@ impl DdlGenerator for SqliteDdlGenerator {
                     "CREATE UNIQUE INDEX {} ON {}({})",
                     quote_identifier(&name, Dialect::Sqlite),
                     quote_identifier(table, Dialect::Sqlite),
-                    cols.join(", ")
+                    cols
                 )]
             }
             SchemaOperation::DropUnique {
@@ -389,11 +389,8 @@ fn sqlite_recreate_table(
         .iter()
         .filter(|uk| !is_inline_unique(uk))
     {
-        let cols: Vec<String> = uk
-            .columns
-            .iter()
-            .map(|c| quote_identifier(c, Dialect::Sqlite))
-            .collect();
+        let cols =
+            super::format_key_columns(&uk.columns, &uk.sqlite_key_collations, Dialect::Sqlite);
         let name = uk
             .name
             .clone()
@@ -402,7 +399,7 @@ fn sqlite_recreate_table(
             "CREATE UNIQUE INDEX {} ON {}({})",
             quote_identifier(&name, Dialect::Sqlite),
             quote_identifier(table_name, Dialect::Sqlite),
-            cols.join(", ")
+            cols
         ));
     }
 
@@ -706,6 +703,7 @@ mod tests {
             name: name.to_string(),
             sql_type: sql_type.to_string(),
             parsed_type: ParsedSqlType::parse(sql_type),
+            sqlite_collation: None,
             nullable,
             default: None,
             primary_key: false,
@@ -759,6 +757,7 @@ mod tests {
             vec!["id"],
         );
         table.indexes.push(IndexInfo {
+            sqlite_key_collations: Vec::new(),
             name: "idx_heroes_name".to_string(),
             sqlite_terms: None,
             columns: vec!["name".to_string()],
@@ -828,6 +827,7 @@ mod tests {
         );
         table.indexes = vec![
             IndexInfo {
+                sqlite_key_collations: Vec::new(),
                 name: "idx_name".to_string(),
                 sqlite_terms: None,
                 columns: vec!["name".to_string()],
@@ -836,6 +836,7 @@ mod tests {
                 primary: false,
             },
             IndexInfo {
+                sqlite_key_collations: Vec::new(),
                 name: "idx_old_field".to_string(),
                 sqlite_terms: None,
                 columns: vec!["old_field".to_string()],
@@ -974,6 +975,7 @@ mod tests {
         let op = SchemaOperation::CreateIndex {
             table: "heroes".to_string(),
             index: IndexInfo {
+                sqlite_key_collations: Vec::new(),
                 name: "idx_heroes_name".to_string(),
                 sqlite_terms: None,
                 columns: vec!["name".to_string()],
@@ -995,6 +997,7 @@ mod tests {
         let op = SchemaOperation::CreateIndex {
             table: "heroes".to_string(),
             index: IndexInfo {
+                sqlite_key_collations: Vec::new(),
                 name: "idx_heroes_name_unique".to_string(),
                 sqlite_terms: None,
                 columns: vec!["name".to_string()],
@@ -1028,6 +1031,7 @@ mod tests {
         let op = SchemaOperation::AddUnique {
             table: "heroes".to_string(),
             constraint: UniqueConstraintInfo {
+                sqlite_key_collations: Vec::new(),
                 name: Some("uk_heroes_name".to_string()),
                 columns: vec!["name".to_string()],
             },
@@ -1079,6 +1083,7 @@ mod tests {
             SchemaOperation::CreateIndex {
                 table: "heroes".to_string(),
                 index: IndexInfo {
+                    sqlite_key_collations: Vec::new(),
                     name: "idx_heroes_name".to_string(),
                     sqlite_terms: None,
                     columns: vec!["name".to_string()],
@@ -1112,6 +1117,7 @@ mod tests {
             on_update: None,
         });
         table.unique_constraints.push(UniqueConstraintInfo {
+            sqlite_key_collations: Vec::new(),
             name: Some("sqlite_autoindex_children_1".into()),
             columns: vec!["parent".into()],
         });

@@ -122,6 +122,11 @@ pub(crate) fn postgres_is_serial(sql_type: &str) -> bool {
 /// Format a column definition for CREATE TABLE or ADD COLUMN.
 fn format_column_def(col: &ColumnInfo, dialect: Dialect) -> String {
     let mut parts = vec![quote_identifier(&col.name, dialect), col.sql_type.clone()];
+    if dialect == Dialect::Sqlite
+        && let Some(collation) = &col.sqlite_collation
+    {
+        parts.push(format!("COLLATE {}", quote_identifier(collation, dialect)));
+    }
 
     if !col.nullable {
         parts.push("NOT NULL".to_string());
@@ -193,22 +198,40 @@ fn format_fk_columns(fk: &ForeignKeyInfo, dialect: Dialect, source: &str, target
     sql
 }
 
+fn format_key_columns(
+    columns: &[String],
+    collations: &[Option<String>],
+    dialect: Dialect,
+) -> String {
+    let terms: Vec<_> = columns
+        .iter()
+        .enumerate()
+        .map(|(ordinal, name)| {
+            let column = quote_identifier(name, dialect);
+            if dialect == Dialect::Sqlite
+                && let Some(Some(collation)) = collations.get(ordinal)
+            {
+                format!("{column} COLLATE {}", quote_identifier(collation, dialect))
+            } else {
+                column
+            }
+        })
+        .collect();
+    terms.join(", ")
+}
+
 /// Format a unique constraint clause.
 fn format_unique_constraint(unique: &UniqueConstraintInfo, dialect: Dialect) -> String {
-    let cols: Vec<String> = unique
-        .columns
-        .iter()
-        .map(|c| quote_identifier(c, dialect))
-        .collect();
+    let cols = format_key_columns(&unique.columns, &unique.sqlite_key_collations, dialect);
 
     if let Some(ref name) = unique.name {
         format!(
             "CONSTRAINT {} UNIQUE ({})",
             quote_identifier(name, dialect),
-            cols.join(", ")
+            cols
         )
     } else {
-        format!("UNIQUE ({})", cols.join(", "))
+        format!("UNIQUE ({})", cols)
     }
 }
 
@@ -252,12 +275,13 @@ fn generate_create_table_with_if_not_exists(
 
     // Primary key constraint (if not embedded in column definition)
     if !table.primary_key.is_empty() && sqlite_autoincrement_pk.is_none() {
-        let pk_cols: Vec<String> = table
-            .primary_key
+        let collations = table
+            .indexes
             .iter()
-            .map(|c| quote_identifier(c, dialect))
-            .collect();
-        parts.push(format!("  PRIMARY KEY ({})", pk_cols.join(", ")));
+            .find(|index| index.primary && index.columns == table.primary_key)
+            .map_or(&[][..], |index| index.sqlite_key_collations.as_slice());
+        let keys = format_key_columns(&table.primary_key, collations, dialect);
+        parts.push(format!("  PRIMARY KEY ({keys})"));
     }
 
     // Unique constraints
@@ -492,6 +516,7 @@ mod tests {
             name: name.to_string(),
             sql_type: sql_type.to_string(),
             parsed_type: ParsedSqlType::parse(sql_type),
+            sqlite_collation: None,
             nullable,
             default: None,
             primary_key: false,
@@ -688,6 +713,7 @@ mod tests {
     #[test]
     fn test_generate_create_index() {
         let index = IndexInfo {
+            sqlite_key_collations: Vec::new(),
             name: "idx_heroes_name".to_string(),
             sqlite_terms: None,
             columns: vec!["name".to_string()],
@@ -704,6 +730,7 @@ mod tests {
     #[test]
     fn test_generate_create_unique_index() {
         let index = IndexInfo {
+            sqlite_key_collations: Vec::new(),
             name: "idx_heroes_name_unique".to_string(),
             sqlite_terms: None,
             columns: vec!["name".to_string()],
