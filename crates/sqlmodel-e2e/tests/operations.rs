@@ -1926,3 +1926,276 @@ fn nested_eager_paths_keep_self_roles_and_complete_collections_on_every_availabl
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 }
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_returning_identities")]
+struct ReturningIdentity {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    label: String,
+}
+
+fn returning_identities(rows: &[sqlmodel_core::Row]) -> Vec<(i64, i64, String)> {
+    let mut values = rows
+        .iter()
+        .map(|row| {
+            (
+                row.get_named("tenant").unwrap(),
+                row.get_named("id").unwrap(),
+                row.get_named("label").unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    values.sort();
+    values
+}
+
+async fn returning_identity_snapshot<C: Connection>(cx: &Cx, conn: &C) -> Vec<(i64, i64, String)> {
+    let sql = format!(
+        "SELECT * FROM {}",
+        conn.dialect().quote_table(ReturningIdentity::TABLE_NAME)
+    );
+    returning_identities(&expect_outcome(
+        conn.query(cx, &sql, &[]).await,
+        "returning identity snapshot",
+    ))
+}
+
+struct ReturningIdentities;
+
+impl Scenario for ReturningIdentities {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let dialect = driver.dialect();
+        let table = dialect.quote_table(ReturningIdentity::TABLE_NAME);
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await,
+            "drop returning fixture",
+        );
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<ReturningIdentity>()
+            .build()
+        {
+            expect_outcome(
+                conn.execute(cx, &sql, &[]).await,
+                "create returning fixture",
+            );
+        }
+        let seed = [
+            ReturningIdentity {
+                tenant: 1,
+                id: 1,
+                label: "first".into(),
+            },
+            ReturningIdentity {
+                tenant: 1,
+                id: 2,
+                label: "second".into(),
+            },
+            ReturningIdentity {
+                tenant: 2,
+                id: 1,
+                label: "other".into(),
+            },
+        ];
+        expect_outcome(
+            insert_many!(&seed).execute(cx, conn).await,
+            "seed returning identities",
+        );
+
+        let moved = expect_outcome(
+            UpdateBuilder::<ReturningIdentity>::empty()
+                .set("tenant", 3_i64)
+                .set("label", "moved")
+                .filter(Expr::col("tenant").eq(1_i64))
+                .execute_returning(cx, conn)
+                .await,
+            "move composite keys with returning",
+        );
+        assert_eq!(
+            returning_identities(&moved),
+            vec![(3, 1, "moved".into()), (3, 2, "moved".into())],
+            "{}",
+            driver.name()
+        );
+        let unchanged = expect_outcome(
+            UpdateBuilder::<ReturningIdentity>::empty()
+                .set("label", "moved")
+                .filter(Expr::col("tenant").eq(3_i64))
+                .execute_returning(cx, conn)
+                .await,
+            "no-op update still returns matched rows",
+        );
+        assert_eq!(
+            returning_identities(&unchanged),
+            returning_identities(&moved)
+        );
+        let before = returning_identity_snapshot(cx, conn).await;
+        let collision = UpdateBuilder::<ReturningIdentity>::empty()
+            .set("tenant", 2_i64)
+            .filter(Expr::col("tenant").eq(3_i64))
+            .execute_returning(cx, conn)
+            .await;
+        assert!(
+            matches!(collision, Outcome::Err(_)),
+            "{}: key collision: {collision:?}",
+            driver.name()
+        );
+        assert_eq!(
+            returning_identity_snapshot(cx, conn).await,
+            before,
+            "key collision must roll back every write"
+        );
+        let removed = expect_outcome(
+            DeleteBuilder::<ReturningIdentity>::new()
+                .filter(Expr::col("tenant").eq(3_i64))
+                .execute_returning(cx, conn)
+                .await,
+            "delete complete composite identities",
+        );
+        assert_eq!(returning_identities(&removed), returning_identities(&moved));
+        assert_eq!(
+            returning_identity_snapshot(cx, conn).await,
+            vec![(2, 1, "other".into())]
+        );
+        let absent = expect_outcome(
+            UpdateBuilder::<ReturningIdentity>::empty()
+                .set("label", "absent")
+                .filter(Expr::col("tenant").eq(999_i64))
+                .execute_returning(cx, conn)
+                .await,
+            "empty returning selection",
+        );
+        assert!(absent.is_empty());
+
+        if dialect == Dialect::Mysql {
+            expect_outcome(
+                conn.execute(cx, &format!("DELETE FROM {table}"), &[]).await,
+                "reset returning fixture",
+            );
+            expect_outcome(
+                insert_many!(&seed).execute(cx, conn).await,
+                "reseed returning fixture",
+            );
+            // The first predicate evaluation acquires a connection-specific
+            // advisory lock; subsequent evaluations are false. CASE makes the
+            // dependency explicit, without relying on user-variable evaluation
+            // order or concurrent scheduler timing.
+            let release = "SELECT RELEASE_LOCK(CONCAT('sqlmodel_returning_', CONNECTION_ID()))";
+            expect_outcome(
+                conn.query(cx, release, &[]).await,
+                "reset volatile selector",
+            );
+            let volatile = Expr::raw(
+                "CASE WHEN IS_USED_LOCK(CONCAT('sqlmodel_returning_', CONNECTION_ID())) IS NULL THEN GET_LOCK(CONCAT('sqlmodel_returning_', CONNECTION_ID()), 0) ELSE 0 END = 1",
+            );
+            let rows = expect_outcome(
+                UpdateBuilder::<ReturningIdentity>::empty()
+                    .set("label", "selected")
+                    .filter(volatile.clone())
+                    .execute_returning(cx, conn)
+                    .await,
+                "update evaluates target predicate once",
+            );
+            assert!(!rows.is_empty(), "volatile selector must choose a witness");
+            let returned = returning_identities(&rows);
+            assert!(
+                returned.iter().all(|row| row.2 == "selected"),
+                "returned rows must actually be updated"
+            );
+            let changed = returning_identity_snapshot(cx, conn)
+                .await
+                .into_iter()
+                .filter(|row| row.2 == "selected")
+                .collect::<Vec<_>>();
+            assert_eq!(
+                changed, returned,
+                "every changed row is returned exactly once"
+            );
+
+            expect_outcome(
+                conn.query(cx, release, &[]).await,
+                "reset volatile delete selector",
+            );
+            let before = returning_identity_snapshot(cx, conn).await;
+            let rows = expect_outcome(
+                DeleteBuilder::<ReturningIdentity>::new()
+                    .filter(volatile)
+                    .execute_returning(cx, conn)
+                    .await,
+                "delete evaluates target predicate once",
+            );
+            let returned = returning_identities(&rows);
+            assert!(!returned.is_empty());
+            let expected = before
+                .into_iter()
+                .filter(|row| !returned.contains(row))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                returning_identity_snapshot(cx, conn).await,
+                expected,
+                "exactly the returned rows were deleted"
+            );
+            expect_outcome(
+                conn.query(cx, release, &[]).await,
+                "release volatile selector lock",
+            );
+
+            let trigger_rows = [
+                ReturningIdentity {
+                    tenant: 4,
+                    id: 4,
+                    label: "trigger".into(),
+                },
+                ReturningIdentity {
+                    tenant: 4,
+                    id: 7,
+                    label: "decoy".into(),
+                },
+            ];
+            expect_outcome(
+                insert_many!(&trigger_rows).execute(cx, conn).await,
+                "seed trigger and unrelated destination witness",
+            );
+            expect_outcome(conn.execute(cx, &format!("CREATE TRIGGER e2e_ops_returning_redirect BEFORE UPDATE ON {table} FOR EACH ROW SET NEW.id = NEW.id + 100"), &[]).await, "install key redirect trigger");
+            let before = returning_identity_snapshot(cx, conn).await;
+            for destination in [None, Some(7_i64), Some(8_i64)] {
+                let mut update = UpdateBuilder::<ReturningIdentity>::empty()
+                    .set("label", "wrong")
+                    .filter(Expr::col("tenant").eq(4_i64).and(Expr::col("id").eq(4_i64)));
+                if let Some(id) = destination {
+                    update = update.set("id", id);
+                }
+                assert!(
+                    matches!(update.execute_returning(cx, conn).await, Outcome::Err(_)),
+                    "an unknown trigger-assigned key must not return an unrelated row"
+                );
+                assert_eq!(
+                    returning_identity_snapshot(cx, conn).await,
+                    before,
+                    "unidentifiable readback rolls back the update"
+                );
+            }
+            expect_outcome(
+                conn.execute(cx, "DROP TRIGGER e2e_ops_returning_redirect", &[])
+                    .await,
+                "remove key redirect trigger",
+            );
+        }
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+            "cleanup returning fixture",
+        );
+    }
+}
+
+#[test]
+fn mutations_return_the_exact_written_or_deleted_composite_identities() {
+    let cx = Cx::for_testing();
+    let ran = run_on_every_driver(&cx, &ReturningIdentities);
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+}

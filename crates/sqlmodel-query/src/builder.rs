@@ -365,6 +365,75 @@ fn dml_where_fragment<M: Model>(
     })
 }
 
+/// Freeze the rows represented by a MySQL RETURNING operation. A consistent
+/// (nonlocking) read is not sufficient: InnoDB UPDATE and DELETE use current
+/// reads and can otherwise mutate a different set than the preceding SELECT.
+#[allow(clippy::result_large_err)]
+fn mysql_returning_target<M: Model>(
+    where_clause: Option<&Where>,
+    model: Option<&M>,
+    full_rows: bool,
+) -> Result<(String, Vec<Value>), sqlmodel_core::Error> {
+    let keys = M::PRIMARY_KEY;
+    if keys.is_empty() {
+        return Err(sqlmodel_core::Error::Custom(
+            "MySQL UPDATE/DELETE RETURNING requires a primary key".into(),
+        ));
+    }
+    let dialect = Dialect::Mysql;
+    let columns = quoted_list(dialect, keys);
+    let projection = if full_rows { "*" } else { &columns };
+    let mut sql = format!(
+        "SELECT {projection} FROM {}",
+        dialect.quote_table(M::TABLE_NAME)
+    );
+    let (predicate, params) = dml_where_fragment::<M>(dialect, where_clause, model, 0);
+    if !predicate.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&predicate);
+    }
+    sql.push_str(&format!(" ORDER BY {columns} FOR UPDATE"));
+    Ok((sql, params))
+}
+
+/// Extract whole key tuples by column name, including from DELETE's full-row
+/// snapshot, before any mutation is dispatched.
+#[allow(clippy::result_large_err)]
+fn mysql_returning_keys<M: Model>(rows: &[Row]) -> Result<Vec<Vec<Value>>, sqlmodel_core::Error> {
+    rows.iter()
+        .map(|row| {
+            M::PRIMARY_KEY
+                .iter()
+                .map(|&column| match row.get_by_name(column) {
+                    Some(value) if !matches!(value, Value::Null | Value::Default) => {
+                        Ok(value.clone())
+                    }
+                    _ => Err(sqlmodel_core::Error::Custom(format!(
+                        "MySQL RETURNING target has no complete primary key column {column}"
+                    ))),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn mysql_returning_readback<M: Model>(
+    keys: &[Vec<Value>],
+    full_rows: bool,
+) -> (String, Vec<Value>) {
+    let dialect = Dialect::Mysql;
+    let (predicate, params) = build_pk_in_where(dialect, M::PRIMARY_KEY, keys, 0);
+    let columns = quoted_list(dialect, M::PRIMARY_KEY);
+    let projection = if full_rows { "*" } else { &columns };
+    (
+        format!(
+            "SELECT {projection} FROM {} WHERE {predicate} ORDER BY {columns} FOR UPDATE",
+            dialect.quote_table(M::TABLE_NAME)
+        ),
+        params,
+    )
+}
+
 fn bind_limit(dialect: Dialect) -> usize {
     match dialect {
         Dialect::Sqlite => 32_766,
@@ -3127,6 +3196,123 @@ pub struct SetClause {
     value: Value,
 }
 
+fn build_set_clauses(dialect: Dialect, assignments: &[SetClause]) -> (String, Vec<Value>) {
+    let sql = assignments
+        .iter()
+        .enumerate()
+        .map(|(i, set)| {
+            format!(
+                "{} = {}",
+                dialect.quote_identifier(&set.column),
+                dialect.placeholder(i + 1)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    (
+        sql,
+        assignments.iter().map(|set| set.value.clone()).collect(),
+    )
+}
+
+#[allow(clippy::result_large_err)]
+fn mysql_returning_key_updates<M: Model>(
+    assignments: &[SetClause],
+) -> Result<Vec<Option<Value>>, sqlmodel_core::Error> {
+    M::PRIMARY_KEY
+        .iter()
+        .map(|column| {
+            // MySQL applies assignments left to right and column identifiers
+            // are case-insensitive. The last explicit assignment determines
+            // the key used for readback.
+            match assignments.iter().rev().find(|set| set.column.eq_ignore_ascii_case(column)) {
+                Some(set) if matches!(set.value, Value::Null | Value::Default) => {
+                    Err(sqlmodel_core::Error::Custom(format!(
+                        "MySQL UPDATE RETURNING requires an explicit non-null value for primary key {column}"
+                    )))
+                }
+                Some(set) => Ok(Some(set.value.clone())),
+                None => Ok(None),
+            }
+        })
+        .collect()
+}
+
+/// Mutate exactly the identities captured by the locking read, without
+/// reevaluating a potentially volatile or concurrently changing predicate.
+async fn mysql_update_returning_rows<Tx: TransactionOps, M: Model>(
+    tx: &Tx,
+    cx: &Cx,
+    keys: &[Vec<Value>],
+    assignments: &[SetClause],
+    key_updates: &[Option<Value>],
+) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+    let dialect = Dialect::Mysql;
+    let (set_sql, set_params) = build_set_clauses(dialect, assignments);
+    let size = match keys_per_statement(dialect, M::PRIMARY_KEY.len(), set_params.len()) {
+        Ok(size) => size,
+        Err(error) => return Outcome::Err(error),
+    };
+    let moves_keys = key_updates.iter().any(Option::is_some);
+    // Key-moving updates validate each destination separately: a trigger must
+    // never redirect a write while readback reports a pre-existing other row.
+    let size = if moves_keys { 1 } else { size };
+    let mut returned = Vec::with_capacity(keys.len());
+    for batch in keys.chunks(size) {
+        let new_keys: Vec<Vec<Value>> = batch
+            .iter()
+            .map(|key| {
+                key.iter()
+                    .zip(key_updates)
+                    .map(|(old, update)| update.as_ref().unwrap_or(old).clone())
+                    .collect()
+            })
+            .collect();
+        if moves_keys {
+            let (sql, params) = mysql_returning_readback::<M>(&new_keys, false);
+            let existing = match tx.query(cx, &sql, &params).await {
+                Outcome::Ok(rows) => match mysql_returning_keys::<M>(&rows) {
+                    Ok(keys) => keys,
+                    Err(error) => return Outcome::Err(error),
+                },
+                failure => return failure,
+            };
+            if !existing.is_empty() && existing.as_slice() != batch {
+                return Outcome::Err(sqlmodel_core::Error::Custom(
+                    "MySQL UPDATE RETURNING destination key already belongs to another row".into(),
+                ));
+            }
+        }
+        let (predicate, key_params) =
+            build_pk_in_where(dialect, M::PRIMARY_KEY, batch, set_params.len());
+        let sql = format!(
+            "UPDATE {} SET {set_sql} WHERE {predicate}",
+            dialect.quote_table(M::TABLE_NAME)
+        );
+        let mut params = set_params.clone();
+        params.extend(key_params);
+        match tx.execute(cx, &sql, &params).await {
+            // MySQL reports zero changed rows for a no-op update; its matched
+            // row must still be returned.
+            Outcome::Ok(_) => {}
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
+        let (sql, params) = mysql_returning_readback::<M>(&new_keys, true);
+        match tx.query(cx, &sql, &params).await {
+            Outcome::Ok(mut rows) if rows.len() == batch.len() => returned.append(&mut rows),
+            Outcome::Ok(_) => {
+                return Outcome::Err(sqlmodel_core::Error::Custom(
+                    "MySQL UPDATE RETURNING could not identify every updated row; a trigger may have changed its primary key".into(),
+                ));
+            }
+            failure => return failure,
+        }
+    }
+    Outcome::Ok(returned)
+}
+
 /// UPDATE query builder.
 ///
 /// # Example
@@ -3273,23 +3459,12 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         self.build_with_dialect(Dialect::default())
     }
 
-    /// Build the UPDATE SQL and parameters with specific dialect.
-    pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
+    /// Resolve explicit assignments and model values once. The MySQL RETURNING
+    /// path shares these assignments with ordinary UPDATE, but replaces the
+    /// original predicate with locked identities before dispatching writes.
+    fn assignments(&self) -> Vec<SetClause> {
         let pk = M::PRIMARY_KEY;
-        let mut params = Vec::new();
-        let mut set_clauses = Vec::new();
-
-        // First, add explicit SET clauses. Column names are quoted like the
-        // `Expr` columns in WHERE already are, so reserved words (`real`,
-        // `order`, `user`) work on every dialect.
-        for set in &self.explicit_sets {
-            set_clauses.push(format!(
-                "{} = {}",
-                dialect.quote_identifier(&set.column),
-                dialect.placeholder(params.len() + 1)
-            ));
-            params.push(set.value.clone());
-        }
+        let mut assignments = self.explicit_sets.clone();
 
         // Then, add model fields if we have a model
         if let Some(model) = &self.model {
@@ -3324,14 +3499,19 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 .collect();
 
             for (name, value) in update_fields {
-                set_clauses.push(format!(
-                    "{} = {}",
-                    dialect.quote_identifier(name),
-                    dialect.placeholder(params.len() + 1)
-                ));
-                params.push(value.clone());
+                assignments.push(SetClause {
+                    column: (*name).to_string(),
+                    value: value.clone(),
+                });
             }
         }
+        assignments
+    }
+
+    /// Build the UPDATE SQL and parameters with specific dialect.
+    pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
+        let assignments = self.assignments();
+        let (set_clauses, mut params) = build_set_clauses(dialect, &assignments);
 
         if set_clauses.is_empty() {
             // Nothing to update - return empty SQL
@@ -3341,7 +3521,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         let mut sql = format!(
             "UPDATE {} SET {}",
             dialect.quote_table(M::TABLE_NAME),
-            set_clauses.join(", ")
+            set_clauses
         );
 
         // Single-table inheritance child models always carry their implicit
@@ -3583,6 +3763,13 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
     }
 
     /// Execute the UPDATE with RETURNING and get the updated rows.
+    ///
+    /// MySQL emulates RETURNING in an owned repeatable-read transaction: it
+    /// locks matching primary keys, updates those exact identities, and reads
+    /// their current rows before committing. Literal primary-key assignments
+    /// are supported, including components of a composite key. A missing key,
+    /// conflicting destination, or trigger-assigned key that cannot be
+    /// identified aborts the operation and rolls back its writes.
     pub async fn execute_returning<C: Connection>(
         mut self,
         cx: &Cx,
@@ -3700,112 +3887,47 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             };
             finish_dml_transaction(tx, cx, result).await
         } else if conn.dialect() == Dialect::Mysql {
-            // MySQL has no RETURNING: snapshot the matching keys, update, and
-            // re-read those rows, all inside one transaction.
-            let dialect = Dialect::Mysql;
-            self.returning = false;
-            let (sql, params) = self.build_with_dialect(dialect);
-            if sql.is_empty() {
+            let assignments = self.assignments();
+            if assignments.is_empty() {
                 return Outcome::Ok(Vec::new());
             }
-            let pk_cols = M::PRIMARY_KEY;
-            if pk_cols.is_empty() {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "RETURNING on MySQL re-reads the updated rows by primary key; this model has \
-                     none"
-                        .to_string(),
-                ));
-            }
-            let table = dialect.quote_table(M::TABLE_NAME);
-            let (where_sql, where_params) =
-                dml_where_fragment::<M>(dialect, self.where_clause.as_ref(), self.model, 0);
-            let mut pk_select = format!(
-                "SELECT {} FROM {table}",
-                pk_cols
-                    .iter()
-                    .map(|c| dialect.quote_identifier(c))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            if !where_sql.is_empty() {
-                pk_select.push_str(" WHERE ");
-                pk_select.push_str(&where_sql);
-            }
-            let tx = match conn.begin(cx).await {
+            let (select, params) =
+                match mysql_returning_target::<M>(self.where_clause.as_ref(), self.model, false) {
+                    Ok(query) => query,
+                    Err(error) => return Outcome::Err(error),
+                };
+            let key_updates = match mysql_returning_key_updates::<M>(&assignments) {
+                Ok(updates) => updates,
+                Err(error) => return Outcome::Err(error),
+            };
+            // Repeatable-read locking reads protect both selected identities
+            // and absent destination-key gaps until their writes and readback
+            // have completed.
+            let tx = match conn
+                .begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
+                .await
+            {
                 Outcome::Ok(t) => t,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-            let pk_values = match tx.query(cx, &pk_select, &where_params).await {
-                Outcome::Ok(rows) => match extract_pk_values_from_rows(rows, pk_cols.len()) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                },
-                Outcome::Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
+            let result = async {
+                let keys = match tx.query(cx, &select, &params).await {
+                    Outcome::Ok(rows) => match mysql_returning_keys::<M>(&rows) {
+                        Ok(keys) => keys,
+                        Err(error) => return Outcome::Err(error),
+                    },
+                    failure => return failure,
+                };
+                if keys.is_empty() {
+                    return Outcome::Ok(Vec::new());
                 }
-                Outcome::Cancelled(r) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Cancelled(r);
-                }
-                Outcome::Panicked(p) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Panicked(p);
-                }
-            };
-            match tx.execute(cx, &sql, &params).await {
-                Outcome::Ok(_) => {}
-                Outcome::Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
-                }
-                Outcome::Cancelled(r) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Cancelled(r);
-                }
-                Outcome::Panicked(p) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Panicked(p);
-                }
-            }
-            let rows = if pk_values.is_empty() {
-                Vec::new()
-            } else {
-                let (in_sql, in_params) = build_pk_in_where(dialect, pk_cols, &pk_values, 0);
-                match tx
-                    .query(
-                        cx,
-                        &format!("SELECT * FROM {table} WHERE {in_sql}"),
-                        &in_params,
-                    )
+                mysql_update_returning_rows::<_, M>(&tx, cx, &keys, &assignments, &key_updates)
                     .await
-                {
-                    Outcome::Ok(rows) => rows,
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-            };
-            match tx.commit(cx).await {
-                Outcome::Ok(()) => Outcome::Ok(rows),
-                Outcome::Err(e) => Outcome::Err(e),
-                Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                Outcome::Panicked(p) => Outcome::Panicked(p),
             }
+            .await;
+            finish_dml_transaction(tx, cx, result).await
         } else {
             let (sql, params) = self.build_with_dialect(conn.dialect());
             if sql.is_empty() {
@@ -4000,6 +4122,9 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
     ///
     /// For joined-table inheritance child models, returned rows are projected with both
     /// child and parent prefixes (`table__column`) before the delete is applied.
+    /// MySQL locks and snapshots matching rows, then deletes exactly their
+    /// primary keys in one owned transaction. The original predicate is
+    /// evaluated only for selection, and a model primary key is required.
     pub async fn execute_returning<C: Connection>(
         mut self,
         cx: &Cx,
@@ -4056,59 +4181,56 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
         }
         let dialect = conn.dialect();
         if dialect == Dialect::Mysql {
-            // MySQL has no RETURNING: read the matching rows, then delete them,
-            // inside one transaction.
-            self.returning = false;
-            let (sql, params) = self.build_with_dialect(dialect);
-            let (where_sql, where_params) =
-                dml_where_fragment::<M>(dialect, self.where_clause.as_ref(), self.model, 0);
-            let mut select = format!("SELECT * FROM {}", dialect.quote_table(M::TABLE_NAME));
-            if !where_sql.is_empty() {
-                select.push_str(" WHERE ");
-                select.push_str(&where_sql);
-            }
-            let tx = match conn.begin(cx).await {
+            let (select, params) =
+                match mysql_returning_target::<M>(self.where_clause.as_ref(), self.model, true) {
+                    Ok(query) => query,
+                    Err(error) => return Outcome::Err(error),
+                };
+            let size = match keys_per_statement(dialect, M::PRIMARY_KEY.len(), 0) {
+                Ok(size) => size,
+                Err(error) => return Outcome::Err(error),
+            };
+            let tx = match conn
+                .begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
+                .await
+            {
                 Outcome::Ok(t) => t,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-            let rows = match tx.query(cx, &select, &where_params).await {
-                Outcome::Ok(rows) => rows,
-                Outcome::Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
+            let result = async {
+                let rows = match tx.query(cx, &select, &params).await {
+                    Outcome::Ok(rows) => rows,
+                    failure => return failure,
+                };
+                let keys = match mysql_returning_keys::<M>(&rows) {
+                    Ok(keys) => keys,
+                    Err(error) => return Outcome::Err(error),
+                };
+                for batch in keys.chunks(size) {
+                    let (sql, params) = build_delete_sql_for_table_pk_in(
+                        dialect,
+                        M::TABLE_NAME,
+                        M::PRIMARY_KEY,
+                        batch,
+                    );
+                    match tx.execute(cx, &sql, &params).await {
+                        Outcome::Ok(count) if count == batch.len() as u64 => {}
+                        Outcome::Ok(_) => {
+                            return Outcome::Err(sqlmodel_core::Error::Custom(
+                                "MySQL DELETE RETURNING did not delete every selected row".into(),
+                            ));
+                        }
+                        Outcome::Err(error) => return Outcome::Err(error),
+                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                        Outcome::Panicked(info) => return Outcome::Panicked(info),
+                    }
                 }
-                Outcome::Cancelled(r) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Cancelled(r);
-                }
-                Outcome::Panicked(p) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Panicked(p);
-                }
-            };
-            match tx.execute(cx, &sql, &params).await {
-                Outcome::Ok(_) => {}
-                Outcome::Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
-                }
-                Outcome::Cancelled(r) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Cancelled(r);
-                }
-                Outcome::Panicked(p) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Panicked(p);
-                }
+                Outcome::Ok(rows)
             }
-            return match tx.commit(cx).await {
-                Outcome::Ok(()) => Outcome::Ok(rows),
-                Outcome::Err(e) => Outcome::Err(e),
-                Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                Outcome::Panicked(p) => Outcome::Panicked(p),
-            };
+            .await;
+            return finish_dml_transaction(tx, cx, result).await;
         }
         let (sql, params) = self.build_with_dialect(dialect);
         conn.query(cx, &sql, &params).await
@@ -4278,6 +4400,72 @@ mod tests {
 
         fn is_new(&self) -> bool {
             false
+        }
+    }
+
+    #[test]
+    fn mysql_returning_targets_use_locking_reads_and_model_identity() {
+        let hero = TestHero {
+            id: Some(7),
+            name: "seven".into(),
+            age: 12,
+        };
+        let (sql, params) = mysql_returning_target::<TestHero>(None, Some(&hero), true).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT * FROM `heroes` WHERE `id` = ? ORDER BY `id` FOR UPDATE"
+        );
+        assert_eq!(params, vec![Value::BigInt(7)]);
+        let filter = Where::new(Expr::col("age").gt(18));
+        let (sql, params) = mysql_returning_target::<TestHero>(Some(&filter), None, false).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT `id` FROM `heroes` WHERE `age` > ? ORDER BY `id` FOR UPDATE"
+        );
+        assert_eq!(params, vec![Value::Int(18)]);
+        let (sql, params) = mysql_returning_readback::<TestHero>(&[vec![Value::BigInt(7)]], true);
+        assert_eq!(
+            sql,
+            "SELECT * FROM `heroes` WHERE `id` IN (?) ORDER BY `id` FOR UPDATE"
+        );
+        assert_eq!(params, vec![Value::BigInt(7)]);
+    }
+
+    #[test]
+    fn mysql_returning_key_snapshots_are_named_and_complete() {
+        let row = Row::new(
+            vec!["name".into(), "id".into()],
+            vec![Value::from("seven"), Value::BigInt(7)],
+        );
+        assert_eq!(
+            mysql_returning_keys::<TestHero>(&[row]).unwrap(),
+            vec![vec![Value::BigInt(7)]]
+        );
+        for value in [Value::Null, Value::Default] {
+            let row = Row::new(vec!["id".into()], vec![value]);
+            assert!(mysql_returning_keys::<TestHero>(&[row]).is_err());
+        }
+        let row = Row::new(vec!["name".into()], vec![Value::from("missing id")]);
+        assert!(mysql_returning_keys::<TestHero>(&[row]).is_err());
+    }
+
+    #[test]
+    fn mysql_returning_resolves_the_last_literal_key_assignment() {
+        let builder = UpdateBuilder::<TestHero>::empty()
+            .set("id", 1_i64)
+            .set("ID", 2_i64);
+        assert_eq!(
+            mysql_returning_key_updates::<TestHero>(&builder.assignments()).unwrap(),
+            vec![Some(Value::BigInt(2))]
+        );
+        let builder = UpdateBuilder::<TestHero>::empty().set("name", "unchanged key");
+        assert_eq!(
+            mysql_returning_key_updates::<TestHero>(&builder.assignments()).unwrap(),
+            vec![None]
+        );
+        for value in [Value::Null, Value::Default] {
+            let builder = UpdateBuilder::<TestHero>::empty().set("id", value);
+            assert!(mysql_returning_key_updates::<TestHero>(&builder.assignments()).is_err());
         }
     }
 

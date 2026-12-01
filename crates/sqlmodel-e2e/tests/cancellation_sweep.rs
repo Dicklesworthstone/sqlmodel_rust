@@ -1430,3 +1430,163 @@ async fn sweep_pool_checkout_validation(cancel_from: u64, check_connection: bool
     assert_eq!(drained.connections_created, drained.connections_closed);
     checkpoints
 }
+
+#[test]
+fn mysql_returning_mutations_cancel_atomically_at_every_driver_call() {
+    let drivers = sqlmodel_e2e::DriverUnderTest::available();
+    let runtime = RuntimeBuilder::current_thread()
+        .build()
+        .expect("returning sweep runtime");
+    let mut exercised = false;
+    for driver in drivers {
+        let config = match driver {
+            sqlmodel_e2e::DriverUnderTest::MySql(config)
+            | sqlmodel_e2e::DriverUnderTest::MariaDb(config) => config,
+            _ => continue,
+        };
+        exercised = true;
+        runtime.block_on(async {
+            // Ordinary UPDATE, primary-key-changing UPDATE, and DELETE each
+            // discover their own call count on the actual network driver.
+            for operation in 0..3 {
+                let count = mysql_returning_cancel_once(&config, operation, 0).await;
+                assert!(
+                    count >= 4,
+                    "RETURNING must include capture, mutation and finalization"
+                );
+                for checkpoint in 1..=count {
+                    mysql_returning_cancel_once(&config, operation, checkpoint).await;
+                }
+            }
+        });
+    }
+    if !exercised {
+        eprintln!("MySQL/MariaDB RETURNING cancellation sweep not exercised: no network test URL");
+    }
+}
+
+async fn mysql_returning_cancel_once(
+    config: &sqlmodel_mysql::MySqlConfig,
+    operation: u8,
+    cancel_from: u64,
+) -> u64 {
+    use sqlmodel::{DeleteBuilder, UpdateBuilder};
+    use sqlmodel_mysql::SharedMySqlConnection;
+
+    let setup = Cx::for_testing();
+    let conn = expect_outcome(
+        SharedMySqlConnection::connect(&setup, config.clone()).await,
+        "connect returning sweep",
+    );
+    for sql in [
+        "DROP TABLE IF EXISTS e2e_cancel_items",
+        "CREATE TABLE e2e_cancel_items (id BIGINT PRIMARY KEY, name VARCHAR(100) NOT NULL, owner BIGINT)",
+        "INSERT INTO e2e_cancel_items VALUES (1, 'alpha', 10), (2, 'beta', NULL)",
+    ] {
+        expect_outcome(
+            conn.execute(&setup, sql, &[]).await,
+            "prepare returning sweep",
+        );
+    }
+    let wrapped = CancelAt::new(conn, cancel_from);
+    let cx = Cx::for_testing();
+    let outcome = match operation {
+        0 => {
+            UpdateBuilder::<Item>::empty()
+                .set("name", "changed")
+                .filter(Expr::col("id").le(2_i64))
+                .execute_returning(&cx, &wrapped)
+                .await
+        }
+        1 => {
+            UpdateBuilder::<Item>::empty()
+                .set("id", 42_i64)
+                .filter(Expr::col("id").eq(1_i64))
+                .execute_returning(&cx, &wrapped)
+                .await
+        }
+        2 => {
+            DeleteBuilder::<Item>::new()
+                .filter(Expr::col("id").eq(1_i64))
+                .execute_returning(&cx, &wrapped)
+                .await
+        }
+        _ => unreachable!(),
+    };
+    let count = wrapped.calls_made();
+    let log = wrapped.log();
+    if cancel_from == 0 {
+        let rows = expect_outcome(outcome, "returning sweep baseline");
+        assert_eq!(rows.len(), if operation == 0 { 2 } else { 1 });
+    } else {
+        assert!(
+            matches!(outcome, Outcome::Cancelled(_)),
+            "operation {operation} checkpoint {cancel_from}: {outcome:?}"
+        );
+        assert!(wrapped.cancellation_injected());
+        let cancelled = usize::try_from(cancel_from - 1).unwrap();
+        assert!(log[cancelled].cancelled_before);
+        assert!(
+            log.iter()
+                .skip(cancelled + 1)
+                .all(|call| call.call != "tx.commit"),
+            "commit after cancellation: {log:?}"
+        );
+    }
+    // CancelAt injects before delegation, including before COMMIT dispatch;
+    // this sweep does not simulate a lost commit acknowledgement. Close the
+    // sole connection owner before independently checking durable state.
+    wrapped
+        .close(&setup)
+        .await
+        .expect("close returning sweep connection");
+    let observer = expect_outcome(
+        SharedMySqlConnection::connect(&setup, config.clone()).await,
+        "connect returning sweep observer",
+    );
+    let rows = expect_outcome(
+        observer
+            .query(
+                &setup,
+                "SELECT id, name, owner FROM e2e_cancel_items ORDER BY id FOR UPDATE",
+                &[],
+            )
+            .await,
+        "observe durable returning sweep state",
+    );
+    let state: Vec<(i64, String, Option<i64>)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.get_as(0).unwrap(),
+                row.get_as(1).unwrap(),
+                row.get_as(2).unwrap(),
+            )
+        })
+        .collect();
+    let expected = if cancel_from != 0 {
+        vec![(1, "alpha".into(), Some(10)), (2, "beta".into(), None)]
+    } else {
+        match operation {
+            0 => vec![(1, "changed".into(), Some(10)), (2, "changed".into(), None)],
+            1 => vec![(2, "beta".into(), None), (42, "alpha".into(), Some(10))],
+            2 => vec![(2, "beta".into(), None)],
+            _ => unreachable!(),
+        }
+    };
+    assert_eq!(
+        state, expected,
+        "operation {operation} checkpoint {cancel_from}: durable state"
+    );
+    expect_outcome(
+        observer
+            .execute(&setup, "DROP TABLE e2e_cancel_items", &[])
+            .await,
+        "cleanup returning sweep",
+    );
+    observer
+        .close(&setup)
+        .await
+        .expect("close returning observer");
+    count
+}
