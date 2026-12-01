@@ -8,6 +8,7 @@
 
 use crate::ddl::{
     DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN, UNSUPPORTED_COMPOSITE_FK,
+    UNSUPPORTED_CHECK_CONSTRAINTS,
     UNSUPPORTED_PK_REORDER, UNSUPPORTED_SQLITE_GENERATED_KEY, UNSUPPORTED_TABLE_IDENTITY,
 };
 use crate::diff::SchemaOperation;
@@ -1347,6 +1348,13 @@ impl MigrationRunner {
         let direction = direction.name();
         let dialect = conn.dialect();
         let statements = split_statements_with_dialect(script, dialect);
+        if statements.iter().any(|s| {
+            without_leading_comments(s, dialect).trim() == UNSUPPORTED_CHECK_CONSTRAINTS
+        }) {
+            return Outcome::Err(Error::Custom(format!(
+                "migration `{id}` {direction} cannot safely alter CHECK constraints: verify source definitions and native names; MySQL CHECK/column changes mixed with other DDL require an explicit atomic ALTER TABLE"
+            )));
+        }
         if statements
             .iter()
             .any(|s| without_leading_comments(s, dialect).trim() == UNSUPPORTED_TABLE_IDENTITY)

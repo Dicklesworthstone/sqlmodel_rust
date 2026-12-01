@@ -193,7 +193,7 @@ pub struct UniqueConstraintInfo {
 }
 
 /// Check constraint information.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckConstraintInfo {
     /// Constraint name
     pub name: Option<String>,
@@ -2061,7 +2061,11 @@ fn extract_sqlite_check_constraints(create_table_sql: &str) -> Vec<CheckConstrai
 
 /// SQL token offsets allow CHECK expressions to retain their original bytes,
 /// while parentheses, commas and keywords in comments or quotes stay opaque.
-fn sqlite_tokens(input: &str) -> impl Iterator<Item = (usize, &str)> {
+pub(crate) fn sqlite_tokens(input: &str) -> impl Iterator<Item = (usize, &str)> {
+    expression_tokens(input, Dialect::Sqlite)
+}
+
+pub(crate) fn expression_tokens(input: &str, dialect: Dialect) -> impl Iterator<Item = (usize, &str)> {
     let bytes = input.as_bytes();
     let mut i = 0;
     std::iter::from_fn(move || {
@@ -2084,8 +2088,8 @@ fn sqlite_tokens(input: &str) -> impl Iterator<Item = (usize, &str)> {
                         .map_or(bytes.len(), |end| i + end + 3);
                     continue;
                 }
-                b'\'' | b'"' | b'`' | b'[' => {
-                    let end = if first == b'[' { b']' } else { first };
+                b'\'' | b'"' | b'`' => {
+                    let end = first;
                     while i < bytes.len() {
                         i += 1;
                         if bytes[i - 1] == end {
@@ -2094,6 +2098,14 @@ fn sqlite_tokens(input: &str) -> impl Iterator<Item = (usize, &str)> {
                             } else {
                                 break;
                             }
+                        }
+                    }
+                }
+                b'[' if dialect == Dialect::Sqlite => {
+                    while i < bytes.len() {
+                        i += 1;
+                        if bytes[i - 1] == b']' {
+                            break;
                         }
                     }
                 }
@@ -2216,7 +2228,7 @@ fn sqlite_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || !b.is_ascii()
 }
 
-fn sqlite_constraint_name(token: &str) -> String {
+pub(crate) fn sqlite_constraint_name(token: &str) -> String {
     let Some(first) = token.as_bytes().first().copied() else {
         return String::new();
     };

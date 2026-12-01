@@ -22,6 +22,9 @@ impl DdlGenerator for MysqlDdlGenerator {
         tracing::debug!(dialect = "mysql", op = ?op, "Generating DDL");
 
         let statements = match op {
+            SchemaOperation::AlterCheckConstraints { table_info, remove, add } => {
+                super::alter_check_constraints(table_info, remove, add, Dialect::Mysql)
+            }
             SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => {
                 vec![super::UNSUPPORTED_SQLITE_GENERATED_KEY.to_owned()]
             }

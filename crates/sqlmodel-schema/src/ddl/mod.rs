@@ -22,6 +22,8 @@ pub(crate) const IRREVERSIBLE_DOWN: &str = "SELECT __sqlmodel_no_automatic_rollb
 
 pub(crate) const UNSUPPORTED_COMPOSITE_FK: &str =
     "SELECT __sqlmodel_unsupported_composite_foreign_key__()";
+pub(crate) const UNSUPPORTED_CHECK_CONSTRAINTS: &str =
+    "SELECT __sqlmodel_unsupported_check_constraints__()";
 pub(crate) const UNSUPPORTED_TABLE_IDENTITY: &str =
     "SELECT __sqlmodel_unsupported_table_identity__()";
 
@@ -33,7 +35,7 @@ pub(crate) const UNSUPPORTED_PK_REORDER: &str =
 
 use crate::diff::{SchemaOperation, named_composite_keys};
 use crate::introspect::{
-    ColumnInfo, Dialect, ForeignKeyInfo, IndexInfo, TableInfo, UniqueConstraintInfo,
+    CheckConstraintInfo, ColumnInfo, Dialect, ForeignKeyInfo, IndexInfo, TableInfo, UniqueConstraintInfo,
     quote_table_reference, resolve_table_reference,
 };
 
@@ -49,6 +51,12 @@ pub trait DdlGenerator {
 
     /// Generate DDL statements for multiple operations.
     fn generate_all(&self, ops: &[SchemaOperation]) -> Vec<String> {
+        // MySQL commits each ALTER independently. Keep a checked column
+        // change in one statement, including constraint removal/restoration,
+        // so invalid existing data cannot leave the old validation removed.
+        if self.dialect() == "mysql" && mysql_mixed_check_changes(ops) {
+            return mysql_combined_check_change(self, ops);
+        }
         let mut statements = Vec::new();
         for op in ops {
             let generated = self.generate(op);
@@ -56,6 +64,7 @@ pub trait DdlGenerator {
                 matches!(
                     sql.as_str(),
                     UNSUPPORTED_COMPOSITE_FK
+                        | UNSUPPORTED_CHECK_CONSTRAINTS
                         | UNSUPPORTED_TABLE_IDENTITY
                         | UNSUPPORTED_PK_REORDER
                         | UNSUPPORTED_SQLITE_GENERATED_KEY
@@ -89,6 +98,137 @@ pub trait DdlGenerator {
         }
         self.generate_all(&inverses)
     }
+}
+
+fn modified_column_name(op: &SchemaOperation) -> Option<&str> {
+    match op {
+        SchemaOperation::AlterColumnType { column, .. }
+        | SchemaOperation::AlterColumnDefault { column, .. } => Some(column),
+        SchemaOperation::AlterColumnNullable { column, .. } => Some(&column.name),
+        _ => None,
+    }
+}
+
+fn mysql_combined_check_change<G: DdlGenerator + ?Sized>(
+    generator: &G,
+    ops: &[SchemaOperation],
+) -> Vec<String> {
+    let Some(source) = ops.iter().find_map(|op| match op {
+        SchemaOperation::AlterCheckConstraints { table_info, .. } => Some(table_info),
+        _ => None,
+    }) else {
+        return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
+    };
+    let prefix = format!(
+        "ALTER TABLE {} ",
+        quote_table_reference(&source.name, Dialect::Mysql)
+    );
+    // MODIFY requires the complete final definition. Combining independent
+    // type/null/default edits must neither reset attributes nor apply several
+    // definitions of the same column in one ALTER.
+    let mut modified = std::collections::HashMap::new();
+    for op in ops {
+        let Some(name) = modified_column_name(op) else { continue };
+        let Some(before) = source.column(name) else {
+            return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
+        };
+        let column = modified.entry(name.to_owned()).or_insert_with(|| before.clone());
+        match op {
+            SchemaOperation::AlterColumnType { to_type, .. } => column.sql_type.clone_from(to_type),
+            SchemaOperation::AlterColumnNullable { to_nullable, .. } => column.nullable = *to_nullable,
+            SchemaOperation::AlterColumnDefault { to_default, .. } => column.default.clone_from(to_default),
+            _ => {}
+        }
+    }
+    let mut structural_columns = std::collections::HashSet::new();
+    for op in ops {
+        let columns: Vec<&str> = match op {
+            SchemaOperation::AddColumn { column, .. } => vec![&column.name],
+            SchemaOperation::DropColumn { column, .. } => vec![column],
+            SchemaOperation::RenameColumn { from, to, .. } => vec![from, to],
+            _ => Vec::new(),
+        };
+        for column in columns {
+            if modified.contains_key(column) || !structural_columns.insert(column) {
+                return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
+            }
+        }
+    }
+    let mut clauses = Vec::new();
+    let mut emitted = std::collections::HashSet::new();
+    for op in ops {
+        // Only combine one table's column/check operations. Interleaving
+        // foreign keys, table moves or changes to other tables can carry
+        // dependencies which a single ALTER cannot preserve.
+        if !matches!(
+            op,
+            SchemaOperation::AlterCheckConstraints { .. }
+                | SchemaOperation::AddColumn { .. }
+                | SchemaOperation::DropColumn { .. }
+                | SchemaOperation::AlterColumnType { .. }
+                | SchemaOperation::AlterColumnNullable { .. }
+                | SchemaOperation::AlterColumnDefault { .. }
+                | SchemaOperation::RenameColumn { .. }
+        ) || op.table().is_none_or(|table| {
+            quote_table_reference(table, Dialect::Mysql)
+                != quote_table_reference(&source.name, Dialect::Mysql)
+        }) {
+            return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
+        }
+        if let Some(name) = modified_column_name(op) {
+            if emitted.insert(name) {
+                clauses.push(format!(
+                    "MODIFY COLUMN {}",
+                    format_column_def(&modified[name], Dialect::Mysql)
+                ));
+            }
+            continue;
+        }
+        for sql in generator.generate(op) {
+            let Some(clause) = sql.strip_prefix(&prefix) else {
+                return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
+            };
+            clauses.push(clause.to_owned());
+        }
+    }
+    vec![format!("{prefix}{}", clauses.join(", "))]
+}
+
+fn mysql_mixed_check_changes(ops: &[SchemaOperation]) -> bool {
+    ops.iter().any(|check| {
+        let SchemaOperation::AlterCheckConstraints { table_info, remove, add } = check else {
+            return false;
+        };
+        if remove.is_empty() && add.is_empty() {
+            return false;
+        }
+        let Some((check_namespace, check_table)) =
+            crate::introspect::native_table_parts(&table_info.name, Dialect::Mysql)
+        else {
+            return true;
+        };
+        ops.iter().any(|op| {
+            if !matches!(
+                op,
+                SchemaOperation::AddColumn { .. }
+                    | SchemaOperation::DropColumn { .. }
+                    | SchemaOperation::AlterColumnType { .. }
+                    | SchemaOperation::AlterColumnNullable { .. }
+                    | SchemaOperation::AlterColumnDefault { .. }
+                    | SchemaOperation::RenameColumn { .. }
+            ) {
+                return false;
+            }
+            let Some((namespace, table)) = op.table().and_then(|table| {
+                crate::introspect::native_table_parts(table, Dialect::Mysql)
+            }) else {
+                return true;
+            };
+            table.eq_ignore_ascii_case(&check_table)
+                && namespace.as_deref().zip(check_namespace.as_deref())
+                    .is_none_or(|(left, right)| left.eq_ignore_ascii_case(right))
+        })
+    })
 }
 
 /// Create a DDL generator for the given dialect.
@@ -132,6 +272,55 @@ pub(crate) fn model_check_expression(constraint: &str) -> &str {
         return body.trim();
     }
     expression
+}
+
+/// Execute native check replacements as one DDL statement, so a failing
+/// validation cannot commit the removal of the old constraint first.
+fn alter_check_constraints(
+    table: &TableInfo,
+    remove: &[CheckConstraintInfo],
+    add: &[CheckConstraintInfo],
+    dialect: Dialect,
+) -> Vec<String> {
+    let Some(after) = crate::diff::check_constraints_after(table, remove, add) else {
+        return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
+    };
+    let mut names = std::collections::HashSet::new();
+    if remove
+        .iter()
+        .chain(add)
+        .any(|check| check.name.as_deref().is_none_or(str::is_empty))
+        || after
+            .iter()
+            .filter_map(|check| check.name.as_ref())
+            .any(|name| {
+                let canonical = if dialect == Dialect::Mysql {
+                    name.to_ascii_lowercase()
+                } else {
+                    name.clone()
+                };
+                !names.insert(canonical)
+            })
+    {
+        return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
+    }
+    let mut clauses = Vec::with_capacity(remove.len() + add.len());
+    for check in remove {
+        let name = quote_identifier(check.name.as_deref().expect("validated name"), dialect);
+        clauses.push(format!("DROP CONSTRAINT {name}"));
+    }
+    for check in add {
+        let name = quote_identifier(check.name.as_deref().expect("validated name"), dialect);
+        clauses.push(format!("ADD CONSTRAINT {name} CHECK ({})", check.expression));
+    }
+    if clauses.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "ALTER TABLE {} {}",
+        quote_table_reference(&table.name, dialect),
+        clauses.join(", ")
+    )]
 }
 
 /// Serial pseudo-types supply their own sequence-backed default.

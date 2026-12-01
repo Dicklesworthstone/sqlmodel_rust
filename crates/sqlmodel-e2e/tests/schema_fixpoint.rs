@@ -2977,3 +2977,82 @@ fn sqlite_legacy_primary_keys_require_an_explicit_generator_migration() {
         }
     });
 }
+
+struct CheckConstraintLifecycle;
+
+impl Scenario for CheckConstraintLifecycle {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let table = unique_table("e2e_check_inventory");
+        let history = unique_table("e2e_check_history");
+        let quoted = dialect.quote_identifier(&table);
+        for sql in [
+            format!("CREATE TABLE {quoted} (qty INTEGER NOT NULL, label VARCHAR(40) NOT NULL)"),
+            format!("INSERT INTO {quoted} VALUES (1, 'preserved')"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let original = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        let mut desired = original.clone();
+        desired.tables.get_mut(&table).unwrap().check_constraints.push(
+            sqlmodel_schema::introspect::CheckConstraintInfo {
+                name: None,
+                expression: "qty >= 0".into(),
+            },
+        );
+        let ddl = generator_for_dialect(dialect);
+        let add = schema_diff(&original, &desired);
+        assert_eq!(add.operations.len(), 1, "{d}: CHECK addition must produce a migration");
+        let mut addition = Migration::from_operations(&add.operations, &*ddl, "require nonnegative quantity");
+        addition.id = "0001_nonnegative".into();
+        let first = MigrationRunner::new(vec![addition.clone()]).table_name(&history);
+        expect_outcome(first.migrate(cx, conn).await, d);
+        let applied = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        assert!(schema_diff(&applied, &desired).is_empty(), "{d}: CHECK addition must reach a fixpoint");
+        let bad_insert = format!("INSERT INTO {quoted} VALUES (-1, 'invalid')");
+        let bad_update = format!("UPDATE {quoted} SET qty=-1");
+        for sql in [&bad_insert, &bad_update] {
+            assert!(matches!(conn.execute(cx, sql, &[]).await, Outcome::Err(_)), "{d}: {sql}");
+        }
+        let mut stricter = applied.clone();
+        stricter.tables.get_mut(&table).unwrap().check_constraints[0].expression = "qty >= 5".into();
+        let change = schema_diff(&applied, &stricter);
+        assert_eq!(change.operations.len(), 1);
+        let mut replacement = Migration::from_operations(&change.operations, &*ddl, "raise minimum quantity");
+        replacement.id = "0002_at_least_five".into();
+        let runner = MigrationRunner::new(vec![addition, replacement]).table_name(&history);
+        // Existing qty=1 violates the new rule. The failed replacement must
+        // preserve the old rule, the row, and the migration history.
+        assert!(matches!(runner.migrate(cx, conn).await, Outcome::Err(_)), "{d}: invalid existing row must reject CHECK replacement");
+        let after_error = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        assert!(schema_diff(&after_error, &applied).is_empty(), "{d}: failed CHECK replacement preserves the original constraint");
+        assert_eq!(count(cx, conn, &dialect.quote_identifier(&history), d).await, 1);
+        assert_eq!(count(cx, conn, &quoted, d).await, 1);
+        assert!(matches!(conn.execute(cx, &bad_update, &[]).await, Outcome::Err(_)));
+        expect_outcome(conn.execute(cx, &format!("UPDATE {quoted} SET qty=7"), &[]).await, d);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        let changed = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        assert!(schema_diff(&changed, &stricter).is_empty(), "{d}: replacement fixpoint");
+        let too_small = format!("UPDATE {quoted} SET qty=3");
+        assert!(matches!(conn.execute(cx, &too_small, &[]).await, Outcome::Err(_)));
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        expect_outcome(conn.execute(cx, &too_small, &[]).await, d);
+        assert!(matches!(conn.execute(cx, &bad_update, &[]).await, Outcome::Err(_)));
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        expect_outcome(conn.execute(cx, &bad_update, &[]).await, d);
+        let restored = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        assert!(schema_diff(&restored, &original).is_empty(), "{d}: original unbounded schema restored");
+        let rows = expect_outcome(conn.query(cx, &format!("SELECT label FROM {quoted}"), &[]).await, d);
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), "preserved");
+        for name in [table, history] {
+            expect_outcome(conn.execute(cx, &format!("DROP TABLE {}", dialect.quote_identifier(&name)), &[]).await, d);
+        }
+    }
+}
+
+#[test]
+fn check_constraint_changes_enforce_validate_and_rollback_existing_rows() {
+    let ran = run_on_every_driver(&Cx::for_testing(), &CheckConstraintLifecycle);
+    assert!(ran.len() >= 3, "{ran:?}");
+}
