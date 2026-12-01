@@ -1699,6 +1699,7 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     }
     let (mut child_sql, child_params, child_cols) =
         build_insert_sql_for_table_with_columns(dialect, M::TABLE_NAME, M::fields(), &child, None);
+    let mut preserve_existing_child = false;
     if let OnConflict::DoUpdate { columns, .. } = conflict {
         let selected = select_columns(M::fields(), &child_cols, columns);
         if dialect == Dialect::Mysql {
@@ -1716,13 +1717,44 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
             .await
             .map(|()| (1, Some(parent_key)));
         }
+        preserve_existing_child = selected.is_empty();
         append_joined_update(&mut child_sql, dialect, keys, &[], &selected, None);
     }
     // A conflict on an unrelated child UNIQUE constraint must fail the
     // transaction rather than leave a newly inserted parent without its child.
-    tx.execute_dml(cx, &child_sql, &child_params)
-        .await
-        .map(|_| (1, Some(parent_key)))
+    match tx.execute_dml(cx, &child_sql, &child_params).await {
+        Outcome::Ok(1) => Outcome::Ok((1, Some(parent_key))),
+        Outcome::Ok(0) if preserve_existing_child => {
+            // A parent-only update emits DO NOTHING on the child's key.
+            // Distinguish that legitimate no-op from a trigger suppressing
+            // the insertion of a child that does not yet exist.
+            let (predicate, params) =
+                Where::new(model_key_predicate(keys, parent_key.clone(), None))
+                    .build_with_dialect(dialect, 0);
+            let table = dialect.quote_table(M::TABLE_NAME);
+            let lock = if dialect == Dialect::Postgres {
+                " FOR UPDATE"
+            } else {
+                ""
+            };
+            let sql = format!("SELECT 1 FROM {table} WHERE {predicate}{lock}");
+            match tx.query_one_dml(cx, &sql, &params).await {
+                Outcome::Ok(Some(_)) => Outcome::Ok((1, Some(parent_key))),
+                Outcome::Ok(None) => Outcome::Err(sqlmodel_core::Error::Custom(
+                    "joined upsert did not write the expected child".into(),
+                )),
+                Outcome::Err(e) => Outcome::Err(e),
+                Outcome::Cancelled(r) => Outcome::Cancelled(r),
+                Outcome::Panicked(p) => Outcome::Panicked(p),
+            }
+        }
+        Outcome::Ok(_) => Outcome::Err(sqlmodel_core::Error::Custom(
+            "joined upsert did not write the expected child".into(),
+        )),
+        Outcome::Err(e) => Outcome::Err(e),
+        Outcome::Cancelled(r) => Outcome::Cancelled(r),
+        Outcome::Panicked(p) => Outcome::Panicked(p),
+    }
 }
 
 async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(

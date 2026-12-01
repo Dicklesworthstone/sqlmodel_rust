@@ -85,6 +85,20 @@ fn joined_inserts_reconcile_parent_and_child_identity_before_writing() {
             insert!(&mismatched).execute_returning(&cx, &conn).await,
             Outcome::Err(_)
         ));
+        assert!(matches!(
+            insert!(&mismatched)
+                .on_conflict_do_nothing()
+                .execute(&cx, &conn)
+                .await,
+            Outcome::Err(_)
+        ));
+        assert!(matches!(
+            insert!(&mismatched)
+                .on_conflict_do_update(&["grade"])
+                .execute_returning(&cx, &conn)
+                .await,
+            Outcome::Err(_)
+        ));
         let batch = [student(None, None, "first"), mismatched];
         assert!(matches!(
             sqlmodel_query::insert_many!(&batch)
@@ -98,10 +112,48 @@ fn joined_inserts_reconcile_parent_and_child_identity_before_writing() {
             assert_eq!(rows[0].get_as::<i64>(0).unwrap(), count);
         }
 
+        let suppress = format!(
+            "CREATE TRIGGER suppress_child BEFORE INSERT ON {students}
+             WHEN NEW.grade = 'skip' BEGIN SELECT RAISE(IGNORE); END"
+        );
+        unwrap_outcome(conn.execute(&cx, &suppress, &[]).await);
+        let mut suppressed = student(None, Some(43), "suppressed");
+        suppressed.grade = "skip".into();
+        for builder in [
+            insert!(&suppressed).on_conflict_do_nothing(),
+            insert!(&suppressed).on_conflict_do_update(&["grade"]),
+            insert!(&suppressed).on_conflict_do_update(&["name"]),
+        ] {
+            assert!(matches!(builder.execute(&cx, &conn).await, Outcome::Err(_)));
+        }
+        let count = format!("SELECT COUNT(*) FROM {people} WHERE name = 'suppressed'");
+        let rows = unwrap_outcome(conn.query(&cx, &count, &[]).await);
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 0);
+
         let from_child = student(None, Some(42), "from-child");
         assert_eq!(
             unwrap_outcome(insert!(&from_child).execute(&cx, &conn).await),
             42
+        );
+        let same = student(None, Some(42), "renamed");
+        assert_eq!(
+            unwrap_outcome(
+                insert!(&same)
+                    .on_conflict_do_update(&["name"])
+                    .execute(&cx, &conn)
+                    .await
+            ),
+            42
+        );
+        let child_only = student(None, Some(80), "upsert-child-id");
+        assert_eq!(
+            unwrap_outcome(
+                insert!(&child_only)
+                    .on_conflict_do_nothing()
+                    .execute(&cx, &conn)
+                    .await
+            ),
+            80
         );
         let from_parent = student(Some(41), None, "from-parent");
         let row = unwrap_outcome(insert!(&from_parent).execute_returning(&cx, &conn).await)
@@ -113,9 +165,11 @@ fn joined_inserts_reconcile_parent_and_child_identity_before_writing() {
             "SELECT p.name, s.id FROM {people} p JOIN {students} s ON p.id = s.id ORDER BY s.id"
         );
         let rows = unwrap_outcome(conn.query(&cx, &sql, &[]).await);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].get_as::<String>(0).unwrap(), "from-child");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].get_as::<String>(0).unwrap(), "renamed");
         assert_eq!(rows[1].get_as::<i64>(1).unwrap(), 42);
+        assert_eq!(rows[2].get_as::<String>(0).unwrap(), "upsert-child-id");
+        assert_eq!(rows[2].get_as::<i64>(1).unwrap(), 80);
     });
 }
 
@@ -170,7 +224,8 @@ fn joined_insert_returning_propagates_each_composite_key_component() {
                 "north"
             );
             assert_eq!(
-                row.get_named::<i64>(&format!("{prefix}__revision")).unwrap(),
+                row.get_named::<i64>(&format!("{prefix}__revision"))
+                    .unwrap(),
                 23
             );
         }
