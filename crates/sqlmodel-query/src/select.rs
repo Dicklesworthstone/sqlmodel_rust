@@ -393,7 +393,10 @@ impl<M: Model> Select<M> {
         self
     }
 
-    /// Configure eager loading for relationships.
+    /// Load included relationships when fetching models with `all`, `first`,
+    /// `one`, `one_or_none`, or `all_eager`. These methods count parent models
+    /// when enforcing a limit or checking for multiple matches. Eager loading
+    /// projects the full model and each included relationship for hydration.
     ///
     /// # Example
     ///
@@ -497,7 +500,9 @@ impl<M: Model> Select<M> {
                     || related_pk.is_empty()
                     || fields.iter().filter(|field| field.primary_key).count() != related_pk.len()
                     || related_pk.iter().any(|key| {
-                        !fields.iter().any(|f| f.primary_key && f.column_name == *key)
+                        !fields
+                            .iter()
+                            .any(|f| f.primary_key && f.column_name == *key)
                             || !child_fields.iter().any(|f| f.column_name == *key)
                     })
                 {
@@ -682,6 +687,12 @@ impl<M: Model> Select<M> {
             select: self,
             _marker: PhantomData,
         }
+    }
+
+    fn has_eager_includes(&self) -> bool {
+        self.eager_loader
+            .as_ref()
+            .is_some_and(|loader| loader.has_includes())
     }
 
     fn has_eager_pagination(&self) -> bool {
@@ -1003,6 +1014,7 @@ impl<M: Model> Select<M> {
             }
             sql.push_str(" ORDER BY ");
             sql.push_str(&order);
+            self.append_eager_lock(&mut sql, dialect);
             return Ok((sql, params, join_info));
         }
 
@@ -1027,7 +1039,19 @@ impl<M: Model> Select<M> {
 
         append_pagination(&mut sql, dialect, self.limit, self.offset);
 
+        self.append_eager_lock(&mut sql, dialect);
         Ok((sql, params, join_info))
+    }
+
+    fn append_eager_lock(&self, sql: &mut String, dialect: Dialect) {
+        if self.for_update {
+            sql.push_str(" FOR UPDATE");
+            // PostgreSQL cannot lock the nullable side of the eager LEFT JOINs.
+            if dialect == Dialect::Postgres {
+                sql.push_str(" OF ");
+                sql.push_str(&dialect.quote_table(M::TABLE_NAME));
+            }
+        }
     }
 
     /// Execute the query with eager loading and return hydrated models.
@@ -1060,12 +1084,14 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Vec<M>, sqlmodel_core::Error> {
-        // If no eager loading configured, fall back to regular all()
-        if !self.eager_loader.as_ref().is_some_and(|e| e.has_includes()) {
-            tracing::trace!("No eager loading configured, falling back to regular all()");
-            return self.all(cx, conn).await;
-        }
+        self.all(cx, conn).await
+    }
 
+    async fn fetch_eager<C: Connection>(
+        self,
+        cx: &Cx,
+        conn: &C,
+    ) -> Outcome<Vec<M>, sqlmodel_core::Error> {
         let (sql, params, join_info) = match self.build_eager_with_dialect(conn.dialect()) {
             Ok(query) => query,
             Err(error) => return Outcome::Err(error),
@@ -1119,7 +1145,7 @@ impl<M: Model> Select<M> {
     /// invalid relationship key metadata, or pagination without a primary key.
     /// [`Self::all_eager`] returns an error for these configurations before SQL.
     pub fn build_eager_sql_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
-        if !self.eager_loader.as_ref().is_some_and(|e| e.has_includes()) {
+        if !self.has_eager_includes() {
             return self.build_with_dialect(dialect);
         }
         let (sql, params, _) = self
@@ -1397,6 +1423,9 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Vec<M>, sqlmodel_core::Error> {
+        if self.has_eager_includes() {
+            return self.fetch_eager(cx, conn).await;
+        }
         let (sql, params) = self.build_with_dialect(conn.dialect());
         let rows = conn.query(cx, &sql, &params).await;
 
@@ -1419,6 +1448,12 @@ impl<M: Model> Select<M> {
         conn: &C,
     ) -> Outcome<Option<M>, sqlmodel_core::Error> {
         let query = self.capped_limit(1);
+        if query.has_eager_includes() {
+            return query
+                .fetch_eager(cx, conn)
+                .await
+                .map(|models| models.into_iter().next());
+        }
         let (sql, params) = query.build_with_dialect(conn.dialect());
         let row = conn.query_one(cx, &sql, &params).await;
 
@@ -1453,6 +1488,17 @@ impl<M: Model> Select<M> {
         // Fetch up to two rows so we can enforce exact-one semantics without
         // scanning the full result set.
         let query = self.capped_limit(2);
+        if query.has_eager_includes() {
+            return query
+                .fetch_eager(cx, conn)
+                .await
+                .and_then(|mut models| match models.len() {
+                    0 | 1 => Outcome::Ok(models.pop()),
+                    n => Outcome::Err(sqlmodel_core::Error::Custom(format!(
+                        "Expected zero or one row, found {n}"
+                    ))),
+                });
+        }
         let (sql, params) = query.build_with_dialect(conn.dialect());
         let rows = conn.query(cx, &sql, &params).await;
 

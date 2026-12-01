@@ -436,6 +436,35 @@ impl Scenario for Operations {
             );
         }
 
+        let eager_teams = || {
+            select!(Team)
+                .eager(EagerLoader::new().include("players"))
+                .order_by(Expr::qualified(TEAMS, "id").asc())
+        };
+        let all = expect_outcome(eager_teams().all(cx, conn).await, "all eager teams");
+        assert_complete_eager_teams(&all, &[1, 2, 3, 4], d);
+        let first = expect_outcome(eager_teams().offset(1).first(cx, conn).await, d).unwrap();
+        assert_complete_eager_teams(&[first], &[2], d);
+        assert!(expect_outcome(eager_teams().limit(0).first(cx, conn).await, d).is_none());
+
+        let query = eager_teams();
+        let players = query.eager_alias("players").unwrap();
+        let one = expect_outcome(
+            query
+                .filter(Expr::qualified(players, "id").eq(2))
+                .one(cx, conn)
+                .await,
+            d,
+        );
+        assert_complete_eager_teams(&[one], &[2], d);
+        let one = expect_outcome(eager_teams().limit(1).one_or_none(cx, conn).await, d).unwrap();
+        assert_complete_eager_teams(&[one], &[1], d);
+        assert!(matches!(
+            eager_teams().one_or_none(cx, conn).await,
+            Outcome::Err(_)
+        ));
+        assert!(expect_outcome(eager_teams().offset(4).one_or_none(cx, conn).await, d).is_none());
+
         // Pagination counts parents, even when a single parent fans out to
         // more joined rows than the requested page size. The empty team is
         // retained, and every returned relationship is completely loaded.
