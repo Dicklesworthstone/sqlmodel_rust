@@ -680,6 +680,203 @@ async fn write_joined_rows<Tx: TransactionOps, M: Model>(
     Outcome::Ok(total)
 }
 
+fn default_insert(dialect: Dialect, table: &str) -> String {
+    if dialect == Dialect::Mysql {
+        format!("INSERT INTO {table} () VALUES ()")
+    } else {
+        format!("INSERT INTO {table} DEFAULT VALUES")
+    }
+}
+
+struct MysqlReturningInsert {
+    sql: String,
+    params: Vec<Value>,
+    lookup: String,
+    explicit_key: Vec<Value>,
+    generated: bool,
+}
+
+impl MysqlReturningInsert {
+    #[allow(clippy::result_large_err)]
+    fn plan<M: Model>(
+        model: &M,
+        conflict: Option<&OnConflict>,
+    ) -> Result<Self, sqlmodel_core::Error> {
+        let dialect = Dialect::Mysql;
+        let row = model.to_row();
+        let keys = M::PRIMARY_KEY;
+        let mut explicit_key = Vec::with_capacity(keys.len());
+        let mut terms = Vec::with_capacity(keys.len());
+        let mut generated = false;
+        for &key in keys {
+            let field = M::fields()
+                .iter()
+                .find(|f| f.column_name == key)
+                .ok_or_else(|| {
+                    sqlmodel_core::Error::Custom(format!("unknown primary key column {key}"))
+                })?;
+            let value = row
+                .iter()
+                .find(|(name, _)| *name == key && !field.skip_insert)
+                .map(|(_, v)| v);
+            let supplied = value.filter(|v| !matches!(v, Value::Default | Value::Null));
+            let col = dialect.quote_identifier(key);
+            // MySQL treats an explicit AUTO_INCREMENT zero as generated unless
+            // NO_AUTO_VALUE_ON_ZERO is set. The connection-local register
+            // handles either SQL mode.
+            let zero = matches!(
+                supplied,
+                Some(Value::TinyInt(0) | Value::SmallInt(0) | Value::Int(0) | Value::BigInt(0))
+            );
+            if keys.len() == 1 && field.auto_increment && (supplied.is_none() || zero) {
+                generated = true;
+                terms.push(format!("{col} = LAST_INSERT_ID()"));
+            } else if supplied.is_some() {
+                terms.push(format!("{col} = ?"));
+            } else {
+                return Err(sqlmodel_core::Error::Custom(format!(
+                    "MySQL INSERT RETURNING cannot identify missing primary key {key}"
+                )));
+            }
+            if let Some(v) = supplied {
+                explicit_key.push(v.clone());
+            }
+        }
+        if keys.is_empty() {
+            return Err(sqlmodel_core::Error::Custom(
+                "MySQL INSERT RETURNING requires a primary key".into(),
+            ));
+        }
+        let builder = InsertBuilder {
+            model,
+            returning: false,
+            on_conflict: conflict.cloned(),
+        };
+        let (sql, params) = builder.build_from_row(dialect, &row);
+        let lookup = format!(
+            "SELECT * FROM {} WHERE {}",
+            dialect.quote_table(M::TABLE_NAME),
+            terms.join(" AND ")
+        );
+        Ok(Self {
+            sql,
+            params,
+            lookup,
+            explicit_key,
+            generated,
+        })
+    }
+
+    async fn run<Tx: TransactionOps>(
+        &self,
+        cx: &Cx,
+        tx: &Tx,
+    ) -> Outcome<Option<Row>, sqlmodel_core::Error> {
+        if self.generated {
+            // A BEFORE INSERT trigger may assign a key without updating the
+            // register. Clear it so a prior insert can never supply this ID.
+            match tx.query_one(cx, "SELECT LAST_INSERT_ID(0)", &[]).await {
+                Outcome::Ok(Some(_)) => {}
+                Outcome::Ok(None) => {
+                    return Outcome::Err(sqlmodel_core::Error::Custom(
+                        "could not initialize MySQL insert key".into(),
+                    ));
+                }
+                failure => return failure,
+            }
+        }
+        let mut lookup = self.lookup.clone();
+        let params = if self.generated {
+            &[][..]
+        } else {
+            self.explicit_key.as_slice()
+        };
+        // A trigger can redirect an explicit key to another row. When the
+        // requested key already existed, returning it after a successful
+        // INSERT would report someone else's row.
+        let existed = if self.explicit_key.is_empty() {
+            false
+        } else {
+            let check = format!("{lookup} FOR UPDATE");
+            match tx.query_one(cx, &check, params).await {
+                Outcome::Ok(row) => row.is_some(),
+                failure => return failure,
+            }
+        };
+        match tx.execute(cx, &self.sql, &self.params).await {
+            Outcome::Ok(0) => return Outcome::Ok(None),
+            Outcome::Ok(_) => {}
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
+        if self.generated && (self.explicit_key.is_empty() || existed) {
+            lookup.push_str(" AND LAST_INSERT_ID() <> 0");
+        } else if existed {
+            return Outcome::Err(sqlmodel_core::Error::Custom(
+                "MySQL insert wrote a row with a different primary key".into(),
+            ));
+        }
+        lookup.push_str(" FOR UPDATE");
+        match tx.query_one(cx, &lookup, params).await {
+            Outcome::Ok(None) => Outcome::Err(sqlmodel_core::Error::Custom(
+                "MySQL INSERT RETURNING could not re-read the written row".into(),
+            )),
+            result => result,
+        }
+    }
+}
+
+async fn mysql_insert_returning<C: Connection, M: Model>(
+    cx: &Cx,
+    conn: &C,
+    models: &[M],
+    conflict: Option<&OnConflict>,
+) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+    if models.is_empty() {
+        return Outcome::Ok(Vec::new());
+    }
+    if matches!(conflict, Some(OnConflict::DoUpdate { .. })) {
+        return Outcome::Err(sqlmodel_core::Error::Custom(
+            "MySQL bulk INSERT RETURNING cannot identify the surviving row of ON DUPLICATE KEY UPDATE".into()
+        ));
+    }
+    let plans = match models
+        .iter()
+        .map(|m| MysqlReturningInsert::plan(m, conflict))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(plans) => plans,
+        Err(error) => return Outcome::Err(error),
+    };
+    // On InnoDB, a locking read of an absent explicit key must protect
+    // the gap until the INSERT and its readback finish.
+    let tx = match conn
+        .begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
+        .await
+    {
+        Outcome::Ok(tx) => tx,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(info) => return Outcome::Panicked(info),
+    };
+    let result = async {
+        let mut rows = Vec::with_capacity(models.len());
+        for plan in plans {
+            match plan.run(cx, &tx).await {
+                Outcome::Ok(Some(row)) => rows.push(row),
+                Outcome::Ok(None) => {}
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            }
+        }
+        Outcome::Ok(rows)
+    }
+    .await;
+    finish_dml_transaction(tx, cx, result).await
+}
+
 fn rewrite_insert_as_ignore(sql: &mut String) {
     if let Some(rest) = sql.strip_prefix("INSERT INTO ") {
         *sql = format!("INSERT IGNORE INTO {rest}");
@@ -939,7 +1136,7 @@ fn build_insert_sql_for_table_with_columns(
 
     let table_q = dialect.quote_table(table);
     let mut sql = if columns.is_empty() {
-        format!("INSERT INTO {table_q} DEFAULT VALUES")
+        default_insert(dialect, &table_q)
     } else {
         format!(
             "INSERT INTO {table_q} ({}) VALUES ({})",
@@ -1264,7 +1461,14 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
 
     /// Build the INSERT SQL and parameters with specific dialect.
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
-        let row = self.model.to_row();
+        self.build_from_row(dialect, &self.model.to_row())
+    }
+
+    fn build_from_row(
+        &self,
+        dialect: Dialect,
+        row: &[(&'static str, Value)],
+    ) -> (String, Vec<Value>) {
         let fields = M::fields();
 
         // `skip_insert` columns are left to the database default, exactly as the
@@ -1310,7 +1514,7 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
         // reserved words such as `order`, `user`, `real`, or `double` work everywhere.
         let table_q = dialect.quote_table(M::TABLE_NAME);
         let mut sql = if columns.is_empty() {
-            format!("INSERT INTO {table_q} DEFAULT VALUES")
+            default_insert(dialect, &table_q)
         } else {
             format!(
                 "INSERT INTO {table_q} ({}) VALUES ({})",
@@ -2359,6 +2563,18 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
         }
 
         let dialect = conn.dialect();
+        if dialect == Dialect::Mysql
+            && !matches!(self.on_conflict, Some(OnConflict::DoUpdate { .. }))
+        {
+            return mysql_insert_returning(
+                cx,
+                conn,
+                std::slice::from_ref(self.model),
+                self.on_conflict.as_ref(),
+            )
+            .await
+            .map(|mut rows| rows.pop());
+        }
         if dialect == Dialect::Mysql {
             // MySQL has no RETURNING: insert, then re-read the row by its
             // primary key (the key given, or the generated id of a single
@@ -2582,7 +2798,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
 
         let table_q = dialect.quote_table(M::TABLE_NAME);
         let mut sql = if columns.is_empty() && dialect != Dialect::Mysql {
-            format!("INSERT INTO {table_q} DEFAULT VALUES")
+            default_insert(dialect, &table_q)
         } else {
             format!(
                 "INSERT INTO {table_q} ({}) VALUES {}",
@@ -2783,6 +2999,9 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     /// Multiple statements use one transaction, with the same rollback and
     /// active-transaction requirements as [`Self::execute`]. Returned rows
     /// are published to the caller only after that transaction commits.
+    /// On MySQL, ordinary inserts and DO NOTHING re-read each successful row
+    /// in input order. Bulk DO UPDATE is rejected before writing: MySQL can
+    /// choose a different row through any unique index.
     pub async fn execute_returning<C: Connection>(
         mut self,
         cx: &Cx,
@@ -2856,6 +3075,10 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
 
             let result = read_joined_rows::<_, M>(&tx, cx, dialect, &inserted_pk_values).await;
             return finish_dml_transaction(tx, cx, result).await;
+        }
+
+        if conn.dialect() == Dialect::Mysql {
+            return mysql_insert_returning(cx, conn, self.models, self.on_conflict.as_ref()).await;
         }
 
         let batches = self.build_batches_with_dialect(conn.dialect());

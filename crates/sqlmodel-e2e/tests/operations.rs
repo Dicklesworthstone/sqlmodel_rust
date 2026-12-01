@@ -845,22 +845,16 @@ impl Scenario for BulkValueSemantics {
             before,
             "{d}: execute must roll back the full bulk insert"
         );
-        if driver.supports_returning() {
-            let outcome = insert_many!(&conflicting).execute_returning(cx, conn).await;
-            assert!(
-                matches!(outcome, Outcome::Err(_)),
-                "{d}: duplicate RETURNING batch should fail: {outcome:?}"
-            );
-            assert_eq!(
-                bulk_values(cx, conn).await,
-                before,
-                "{d}: RETURNING must roll back the full bulk insert"
-            );
-        } else {
-            eprintln!(
-                "{d}: bulk RETURNING failure case not exercised (server has no INSERT RETURNING)"
-            );
-        }
+        let outcome = insert_many!(&conflicting).execute_returning(cx, conn).await;
+        assert!(
+            matches!(outcome, Outcome::Err(_)),
+            "{d}: duplicate RETURNING batch should fail: {outcome:?}"
+        );
+        assert_eq!(
+            bulk_values(cx, conn).await,
+            before,
+            "{d}: RETURNING must roll back the full bulk insert"
+        );
 
         // Three bound columns per row. With 10,923 rows, the final row
         // crosses SQLite's 32,766-parameter limit without changing shape.
@@ -918,22 +912,47 @@ impl Scenario for BulkValueSemantics {
             "{d}",
         );
         assert_eq!(bulk_values(cx, conn).await.len(), before.len() + 2, "{d}");
-        if driver.supports_returning() {
-            let returning = [
-                bulk_value(Some(3000), "explicit-returning", None),
-                bulk_value(None, "generated-returning", None),
+        let returning = [
+            bulk_value(Some(3000), "explicit-returning", None),
+            bulk_value(None, "generated-returning", None),
+        ];
+        let rows = expect_outcome(
+            insert_many!(&returning).execute_returning(cx, conn).await,
+            &format!("{d}: multi-shape RETURNING commit"),
+        );
+        let mut names: Vec<String> = rows
+            .iter()
+            .map(|row| row.get_named("name").expect("returned name"))
+            .collect();
+        names.sort();
+        assert_eq!(names, ["explicit-returning", "generated-returning"], "{d}");
+        assert_eq!(bulk_values(cx, conn).await.len(), before.len() + 4, "{d}");
+        if driver.dialect() == sqlmodel_core::Dialect::Mysql {
+            let before_upsert = bulk_values(cx, conn).await;
+            let unsupported = [bulk_value(None, "would-write", None)];
+            let outcome = insert_many!(&unsupported)
+                .on_conflict_do_update(&["note"])
+                .execute_returning(cx, conn)
+                .await;
+            assert!(matches!(outcome, Outcome::Err(_)));
+            assert_eq!(bulk_values(cx, conn).await, before_upsert);
+            let ignored = [
+                bulk_value(None, "explicit-returning", None),
+                bulk_value(None, "after-ignored", None),
+                bulk_value(Some(3_000), "ignore-again", None),
             ];
             let rows = expect_outcome(
-                insert_many!(&returning).execute_returning(cx, conn).await,
-                &format!("{d}: multi-shape RETURNING commit"),
+                insert_many!(&ignored)
+                    .on_conflict_do_nothing()
+                    .execute_returning(cx, conn)
+                    .await,
+                "MySQL skipped rows must not be returned",
             );
-            let mut names: Vec<String> = rows
-                .iter()
-                .map(|row| row.get_named("name").expect("returned name"))
-                .collect();
-            names.sort();
-            assert_eq!(names, ["explicit-returning", "generated-returning"], "{d}");
-            assert_eq!(bulk_values(cx, conn).await.len(), before.len() + 4, "{d}");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].get_named::<String>("name").unwrap(),
+                "after-ignored"
+            );
         }
         expect_outcome(
             conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
