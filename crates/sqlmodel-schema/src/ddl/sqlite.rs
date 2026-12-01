@@ -404,9 +404,23 @@ fn sqlite_recreate_table(
     // leaving other tables referring to the temporary table after it is
     // dropped. Build the replacement alongside the original instead, then
     // drop the original and give the replacement its final name.
+    let old_name = table_name.replace('\'', "''");
+    let new_name = replacement_name.replace('\'', "''");
     let mut stmts = vec![
         "PRAGMA foreign_keys=OFF".to_string(),
         super::SQLITE_REBUILD_BEGIN.to_string(),
+        // A replacement belongs to main. Refuse an attached-only source or a
+        // TEMP table/view that would take precedence over either physical name.
+        // SQLite requires an integer LIMIT: zero succeeds without returning a
+        // row; the diagnostic text fails even with ignore_check_constraints=ON.
+        format!(
+            "SELECT 1 LIMIT CASE WHEN \
+             EXISTS (SELECT 1 FROM main.sqlite_master WHERE type = 'table' \
+                     AND name = '{old_name}' COLLATE NOCASE) \
+             AND NOT EXISTS (SELECT 1 FROM sqlite_temp_master WHERE type IN ('table','view') \
+                             AND name COLLATE NOCASE IN ('{old_name}', '{new_name}')) \
+             THEN 0 ELSE 'SQLite rebuild requires an unshadowed main table' END"
+        ),
         super::generate_create_table_with_if_not_exists(&create_table, Dialect::Sqlite, false),
     ];
 
@@ -433,7 +447,7 @@ fn sqlite_recreate_table(
         sources = format!("{source}, {sources}");
     }
     stmts.push(format!(
-        "INSERT INTO {} ({}) SELECT {} FROM {}",
+        "INSERT INTO main.{} ({}) SELECT {} FROM main.{}",
         quote_identifier(replacement_name, Dialect::Sqlite),
         targets,
         sources,
@@ -445,28 +459,24 @@ fn sqlite_recreate_table(
         // and then deleted. Preserve the allocator's high-water mark before
         // DROP removes the original sqlite_sequence row. RENAME will move
         // the replacement's sequence entry to the public table name.
-        let old_name = table_name.replace('\'', "''");
-        let new_name = replacement_name.replace('\'', "''");
         stmts.push(format!(
-            "UPDATE sqlite_sequence SET seq = MAX(seq, \
-             COALESCE((SELECT seq FROM sqlite_sequence WHERE name = '{old_name}'), 0)) \
+            "UPDATE main.sqlite_sequence SET seq = MAX(seq, \
+             COALESCE((SELECT seq FROM main.sqlite_sequence WHERE name = '{old_name}'), 0)) \
              WHERE name = '{new_name}'"
         ));
         // An empty table may not have a replacement sequence row yet.
         stmts.push(format!(
-            "INSERT INTO sqlite_sequence (name, seq) \
-             SELECT '{new_name}', seq FROM sqlite_sequence \
+            "INSERT INTO main.sqlite_sequence (name, seq) \
+             SELECT '{new_name}', seq FROM main.sqlite_sequence \
              WHERE name = '{old_name}' AND NOT EXISTS \
-             (SELECT 1 FROM sqlite_sequence WHERE name = '{new_name}')"
+             (SELECT 1 FROM main.sqlite_sequence WHERE name = '{new_name}')"
         ));
     }
 
-    stmts.push(generate_drop_table(table_name, Dialect::Sqlite));
-    stmts.push(generate_rename_table(
-        replacement_name,
-        table_name,
-        Dialect::Sqlite,
-    ));
+    let source = quote_identifier(table_name, Dialect::Sqlite);
+    let replacement = quote_identifier(replacement_name, Dialect::Sqlite);
+    stmts.push(format!("DROP TABLE main.{source}"));
+    stmts.push(format!("ALTER TABLE main.{replacement} RENAME TO {source}"));
 
     for uk in new_table
         .unique_constraints

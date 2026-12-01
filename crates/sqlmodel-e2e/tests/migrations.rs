@@ -1390,3 +1390,65 @@ fn sqlite_rebuild_preserves_live_triggers_and_views_or_rolls_back() {
     let ran = run_on_drivers(&cx, &drivers, &DependentObjectRebuilds);
     assert_eq!(ran.len(), 3, "{ran:?}");
 }
+
+#[test]
+fn generated_sqlite_rebuild_preserves_namespace_boundaries() {
+    let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let cx = Cx::for_testing();
+        for (setup, read) in [
+            ("DROP TABLE main.items; CREATE TEMP TABLE Items AS SELECT 41 AS id, 7 AS obsolete", "SELECT id FROM temp.Items"),
+            ("DROP TABLE main.items; CREATE TABLE aux.items AS SELECT 42 AS id, 7 AS obsolete", "SELECT id FROM aux.items"),
+            ("CREATE TEMP TABLE ITEMS AS SELECT 43 AS id, 7 AS obsolete", "SELECT id FROM main.items UNION ALL SELECT id FROM temp.items"),
+            ("CREATE TEMP TABLE __SqlModel_New_Items_Drop_Obsolete AS SELECT 44 AS id", "SELECT id FROM main.items UNION ALL SELECT id FROM temp.__sqlmodel_new_items_drop_obsolete"),
+            ("CREATE TEMP VIEW __SqlModel_New_Items_Drop_Obsolete AS SELECT 45 AS id", "SELECT id FROM main.items UNION ALL SELECT id FROM temp.__sqlmodel_new_items_drop_obsolete"),
+            ("", "SELECT id FROM main.items"),
+        ] {
+            let conn = sqlmodel_sqlite::SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "ATTACH ':memory:' AS aux",
+                "PRAGMA ignore_check_constraints=ON",
+                "CREATE TABLE main.items (id INTEGER PRIMARY KEY AUTOINCREMENT, obsolete INTEGER)",
+                "INSERT INTO main.items VALUES (1, 7), (100, 7)",
+                "DELETE FROM main.items WHERE id = 100",
+                // A TEMP allocator may exist even when neither physical name is shadowed.
+                "CREATE TEMP TABLE allocator (id INTEGER PRIMARY KEY AUTOINCREMENT)",
+                "INSERT INTO temp.allocator VALUES (70)",
+            ] {
+                expect_outcome(conn.execute(&cx, sql, &[]).await, sql);
+            }
+            let snapshot = expect_outcome(Introspector::new(Dialect::Sqlite).table_info(&cx, &conn, "items").await, "snapshot main.items");
+            let op = SchemaOperation::DropColumn {
+                table: "items".into(), column: "obsolete".into(), table_info: Some(snapshot),
+            };
+            let plan = generator_for_dialect(Dialect::Sqlite).generate(&op);
+            for sql in setup.split(';').filter(|s| !s.is_empty()) {
+                expect_outcome(conn.execute(&cx, sql, &[]).await, sql);
+            }
+            let ids = |rows: Vec<Row>| rows.iter().map(|r| r.get_as::<i64>(0).unwrap()).collect::<Vec<_>>();
+            let before = ids(expect_outcome(conn.query(&cx, read, &[]).await, read));
+            let mut failed = false;
+            for sql in plan {
+                match conn.execute(&cx, &sql, &[]).await {
+                    Outcome::Ok(_) => {}
+                    Outcome::Err(_) => { failed = true; break; }
+                    other => panic!("unexpected rebuild outcome for {sql}: {other:?}"),
+                }
+            }
+            assert_eq!(failed, !setup.is_empty(), "{setup}");
+            assert_eq!(ids(expect_outcome(conn.query(&cx, read, &[]).await, read)), before);
+            if failed {
+                // Check before rolling back: the guard must fire before writing either table.
+                let replacements = expect_outcome(conn.query(&cx, "SELECT name FROM main.sqlite_master WHERE name = '__sqlmodel_new_items_drop_obsolete'", &[]).await, "check main replacement");
+                assert!(replacements.is_empty(), "{setup}");
+                expect_outcome(conn.execute(&cx, "ROLLBACK", &[]).await, "rollback rejected rebuild");
+            } else {
+                expect_outcome(conn.execute(&cx, "INSERT INTO main.items DEFAULT VALUES", &[]).await, "allocate after rebuild");
+                assert_eq!(ids(expect_outcome(conn.query(&cx, "SELECT id FROM main.items ORDER BY id", &[]).await, "verify sequence")), [1, 101]);
+                assert_eq!(ids(expect_outcome(conn.query(&cx, "SELECT seq FROM temp.sqlite_sequence WHERE name='allocator'", &[]).await, "verify TEMP allocator")), [70]);
+            }
+        }
+    });
+}
