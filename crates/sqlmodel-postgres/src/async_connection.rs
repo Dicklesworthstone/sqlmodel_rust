@@ -1024,6 +1024,7 @@ impl PgAsyncConnection {
         let mut columns: Option<Arc<ColumnInfo>> = None;
         let mut rows: Vec<Row> = Vec::new();
         let mut command_tag: Option<String> = None;
+        let mut deallocated_all_statements = false;
         // An ErrorResponse is always followed (after the server discards messages up
         // to our Sync) by ReadyForQuery. Returning early left that ReadyForQuery in
         // the stream, and the *next* statement consumed it as its own terminator and
@@ -1094,6 +1095,13 @@ impl PgAsyncConnection {
                     rows.push(Row::with_columns(Arc::clone(cols), values));
                 }
                 BackendMessage::CommandComplete(tag) => {
+                    // CommandComplete acknowledges the server-side effect even
+                    // if a later response reports an independent error.
+                    if matches!(tag.as_str(), "DEALLOCATE ALL" | "DISCARD ALL") {
+                        self.prepared.clear();
+                        self.clear_statement_cache();
+                        deallocated_all_statements = true;
+                    }
                     command_tag = Some(tag);
                 }
                 BackendMessage::NoticeResponse(_notice) => {}
@@ -1104,7 +1112,11 @@ impl PgAsyncConnection {
         if let Some(e) = failure {
             return Outcome::Err(e);
         }
-        Outcome::Ok(PgQueryResult { rows, command_tag })
+        Outcome::Ok(PgQueryResult {
+            rows,
+            command_tag,
+            deallocated_all_statements,
+        })
     }
 
     async fn run_extended(
@@ -1139,14 +1151,6 @@ impl PgAsyncConnection {
         sql: &str,
         params: &[Value],
     ) -> Outcome<PgQueryResult, Error> {
-        let trimmed = sql.trim();
-        if trimmed.eq_ignore_ascii_case("DISCARD ALL")
-            || trimmed.eq_ignore_ascii_case("DISCARD PLANS")
-            || trimmed.eq_ignore_ascii_case("RESET ALL")
-        {
-            self.clear_statement_cache();
-        }
-
         // When parameters are empty, run through the unnamed statement without caching.
         if params.is_empty() {
             match self
@@ -1417,7 +1421,8 @@ impl PgAsyncConnection {
         }
 
         let outcome = self.read_extended_result(cx).await;
-        if outcome.is_ok() {
+        // A command can discard the named statement that was just parsed for it.
+        if matches!(&outcome, Outcome::Ok(result) if !result.deallocated_all_statements) {
             self.statement_cache.insert(cache_key.clone(), stmt_name);
             self.statement_order.push_back(cache_key);
         }
@@ -2640,6 +2645,7 @@ impl<'conn> TransactionOps for SharedPgTransaction<'conn> {
 struct PgQueryResult {
     rows: Vec<Row>,
     command_tag: Option<String>,
+    deallocated_all_statements: bool,
 }
 
 fn connection_error(msg: impl Into<String>) -> Error {
@@ -3180,15 +3186,6 @@ mod tests {
         const SQL: &str =
             "INSERT INTO bound_values (label, number) VALUES ($1, $2) RETURNING number";
 
-        fn send_frame(stream: &mut ServerStream, tag: u8, payload: &[u8]) {
-            let mut frame = vec![tag];
-            frame.extend_from_slice(&u32::try_from(payload.len() + 4).unwrap().to_be_bytes());
-            frame.extend_from_slice(payload);
-            stream
-                .write_all(&frame)
-                .expect("write scripted backend frame");
-        }
-
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let config = PgConfig::new("127.0.0.1", "test", "test")
             .port(listener.local_addr().unwrap().port())
@@ -3408,6 +3405,137 @@ mod tests {
             connection.close(&cx).await.unwrap();
         });
         server.join().expect("scripted typed Bind exchange");
+    }
+
+    fn send_frame(stream: &mut ServerStream, tag: u8, payload: &[u8]) {
+        let mut frame = vec![tag];
+        frame.extend_from_slice(&u32::try_from(payload.len() + 4).unwrap().to_be_bytes());
+        frame.extend_from_slice(payload);
+        stream
+            .write_all(&frame)
+            .expect("write scripted backend frame");
+    }
+
+    #[test]
+    fn statement_lifetime_follows_acknowledged_server_commands() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let config = PgConfig::new("127.0.0.1", "test", "test")
+            .port(listener.local_addr().unwrap().port())
+            .ssl_mode(SslMode::Disable);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            read_server_frame(&mut stream, false);
+            stream
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .unwrap();
+            // Verify a cache hit omits Parse, and the first lookup after a
+            // server-wide deallocation sends a fresh Parse.
+            for (requests, tag) in [
+                ("PDS", ""),
+                ("PBDES", "SELECT 1"),
+                ("PBDES", "RESET"),
+                ("PBDES", "DISCARD PLANS"),
+                ("PBDES", "error"),
+                ("PBDES", "DEALLOCATE"),
+                ("BDES", "SELECT 1"),
+                ("BDES", "SELECT 1"),
+                ("PDS", ""),
+                ("BDES", "DEALLOCATE ALL"),
+                ("PBDES", "SELECT 1"),
+                ("PDS", ""),
+                ("PBDES", "DISCARD ALL"),
+                ("PBDES", "SELECT 1"),
+            ] {
+                for request in requests.bytes() {
+                    assert_eq!(read_server_frame(&mut stream, true).0, Some(request));
+                }
+                // Return ParseComplete and parameter metadata for prepare.
+                if tag.is_empty() {
+                    stream
+                        .write_all(b"1\0\0\0\x04t\0\0\0\x06\0\0n\0\0\0\x04")
+                        .unwrap();
+                } else if tag == "error" {
+                    send_frame(&mut stream, b'E', b"SERROR\0C25001\0Min transaction\0\0");
+                } else {
+                    if requests.starts_with('P') {
+                        send_frame(&mut stream, b'1', &[]);
+                    }
+                    send_frame(&mut stream, b'2', &[]);
+                    send_frame(&mut stream, b'n', &[]);
+                    let mut payload = tag.as_bytes().to_vec();
+                    payload.push(0);
+                    send_frame(&mut stream, b'C', &payload);
+                }
+                send_frame(&mut stream, b'Z', b"I");
+            }
+            assert_eq!(read_server_frame(&mut stream, true).0, Some(b'X'));
+        });
+
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        runtime.block_on(async {
+            let mut conn = match PgAsyncConnection::connect(&cx, config).await {
+                Outcome::Ok(conn) => conn,
+                other => panic!("connect: {other:?}"),
+            };
+            let Outcome::Ok(handle) = conn.prepare_async(&cx, "SELECT 1").await else {
+                panic!("prepare explicit handle");
+            };
+            let cached = "SELECT $1::int";
+            let params = [Value::Int(1)];
+            assert!(conn.execute_async(&cx, cached, &params).await.is_ok());
+            for sql in ["RESET ALL", "DISCARD PLANS"] {
+                assert!(conn.execute_async(&cx, sql, &[]).await.is_ok());
+                assert_eq!(conn.statement_cache_len(), 1);
+            }
+            assert!(matches!(
+                conn.execute_async(&cx, "DISCARD ALL", &[]).await,
+                Outcome::Err(_)
+            ));
+            assert!(
+                conn.execute_async(&cx, "DEALLOCATE unrelated", &[])
+                    .await
+                    .is_ok()
+            );
+            assert!(conn.execute_async(&cx, cached, &params).await.is_ok());
+            assert!(conn.execute_prepared_async(&cx, &handle, &[]).await.is_ok());
+
+            let Outcome::Ok(clear) = conn.prepare_async(&cx, "/* pool */ DEALLOCATE ALL;").await
+            else {
+                panic!("prepare deallocator");
+            };
+            assert!(conn.execute_prepared_async(&cx, &clear, &[]).await.is_ok());
+            assert!(conn.prepared.is_empty() && conn.statement_order.is_empty());
+            assert_eq!(conn.statement_cache_len(), 0);
+            assert!(matches!(conn.close_prepared_async(&cx, &handle).await,
+                Outcome::Err(Error::Query(e)) if e.message.contains("Unknown prepared")));
+            assert!(conn.execute_async(&cx, cached, &params).await.is_ok());
+            let Outcome::Ok(fresh) = conn.prepare_async(&cx, "SELECT 2").await else {
+                panic!("prepare after deallocation");
+            };
+            // The Parse supplies one declared parameter even though the SQL
+            // doesn't reference it. The cache miss must not republish its name.
+            assert!(
+                conn.execute_async(&cx, " /* pool */ DISCARD ALL;", &params)
+                    .await
+                    .is_ok()
+            );
+            assert!(conn.statement_order.is_empty() && conn.prepared.is_empty());
+            assert_eq!(conn.statement_cache_len(), 0);
+            assert!(
+                matches!(conn.execute_prepared_async(&cx, &fresh, &[]).await,
+                Outcome::Err(Error::Query(e)) if e.message.contains("Unknown prepared"))
+            );
+            assert!(conn.execute_async(&cx, cached, &params).await.is_ok());
+            assert!(conn.close_async(&cx).await.is_ok());
+        });
+        server.join().unwrap();
     }
 
     #[test]

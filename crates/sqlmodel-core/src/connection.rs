@@ -245,7 +245,9 @@ impl PreparedStatement {
         self.param_count
     }
 
-    /// Get the column information, if available.
+    /// Return the column names reported at preparation, if available.
+    /// A server may reprepare after a schema change. The returned rows carry
+    /// the column names for their own execution.
     #[must_use]
     pub fn columns(&self) -> Option<&[String]> {
         self.metadata.columns.as_deref()

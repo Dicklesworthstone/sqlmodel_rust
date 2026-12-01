@@ -4988,7 +4988,9 @@ mod tests {
             let mut conn = server.connect_raw().await;
             seed_raw_prepared(&mut conn, "SELECT * FROM items WHERE id = ?");
             let stmt = conn.statement_cache["SELECT * FROM items WHERE id = ?"].clone();
-            let rows = ok(conn.query_prepared_async(&cx, &stmt, &[Value::Int(1)]).await);
+            let rows = ok(conn
+                .query_prepared_async(&cx, &stmt, &[Value::Int(1)])
+                .await);
             assert_eq!(rows[0].get_named::<i64>("v").unwrap(), 7);
             assert_eq!(rows[0].get_named::<i64>("w").unwrap(), 9);
         });
