@@ -760,16 +760,9 @@ struct MysqlReturningInsert {
 
 impl MysqlReturningInsert {
     #[allow(clippy::result_large_err)]
-    fn plan<M: Model>(
-        model: &M,
-        conflict: Option<&OnConflict>,
-    ) -> Result<Self, sqlmodel_core::Error> {
+    fn plan<M: Model>(model: &M) -> Result<Self, sqlmodel_core::Error> {
         let row = model.to_row();
-        let builder = InsertBuilder {
-            model,
-            returning: false,
-            on_conflict: conflict.cloned(),
-        };
+        let builder = InsertBuilder::new(model);
         let statement = builder.build_from_row(Dialect::Mysql, &row);
         Self::for_table(M::TABLE_NAME, M::fields(), M::PRIMARY_KEY, &row, statement)
     }
@@ -921,7 +914,7 @@ async fn mysql_insert_returning<C: Connection, M: Model>(
     }
     let plans = match models
         .iter()
-        .map(|m| MysqlReturningInsert::plan(m, conflict))
+        .map(MysqlReturningInsert::plan)
         .collect::<Result<Vec<_>, _>>()
     {
         Ok(plans) => plans,
@@ -941,7 +934,10 @@ async fn mysql_insert_returning<C: Connection, M: Model>(
     let result = async {
         let mut rows = Vec::with_capacity(models.len());
         for plan in plans {
-            match plan.run(cx, &tx, false).await {
+            match plan
+                .run(cx, &tx, matches!(conflict, Some(OnConflict::DoNothing)))
+                .await
+            {
                 Outcome::Ok(Some(row)) => rows.push(row),
                 Outcome::Ok(None) => {}
                 Outcome::Err(error) => return Outcome::Err(error),
@@ -2158,6 +2154,15 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
         }
 
         let dialect = conn.dialect();
+        if dialect == Dialect::Mysql && matches!(self.on_conflict, Some(OnConflict::DoNothing)) {
+            let (sql, params) = InsertBuilder::new(self.model).build_with_dialect(dialect);
+            return match conn.insert(cx, &sql, &params).await {
+                Outcome::Err(sqlmodel_core::Error::Query(error)) if error.is_unique_violation() => {
+                    Outcome::Ok(extract_single_pk_i64(&self.model.primary_key_value()).unwrap_or(0))
+                }
+                result => result,
+            };
+        }
         let wants_returning = self.returning;
         let (mut sql, params) = self.build_with_dialect(dialect);
         // PostgreSQL has no last-insert-id: the driver reads the id from the first
@@ -2532,6 +2537,22 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                     Outcome::Panicked(info) => return Outcome::Panicked(info),
                 }
             }
+        } else if dialect == Dialect::Mysql
+            && matches!(self.on_conflict, Some(OnConflict::DoNothing))
+        {
+            // INSERT IGNORE can truncate data and suppress integrity errors.
+            // A plain INSERT per input lets us skip only server duplicate errors.
+            for model in self.models {
+                let (sql, params) = InsertBuilder::new(model).build_with_dialect(dialect);
+                match executor.execute_dml(cx, &sql, &params).await {
+                    Outcome::Ok(count) => total += count,
+                    Outcome::Err(sqlmodel_core::Error::Query(error))
+                        if error.is_unique_violation() => {}
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(info) => return Outcome::Panicked(info),
+                }
+            }
         } else {
             for (sql, params) in self.build_batches_with_dialect(dialect) {
                 match executor.execute_dml(cx, &sql, &params).await {
@@ -2556,7 +2577,13 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<u64, sqlmodel_core::Error> {
-        if is_joined_inheritance_child::<M>() {
+        if self.models.is_empty() {
+            return Outcome::Ok(0);
+        }
+        if is_joined_inheritance_child::<M>()
+            || (conn.dialect() == Dialect::Mysql
+                && matches!(self.on_conflict, Some(OnConflict::DoNothing)))
+        {
             let dialect = conn.dialect();
             let tx_out = if dialect == Dialect::Mysql {
                 conn.begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)

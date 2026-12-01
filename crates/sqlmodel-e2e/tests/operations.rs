@@ -1022,6 +1022,74 @@ impl Scenario for BulkValueSemantics {
                 rows[0].get_named::<String>("name").unwrap(),
                 "after-ignored"
             );
+
+            // Strict errors must survive DO NOTHING through every public execution path.
+            expect_outcome(
+                conn.execute(cx, "SET @plain_conflict_mode = @@SESSION.sql_mode", &[])
+                    .await,
+                "save SQL mode",
+            );
+            expect_outcome(conn.execute(cx, "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@plain_conflict_mode, ''), 'STRICT_ALL_TABLES')", &[]).await,
+                "require strict truncation handling");
+            let before_invalid = bulk_values(cx, conn).await;
+            let invalid = bulk_value(None, "ordinary-width", Some(&"x".repeat(100)));
+            assert!(matches!(
+                insert!(&invalid)
+                    .on_conflict_do_nothing()
+                    .execute(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                insert!(&invalid)
+                    .on_conflict_do_nothing()
+                    .execute_returning(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ));
+            let partial = [bulk_value(None, "ordinary-prefix", None), invalid];
+            assert!(matches!(
+                insert_many!(&partial)
+                    .on_conflict_do_nothing()
+                    .execute(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                insert_many!(&partial)
+                    .on_conflict_do_nothing()
+                    .execute_returning(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ));
+            let tx = expect_outcome(
+                conn.begin_with(cx, IsolationLevel::RepeatableRead).await,
+                "caller transaction",
+            );
+            let mixed = [
+                bulk_value(None, "after-ignored", None),
+                bulk_value(None, "ordinary-borrowed", None),
+            ];
+            assert_eq!(
+                expect_outcome(
+                    insert_many!(&mixed)
+                        .on_conflict_do_nothing()
+                        .execute_in_transaction(cx, &tx, driver.dialect())
+                        .await,
+                    "mixed duplicate and insert"
+                ),
+                1
+            );
+            expect_outcome(
+                tx.rollback(cx).await,
+                "caller rolls back successful inserts",
+            );
+            expect_outcome(
+                conn.execute(cx, "SET SESSION sql_mode = @plain_conflict_mode", &[])
+                    .await,
+                "restore SQL mode",
+            );
+            assert_eq!(bulk_values(cx, conn).await, before_invalid);
         }
         expect_outcome(
             conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
