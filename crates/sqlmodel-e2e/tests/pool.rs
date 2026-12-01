@@ -2049,6 +2049,7 @@ fn pool_holds_real_connections_on_every_multi_connection_driver() {
                     async move { SharedMySqlConnection::connect(&cx, cfg).await }
                 };
                 rt.block_on(exercise(&cx, name, &factory));
+                rt.block_on(exercise_abandoned_transaction(&cx, &factory));
                 exercise_contention(&rt, &cx, name, &factory);
                 exercise_panicking_holder(&rt, &cx, name, &factory);
                 exercise_cancelled_drain(&rt, &cx, name, &factory);

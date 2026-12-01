@@ -55,8 +55,10 @@ pub struct MySqlAsyncConnection {
     server_caps: Option<ServerCapabilities>,
     /// Connection ID
     connection_id: u32,
-    /// Server status flags
+    /// Status from the last OK packet or result-set terminator.
     status_flags: u16,
+    /// A parsed ERR packet completes the exchange without reporting session status.
+    status_refresh_needed: bool,
     /// Affected rows from last statement
     affected_rows: u64,
     /// Last insert ID
@@ -157,6 +159,9 @@ impl<'a> MySqlExchangeGuard<'a> {
                 // owner so the caller can explicitly roll back the transaction.
                 self.completed =
                     terminal && matches!(&error, Error::Query(error) if error.sqlstate.is_some());
+                if self.completed {
+                    self.connection.status_refresh_needed = true;
+                }
                 Outcome::Err(error)
             }
             Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
@@ -500,6 +505,7 @@ impl MySqlAsyncConnection {
             server_caps: None,
             connection_id: 0,
             status_flags: 0,
+            status_refresh_needed: true,
             affected_rows: 0,
             last_insert_id: 0,
             warnings: 0,
@@ -549,6 +555,17 @@ impl MySqlAsyncConnection {
         matches!(self.state, ConnectionState::Ready)
     }
 
+    fn pool_session_is_idle(&self) -> bool {
+        use crate::protocol::server_status::{SERVER_STATUS_AUTOCOMMIT, SERVER_STATUS_IN_TRANS};
+
+        // With autocommit disabled, even an idle session could silently start a
+        // transaction on the next borrower's first write.
+        self.stream.is_some()
+            && self.state == ConnectionState::Ready
+            && self.status_flags & (SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_IN_TRANS)
+                == SERVER_STATUS_AUTOCOMMIT
+    }
+
     /// Dispose of the socket synchronously when a transaction cannot be safely
     /// completed. The server rolls back active transactional work on disconnect;
     /// this cannot undo MySQL DDL or writes to nontransactional storage engines.
@@ -556,6 +573,7 @@ impl MySqlAsyncConnection {
         self.stream = None;
         self.state = ConnectionState::Closed;
         self.status_flags = 0;
+        self.status_refresh_needed = false;
         self.prepared_stmts.clear();
         self.statement_cache.clear();
         self.statement_order.clear();
@@ -570,6 +588,7 @@ impl MySqlAsyncConnection {
         self.affected_rows = ok.affected_rows;
         self.last_insert_id = ok.last_insert_id;
         self.status_flags = ok.status_flags;
+        self.status_refresh_needed = false;
         self.warnings = ok.warnings;
         self.state =
             if self.status_flags & crate::protocol::server_status::SERVER_STATUS_IN_TRANS != 0 {
@@ -1729,6 +1748,7 @@ impl MySqlAsyncConnection {
                         return Outcome::Err(protocol_error("Invalid MySQL result-set terminator"));
                     };
                     self.status_flags = status_flags;
+                    self.status_refresh_needed = false;
                     self.warnings = warnings;
                     break;
                 }
@@ -2223,6 +2243,7 @@ impl MySqlAsyncConnection {
                         return Outcome::Err(protocol_error("Invalid MySQL result-set terminator"));
                     };
                     self.status_flags = status_flags;
+                    self.status_refresh_needed = false;
                     self.warnings = warnings;
                     break;
                 }
@@ -2666,8 +2687,6 @@ pub struct SharedMySqlTransaction<'conn> {
 struct MySqlTransactionState {
     connection: Option<OwnedMutexGuard<MySqlAsyncConnection>>,
     finalized: bool,
-    /// ERR packets carry no status flags and may follow an implicit rollback.
-    status_refresh_needed: bool,
 }
 
 impl MySqlTransactionState {
@@ -2678,12 +2697,12 @@ impl MySqlTransactionState {
     }
 
     async fn ensure_active(&mut self, cx: &Cx) -> Outcome<(), Error> {
-        if self.status_refresh_needed {
+        if self.connection_mut().status_refresh_needed {
             // COM_PING reports the current flags without starting a transaction.
             // In particular, a deadlock or a failed DDL statement can end the
             // transaction while its ERR packet leaves our old IN_TRANS bit set.
             match self.connection_mut().ping_async(cx).await {
-                Outcome::Ok(()) => self.status_refresh_needed = false,
+                Outcome::Ok(()) => {}
                 Outcome::Err(error) => return Outcome::Err(error),
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
@@ -2753,11 +2772,7 @@ impl SharedMySqlTransaction<'_> {
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         }
-        let outcome = state.connection_mut().query_async(cx, sql, params).await;
-        if matches!(&outcome, Outcome::Err(_)) {
-            state.status_refresh_needed = true;
-        }
-        outcome
+        state.connection_mut().query_async(cx, sql, params).await
     }
 
     async fn execute_owned(
@@ -2781,11 +2796,7 @@ impl SharedMySqlTransaction<'_> {
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         }
-        let outcome = state.connection_mut().execute_async(cx, sql, params).await;
-        if matches!(&outcome, Outcome::Err(_)) {
-            state.status_refresh_needed = true;
-        }
-        outcome
+        state.connection_mut().execute_async(cx, sql, params).await
     }
 
     fn savepoint_command(
@@ -2890,7 +2901,6 @@ impl SharedMySqlConnection {
         let mut state = MySqlTransactionState {
             connection: Some(guard),
             finalized: false,
-            status_refresh_needed: false,
         };
         if let Some(level) = isolation {
             let sql = format!("SET TRANSACTION ISOLATION LEVEL {}", level.as_sql());
@@ -3176,6 +3186,40 @@ impl Connection for SharedMySqlConnection {
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
             guard.ping_async(cx).await
+        }
+    }
+
+    fn validate_for_pool(
+        &self,
+        cx: &Cx,
+        check_connection: bool,
+    ) -> impl Future<Output = Outcome<(), Error>> + Send {
+        let inner = Arc::clone(&self.inner);
+        async move {
+            let mut conn = match lock_owned(inner, cx).await {
+                Outcome::Ok(conn) => conn,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            };
+            if conn.status_refresh_needed || (check_connection && conn.pool_session_is_idle()) {
+                match conn.ping_async(cx).await {
+                    Outcome::Ok(()) => {}
+                    Outcome::Err(error) => {
+                        conn.close_stream();
+                        return Outcome::Err(error);
+                    }
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(info) => return Outcome::Panicked(info),
+                }
+            }
+            if !conn.pool_session_is_idle() {
+                conn.close_stream();
+                return Outcome::Err(disconnected_error(
+                    "MySQL pool checkout requires an idle connection with autocommit enabled",
+                ));
+            }
+            Outcome::Ok(())
         }
     }
 
@@ -3940,6 +3984,7 @@ mod tests {
                 server_caps: None,
                 connection_id: 1,
                 status_flags: IDLE_STATUS,
+                status_refresh_needed: false,
                 affected_rows: 0,
                 last_insert_id: 0,
                 warnings: 0,
@@ -4599,6 +4644,58 @@ mod tests {
             assert_eq!(ok(conn.execute(&cx, "UPDATE after commit", &[]).await), 1);
         });
         server.finish();
+    }
+
+    #[test]
+    fn pool_checkout_disconnects_dirty_sessions_and_their_shared_handles() {
+        for probe in [false, true] {
+            for (sql, status) in [("BEGIN", ACTIVE_STATUS), ("SET autocommit=0", 0)] {
+                let server = ScriptServer::start(vec![ScriptStep::ok(sql, status)]);
+                run(async {
+                    let cx = Cx::for_testing();
+                    let conn = server.connect().await;
+                    let escaped = conn.clone();
+                    ok(conn.execute(&cx, sql, &[]).await);
+                    assert!(matches!(
+                        conn.validate_for_pool(&cx, probe).await,
+                        Outcome::Err(_)
+                    ));
+                    assert_closed(&escaped).await;
+                });
+                server.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn pool_checkout_refreshes_session_state_after_an_err_packet() {
+        for status in [IDLE_STATUS, ACTIVE_STATUS, 0] {
+            let server = ScriptServer::start(vec![
+                ScriptStep {
+                    command: "CALL failed_procedure()",
+                    reply: ScriptReply::Packets(vec![error_payload()]),
+                },
+                ScriptStep::ok("PING", status),
+            ]);
+            run(async {
+                let cx = Cx::for_testing();
+                let conn = server.connect().await;
+                ok(conn.validate_for_pool(&cx, false).await);
+                assert!(matches!(
+                    conn.execute(&cx, "CALL failed_procedure()", &[]).await,
+                    Outcome::Err(Error::Query(_))
+                ));
+                let outcome = conn.validate_for_pool(&cx, false).await;
+                if status == IDLE_STATUS {
+                    ok(outcome);
+                    ok(conn.validate_for_pool(&cx, false).await);
+                } else {
+                    assert!(matches!(outcome, Outcome::Err(_)));
+                    assert_closed(&conn).await;
+                }
+            });
+            server.finish();
+        }
     }
 
     #[test]
