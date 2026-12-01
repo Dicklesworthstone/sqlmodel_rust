@@ -1150,6 +1150,12 @@ impl<T: Model> RelatedMany<T> {
     }
 }
 
+impl<T: Model> Default for RelatedMany<T> {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+
 impl<T: Model + Clone> Clone for RelatedMany<T> {
     fn clone(&self) -> Self {
         let cloned = Self {

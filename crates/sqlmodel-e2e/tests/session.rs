@@ -222,6 +222,90 @@ impl BulkChild {
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(
+    table = "e2e_session_inherited_animals",
+    inheritance = "single",
+    discriminator = "kind"
+)]
+struct InheritedAnimal {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_id: i64,
+    name: String,
+    kind: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(inherits = "InheritedAnimal", discriminator_value = "cat")]
+struct InheritedCat {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_id: i64,
+    name: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_inherited_links")]
+struct InheritedLink {
+    #[sqlmodel(primary_key)]
+    owner_id: i64,
+    #[sqlmodel(primary_key)]
+    child_id: i64,
+}
+
+const INHERITED_LINK: LinkTableInfo =
+    LinkTableInfo::new("e2e_session_inherited_links", "owner_id", "child_id");
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_inherited_owners")]
+struct InheritedOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(skip)]
+    joined_one: Lazy<BulkChild>,
+    #[sqlmodel(relationship(model = "BulkChild", foreign_key = "name"))]
+    joined_children: RelatedMany<BulkChild>,
+    #[sqlmodel(relationship(
+        model = "BulkChild",
+        many_to_many,
+        link_table(
+            table = "e2e_session_inherited_links",
+            local_column = "owner_id",
+            remote_column = "child_id"
+        )
+    ))]
+    joined_links: RelatedMany<BulkChild>,
+    #[sqlmodel(skip)]
+    single_one: Lazy<InheritedCat>,
+    #[sqlmodel(relationship(model = "InheritedCat", foreign_key = "owner_id"))]
+    single_children: RelatedMany<InheritedCat>,
+    #[sqlmodel(relationship(
+        model = "InheritedCat",
+        many_to_many,
+        link_table(
+            table = "e2e_session_inherited_links",
+            local_column = "owner_id",
+            remote_column = "child_id"
+        )
+    ))]
+    single_links: RelatedMany<InheritedCat>,
+}
+
+impl InheritedOwner {
+    fn new(id: i64) -> Self {
+        Self {
+            id,
+            joined_one: Lazy::from_fk(id),
+            joined_children: RelatedMany::new("name"),
+            joined_links: RelatedMany::with_link_table(INHERITED_LINK),
+            single_one: Lazy::from_fk(id),
+            single_children: RelatedMany::new("owner_id"),
+            single_links: RelatedMany::with_link_table(INHERITED_LINK),
+        }
+    }
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "e2e_session_order_roots")]
 struct OrderedRoot {
     #[sqlmodel(primary_key)]
@@ -1824,6 +1908,10 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
     let ran = run_owned_on_every_driver(&cx, &CollectionUnitOfWork);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
+    let ran = run_owned_on_every_driver(&cx, &InheritedRelationshipLoads);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
@@ -3579,6 +3667,326 @@ async fn fresh_tables<C: Connection>(cx: &Cx, conn: &C, driver: &DriverUnderTest
             conn.execute(cx, &stmt, &[]).await,
             &format!("{d}: ddl `{stmt}`"),
         );
+    }
+}
+
+/// Every relationship loader uses the complete mapped model, including joined
+/// parent rows and single-table subtype restrictions.
+struct InheritedRelationshipLoads;
+
+impl OwnedScenario for InheritedRelationshipLoads {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        for table in [
+            InheritedLink::TABLE_NAME,
+            BulkChild::TABLE_NAME,
+            BulkParent::TABLE_NAME,
+            InheritedAnimal::TABLE_NAME,
+        ] {
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("DROP TABLE IF EXISTS {}", dialect.quote_table(table)),
+                    &[],
+                )
+                .await,
+                d,
+            );
+        }
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<BulkParent>()
+            .create_table::<BulkChild>()
+            .create_table::<InheritedAnimal>()
+            .create_table::<InheritedCat>()
+            .create_table::<InheritedLink>()
+            .build()
+        {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let mut seed = Session::new(CapturingConnection::new(conn));
+        seed.add_all(&[
+            BulkChild::new(Some(1), "owner-1", "joined-one"),
+            BulkChild::new(Some(2), "owner-1", "joined-two"),
+            BulkChild::new(Some(3), "owner-2", "joined-three"),
+        ]);
+        for (id, owner_id, kind) in [(1, 1, "cat"), (2, 1, "dog"), (3, 2, "cat")] {
+            seed.add(&InheritedAnimal {
+                id,
+                owner_id,
+                name: format!("{kind}-{id}"),
+                kind: kind.into(),
+            });
+        }
+        for (owner_id, child_id) in [(1, 1), (1, 2), (1, 3), (2, 3)] {
+            seed.add(&InheritedLink { owner_id, child_id });
+        }
+        expect_outcome(seed.commit(cx).await, d);
+
+        let mut session = Session::new(seed.into_connection());
+        let owners = || {
+            [
+                InheritedOwner::new(1),
+                InheritedOwner::new(2),
+                InheritedOwner::new(3),
+            ]
+        };
+        let mut initial = owners();
+        session.connection().clear();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_many(cx, &initial, |owner| &owner.joined_one)
+                    .await,
+                d
+            ),
+            3
+        );
+        assert_eq!(
+            session.connection().statements().len(),
+            1,
+            "{d}: joined lazy batch"
+        );
+        for owner in &initial {
+            let child = owner.joined_one.get().unwrap();
+            assert_eq!(child.id, Some(owner.id), "{d}");
+            assert_eq!(child.parent.id, child.id, "{d}: hydrate the base key");
+            assert_eq!(
+                child.parent.name,
+                if owner.id < 3 { "owner-1" } else { "owner-2" },
+                "{d}"
+            );
+            assert!(session.contains(child), "{d}");
+        }
+        session.connection().clear();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_many(cx, &initial, |owner| &owner.single_one)
+                    .await,
+                d
+            ),
+            2
+        );
+        assert_eq!(
+            session.connection().statements().len(),
+            1,
+            "{d}: subtype lazy batch"
+        );
+        assert!(initial[1].single_one.is_loaded(), "{d}");
+        assert!(
+            initial[1].single_one.get().is_none(),
+            "{d}: sibling row must not become a cat"
+        );
+
+        session.connection().clear();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_one_to_many(
+                        cx,
+                        &mut initial,
+                        |owner| &mut owner.joined_children,
+                        |owner| Value::Text(format!("owner-{}", owner.id))
+                    )
+                    .await,
+                d
+            ),
+            3
+        );
+        assert_eq!(
+            session.connection().statements().len(),
+            1,
+            "{d}: one joined collection batch"
+        );
+        let joined_ids = |children: &RelatedMany<BulkChild>| {
+            let mut ids = children
+                .iter()
+                .map(|child| child.id.unwrap())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+        let cat_ids = |children: &RelatedMany<InheritedCat>| {
+            let mut ids = children.iter().map(|child| child.id).collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(
+            joined_ids(&initial[0].joined_children),
+            [1, 2],
+            "{d}: relationship FK is in the base table"
+        );
+        assert_eq!(joined_ids(&initial[1].joined_children), [3], "{d}");
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_one_to_many(
+                        cx,
+                        &mut initial,
+                        |owner| &mut owner.single_children,
+                        |owner| Value::BigInt(owner.id)
+                    )
+                    .await,
+                d
+            ),
+            2
+        );
+        assert_eq!(
+            cat_ids(&initial[0].single_children),
+            [1],
+            "{d}: omit sibling from one-to-many"
+        );
+        assert_eq!(cat_ids(&initial[1].single_children), [3], "{d}");
+
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_many_to_many(
+                        cx,
+                        &mut initial,
+                        |owner| &mut owner.joined_links,
+                        |owner| Value::BigInt(owner.id),
+                        &INHERITED_LINK
+                    )
+                    .await,
+                d
+            ),
+            4
+        );
+        assert_eq!(joined_ids(&initial[0].joined_links), [1, 2, 3], "{d}");
+        assert_eq!(joined_ids(&initial[1].joined_links), [3], "{d}");
+        for child in initial[0].joined_links.iter() {
+            assert!(
+                !child.parent.name.is_empty(),
+                "{d}: link query must hydrate the base row"
+            );
+            assert!(
+                session.contains(child),
+                "{d}: link-loaded children are tracked"
+            );
+        }
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_many_to_many(
+                        cx,
+                        &mut initial,
+                        |owner| &mut owner.single_links,
+                        |owner| Value::BigInt(owner.id),
+                        &INHERITED_LINK
+                    )
+                    .await,
+                d
+            ),
+            3
+        );
+        assert_eq!(
+            cat_ids(&initial[0].single_links),
+            [1, 3],
+            "{d}: omit sibling even when its link exists"
+        );
+        assert_eq!(cat_ids(&initial[1].single_links), [3], "{d}");
+
+        // Current base-table FK values determine pending collection membership.
+        let mut moved = initial[0]
+            .joined_children
+            .iter()
+            .find(|child| child.id == Some(1))
+            .unwrap()
+            .clone();
+        let deleted = initial[0]
+            .joined_children
+            .iter()
+            .find(|child| child.id == Some(2))
+            .unwrap()
+            .clone();
+        moved.parent.name = "owner-2".into();
+        moved.detail = "edited-through-inherited-collection".into();
+        session.mark_dirty(&moved);
+        session.delete(&deleted);
+        session.add(&BulkChild::new(Some(4), "owner-1", "pending-joined"));
+        let mut pending = owners();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_one_to_many(
+                        cx,
+                        &mut pending,
+                        |owner| &mut owner.joined_children,
+                        |owner| Value::Text(format!("owner-{}", owner.id))
+                    )
+                    .await,
+                d
+            ),
+            3
+        );
+        assert_eq!(
+            joined_ids(&pending[0].joined_children),
+            [4],
+            "{d}: pending base FK membership"
+        );
+        assert_eq!(
+            joined_ids(&pending[1].joined_children),
+            [1, 3],
+            "{d}: moved base FK membership"
+        );
+        assert_eq!(session.pending_new_count(), 1, "{d}");
+        assert_eq!(session.pending_dirty_count(), 1, "{d}");
+        assert_eq!(session.pending_delete_count(), 1, "{d}");
+        expect_outcome(session.commit(cx).await, d);
+        let persisted = expect_outcome(
+            select!(BulkChild)
+                .filter(Expr::qualified(BulkChild::TABLE_NAME, "id").eq(1_i64))
+                .one(cx, session.connection())
+                .await,
+            d,
+        );
+        assert_eq!(
+            persisted.parent.name, "owner-2",
+            "{d}: persist base row edit"
+        );
+        assert_eq!(
+            persisted.detail, "edited-through-inherited-collection",
+            "{d}: persist child row edit"
+        );
+        let mut after = owners();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_one_to_many(
+                        cx,
+                        &mut after,
+                        |owner| &mut owner.joined_children,
+                        |owner| Value::Text(format!("owner-{}", owner.id))
+                    )
+                    .await,
+                d
+            ),
+            3
+        );
+        assert_eq!(joined_ids(&after[0].joined_children), [4], "{d}");
+        assert_eq!(joined_ids(&after[1].joined_children), [1, 3], "{d}");
+
+        for table in [
+            InheritedLink::TABLE_NAME,
+            BulkChild::TABLE_NAME,
+            BulkParent::TABLE_NAME,
+            InheritedAnimal::TABLE_NAME,
+        ] {
+            expect_outcome(
+                session
+                    .connection()
+                    .execute(
+                        cx,
+                        &format!("DROP TABLE {}", dialect.quote_table(table)),
+                        &[],
+                    )
+                    .await,
+                d,
+            );
+        }
     }
 }
 

@@ -675,7 +675,7 @@ fn build_relationship_batch_select(
             }
         })
         .collect();
-    let (predicate, params) = relationship_batch_predicate(dialect, table_name, &columns, keys)?;
+    let (predicate, params) = relationship_batch_predicate(dialect, table_name, &columns, keys, 0)?;
     let mut projection = "*".to_string();
     for (column, alias) in columns.iter().zip(aliases) {
         projection.push_str(&format!(
@@ -689,12 +689,140 @@ fn build_relationship_batch_select(
     ))
 }
 
+/// Preserve typed SELECT joins, subtype predicates and hydration aliases when
+/// a relationship targets an inherited model. Link/FK predicates are applied
+/// outside this complete projection instead of selecting a physical child row.
+struct InheritedRelationshipSource {
+    from: String,
+    projection: Vec<String>,
+    columns: Vec<(&'static str, String)>,
+    params: Vec<Value>,
+}
+
+impl InheritedRelationshipSource {
+    #[allow(clippy::result_large_err)]
+    fn for_model<M: Model>(dialect: sqlmodel_core::Dialect) -> Result<Option<Self>, Error> {
+        let inheritance = M::inheritance();
+        let joined = inheritance.strategy.requires_join() && inheritance.parent.is_some();
+        if !joined
+            && !(inheritance.discriminator_column.is_some()
+                && inheritance.discriminator_value.is_some())
+        {
+            return Ok(None);
+        }
+        let parent = if joined {
+            match (inheritance.parent, inheritance.parent_fields_fn) {
+                (Some(table), Some(fields))
+                    if table != M::TABLE_NAME && !M::PRIMARY_KEY.is_empty() =>
+                {
+                    Some((table, fields()))
+                }
+                _ => {
+                    return Err(Error::Custom(
+                        "joined relationship targets require distinct parent/child tables, parent fields and a primary key".into(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let alias = dialect.quote_identifier("__sqlmodel_related");
+        let mut projection = Vec::new();
+        let mut columns = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for (table, fields) in std::iter::once((M::TABLE_NAME, M::fields())).chain(parent) {
+            for field in fields {
+                let name = if joined {
+                    format!("{table}__{}", field.column_name)
+                } else {
+                    field.column_name.to_string()
+                };
+                if names.iter().any(|previous| {
+                    if dialect == sqlmodel_core::Dialect::Postgres {
+                        previous == &name
+                    } else {
+                        previous.eq_ignore_ascii_case(&name)
+                    }
+                }) {
+                    return Err(Error::Custom(
+                        "inherited relationship projection has ambiguous column aliases".into(),
+                    ));
+                }
+                let expression = format!("{alias}.{}", dialect.quote_identifier(&name));
+                names.push(name);
+                projection.push(expression.clone());
+                columns.push((field.column_name, expression));
+            }
+        }
+        if projection.is_empty() {
+            return Err(Error::Custom(
+                "inherited relationship targets require mapped fields".into(),
+            ));
+        }
+        let (sql, params) = sqlmodel_query::Select::<M>::new().build_with_dialect(dialect);
+        Ok(Some(Self {
+            from: format!("({sql}) AS {alias}"),
+            projection,
+            columns,
+            params,
+        }))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn column(&self, name: &str) -> Result<String, Error> {
+        self.columns
+            .iter()
+            .find(|(column, _)| *column == name)
+            .map(|(_, expression)| expression.clone())
+            .ok_or_else(|| {
+                Error::Custom(format!(
+                    "inherited relationship target has no mapped column {name}"
+                ))
+            })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn batch_select(
+        &self,
+        dialect: sqlmodel_core::Dialect,
+        table_name: &str,
+        key_columns: &[&str],
+        keys: &[Value],
+        aliases: &[String],
+    ) -> Result<(String, Vec<Value>), Error> {
+        let columns = key_columns
+            .iter()
+            .map(|name| self.column(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (predicate, bindings) =
+            relationship_batch_predicate(dialect, table_name, &columns, keys, self.params.len())?;
+        let mut projection = self.projection.clone();
+        projection.extend(
+            columns
+                .iter()
+                .zip(aliases)
+                .map(|(column, alias)| format!("{column} AS {}", dialect.quote_identifier(alias))),
+        );
+        let mut params = self.params.clone();
+        params.extend(bindings);
+        Ok((
+            format!(
+                "SELECT {} FROM {} WHERE {predicate}",
+                projection.join(", "),
+                self.from
+            ),
+            params,
+        ))
+    }
+}
+
 #[allow(clippy::result_large_err)]
 fn relationship_batch_predicate(
     dialect: sqlmodel_core::Dialect,
     table_name: &str,
     columns: &[String],
     keys: &[Value],
+    offset: usize,
 ) -> Result<(String, Vec<Value>), Error> {
     if columns.is_empty() || keys.is_empty() {
         return Err(Error::Custom(format!(
@@ -728,7 +856,7 @@ fn relationship_batch_predicate(
         let mut components = Vec::with_capacity(columns.len());
         for (column, value) in columns.iter().zip(values) {
             params.push(value.clone());
-            let placeholder = dialect.placeholder(params.len());
+            let placeholder = dialect.placeholder(offset + params.len());
             if columns.len() == 1 {
                 components.push(placeholder);
             } else {
@@ -2591,6 +2719,7 @@ impl<C: Connection> Session<C> {
         &mut self,
         cx: &Cx,
         width: usize,
+        reserved_bindings: usize,
         keys: &[Value],
         build: impl Fn(&[Value]) -> Result<(String, Vec<Value>), Error>,
     ) -> Outcome<Vec<sqlmodel_core::Row>, Error> {
@@ -2598,7 +2727,11 @@ impl<C: Connection> Session<C> {
             sqlmodel_core::Dialect::Sqlite => 32_766,
             _ => usize::from(u16::MAX),
         };
-        let Some(per_batch) = bindings.checked_div(width).filter(|count| *count > 0) else {
+        let Some(per_batch) = bindings
+            .checked_sub(reserved_bindings)
+            .and_then(|available| available.checked_div(width))
+            .filter(|count| *count > 0)
+        else {
             return Outcome::Err(Error::Custom(
                 "relationship lookup needs a complete key within the statement bind limit".into(),
             ));
@@ -4386,10 +4519,24 @@ impl<C: Connection> Session<C> {
         }
 
         let dialect = self.connection.dialect();
+        let inherited = match InheritedRelationshipSource::for_model::<T>(dialect) {
+            Ok(source) => source,
+            Err(error) => return Outcome::Err(error),
+        };
+        let reserved = inherited.as_ref().map_or(0, |source| source.params.len());
         let rows = match self
-            .query_relationship_batches(cx, T::PRIMARY_KEY.len(), &fk_values.values, |keys| {
-                build_lazy_batch_select(dialect, T::TABLE_NAME, T::PRIMARY_KEY, keys)
-            })
+            .query_relationship_batches(
+                cx,
+                T::PRIMARY_KEY.len(),
+                reserved,
+                &fk_values.values,
+                |keys| match &inherited {
+                    Some(source) => {
+                        source.batch_select(dialect, T::TABLE_NAME, T::PRIMARY_KEY, keys, &[])
+                    }
+                    None => build_lazy_batch_select(dialect, T::TABLE_NAME, T::PRIMARY_KEY, keys),
+                },
+            )
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -4665,44 +4812,84 @@ impl<C: Connection> Session<C> {
         let mut hydrated = Vec::new();
         if !keys.values.is_empty() {
             self.record_lazy_load(P::TABLE_NAME, Child::TABLE_NAME);
+            let inherited = match InheritedRelationshipSource::for_model::<Child>(dialect) {
+                Ok(source) => source,
+                Err(error) => return Outcome::Err(error),
+            };
             let child = dialect.quote_table(Child::TABLE_NAME);
-            let link = dialect.quote_table(link_table.table_name);
+            let (source, link_source, link, mut projection, source_params) =
+                if let Some(source) = &inherited {
+                    let link = dialect.quote_identifier("__sqlmodel_link");
+                    (
+                        source.from.clone(),
+                        format!("{} AS {link}", dialect.quote_table(link_table.table_name)),
+                        link,
+                        source.projection.clone(),
+                        source.params.clone(),
+                    )
+                } else {
+                    let link = dialect.quote_table(link_table.table_name);
+                    (
+                        child.clone(),
+                        link.clone(),
+                        link,
+                        Child::fields()
+                            .iter()
+                            .map(|field| {
+                                format!("{child}.{}", dialect.quote_identifier(field.column_name))
+                            })
+                            .collect(),
+                        Vec::new(),
+                    )
+                };
             let link_columns: Vec<_> = local_cols
                 .iter()
                 .map(|name| format!("{link}.{}", dialect.quote_identifier(name)))
                 .collect();
             // A JOIN needs explicit child projection names on FrankenSQLite.
-            let projection = Child::fields()
-                .iter()
-                .map(|field| format!("{child}.{}", dialect.quote_identifier(field.column_name)))
-                .chain(link_columns.iter().zip(&aliases).map(|(column, alias)| {
+            projection.extend(
+                link_columns.iter().zip(&aliases).map(|(column, alias)| {
                     format!("{column} AS {}", dialect.quote_identifier(alias))
-                }))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let join = remote_cols
-                .iter()
-                .zip(Child::PRIMARY_KEY.iter())
-                .map(|(link_col, pk_col)| {
-                    format!(
-                        "{child}.{} = {link}.{}",
-                        dialect.quote_identifier(pk_col),
-                        dialect.quote_identifier(link_col)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            let prefix = format!("SELECT {projection} FROM {child} JOIN {link} ON {join} WHERE ");
+                }),
+            );
+            let mut join = Vec::with_capacity(remote_cols.len());
+            for (link_col, pk_col) in remote_cols.iter().zip(Child::PRIMARY_KEY) {
+                let column = match &inherited {
+                    Some(source) => match source.column(pk_col) {
+                        Ok(column) => column,
+                        Err(error) => return Outcome::Err(error),
+                    },
+                    None => format!("{child}.{}", dialect.quote_identifier(pk_col)),
+                };
+                join.push(format!(
+                    "{column} = {link}.{}",
+                    dialect.quote_identifier(link_col)
+                ));
+            }
+            let prefix = format!(
+                "SELECT {} FROM {source} JOIN {link_source} ON {} WHERE ",
+                projection.join(", "),
+                join.join(" AND ")
+            );
             let rows = match self
-                .query_relationship_batches(cx, link_columns.len(), &keys.values, |chunk| {
-                    let (predicate, params) = relationship_batch_predicate(
-                        dialect,
-                        link_table.table_name,
-                        &link_columns,
-                        chunk,
-                    )?;
-                    Ok((format!("{prefix}{predicate}"), params))
-                })
+                .query_relationship_batches(
+                    cx,
+                    link_columns.len(),
+                    source_params.len(),
+                    &keys.values,
+                    |chunk| {
+                        let (predicate, bindings) = relationship_batch_predicate(
+                            dialect,
+                            link_table.table_name,
+                            &link_columns,
+                            chunk,
+                            source_params.len(),
+                        )?;
+                        let mut params = source_params.clone();
+                        params.extend(bindings);
+                        Ok((format!("{prefix}{predicate}"), params))
+                    },
+                )
                 .await
             {
                 Outcome::Ok(rows) => rows,
@@ -4866,7 +5053,10 @@ impl<C: Connection> Session<C> {
             let key = if local.is_empty() {
                 pk.clone()
             } else {
-                let row = obj.to_row();
+                let mut row = obj.to_row();
+                if let Some(parent) = obj.joined_parent_row() {
+                    row.extend(parent);
+                }
                 let mut values = Vec::with_capacity(width);
                 for column in local {
                     let Some((_, value)) = row.iter().find(|(name, _)| name == column) else {
@@ -4924,15 +5114,25 @@ impl<C: Connection> Session<C> {
                 })
             })
             .collect();
+        let inherited = match InheritedRelationshipSource::for_model::<Child>(dialect) {
+            Ok(source) => source,
+            Err(error) => return Outcome::Err(error),
+        };
+        let reserved = inherited.as_ref().map_or(0, |source| source.params.len());
         let rows = match self
-            .query_relationship_batches(cx, columns.len(), &keys.values, |chunk| {
-                build_relationship_batch_select(
-                    dialect,
-                    Child::TABLE_NAME,
-                    &columns,
-                    chunk,
-                    &aliases,
-                )
+            .query_relationship_batches(cx, columns.len(), reserved, &keys.values, |chunk| {
+                match &inherited {
+                    Some(source) => {
+                        source.batch_select(dialect, Child::TABLE_NAME, &columns, chunk, &aliases)
+                    }
+                    None => build_relationship_batch_select(
+                        dialect,
+                        Child::TABLE_NAME,
+                        &columns,
+                        chunk,
+                        &aliases,
+                    ),
+                }
             })
             .await
         {
@@ -4998,7 +5198,10 @@ impl<C: Connection> Session<C> {
             let Some(child) = tracked.object.downcast_ref::<Child>() else {
                 continue;
             };
-            let row = child.to_row();
+            let mut row = child.to_row();
+            if let Some(parent) = child.joined_parent_row() {
+                row.extend(parent);
+            }
             let mut tuple = Vec::with_capacity(columns.len());
             for column in &columns {
                 let Some((_, value)) = row.iter().find(|(name, _)| name == column) else {
@@ -8012,6 +8215,186 @@ mod tests {
         }
         assert!(build_lazy_batch_select(dialect, "targets", &[], &[good]).is_err());
         assert!(build_lazy_batch_select(dialect, "targets", &["tenant", "id"], &[]).is_err());
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct InheritedBatchTarget<const JOINED: bool> {
+        id: i64,
+        team_id: i64,
+        detail: String,
+    }
+
+    fn inherited_batch_parent_fields() -> &'static [sqlmodel_core::FieldInfo] {
+        use sqlmodel_core::{FieldInfo, SqlType};
+        &[
+            FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+            FieldInfo::new("team_id", "team_id", SqlType::BigInt),
+        ]
+    }
+
+    impl<const JOINED: bool> Model for InheritedBatchTarget<JOINED> {
+        const TABLE_NAME: &'static str = "inherited_children";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        const INHERITANCE: sqlmodel_core::InheritanceInfo = if JOINED {
+            sqlmodel_core::InheritanceInfo {
+                strategy: sqlmodel_core::InheritanceStrategy::Joined,
+                parent: Some("inherited_parents"),
+                parent_fields_fn: Some(inherited_batch_parent_fields),
+                discriminator_column: None,
+                discriminator_value: None,
+            }
+        } else {
+            sqlmodel_core::InheritanceInfo::single_table()
+                .with_discriminator_column("kind")
+                .with_discriminator_value("wanted")
+        };
+
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            use sqlmodel_core::{FieldInfo, SqlType};
+            if JOINED {
+                &[
+                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("detail", "detail", SqlType::Text),
+                ]
+            } else {
+                &[
+                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("team_id", "team_id", SqlType::BigInt),
+                    FieldInfo::new("detail", "detail", SqlType::Text),
+                ]
+            }
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            let mut row = vec![
+                ("id", Value::BigInt(self.id)),
+                ("detail", Value::Text(self.detail.clone())),
+            ];
+            if !JOINED {
+                row.push(("team_id", Value::BigInt(self.team_id)));
+                row.push(("kind", Value::Text("wanted".into())));
+            }
+            row
+        }
+
+        fn from_row(row: &Row) -> Result<Self, Error> {
+            Ok(if JOINED {
+                Self {
+                    id: row.get_named("inherited_children__id")?,
+                    team_id: row.get_named("inherited_parents__team_id")?,
+                    detail: row.get_named("inherited_children__detail")?,
+                }
+            } else {
+                Self {
+                    id: row.get_named("id")?,
+                    team_id: row.get_named("team_id")?,
+                    detail: row.get_named("detail")?,
+                }
+            })
+        }
+
+        fn joined_parent_row(&self) -> Option<ModelRow> {
+            JOINED.then(|| {
+                vec![
+                    ("id", Value::BigInt(self.id)),
+                    ("team_id", Value::BigInt(self.team_id)),
+                ]
+            })
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![Value::BigInt(self.id)]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn inherited_relationship_queries_keep_base_fields_and_subtype_bindings() {
+        for dialect in [
+            sqlmodel_core::Dialect::Postgres,
+            sqlmodel_core::Dialect::Mysql,
+            sqlmodel_core::Dialect::Sqlite,
+        ] {
+            let joined =
+                InheritedRelationshipSource::for_model::<InheritedBatchTarget<true>>(dialect)
+                    .unwrap()
+                    .unwrap();
+            let keys = [Value::BigInt(7), Value::BigInt(8)];
+            let (sql, params) = joined
+                .batch_select(
+                    dialect,
+                    "inherited_children",
+                    &["team_id"],
+                    &keys,
+                    &["__parent_pk".into()],
+                )
+                .unwrap();
+            assert_eq!(params, keys);
+            assert!(
+                sql.contains(&format!(
+                    "INNER JOIN {}",
+                    dialect.quote_table("inherited_parents")
+                )),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "{}.{} IN ({}, {})",
+                    dialect.quote_identifier("__sqlmodel_related"),
+                    dialect.quote_identifier("inherited_parents__team_id"),
+                    dialect.placeholder(1),
+                    dialect.placeholder(2)
+                )),
+                "{sql}"
+            );
+            for name in [
+                "inherited_children__id",
+                "inherited_children__detail",
+                "inherited_parents__id",
+                "inherited_parents__team_id",
+            ] {
+                assert!(sql.contains(&dialect.quote_identifier(name)), "{sql}");
+            }
+            assert!(joined.column("missing").is_err());
+
+            let single =
+                InheritedRelationshipSource::for_model::<InheritedBatchTarget<false>>(dialect)
+                    .unwrap()
+                    .unwrap();
+            let (sql, params) = single
+                .batch_select(dialect, "inherited_children", &["id"], &keys, &[])
+                .unwrap();
+            assert_eq!(
+                params,
+                [
+                    Value::Text("wanted".into()),
+                    Value::BigInt(7),
+                    Value::BigInt(8)
+                ]
+            );
+            assert!(
+                sql.contains(&format!(
+                    "{}.{} = {}",
+                    dialect.quote_table("inherited_children"),
+                    dialect.quote_identifier("kind"),
+                    dialect.placeholder(1)
+                )),
+                "{sql}"
+            );
+            assert!(
+                sql.ends_with(&format!(
+                    "{}.{} IN ({}, {})",
+                    dialect.quote_identifier("__sqlmodel_related"),
+                    dialect.quote_identifier("id"),
+                    dialect.placeholder(2),
+                    dialect.placeholder(3)
+                )),
+                "{sql}"
+            );
+        }
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
