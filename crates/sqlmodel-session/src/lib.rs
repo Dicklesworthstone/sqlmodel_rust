@@ -578,9 +578,8 @@ fn model_lookup_query<M: Model>(
     {
         let mut query = sqlmodel_query::Select::<M>::new().limit(1);
         for (column, value) in M::PRIMARY_KEY.iter().zip(pk_values) {
-            query = query.filter(
-                sqlmodel_query::Expr::qualified(M::TABLE_NAME, *column).eq(value.clone()),
-            );
+            query = query
+                .filter(sqlmodel_query::Expr::qualified(M::TABLE_NAME, *column).eq(value.clone()));
         }
         let (sql, params) = query.build_with_dialect(dialect);
         return (sql, Cow::Owned(params));
@@ -2288,6 +2287,50 @@ impl<C: Connection> Session<C> {
         enforce_budget(cx)
     }
 
+    /// Stage the complete read before the caller publishes any caches. Keep each
+    /// key tuple intact and restart numbered placeholders in each statement.
+    /// A bounded OR chain also avoids SQLite's default 1000-level expression
+    /// limit for composite lookups. Scalar IN lists use the bind limit directly.
+    async fn query_relationship_batches(
+        &mut self,
+        cx: &Cx,
+        width: usize,
+        keys: &[Value],
+        build: impl Fn(&[Value]) -> Result<(String, Vec<Value>), Error>,
+    ) -> Outcome<Vec<sqlmodel_core::Row>, Error> {
+        let bindings = match self.connection.dialect() {
+            sqlmodel_core::Dialect::Sqlite => 32_766,
+            _ => usize::from(u16::MAX),
+        };
+        let Some(per_batch) = bindings.checked_div(width).filter(|count| *count > 0) else {
+            return Outcome::Err(Error::Custom(
+                "relationship lookup needs a complete key within the statement bind limit".into(),
+            ));
+        };
+        let per_batch = if width == 1 { per_batch } else { per_batch.min(500) };
+        let mut rows = Vec::new();
+        for (index, chunk) in keys.chunks(per_batch).enumerate() {
+            let (sql, params) = match build(chunk) {
+                Ok(statement) => statement,
+                Err(error) => return Outcome::Err(error),
+            };
+            let ready = if index == 0 {
+                self.flush_before_query(cx).await
+            } else {
+                enforce_budget(cx)
+            };
+            if !matches!(ready, Outcome::Ok(())) {
+                return ready.map(|()| Vec::new());
+            }
+            match self.connection.query(cx, &sql, &params).await {
+                Outcome::Ok(batch) if rows.is_empty() => rows = batch,
+                Outcome::Ok(batch) => rows.extend(batch),
+                failure => return failure,
+            }
+        }
+        Outcome::Ok(rows)
+    }
+
     /// Acquire or reuse the session transaction for operations that must keep
     /// their database effects or locks until the caller commits or rolls back.
     async fn ensure_transaction(&mut self, cx: &Cx) -> Outcome<(), Error> {
@@ -3817,11 +3860,13 @@ impl<C: Connection> Session<C> {
 
     /// Batch load lazy relationships for multiple objects.
     ///
-    /// This method collects all FK values, executes a single query, and populates
+    /// This method collects distinct FK values, reads them in bounded batches, and populates
     /// each Lazy field. This prevents the N+1 query problem when iterating over
     /// a collection and accessing lazy relationships.
     /// All rows must decode successfully before relationships or the identity map
     /// are updated. A malformed row returns its error and preserves existing state.
+    /// Large loads use several SELECTs. Their database visibility follows the
+    /// current transaction's isolation level.
     /// Composite foreign keys match complete tuples in the related model's
     /// primary-key order; a partial NULL tuple is an empty relationship.
     ///
@@ -3857,7 +3902,7 @@ impl<C: Connection> Session<C> {
         // A batch load is one load however many objects it covers.
         self.record_lazy_load(P::TABLE_NAME, T::TABLE_NAME);
         // Collect all FK values that need loading
-        let mut fk_values: Vec<Value> = Vec::new();
+        let mut fk_values = CollectionBatchKeys::default();
         let mut load_keys: Vec<(usize, Option<ObjectKey>)> = Vec::new();
 
         for (idx, obj) in objects.iter().enumerate() {
@@ -3880,13 +3925,13 @@ impl<C: Connection> Session<C> {
                     None
                 };
                 if let Some(fk) = key {
-                    fk_values.push(fk);
+                    fk_values.insert(fk);
                 }
                 load_keys.push((idx, object_key));
             }
         }
 
-        let fk_count = fk_values.len();
+        let fk_count = fk_values.values.len();
         tracing::info!(
             parent_model = std::any::type_name::<P>(),
             related_model = std::any::type_name::<T>(),
@@ -3895,7 +3940,7 @@ impl<C: Connection> Session<C> {
             "Batch loading lazy relationships"
         );
 
-        if fk_values.is_empty() {
+        if fk_values.values.is_empty() {
             // Validate every mapping before publishing even empty caches.
             for (index, _) in load_keys {
                 let _ = accessor(&objects[index]).set_loaded(None);
@@ -3903,21 +3948,13 @@ impl<C: Connection> Session<C> {
             return Outcome::Ok(0);
         }
 
-        let (sql, params) = match build_lazy_batch_select(
-            self.connection.dialect(),
-            T::TABLE_NAME,
-            T::PRIMARY_KEY,
-            &fk_values,
-        ) {
-            Ok(query) => query,
-            Err(error) => return Outcome::Err(error),
-        };
-
-        match self.flush_before_query(cx).await {
-            Outcome::Ok(()) => {}
-            failure => return failure.map(|()| 0),
-        }
-        let rows = match self.connection.query(cx, &sql, &params).await {
+        let dialect = self.connection.dialect();
+        let rows = match self
+            .query_relationship_batches(cx, T::PRIMARY_KEY.len(), &fk_values.values, |keys| {
+                build_lazy_batch_select(dialect, T::TABLE_NAME, T::PRIMARY_KEY, keys)
+            })
+            .await
+        {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -4017,18 +4054,14 @@ impl<C: Connection> Session<C> {
             }
         }
 
-        tracing::debug!(
-            query_count = 1,
-            loaded_count = loaded_count,
-            "Batch load complete"
-        );
+        tracing::debug!(loaded_count = loaded_count, "Batch load complete");
 
         Outcome::Ok(loaded_count)
     }
 
     /// Batch load many-to-many relationships for multiple parent objects.
     ///
-    /// This method loads related objects via a link table in a single query,
+    /// This method loads related objects via a link table in bounded batches,
     /// avoiding the N+1 problem for many-to-many relationships.
     ///
     /// # Example
@@ -4076,6 +4109,7 @@ impl<C: Connection> Session<C> {
     /// missing parent aliases, and child decoding failures return an error before
     /// any collection or parent-key metadata is updated. Loaded collections are skipped.
     /// A NULL component has no matching links and resolves to an empty collection.
+    /// Large loads use several SELECTs under the current transaction's isolation.
     #[tracing::instrument(level = "debug", skip(self, cx, objects, accessor, parent_pk))]
     pub async fn load_many_to_many_pk<P, Child, FA, FP>(
         &mut self,
@@ -4155,15 +4189,6 @@ impl<C: Connection> Session<C> {
                 .iter()
                 .map(|name| format!("{link}.{}", dialect.quote_identifier(name)))
                 .collect();
-            let (predicate, params) = match relationship_batch_predicate(
-                dialect,
-                link_table.table_name,
-                &link_columns,
-                &keys.values,
-            ) {
-                Ok(result) => result,
-                Err(error) => return Outcome::Err(error),
-            };
             // A JOIN needs explicit child projection names on FrankenSQLite.
             let projection = Child::fields()
                 .iter()
@@ -4185,14 +4210,19 @@ impl<C: Connection> Session<C> {
                 })
                 .collect::<Vec<_>>()
                 .join(" AND ");
-            let sql =
-                format!("SELECT {projection} FROM {child} JOIN {link} ON {join} WHERE {predicate}");
-            tracing::trace!(sql = %sql, "Many-to-many batch SQL");
-            match self.flush_before_query(cx).await {
-                Outcome::Ok(()) => {}
-                failure => return failure.map(|()| 0),
-            }
-            let rows = match self.connection.query(cx, &sql, &params).await {
+            let prefix = format!("SELECT {projection} FROM {child} JOIN {link} ON {join} WHERE ");
+            let rows = match self
+                .query_relationship_batches(cx, link_columns.len(), &keys.values, |chunk| {
+                    let (predicate, params) = relationship_batch_predicate(
+                        dialect,
+                        link_table.table_name,
+                        &link_columns,
+                        chunk,
+                    )?;
+                    Ok((format!("{prefix}{predicate}"), params))
+                })
+                .await
+            {
                 Outcome::Ok(rows) => rows,
                 Outcome::Err(error) => return Outcome::Err(error),
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -4239,7 +4269,7 @@ impl<C: Connection> Session<C> {
 
     /// Batch load one-to-many relationships for multiple parent objects.
     ///
-    /// A multi-column child FK matches complete tuples in one query. For
+    /// A multi-column child FK matches complete tuples in bounded batches. For
     /// hand-built collections, return the matching parent values in child FK
     /// order as `Value::Array`. Derived collections with explicit `local_keys`
     /// read those columns from the parent and retain the callback's primary
@@ -4247,6 +4277,7 @@ impl<C: Connection> Session<C> {
     /// A scalar array-valued FK is bound as a single value.
     ///
     /// All mappings and result rows are validated before publishing any cache.
+    /// Large loads use several SELECTs under the current transaction's isolation.
     #[tracing::instrument(level = "debug", skip(self, cx, objects, accessor, parent_pk))]
     pub async fn load_one_to_many<P, Child, FA, FP>(
         &mut self,
@@ -4380,24 +4411,18 @@ impl<C: Connection> Session<C> {
                 })
             })
             .collect();
-        let (sql, params) = match build_relationship_batch_select(
-            dialect,
-            Child::TABLE_NAME,
-            &columns,
-            &keys.values,
-            &aliases,
-        ) {
-            Ok(query) => query,
-            Err(error) => return Outcome::Err(error),
-        };
-
-        tracing::trace!(sql = %sql, "One-to-many batch SQL");
-
-        match self.flush_before_query(cx).await {
-            Outcome::Ok(()) => {}
-            failure => return failure.map(|()| 0),
-        }
-        let rows = match self.connection.query(cx, &sql, &params).await {
+        let rows = match self
+            .query_relationship_batches(cx, columns.len(), &keys.values, |chunk| {
+                build_relationship_batch_select(
+                    dialect,
+                    Child::TABLE_NAME,
+                    &columns,
+                    chunk,
+                    &aliases,
+                )
+            })
+            .await
+        {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -7624,13 +7649,73 @@ mod tests {
                     Value::Int(11),
                     Value::BigInt(8),
                     Value::BigInt(11),
-                    Value::BigInt(7),
-                    Value::BigInt(11),
                     Value::BigInt(9),
                     Value::BigInt(11)
                 ]
             );
         }
+    }
+
+    #[test]
+    fn oversized_composite_lazy_load_retries_without_publishing_a_partial_batch() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection {
+            state: Arc::clone(&state),
+            dialect: sqlmodel_core::Dialect::Sqlite,
+        });
+        let owners: Vec<_> = (0..1100)
+            .map(|id| LazyBatchOwner {
+                id,
+                target: Lazy::<CompositeBatchTarget>::from_fk(Value::Array(vec![
+                    Value::BigInt(id % 2),
+                    Value::BigInt(id),
+                ])),
+            })
+            .collect();
+        let first = composite_batch_row(0, Some(0), "First");
+        let last = composite_batch_row(1, Some(1099), "Last");
+        state.lock().unwrap().query_outcomes.extend([
+            Outcome::Ok(vec![first.clone()]),
+            Outcome::Err(Error::Custom("interrupted second SELECT".into())),
+        ]);
+        assert!(matches!(
+            rt.block_on(session.load_many(&cx, &owners, |owner| &owner.target)),
+            Outcome::Err(Error::Custom(message)) if message == "interrupted second SELECT"
+        ));
+        assert_eq!(session.tracked_count(), 0);
+        assert!(owners.iter().all(|owner| !owner.target.is_loaded()));
+        state.lock().unwrap().query_outcomes.extend([
+            Outcome::Ok(vec![first]),
+            Outcome::Ok(Vec::new()),
+            Outcome::Ok(vec![last]),
+        ]);
+        assert_eq!(
+            unwrap_outcome(rt.block_on(session.load_many(&cx, &owners, |owner| &owner.target))),
+            2
+        );
+        assert_eq!(owners[0].target.get().unwrap().name, "First");
+        assert_eq!(owners[1099].target.get().unwrap().name, "Last");
+        assert!(
+            owners[1..1099]
+                .iter()
+                .all(|owner| owner.target.is_loaded() && owner.target.get().is_none())
+        );
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.query_calls, 5);
+        let all_params: Vec<_> = guard.queried[2..]
+            .iter()
+            .flat_map(|(sql, params)| {
+                assert!(sql.contains("?1 ") && !sql.contains("?1001"));
+                assert!(params.len() <= 1000);
+                params.iter().cloned()
+            })
+            .collect();
+        let expected: Vec<_> = (0..1100)
+            .flat_map(|id| [Value::BigInt(id % 2), Value::BigInt(id)])
+            .collect();
+        assert_eq!(all_params, expected);
     }
 
     #[test]
