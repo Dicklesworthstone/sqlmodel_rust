@@ -247,20 +247,46 @@ impl SqliteConfig {
 /// Inner state of the SQLite connection, protected by a mutex for thread safety.
 struct SqliteInner {
     db: *mut ffi::sqlite3,
-    in_transaction: bool,
-    schema_change_failed: bool,
+    transaction_owner: Option<Arc<()>>,
+    cleanup_failed: bool,
 }
 
 impl SqliteInner {
     fn ensure_usable(&self) -> Result<(), Error> {
-        if self.schema_change_failed {
+        if self.cleanup_failed {
             return Err(Error::Connection(ConnectionError {
                 kind: ConnectionErrorKind::Disconnected,
-                message: "SQLite schema-change cleanup failed; reopen the connection".to_string(),
+                message: "SQLite transaction cleanup failed; reopen the connection".to_string(),
                 source: None,
             }));
         }
         Ok(())
+    }
+
+    fn ensure_owner(&self, owner: Option<&Arc<()>>) -> Result<(), Error> {
+        match (&self.transaction_owner, owner) {
+            (None, None) => Ok(()),
+            (Some(expected), Some(actual)) if Arc::ptr_eq(expected, actual) => Ok(()),
+            _ => Err(sqlite_transaction_error(
+                "SQLite connection is owned by a typed transaction; use its transaction handle",
+            )),
+        }
+    }
+
+    fn ensure_access(&self, owner: Option<&Arc<()>>) -> Result<(), Error> {
+        self.ensure_usable()?;
+        self.ensure_owner(owner)?;
+        if owner.is_some() && !self.in_transaction() {
+            return Err(sqlite_transaction_error(
+                "SQLite transaction has ended; finalize or drop its handle before reuse",
+            ));
+        }
+        Ok(())
+    }
+
+    fn in_transaction(&self) -> bool {
+        // SAFETY: callers hold the live connection's mutex.
+        unsafe { ffi::sqlite3_get_autocommit(self.db) == 0 }
     }
 }
 
@@ -272,6 +298,10 @@ unsafe impl Send for SqliteInner {}
 /// A connection to a SQLite database.
 ///
 /// This is a thread-safe wrapper around a SQLite database handle.
+/// Typed transactions exclusively own database access until finalization or
+/// drop. Other operations on this same connection fail before dispatch instead
+/// of silently joining the transaction. Use the transaction handle for its
+/// queries, or a separate connection for independent work.
 pub struct SqliteConnection {
     inner: Mutex<SqliteInner>,
     path: String,
@@ -359,8 +389,8 @@ impl SqliteConnection {
         Ok(Self {
             inner: Mutex::new(SqliteInner {
                 db,
-                in_transaction: false,
-                schema_change_failed: false,
+                transaction_owner: None,
+                cleanup_failed: false,
             }),
             path: config.path.clone(),
             uses_shared_cache: connection_uses_shared_cache(config),
@@ -386,8 +416,12 @@ impl SqliteConnection {
 
     /// Execute SQL directly without preparing (for DDL, etc.)
     pub fn execute_raw(&self, sql: &str) -> Result<(), Error> {
+        self.execute_raw_with_owner(sql, None)
+    }
+
+    fn execute_raw_with_owner(&self, sql: &str, owner: Option<&Arc<()>>) -> Result<(), Error> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.ensure_usable()?;
+        inner.ensure_access(owner)?;
         execute_raw_locked(inner.db, sql)
     }
 
@@ -439,8 +473,8 @@ impl SqliteConnection {
             (source_guard, dest_guard)
         };
 
-        source_guard.ensure_usable()?;
-        dest_guard.ensure_usable()?;
+        source_guard.ensure_access(None)?;
+        dest_guard.ensure_access(None)?;
         let source_db = source_guard.db;
         let dest_db = dest_guard.db;
         let source_busy_timeout_ms = sqlite_busy_timeout_ms(source_db)?;
@@ -571,11 +605,20 @@ impl SqliteConnection {
     /// This is a blocking operation suitable for simple use cases.
     /// For async usage, use the `Connection` trait methods instead.
     pub fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, Error> {
+        self.query_with_owner(sql, params, None)
+    }
+
+    fn query_with_owner(
+        &self,
+        sql: &str,
+        params: &[Value],
+        owner: Option<&Arc<()>>,
+    ) -> Result<Vec<Row>, Error> {
         #[cfg(feature = "console")]
         let start = std::time::Instant::now();
 
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.ensure_usable()?;
+        inner.ensure_access(owner)?;
         let stmt = prepare_stmt(inner.db, sql)?;
 
         // Bind parameters
@@ -645,18 +688,23 @@ impl SqliteConnection {
     /// This is a blocking operation suitable for simple use cases.
     /// For async usage, use the `Connection` trait methods instead.
     pub fn execute_sync(&self, sql: &str, params: &[Value]) -> Result<u64, Error> {
-        self.execute_with_rowid_sync(sql, params)
+        self.execute_with_rowid_sync(sql, params, None)
             .map(|(changes, _)| changes)
     }
 
     /// Capture both connection-local results before releasing the lock. A
     /// concurrent INSERT must not replace this statement's generated rowid.
-    fn execute_with_rowid_sync(&self, sql: &str, params: &[Value]) -> Result<(u64, i64), Error> {
+    fn execute_with_rowid_sync(
+        &self,
+        sql: &str,
+        params: &[Value],
+        owner: Option<&Arc<()>>,
+    ) -> Result<(u64, i64), Error> {
         #[cfg(feature = "console")]
         let start = std::time::Instant::now();
 
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.ensure_usable()?;
+        inner.ensure_access(owner)?;
         let stmt = prepare_stmt(inner.db, sql)?;
 
         // Bind parameters
@@ -707,12 +755,12 @@ impl SqliteConnection {
 
     /// Execute an INSERT and return the last inserted rowid.
     fn insert_sync(&self, sql: &str, params: &[Value]) -> Result<i64, Error> {
-        self.execute_with_rowid_sync(sql, params)
+        self.execute_with_rowid_sync(sql, params, None)
             .map(|(_, rowid)| rowid)
     }
 
     /// Begin a transaction, mapping the isolation level onto SQLite's locking forms.
-    fn begin_sync(&self, isolation: IsolationLevel) -> Result<(), Error> {
+    fn begin_sync(&self, isolation: IsolationLevel, owner: Option<Arc<()>>) -> Result<(), Error> {
         // SQLite doesn't support isolation levels in the same way as PostgreSQL,
         // but we can approximate with different transaction types
         let begin_sql = match isolation {
@@ -720,7 +768,7 @@ impl SqliteConnection {
             IsolationLevel::RepeatableRead | IsolationLevel::ReadCommitted => "BEGIN IMMEDIATE",
             IsolationLevel::ReadUncommitted => "BEGIN DEFERRED",
         };
-        self.begin_statement_sync(begin_sql)
+        self.begin_statement_sync(begin_sql, owner)
     }
 
     /// Begin a transaction with explicit [`TransactionOptions`].
@@ -729,12 +777,16 @@ impl SqliteConnection {
     /// `Deferred` select SQLite's locking forms directly; `Concurrent` is
     /// refused because C SQLite has no concurrent-writer mode (use
     /// `sqlmodel-frankensqlite`).
-    fn begin_options_sync(&self, options: TransactionOptions) -> Result<(), Error> {
+    fn begin_options_sync(
+        &self,
+        options: TransactionOptions,
+        owner: Option<Arc<()>>,
+    ) -> Result<(), Error> {
         match options.mode {
-            TransactionMode::Default => self.begin_sync(options.isolation),
-            TransactionMode::Immediate => self.begin_statement_sync("BEGIN IMMEDIATE"),
-            TransactionMode::Exclusive => self.begin_statement_sync("BEGIN EXCLUSIVE"),
-            TransactionMode::Deferred => self.begin_statement_sync("BEGIN DEFERRED"),
+            TransactionMode::Default => self.begin_sync(options.isolation, owner),
+            TransactionMode::Immediate => self.begin_statement_sync("BEGIN IMMEDIATE", owner),
+            TransactionMode::Exclusive => self.begin_statement_sync("BEGIN EXCLUSIVE", owner),
+            TransactionMode::Deferred => self.begin_statement_sync("BEGIN DEFERRED", owner),
             TransactionMode::Concurrent => Err(Error::unsupported_transaction_mode(
                 options.mode,
                 Dialect::Sqlite,
@@ -742,38 +794,26 @@ impl SqliteConnection {
         }
     }
 
-    /// Issue the given `BEGIN ...` statement and mark the connection as in a transaction.
-    fn begin_statement_sync(&self, begin_sql: &str) -> Result<(), Error> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.ensure_usable()?;
-        if inner.in_transaction {
-            return Err(Error::Query(QueryError {
-                kind: QueryErrorKind::Database,
-                sql: None,
-                sqlstate: None,
-                message: "Already in a transaction".to_string(),
-                detail: None,
-                hint: None,
-                position: None,
-                source: None,
-            }));
+    /// Check, start, and assign ownership under one connection lock.
+    fn begin_statement_sync(&self, begin_sql: &str, owner: Option<Arc<()>>) -> Result<(), Error> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_access(None)?;
+        if inner.in_transaction() {
+            return Err(sqlite_transaction_error("Already in a transaction"));
         }
 
-        drop(inner); // Release lock before calling execute_raw
-        self.execute_raw(begin_sql)?;
-
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_transaction = true;
+        execute_raw_locked(inner.db, begin_sql)?;
+        inner.transaction_owner = owner;
+        drop(inner);
         self.emit_transaction_state("BEGIN");
         Ok(())
     }
 
     /// Capture and suppress foreign keys before BEGIN while holding one lock.
-    fn begin_schema_change_sync(&self) -> Result<bool, Error> {
+    fn begin_schema_change_sync(&self, owner: Arc<()>) -> Result<bool, Error> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.ensure_usable()?;
-        // SAFETY: the connection handle is valid and protected by its mutex.
-        if inner.in_transaction || unsafe { ffi::sqlite3_get_autocommit(inner.db) } == 0 {
+        inner.ensure_access(None)?;
+        if inner.in_transaction() {
             return Err(Error::Custom(
                 "cannot begin a SQLite schema change inside an active transaction".to_string(),
             ));
@@ -789,19 +829,26 @@ impl SqliteConnection {
                 ))),
             };
         }
-        inner.in_transaction = true;
+        inner.transaction_owner = Some(owner);
         Ok(foreign_keys)
     }
 
     /// Complete and restore the connection without consulting a cancelled Cx.
-    fn finish_schema_change_sync(&self, commit: bool, foreign_keys: bool) -> Result<(), Error> {
+    fn finish_schema_change_sync(
+        &self,
+        commit: bool,
+        foreign_keys: bool,
+        owner: &Arc<()>,
+    ) -> Result<(), Error> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_owner(Some(owner))?;
         let result = if commit {
             execute_raw_locked(inner.db, "COMMIT")
         } else {
             Ok(())
         };
         let cleanup = cleanup_sqlite_schema_change(&mut inner, foreign_keys);
+        inner.transaction_owner = None;
         match (result, cleanup) {
             (Ok(()), result) | (result, Ok(())) => result,
             (Err(error), Err(cleanup)) => Err(Error::Custom(format!(
@@ -810,57 +857,29 @@ impl SqliteConnection {
         }
     }
 
-    /// Commit the current transaction.
-    fn commit_sync(&self) -> Result<(), Error> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.in_transaction {
-            return Err(Error::Query(QueryError {
-                kind: QueryErrorKind::Database,
-                sql: None,
-                sqlstate: None,
-                message: "Not in a transaction".to_string(),
-                detail: None,
-                hint: None,
-                position: None,
-                source: None,
-            }));
-        }
-
-        drop(inner);
-        let res = self.execute_raw("COMMIT");
-        if res.is_err() {
-            let _ = self.execute_raw("ROLLBACK");
-        }
-
+    /// Finalize, clean up a rejected commit, and release ownership atomically.
+    fn finish_transaction_sync(&self, commit: bool, owner: Option<&Arc<()>>) -> Result<(), Error> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_transaction = false;
-        self.emit_transaction_state("COMMIT");
-        res
-    }
-
-    /// Rollback the current transaction.
-    fn rollback_sync(&self) -> Result<(), Error> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.in_transaction {
-            return Err(Error::Query(QueryError {
-                kind: QueryErrorKind::Database,
-                sql: None,
-                sqlstate: None,
-                message: "Not in a transaction".to_string(),
-                detail: None,
-                hint: None,
-                position: None,
-                source: None,
-            }));
-        }
-
+        inner.ensure_owner(owner)?;
+        let result = if commit {
+            if inner.in_transaction() {
+                execute_raw_locked(inner.db, "COMMIT")
+            } else {
+                Err(sqlite_transaction_error("Not in a transaction"))
+            }
+        } else {
+            Ok(())
+        };
+        let cleanup = cleanup_sqlite_transaction(&mut inner);
+        inner.transaction_owner = None;
         drop(inner);
-        let res = self.execute_raw("ROLLBACK");
-
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_transaction = false;
-        self.emit_transaction_state("ROLLBACK");
-        res
+        self.emit_transaction_state(if commit { "COMMIT" } else { "ROLLBACK" });
+        match (result, cleanup) {
+            (Ok(()), result) | (result, Ok(())) => result,
+            (Err(error), Err(cleanup)) => Err(Error::Custom(format!(
+                "SQLite commit failed ({error}); rollback also failed: {cleanup}"
+            ))),
+        }
     }
 }
 
@@ -878,24 +897,32 @@ impl Drop for SqliteConnection {
 }
 
 /// A SQLite transaction.
+///
+/// SQL must use this handle while it owns its connection. If SQLite ends the
+/// transaction automatically (for example, `OR ROLLBACK`), further operations
+/// fail until the handle is finalized or dropped; they cannot accidentally
+/// execute in autocommit mode.
 pub struct SqliteTransaction<'conn> {
     conn: &'conn SqliteConnection,
+    owner: Arc<()>,
     committed: bool,
     schema_foreign_keys: Option<bool>,
 }
 
 impl<'conn> SqliteTransaction<'conn> {
-    fn new(conn: &'conn SqliteConnection) -> Self {
+    fn new(conn: &'conn SqliteConnection, owner: Arc<()>) -> Self {
         Self {
             conn,
+            owner,
             committed: false,
             schema_foreign_keys: None,
         }
     }
 
-    fn schema_change(conn: &'conn SqliteConnection, foreign_keys: bool) -> Self {
+    fn schema_change(conn: &'conn SqliteConnection, foreign_keys: bool, owner: Arc<()>) -> Self {
         Self {
             conn,
+            owner,
             committed: false,
             schema_foreign_keys: Some(foreign_keys),
         }
@@ -903,11 +930,10 @@ impl<'conn> SqliteTransaction<'conn> {
 
     fn finish(&mut self, commit: bool) -> Result<(), Error> {
         let result = if let Some(foreign_keys) = self.schema_foreign_keys {
-            self.conn.finish_schema_change_sync(commit, foreign_keys)
-        } else if commit {
-            self.conn.commit_sync()
+            self.conn
+                .finish_schema_change_sync(commit, foreign_keys, &self.owner)
         } else {
-            self.conn.rollback_sync()
+            self.conn.finish_transaction_sync(commit, Some(&self.owner))
         };
         self.committed = true;
         self.schema_foreign_keys = None;
@@ -965,7 +991,7 @@ impl Connection for SqliteConnection {
             Some(reason) => Outcome::Cancelled(reason),
             None => self
                 .query_sync(sql, params)
-                .map(|mut rows| rows.pop())
+                .map(|rows| rows.into_iter().next())
                 .map_or_else(Outcome::Err, Outcome::Ok),
         };
         async move { outcome }
@@ -1036,11 +1062,12 @@ impl Connection for SqliteConnection {
         &self,
         cx: &Cx,
     ) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
+        let owner = Arc::new(());
         let outcome = match sqlmodel_core::cancel_requested(cx) {
             Some(reason) => Outcome::Cancelled(reason),
             None => self
-                .begin_schema_change_sync()
-                .map(|foreign_keys| SqliteTransaction::schema_change(self, foreign_keys))
+                .begin_schema_change_sync(Arc::clone(&owner))
+                .map(|foreign_keys| SqliteTransaction::schema_change(self, foreign_keys, owner))
                 .map_or_else(Outcome::Err, Outcome::Ok),
         };
         async move { outcome }
@@ -1051,11 +1078,12 @@ impl Connection for SqliteConnection {
         cx: &Cx,
         isolation: IsolationLevel,
     ) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
+        let owner = Arc::new(());
         let outcome = match sqlmodel_core::cancel_requested(cx) {
             Some(reason) => Outcome::Cancelled(reason),
             None => self
-                .begin_sync(isolation)
-                .map(|()| SqliteTransaction::new(self))
+                .begin_sync(isolation, Some(Arc::clone(&owner)))
+                .map(|()| SqliteTransaction::new(self, owner))
                 .map_or_else(Outcome::Err, Outcome::Ok),
         };
         async move { outcome }
@@ -1071,11 +1099,12 @@ impl Connection for SqliteConnection {
         cx: &Cx,
         options: TransactionOptions,
     ) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
+        let owner = Arc::new(());
         let outcome = match sqlmodel_core::cancel_requested(cx) {
             Some(reason) => Outcome::Cancelled(reason),
             None => self
-                .begin_options_sync(options)
-                .map(|()| SqliteTransaction::new(self))
+                .begin_options_sync(options, Some(Arc::clone(&owner)))
+                .map(|()| SqliteTransaction::new(self, owner))
                 .map_or_else(Outcome::Err, Outcome::Ok),
         };
         async move { outcome }
@@ -1090,7 +1119,7 @@ impl Connection for SqliteConnection {
             return std::future::ready(Outcome::Cancelled(reason));
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(error) = inner.ensure_usable() {
+        if let Err(error) = inner.ensure_access(None) {
             return std::future::ready(Outcome::Err(error));
         }
         let result = prepare_stmt(inner.db, sql).map(|stmt| {
@@ -1170,7 +1199,7 @@ impl TransactionOps for SqliteTransaction<'_> {
             Outcome::Cancelled(reason)
         } else {
             self.conn
-                .query_sync(sql, params)
+                .query_with_owner(sql, params, Some(&self.owner))
                 .map_or_else(Outcome::Err, Outcome::Ok)
         };
         async move { result }
@@ -1186,8 +1215,8 @@ impl TransactionOps for SqliteTransaction<'_> {
             Outcome::Cancelled(reason)
         } else {
             self.conn
-                .query_sync(sql, params)
-                .map(|mut rows| rows.pop())
+                .query_with_owner(sql, params, Some(&self.owner))
+                .map(|rows| rows.into_iter().next())
                 .map_or_else(Outcome::Err, Outcome::Ok)
         };
         async move { result }
@@ -1203,7 +1232,8 @@ impl TransactionOps for SqliteTransaction<'_> {
             Outcome::Cancelled(reason)
         } else {
             self.conn
-                .execute_sync(sql, params)
+                .execute_with_rowid_sync(sql, params, Some(&self.owner))
+                .map(|(changes, _)| changes)
                 .map_or_else(Outcome::Err, Outcome::Ok)
         };
         async move { result }
@@ -1217,7 +1247,7 @@ impl TransactionOps for SqliteTransaction<'_> {
             Outcome::Cancelled(reason)
         } else {
             self.conn
-                .execute_raw(&sql)
+                .execute_raw_with_owner(&sql, Some(&self.owner))
                 .map_or_else(Outcome::Err, Outcome::Ok)
         };
         async move { result }
@@ -1231,7 +1261,7 @@ impl TransactionOps for SqliteTransaction<'_> {
             Outcome::Cancelled(reason)
         } else {
             self.conn
-                .execute_raw(&sql)
+                .execute_raw_with_owner(&sql, Some(&self.owner))
                 .map_or_else(Outcome::Err, Outcome::Ok)
         };
         async move { result }
@@ -1245,7 +1275,7 @@ impl TransactionOps for SqliteTransaction<'_> {
             Outcome::Cancelled(reason)
         } else {
             self.conn
-                .execute_raw(&sql)
+                .execute_raw_with_owner(&sql, Some(&self.owner))
                 .map_or_else(Outcome::Err, Outcome::Ok)
         };
         async move { result }
@@ -1274,6 +1304,19 @@ impl TransactionOps for SqliteTransaction<'_> {
 }
 
 // Helper functions
+
+fn sqlite_transaction_error(message: &str) -> Error {
+    Error::Query(QueryError {
+        kind: QueryErrorKind::Database,
+        sql: None,
+        sqlstate: None,
+        message: message.to_string(),
+        detail: None,
+        hint: None,
+        position: None,
+        source: None,
+    })
+}
 
 /// Execute SQL while the caller holds the connection mutex.
 fn execute_raw_locked(db: *mut ffi::sqlite3, sql: &str) -> Result<(), Error> {
@@ -1368,29 +1411,37 @@ fn set_sqlite_foreign_keys(db: *mut ffi::sqlite3, enabled: bool) -> Result<(), E
     Ok(())
 }
 
-fn cleanup_sqlite_schema_change(inner: &mut SqliteInner, foreign_keys: bool) -> Result<(), Error> {
-    // SAFETY: the caller holds the live connection's mutex.
-    let rollback = if unsafe { ffi::sqlite3_get_autocommit(inner.db) } == 0 {
+fn cleanup_sqlite_transaction(inner: &mut SqliteInner) -> Result<(), Error> {
+    let rollback = if inner.in_transaction() {
         execute_raw_locked(inner.db, "ROLLBACK")
     } else {
         Ok(())
     };
-    // SAFETY: the connection is still live and locked after the rollback attempt.
-    inner.in_transaction = unsafe { ffi::sqlite3_get_autocommit(inner.db) } == 0;
+    if rollback.is_err() || inner.in_transaction() {
+        inner.cleanup_failed = true;
+    }
+    rollback?;
+    if inner.in_transaction() {
+        return Err(sqlite_transaction_error(
+            "SQLite cleanup left an active transaction",
+        ));
+    }
+    Ok(())
+}
+
+fn cleanup_sqlite_schema_change(inner: &mut SqliteInner, foreign_keys: bool) -> Result<(), Error> {
+    let rollback = cleanup_sqlite_transaction(inner);
     // Attempt restoration even when rollback failed, then quarantine any
     // connection whose transaction or foreign-key state cannot be established.
     let restored = set_sqlite_foreign_keys(inner.db, foreign_keys);
-    if rollback.is_err() || restored.is_err() || inner.in_transaction {
-        inner.schema_change_failed = true;
+    if restored.is_err() {
+        inner.cleanup_failed = true;
     }
     match (rollback, restored) {
         (Err(error), Err(restore)) => Err(Error::Custom(format!(
             "SQLite schema-change rollback failed ({error}); foreign-key restoration failed: {restore}"
         ))),
         (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) if inner.in_transaction => Err(Error::Custom(
-            "SQLite schema-change cleanup left an active transaction".to_string(),
-        )),
         (Ok(()), Ok(())) => Ok(()),
     }
 }
@@ -2080,6 +2131,231 @@ mod tests {
         ))
     }
 
+    fn assert_transaction_owned<T>(outcome: Outcome<T, Error>) {
+        match outcome {
+            Outcome::Err(error) => assert!(
+                error.to_string().contains("owned by a typed transaction"),
+                "expected an ownership error, got {error}"
+            ),
+            _ => panic!("unrelated connection access must fail before SQL dispatch"),
+        }
+    }
+
+    #[test]
+    fn typed_transaction_excludes_shared_connection_operations() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        let conn = SqliteConnection::open_memory().unwrap();
+        let other = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE owned (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        rt.block_on(async {
+            let prepared = conn
+                .prepare(&cx, "INSERT INTO owned VALUES (?1)")
+                .await
+                .into_result()
+                .unwrap();
+            let tx = conn.begin(&cx).await.into_result().unwrap();
+            tx.execute(&cx, "INSERT INTO owned VALUES (1), (3)", &[])
+                .await
+                .into_result()
+                .unwrap();
+
+            // Another shared reference must never join this transaction.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        for sql in ["INSERT INTO owned VALUES (2)", "COMMIT", "ROLLBACK"] {
+                            assert!(conn.execute_raw(sql).is_err(), "{sql}");
+                        }
+                        assert!(conn.query_sync("SELECT * FROM owned", &[]).is_err());
+                        assert!(conn.execute_sync("DELETE FROM owned", &[]).is_err());
+                        assert!(conn.backup_to_connection(&other).is_err());
+                        assert!(other.backup_to_connection(&conn).is_err());
+                    })
+                    .join()
+                    .unwrap();
+            });
+            assert_transaction_owned(conn.query(&cx, "SELECT * FROM owned", &[]).await);
+            assert_transaction_owned(conn.query_one(&cx, "SELECT * FROM owned", &[]).await);
+            assert_transaction_owned(conn.execute(&cx, "DELETE FROM owned", &[]).await);
+            assert_transaction_owned(conn.insert(&cx, "INSERT INTO owned VALUES (2)", &[]).await);
+            assert_transaction_owned(
+                conn.batch(&cx, &[("DELETE FROM owned".to_string(), vec![])])
+                    .await,
+            );
+            assert_transaction_owned(conn.prepare(&cx, "SELECT * FROM owned").await);
+            assert_transaction_owned(
+                conn.execute_prepared(&cx, &prepared, &[Value::Int(2)])
+                    .await,
+            );
+            assert_transaction_owned(conn.query_prepared(&cx, &prepared, &[Value::Int(2)]).await);
+            assert_transaction_owned(conn.ping(&cx).await);
+            assert_transaction_owned(conn.begin(&cx).await);
+            assert_transaction_owned(conn.begin_schema_change(&cx).await);
+            assert_transaction_owned(conn.commit_transaction(&cx).await);
+            assert_transaction_owned(conn.rollback_transaction(&cx).await);
+
+            let savepoint = "owned\"savepoint";
+            tx.savepoint(&cx, savepoint).await.into_result().unwrap();
+            tx.execute(&cx, "INSERT INTO owned VALUES (4)", &[])
+                .await
+                .into_result()
+                .unwrap();
+            tx.rollback_to(&cx, savepoint).await.into_result().unwrap();
+            tx.release(&cx, savepoint).await.into_result().unwrap();
+            let first = tx
+                .query_one(&cx, "SELECT id FROM owned ORDER BY id", &[])
+                .await
+                .into_result()
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.get(0), Some(&Value::BigInt(1)));
+            tx.commit(&cx).await.into_result().unwrap();
+
+            let first = conn
+                .query_one(&cx, "SELECT id FROM owned ORDER BY id", &[])
+                .await
+                .into_result()
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.get(0), Some(&Value::BigInt(1)));
+            let rows = conn
+                .query_sync("SELECT id FROM owned ORDER BY id", &[])
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].get(0), Some(&Value::BigInt(3)));
+            conn.execute_prepared(&cx, &prepared, &[Value::Int(2)])
+                .await
+                .into_result()
+                .unwrap();
+            conn.ping(&cx).await.into_result().unwrap();
+        });
+    }
+
+    #[test]
+    fn typed_transaction_automatic_rollback_never_becomes_autocommit() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        for completion in ["commit", "rollback", "drop"] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)")
+                .unwrap();
+            rt.block_on(async {
+                let tx = conn.begin(&cx).await.into_result().unwrap();
+                tx.execute(&cx, "INSERT INTO t VALUES (2)", &[])
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert!(matches!(
+                    tx.execute(&cx, "INSERT OR ROLLBACK INTO t VALUES (1)", &[])
+                        .await,
+                    Outcome::Err(_)
+                ));
+                assert!(matches!(
+                    tx.execute(&cx, "INSERT INTO t VALUES (3)", &[]).await,
+                    Outcome::Err(_)
+                ));
+                assert!(matches!(
+                    tx.query(&cx, "INSERT INTO t VALUES (4) RETURNING id", &[])
+                        .await,
+                    Outcome::Err(_)
+                ));
+                assert!(matches!(tx.savepoint(&cx, "new_tx").await, Outcome::Err(_)));
+                // Even after native rollback, the old owner must exclude a
+                // new transaction until its handle is discarded.
+                assert_transaction_owned(conn.begin(&cx).await);
+                match completion {
+                    "commit" => assert!(matches!(tx.commit(&cx).await, Outcome::Err(_))),
+                    "rollback" => tx.rollback(&cx).await.into_result().unwrap(),
+                    _ => drop(tx),
+                }
+                let rows = conn.query_sync("SELECT id FROM t", &[]).unwrap();
+                assert_eq!(rows.len(), 1, "{completion}");
+                assert_eq!(rows[0].get(0), Some(&Value::BigInt(1)));
+                let next = conn.begin(&cx).await.into_result().unwrap();
+                next.execute(&cx, "INSERT INTO t VALUES (5)", &[])
+                    .await
+                    .into_result()
+                    .unwrap();
+                next.commit(&cx).await.into_result().unwrap();
+            });
+            assert_eq!(conn.query_sync("SELECT * FROM t", &[]).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn typed_transaction_drop_and_cancel_release_ownership_after_rollback() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        for completion in ["rollback", "drop", "cancel_commit", "cancel_rollback"] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+                .unwrap();
+            let cx = Cx::for_testing();
+            rt.block_on(async {
+                let tx = conn.begin(&cx).await.into_result().unwrap();
+                tx.execute(&cx, "INSERT INTO t VALUES (1)", &[])
+                    .await
+                    .into_result()
+                    .unwrap();
+                if completion.starts_with("cancel_") {
+                    cx.set_cancel_requested(true);
+                }
+                match completion {
+                    "rollback" => tx.rollback(&cx).await.into_result().unwrap(),
+                    "cancel_commit" => {
+                        let mut finalizer = std::pin::pin!(tx.commit(&cx));
+                        assert!(matches!(finalizer.as_mut().await, Outcome::Cancelled(_)));
+                        assert!(conn.query_sync("SELECT * FROM t", &[]).unwrap().is_empty());
+                    }
+                    "cancel_rollback" => {
+                        let mut finalizer = std::pin::pin!(tx.rollback(&cx));
+                        assert!(matches!(finalizer.as_mut().await, Outcome::Cancelled(_)));
+                        assert!(conn.query_sync("SELECT * FROM t", &[]).unwrap().is_empty());
+                    }
+                    _ => drop(tx),
+                }
+            });
+            assert!(conn.query_sync("SELECT * FROM t", &[]).unwrap().is_empty());
+            conn.execute_raw("INSERT INTO t VALUES (2)").unwrap();
+        }
+    }
+
+    #[test]
+    fn typed_transaction_unpolled_begin_and_raw_transaction_boundaries() {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        let cx = Cx::for_testing();
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let pending = conn.begin(&cx);
+        assert!(conn.execute_raw("INSERT INTO t VALUES (1)").is_err());
+        drop(pending);
+        assert!(conn.query_sync("SELECT * FROM t", &[]).unwrap().is_empty());
+        conn.execute_raw("BEGIN; INSERT INTO t VALUES (2)").unwrap();
+        assert!(matches!(rt.block_on(conn.begin(&cx)), Outcome::Err(_)));
+        assert_eq!(conn.query_sync("SELECT * FROM t", &[]).unwrap().len(), 1);
+        rt.block_on(conn.rollback_transaction(&cx))
+            .into_result()
+            .unwrap();
+        assert!(conn.query_sync("SELECT * FROM t", &[]).unwrap().is_empty());
+        cx.set_cancel_requested(true);
+        assert!(matches!(
+            rt.block_on(conn.begin(&cx)),
+            Outcome::Cancelled(_)
+        ));
+        conn.execute_raw("INSERT INTO t VALUES (3)").unwrap();
+        assert_eq!(conn.query_sync("SELECT * FROM t", &[]).unwrap().len(), 1);
+    }
+
     #[test]
     fn schema_change_commit_restores_original_foreign_keys() {
         let rt = asupersync::runtime::RuntimeBuilder::current_thread()
@@ -2103,7 +2379,11 @@ mod tests {
             rt.block_on(async {
                 let tx = conn.begin_schema_change(&cx).await.into_result().unwrap();
                 assert_eq!(
-                    conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+                    tx.query(&cx, "PRAGMA foreign_keys", &[])
+                        .await
+                        .into_result()
+                        .unwrap()[0]
+                        .get(0),
                     Some(&Value::BigInt(0))
                 );
                 tx.execute(&cx, "INSERT INTO child VALUES (1, 1)", &[])
@@ -2184,8 +2464,9 @@ mod tests {
                     .is_empty(),
                     "{completion} must roll back schema changes"
                 );
-                conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
-                conn.rollback_sync().unwrap();
+                conn.begin_sync(IsolationLevel::ReadCommitted, None)
+                    .unwrap();
+                conn.finish_transaction_sync(false, None).unwrap();
             }
         }
     }
@@ -2196,10 +2477,7 @@ mod tests {
         conn.execute_raw("PRAGMA foreign_keys = ON").unwrap();
         let cx = Cx::for_testing();
         let pending = conn.begin_schema_change(&cx);
-        assert_eq!(
-            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
-            Some(&Value::BigInt(0))
-        );
+        assert!(conn.query_sync("PRAGMA foreign_keys", &[]).is_err());
         drop(pending);
         assert_eq!(
             conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
@@ -2217,8 +2495,9 @@ mod tests {
             conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
             Some(&Value::BigInt(1))
         );
-        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
-        conn.rollback_sync().unwrap();
+        conn.begin_sync(IsolationLevel::ReadCommitted, None)
+            .unwrap();
+        conn.finish_transaction_sync(false, None).unwrap();
     }
 
     #[test]
@@ -2276,8 +2555,9 @@ mod tests {
             Some(&Value::BigInt(1))
         );
         conn.execute_raw("PRAGMA query_only = OFF").unwrap();
-        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
-        conn.rollback_sync().unwrap();
+        conn.begin_sync(IsolationLevel::ReadCommitted, None)
+            .unwrap();
+        conn.finish_transaction_sync(false, None).unwrap();
     }
 
     #[test]
@@ -2308,8 +2588,9 @@ mod tests {
             Some(&Value::BigInt(1))
         );
         assert_eq!(conn.query_sync("SELECT * FROM t", &[]).unwrap().len(), 1);
-        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
-        conn.rollback_sync().unwrap();
+        conn.begin_sync(IsolationLevel::ReadCommitted, None)
+            .unwrap();
+        conn.finish_transaction_sync(false, None).unwrap();
     }
 
     #[test]
@@ -2770,26 +3051,26 @@ mod tests {
             .unwrap();
 
         // Start transaction, insert, rollback
-        conn.begin_sync(IsolationLevel::default()).unwrap();
+        conn.begin_sync(IsolationLevel::default(), None).unwrap();
         conn.execute_sync(
             "INSERT INTO test (name) VALUES (?)",
             &[Value::Text("Alice".to_string())],
         )
         .unwrap();
-        conn.rollback_sync().unwrap();
+        conn.finish_transaction_sync(false, None).unwrap();
 
         // Verify rollback worked
         let rows = conn.query_sync("SELECT * FROM test", &[]).unwrap();
         assert_eq!(rows.len(), 0);
 
         // Start transaction, insert, commit
-        conn.begin_sync(IsolationLevel::default()).unwrap();
+        conn.begin_sync(IsolationLevel::default(), None).unwrap();
         conn.execute_sync(
             "INSERT INTO test (name) VALUES (?)",
             &[Value::Text("Bob".to_string())],
         )
         .unwrap();
-        conn.commit_sync().unwrap();
+        conn.finish_transaction_sync(true, None).unwrap();
 
         // Verify commit worked
         let rows = conn.query_sync("SELECT * FROM test", &[]).unwrap();
@@ -3103,10 +3384,10 @@ mod tests {
             conn.set_console(Some(console));
 
             // Transaction operations should emit state
-            conn.begin_sync(IsolationLevel::default()).unwrap();
+            conn.begin_sync(IsolationLevel::default(), None).unwrap();
             conn.execute_sync("INSERT INTO test (id) VALUES (?)", &[Value::Int(1)])
                 .unwrap();
-            conn.commit_sync().unwrap();
+            conn.finish_transaction_sync(true, None).unwrap();
 
             // Verify the transaction worked
             let rows = conn.query_sync("SELECT * FROM test", &[]).unwrap();
