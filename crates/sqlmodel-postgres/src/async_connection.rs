@@ -2067,6 +2067,9 @@ impl std::fmt::Debug for SharedPgConnection {
 /// Other connection handles wait until finalization. Dropping an unfinished
 /// transaction closes the socket synchronously, allowing PostgreSQL to roll
 /// back without asynchronous work in Drop.
+/// Once the backend reports that the transaction ended, this handle rejects
+/// further statements and COMMIT. Explicit ROLLBACK can still release it.
+/// SQL that changes transaction boundaries retains its native semantics.
 pub struct SharedPgTransaction<'conn> {
     state: Arc<Mutex<PgTransactionState>>,
     _marker: std::marker::PhantomData<&'conn ()>,
@@ -2083,6 +2086,22 @@ impl PgTransactionState {
         self.connection
             .as_mut()
             .expect("transaction connection is owned until finalization")
+    }
+
+    fn active_connection_mut(&mut self) -> Result<&mut PgAsyncConnection, Error> {
+        let connection = self.connection_mut();
+        match connection.state {
+            ConnectionState::Ready(
+                TransactionStatusState::InTransaction | TransactionStatusState::InFailed,
+            ) => Ok(connection),
+            ConnectionState::Ready(TransactionStatusState::Idle) => Err(Error::Custom(
+                "PostgreSQL typed transaction is no longer active; finalize this handle before starting another transaction"
+                    .to_string(),
+            )),
+            _ => Err(disconnected_error(
+                "PostgreSQL transaction connection is not ready",
+            )),
+        }
     }
 
     fn release_connection(&mut self) {
@@ -2112,7 +2131,14 @@ impl SharedPgTransaction<'_> {
     async fn finish(self, cx: &Cx, sql: &str) -> Outcome<(), Error> {
         let outcome = match lock_owned(Arc::clone(&self.state), cx).await {
             Outcome::Ok(mut state) => {
-                let outcome = state.connection_mut().finish_transaction(cx, sql).await;
+                let outcome = if sql == "COMMIT" {
+                    match state.active_connection_mut() {
+                        Ok(connection) => connection.finish_transaction(cx, sql).await,
+                        Err(error) => Outcome::Err(error),
+                    }
+                } else {
+                    state.connection_mut().finish_transaction(cx, sql).await
+                };
                 // Ready(Idle) is safe after COMMIT/ROLLBACK, including a server
                 // error that ends the transaction. Any unfinished state closes.
                 state.release_connection();
@@ -2497,7 +2523,11 @@ impl<'conn> TransactionOps for SharedPgTransaction<'conn> {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            guard.connection_mut().query_async(cx, &sql, &params).await
+            let connection = match guard.active_connection_mut() {
+                Ok(connection) => connection,
+                Err(error) => return Outcome::Err(error),
+            };
+            connection.query_async(cx, &sql, &params).await
         }
     }
 
@@ -2520,7 +2550,11 @@ impl<'conn> TransactionOps for SharedPgTransaction<'conn> {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            let rows = match guard.connection_mut().query_async(cx, &sql, &params).await {
+            let connection = match guard.active_connection_mut() {
+                Ok(connection) => connection,
+                Err(error) => return Outcome::Err(error),
+            };
+            let rows = match connection.query_async(cx, &sql, &params).await {
                 Outcome::Ok(r) => r,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -2549,10 +2583,11 @@ impl<'conn> TransactionOps for SharedPgTransaction<'conn> {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            guard
-                .connection_mut()
-                .execute_async(cx, &sql, &params)
-                .await
+            let connection = match guard.active_connection_mut() {
+                Ok(connection) => connection,
+                Err(error) => return Outcome::Err(error),
+            };
+            connection.execute_async(cx, &sql, &params).await
         }
     }
 
@@ -2573,11 +2608,11 @@ impl<'conn> TransactionOps for SharedPgTransaction<'conn> {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            guard
-                .connection_mut()
-                .execute_async(cx, &sql, &[])
-                .await
-                .map(|_| ())
+            let connection = match guard.active_connection_mut() {
+                Ok(connection) => connection,
+                Err(error) => return Outcome::Err(error),
+            };
+            connection.execute_async(cx, &sql, &[]).await.map(|_| ())
         }
     }
 
@@ -2598,11 +2633,11 @@ impl<'conn> TransactionOps for SharedPgTransaction<'conn> {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            guard
-                .connection_mut()
-                .execute_async(cx, &sql, &[])
-                .await
-                .map(|_| ())
+            let connection = match guard.active_connection_mut() {
+                Ok(connection) => connection,
+                Err(error) => return Outcome::Err(error),
+            };
+            connection.execute_async(cx, &sql, &[]).await.map(|_| ())
         }
     }
 
@@ -2623,11 +2658,11 @@ impl<'conn> TransactionOps for SharedPgTransaction<'conn> {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            guard
-                .connection_mut()
-                .execute_async(cx, &sql, &[])
-                .await
-                .map(|_| ())
+            let connection = match guard.active_connection_mut() {
+                Ok(connection) => connection,
+                Err(error) => return Outcome::Err(error),
+            };
+            connection.execute_async(cx, &sql, &[]).await.map(|_| ())
         }
     }
 
@@ -3414,6 +3449,141 @@ mod tests {
         stream
             .write_all(&frame)
             .expect("write scripted backend frame");
+    }
+
+    fn transaction_status_peer(
+        steps: Vec<(&'static str, Option<&'static str>, u8)>,
+    ) -> (PgConfig, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let config = PgConfig::new("127.0.0.1", "test", "test")
+            .port(listener.local_addr().unwrap().port())
+            .ssl_mode(SslMode::Disable);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            read_server_frame(&mut stream, false);
+            stream
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .unwrap();
+            for (sql, command, status) in steps {
+                for request in b"PBDES" {
+                    let (tag, payload) = read_server_frame(&mut stream, true);
+                    assert_eq!(tag, Some(*request));
+                    if *request == b'P' {
+                        let mut fields = payload.split(|byte| *byte == 0);
+                        assert_eq!(fields.next(), Some(&[][..]));
+                        assert_eq!(fields.next(), Some(sql.as_bytes()));
+                    }
+                }
+                send_frame(&mut stream, b'1', &[]);
+                send_frame(&mut stream, b'2', &[]);
+                send_frame(&mut stream, b'n', &[]);
+                if let Some(command) = command {
+                    let mut tag = command.as_bytes().to_vec();
+                    tag.push(0);
+                    send_frame(&mut stream, b'C', &tag);
+                } else {
+                    send_frame(&mut stream, b'E', b"SERROR\0C22012\0Mdivision by zero\0\0");
+                }
+                send_frame(&mut stream, b'Z', &[status]);
+            }
+            // Any stale-handle command would arrive here or displace a step.
+            assert_eq!(read_server_frame(&mut stream, true).0, Some(b'X'));
+        });
+        (config, server)
+    }
+
+    #[test]
+    fn typed_transaction_rejects_idle_backend_before_dispatch_or_commit() {
+        for boundary in ["COMMIT", "ROLLBACK"] {
+            let (config, server) = transaction_status_peer(vec![
+                ("BEGIN ISOLATION LEVEL READ COMMITTED", Some("BEGIN"), b'T'),
+                (boundary, Some(boundary), b'I'),
+                ("UPDATE outside", Some("UPDATE 1"), b'I'),
+            ]);
+            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            runtime.block_on(async {
+                let Outcome::Ok(conn) = SharedPgConnection::connect(&cx, config).await else {
+                    panic!("connect scripted transaction");
+                };
+                let Outcome::Ok(tx) = conn.begin(&cx).await else {
+                    panic!("begin scripted transaction");
+                };
+                assert!(tx.execute(&cx, boundary, &[]).await.is_ok());
+                assert!(matches!(
+                    tx.query(&cx, "INSERT forbidden", &[]).await,
+                    Outcome::Err(Error::Custom(_))
+                ));
+                assert!(matches!(
+                    tx.query_one(&cx, "INSERT forbidden", &[]).await,
+                    Outcome::Err(Error::Custom(_))
+                ));
+                assert!(matches!(
+                    tx.execute(&cx, "INSERT forbidden", &[]).await,
+                    Outcome::Err(Error::Custom(_))
+                ));
+                assert!(matches!(
+                    tx.savepoint(&cx, "forbidden").await,
+                    Outcome::Err(Error::Custom(_))
+                ));
+                assert!(matches!(
+                    tx.rollback_to(&cx, "forbidden").await,
+                    Outcome::Err(Error::Custom(_))
+                ));
+                assert!(matches!(
+                    tx.release(&cx, "forbidden").await,
+                    Outcome::Err(Error::Custom(_))
+                ));
+                assert!(matches!(tx.commit(&cx).await, Outcome::Err(Error::Custom(_))));
+                let Outcome::Ok(affected) = conn.execute(&cx, "UPDATE outside", &[]).await else {
+                    panic!("released idle connection must be reusable");
+                };
+                assert_eq!(affected, 1);
+                conn.close(&cx).await.unwrap();
+            });
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_postgres_transaction_can_recover_through_its_savepoint() {
+        let (config, server) = transaction_status_peer(vec![
+            ("BEGIN ISOLATION LEVEL READ COMMITTED", Some("BEGIN"), b'T'),
+            ("SAVEPOINT recovery", Some("SAVEPOINT"), b'T'),
+            ("SELECT 1 / 0", None, b'E'),
+            ("ROLLBACK TO SAVEPOINT recovery", Some("ROLLBACK"), b'T'),
+            ("UPDATE recovered", Some("UPDATE 1"), b'T'),
+            ("COMMIT", Some("COMMIT"), b'I'),
+        ]);
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        runtime.block_on(async {
+            let Outcome::Ok(conn) = SharedPgConnection::connect(&cx, config).await else {
+                panic!("connect scripted transaction");
+            };
+            let Outcome::Ok(tx) = conn.begin(&cx).await else {
+                panic!("begin scripted transaction");
+            };
+            assert!(tx.savepoint(&cx, "recovery").await.is_ok());
+            assert!(matches!(
+                tx.query(&cx, "SELECT 1 / 0", &[]).await,
+                Outcome::Err(Error::Query(error)) if error.sqlstate.as_deref() == Some("22012")
+            ));
+            assert!(tx.rollback_to(&cx, "recovery").await.is_ok());
+            let Outcome::Ok(affected) = tx.execute(&cx, "UPDATE recovered", &[]).await else {
+                panic!("savepoint recovery must preserve the transaction");
+            };
+            assert_eq!(affected, 1);
+            assert!(tx.commit(&cx).await.is_ok());
+            conn.close(&cx).await.unwrap();
+        });
+        server.join().unwrap();
     }
 
     #[test]

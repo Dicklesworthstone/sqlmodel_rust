@@ -510,6 +510,62 @@ fn postgres_prepared_bindings_accept_compatible_values_and_reject_invalid_typed_
 
 #[test]
 #[ignore = "requires SQLMODEL_TEST_POSTGRES_URL (run with -- --ignored)"]
+fn postgres_ended_typed_handle_never_autocommits_a_later_write() {
+    let cfg = common::require_postgres_integration_config();
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = rt.request_cx_with_budget(Budget::INFINITE);
+    rt.block_on(async {
+        for boundary in ["COMMIT", "ROLLBACK"] {
+            let conn = unwrap_outcome(SharedPgConnection::connect(&cx, cfg.clone()).await);
+            unwrap_outcome(
+                conn.execute(
+                    &cx,
+                    "CREATE TEMPORARY TABLE typed_state_probe (id INTEGER PRIMARY KEY)",
+                    &[],
+                )
+                .await,
+            );
+            let tx = unwrap_outcome(conn.begin(&cx).await);
+            unwrap_outcome(
+                tx.execute(&cx, "INSERT INTO typed_state_probe VALUES (1)", &[])
+                    .await,
+            );
+            unwrap_outcome(tx.execute(&cx, boundary, &[]).await);
+            assert!(matches!(
+                tx.execute(&cx, "INSERT INTO typed_state_probe VALUES (2)", &[])
+                    .await,
+                Outcome::Err(Error::Custom(_))
+            ));
+            assert!(matches!(tx.commit(&cx).await, Outcome::Err(Error::Custom(_))));
+
+            // The stale owner is gone. A fresh transaction is still usable,
+            // and rollback cannot leave either its own row or the refused row.
+            let fresh = unwrap_outcome(conn.begin(&cx).await);
+            unwrap_outcome(
+                fresh
+                    .execute(&cx, "INSERT INTO typed_state_probe VALUES (3)", &[])
+                    .await,
+            );
+            unwrap_outcome(fresh.rollback(&cx).await);
+            let rows = unwrap_outcome(
+                conn.query(&cx, "SELECT id FROM typed_state_probe ORDER BY id", &[])
+                    .await,
+            );
+            let keys: Vec<i32> = rows
+                .iter()
+                .map(|row| row.get_as(0).expect("id"))
+                .collect();
+            assert_eq!(
+                keys,
+                if boundary == "COMMIT" { vec![1] } else { vec![] }
+            );
+            conn.close(&cx).await.expect("close connection");
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires SQLMODEL_TEST_POSTGRES_URL (run with -- --ignored)"]
 fn postgres_transaction_rollback_discards_changes() {
     let cfg = common::require_postgres_integration_config();
 
