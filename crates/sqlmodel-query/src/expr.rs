@@ -111,6 +111,17 @@ pub enum Expr {
         negated: bool,
     },
 
+    /// A one-column model SELECT rendered in the enclosing statement's dialect.
+    ModelScalar(Box<crate::select::ModelSubquery>),
+
+    /// An eager model query tested for existence after deduplicating parent identities.
+    EagerExists {
+        /// Owned model query and relationship includes.
+        subquery: Box<crate::select::ModelSubquery>,
+        /// Whether this is NOT EXISTS.
+        negated: bool,
+    },
+
     /// `expr IN (SELECT ...)` / `expr NOT IN (SELECT ...)` built from a query
     /// builder, rendered for the dialect of the enclosing statement.
     InQuery {
@@ -278,6 +289,33 @@ pub enum JsonPath {
     Key(String),
     /// Array index access (e.g., `-> 0`)
     Index(i64),
+}
+
+fn embed_query(
+    (sql, inner): (String, Vec<Value>),
+    dialect: Dialect,
+    params: &mut Vec<Value>,
+    offset: usize,
+) -> String {
+    let sql = if inner.is_empty() || offset + params.len() == 0 {
+        sql
+    } else {
+        adjust_placeholder_indices(&sql, offset + params.len(), dialect)
+    };
+    params.extend(inner);
+    sql
+}
+
+fn render_exists(
+    negated: bool,
+    (sql, inner): (String, Vec<Value>),
+    dialect: Dialect,
+    params: &mut Vec<Value>,
+    offset: usize,
+) -> String {
+    let sql = embed_query((sql, inner), dialect, params, offset);
+    let keyword = if negated { "NOT EXISTS" } else { "EXISTS" };
+    format!("{keyword} ({sql})")
 }
 
 // SQLite and MySQL accept JSON strings as member labels in a bound path.
@@ -1778,7 +1816,8 @@ impl Expr {
                 op: UnaryOp::Not, ..
             }
             | Expr::Exists { negated: true, .. }
-            | Expr::ExistsQuery { negated: true, .. } => 25,
+            | Expr::ExistsQuery { negated: true, .. }
+            | Expr::EagerExists { negated: true, .. } => 25,
             Expr::Unary {
                 op: UnaryOp::BitwiseNot,
                 ..
@@ -2080,47 +2119,31 @@ impl Expr {
             }
 
             Expr::Subquery(sql) => format!("({sql})"),
+            Expr::ModelScalar(query) => {
+                let subquery = embed_query(query.build(dialect), dialect, params, offset);
+                format!("({subquery})")
+            }
 
             Expr::Exists {
                 subquery,
-                params: subquery_params,
+                params: inner,
                 negated,
-            } => {
-                // Add subquery parameters to the main params list
-                // Note: The subquery SQL should use placeholders starting from 1,
-                // and we'll adjust them based on the current offset
-                let start_idx = offset + params.len();
-                params.extend(subquery_params.iter().cloned());
-
-                // Simple approach: if there are params, we need to adjust placeholder indices
-                // in the subquery SQL. For now, we assume the subquery uses PostgreSQL-style $N
-                // placeholders and adjust them.
-                let adjusted_subquery = if subquery_params.is_empty() {
-                    subquery.clone()
-                } else {
-                    // Rewrite $1, $2, etc. to $start_idx+1, $start_idx+2, etc.
-                    adjust_placeholder_indices(subquery, start_idx, dialect)
-                };
-
-                let not_str = if *negated { "NOT " } else { "" };
-                format!("{not_str}EXISTS ({adjusted_subquery})")
-            }
-
-            Expr::ExistsQuery { subquery, negated } => {
-                let (subquery_sql, subquery_params) =
-                    subquery.build_exists_subquery_with_dialect(dialect);
-                let start_idx = offset + params.len();
-
-                let adjusted_subquery = if subquery_params.is_empty() {
-                    subquery_sql
-                } else {
-                    adjust_placeholder_indices(&subquery_sql, start_idx, dialect)
-                };
-
-                params.extend(subquery_params.iter().cloned());
-
-                let not_str = if *negated { "NOT " } else { "" };
-                format!("{not_str}EXISTS ({adjusted_subquery})")
+            } => render_exists(
+                *negated,
+                (subquery.clone(), inner.clone()),
+                dialect,
+                params,
+                offset,
+            ),
+            Expr::ExistsQuery { subquery, negated } => render_exists(
+                *negated,
+                subquery.build_exists_subquery_with_dialect(dialect),
+                dialect,
+                params,
+                offset,
+            ),
+            Expr::EagerExists { subquery, negated } => {
+                render_exists(*negated, subquery.build(dialect), dialect, params, offset)
             }
 
             Expr::InQuery {

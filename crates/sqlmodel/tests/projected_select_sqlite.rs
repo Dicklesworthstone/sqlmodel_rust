@@ -108,3 +108,138 @@ fn expression_projections_retain_joins_groups_and_parameter_order() {
             ));
         });
 }
+
+#[test]
+fn correlated_eager_exists_uses_the_relationship_and_skips_whole_parents() {
+    let matching = || {
+        let q = select!(Team).eager(EagerLoader::new().include("scores"));
+        let score = q.eager_alias("scores").unwrap();
+        q.filter(Expr::qualified(score, "points").gt(4_i64))
+            .filter(Expr::qualified("teams", "id").eq(Expr::qualified("outer_team", "id")))
+    };
+    let outer = |expr| {
+        select!(Team)
+            .join(
+                Join::inner(
+                    "teams",
+                    Expr::qualified("teams", "id").eq(Expr::qualified("outer_team", "id")),
+                )
+                .alias("outer_team"),
+            )
+            .filter(Expr::qualified("teams", "id").gt(0_i64))
+            .filter(expr)
+            .order_by(Expr::qualified("teams", "id").asc())
+            .project("id", Expr::qualified("teams", "id"))
+    };
+    for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+        let deferred = outer(matching().into_exists())
+            .build_with_dialect(dialect)
+            .unwrap();
+        let explicit = outer(matching().into_exists_with_dialect(dialect))
+            .build_with_dialect(dialect)
+            .unwrap();
+        assert_eq!(deferred, explicit);
+        assert_eq!(deferred.1, [Value::BigInt(0), Value::BigInt(4)]);
+    }
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let conn = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE teams(id INTEGER PRIMARY KEY)",
+                "CREATE TABLE scores(id INTEGER PRIMARY KEY, team_id INTEGER, points INTEGER)",
+                "INSERT INTO teams VALUES (1),(2),(3)",
+                "INSERT INTO scores VALUES (1,1,6),(2,1,7),(3,2,2)",
+            ] {
+                ok(conn.execute(&cx, sql, &[]).await);
+            }
+            assert_eq!(
+                ok(outer(matching().into_exists())
+                    .values::<i64>(&cx, &conn)
+                    .await),
+                [1]
+            );
+            assert_eq!(
+                ok(outer(matching().into_not_exists())
+                    .values::<i64>(&cx, &conn)
+                    .await),
+                [2, 3]
+            );
+            assert_eq!(
+                ok(outer(
+                    matching()
+                        .offset(1)
+                        .into_not_exists_with_dialect(Dialect::Sqlite)
+                )
+                .values::<i64>(&cx, &conn)
+                .await),
+                [1, 2, 3]
+            );
+        });
+}
+
+#[test]
+fn bound_scalar_subqueries_keep_correlation_and_parameters_in_projection_order() {
+    let total = || {
+        select!(Score)
+            .filter(Expr::col("team_id").eq(Expr::qualified("teams", "id")))
+            .filter(Expr::col("points").gt(1_i64))
+            .into_scalar(Expr::col("points").sum().add(2_i64))
+    };
+    let query = || {
+        select!(Team)
+            .filter(Expr::col("id").gt(0_i64))
+            .order_by(Expr::col("id").asc())
+            .project("label", Expr::lit("team"))
+            .project("total", total())
+    };
+    for dialect in [Dialect::Sqlite, Dialect::Mysql, Dialect::Postgres] {
+        let (sql, params) = query().build_with_dialect(dialect).unwrap();
+        assert_eq!(
+            params,
+            [
+                Value::Text("team".into()),
+                Value::BigInt(2),
+                Value::BigInt(1),
+                Value::BigInt(0)
+            ]
+        );
+        if dialect == Dialect::Postgres {
+            assert!(
+                sql.contains("$1 AS")
+                    && sql.contains(" + $2")
+                    && sql.contains(" > $3")
+                    && sql.contains(" > $4"),
+                "{sql}"
+            );
+        }
+    }
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let conn = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE teams(id INTEGER PRIMARY KEY)",
+                "CREATE TABLE scores(id INTEGER PRIMARY KEY, team_id INTEGER, points INTEGER)",
+                "INSERT INTO teams VALUES(1),(2)",
+                "INSERT INTO scores VALUES(1,1,9),(2,1,1)",
+            ] {
+                ok(conn.execute(&cx, sql, &[]).await);
+            }
+            let rows = ok(query().all(&cx, &conn).await);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.get_named::<Option<i64>>("total").unwrap())
+                    .collect::<Vec<_>>(),
+                [Some(11), None]
+            );
+            let filtered = select!(Team)
+                .filter(total().gt(10_i64))
+                .project("id", Expr::col("id"));
+            assert_eq!(ok(filtered.values::<i64>(&cx, &conn).await), [1]);
+        });
+}

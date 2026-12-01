@@ -190,6 +190,53 @@ fn allocate_eager_alias(
     }
 }
 
+/// A model query embedded as a scalar value or a parent-identity existence check.
+/// The outer statement supplies its dialect when it renders the expression.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct ModelSubquery {
+    query: SelectQuery,
+    includes: Vec<IncludePath>,
+    value: Option<Expr>,
+    render: fn(&Self, Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)>,
+}
+
+impl ModelSubquery {
+    pub(crate) fn build(&self, dialect: Dialect) -> (String, Vec<Value>) {
+        (self.render)(self, dialect).expect("invalid eager-loading metadata in model subquery")
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn render_model<M: Model>(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        let q = &self.query;
+        let select = Select::<M> {
+            columns: q.columns.clone(),
+            aliased_projection: Vec::new(),
+            where_clause: q.where_clause.clone(),
+            order_by: q.order_by.clone(),
+            joins: q.joins.clone(),
+            limit: q.limit,
+            offset: q.offset,
+            group_by: q.group_by.clone(),
+            having: q.having.clone(),
+            distinct: q.distinct,
+            for_update: q.for_update,
+            eager_loader: Some(EagerLoader::from_paths(self.includes.clone())),
+            _marker: PhantomData,
+        };
+        if let Some(expr) = &self.value {
+            select
+                .project("__value", expr.clone())
+                .build_with_dialect(dialect)
+        } else {
+            select.eager_exists_sql(dialect)
+        }
+    }
+}
+
 /// A SELECT query builder.
 ///
 /// Provides a fluent API for building SELECT queries with
@@ -1308,7 +1355,7 @@ impl<M: Model> Select<M> {
     /// // Generates: SELECT * FROM customers WHERE EXISTS (SELECT 1 FROM orders WHERE orders.customer_id = customers.id)
     /// ```
     pub fn into_exists(self) -> Expr {
-        Expr::exists_query(self.into_query())
+        self.exists_expression(false)
     }
 
     /// Convert this SELECT query to an EXISTS expression using a specific dialect.
@@ -1316,8 +1363,8 @@ impl<M: Model> Select<M> {
     /// Use this when embedding the EXISTS in a query for a non-default dialect.
     pub fn into_exists_with_dialect(self, dialect: Dialect) -> Expr {
         let (sql, params) = self
-            .into_query()
-            .build_exists_subquery_with_dialect(dialect);
+            .exists_sql(dialect)
+            .expect("invalid eager-loading metadata in model subquery");
         Expr::exists(sql, params)
     }
 
@@ -1342,15 +1389,53 @@ impl<M: Model> Select<M> {
     /// // Generates: SELECT * FROM customers WHERE NOT EXISTS (SELECT 1 FROM orders WHERE orders.customer_id = customers.id)
     /// ```
     pub fn into_not_exists(self) -> Expr {
-        Expr::not_exists_query(self.into_query())
+        self.exists_expression(true)
     }
 
     /// Convert this SELECT query to a NOT EXISTS expression using a specific dialect.
     pub fn into_not_exists_with_dialect(self, dialect: Dialect) -> Expr {
         let (sql, params) = self
-            .into_query()
-            .build_exists_subquery_with_dialect(dialect);
+            .exists_sql(dialect)
+            .expect("invalid eager-loading metadata in model subquery");
         Expr::not_exists(sql, params)
+    }
+
+    fn exists_expression(self, negated: bool) -> Expr {
+        if self.has_eager_includes() {
+            return Expr::EagerExists {
+                subquery: Box::new(self.model_subquery(None)),
+                negated,
+            };
+        }
+        Expr::ExistsQuery {
+            subquery: Box::new(self.into_query()),
+            negated,
+        }
+    }
+
+    /// Embed a one-column SELECT as a scalar expression. Use an aggregate
+    /// or a unique predicate, or apply an ordered LIMIT 1, to select one row.
+    /// An empty result is SQL NULL. Filters, included relationship joins and
+    /// expression parameters use the dialect of the enclosing statement.
+    ///
+    /// # Panics
+    ///
+    /// Rendering the expression panics for invalid relationship metadata.
+    pub fn into_scalar(self, expression: Expr) -> Expr {
+        Expr::ModelScalar(Box::new(self.model_subquery(Some(expression))))
+    }
+
+    fn model_subquery(self, value: Option<Expr>) -> ModelSubquery {
+        let includes = self
+            .eager_loader
+            .as_ref()
+            .map_or_else(Vec::new, |loader| loader.includes().to_vec());
+        ModelSubquery {
+            includes,
+            value,
+            query: self.into_unscoped_query(),
+            render: ModelSubquery::render_model::<M>,
+        }
     }
 
     /// Convert this SELECT into a LATERAL JOIN.
@@ -1403,6 +1488,12 @@ impl<M: Model> Select<M> {
     /// in another statement (`Expr::in_query`, `Expr::exists_query`, lateral
     /// joins). The subquery is rendered when the enclosing statement is.
     pub fn into_query(self) -> SelectQuery {
+        let mut query = self.into_unscoped_query();
+        (query.joins, query.where_clause) = Self::model_scope(query.joins, query.where_clause);
+        query
+    }
+
+    fn into_unscoped_query(self) -> SelectQuery {
         let Select {
             columns,
             // Polymorphic projections are not meaningful inside a subquery.
@@ -1419,8 +1510,6 @@ impl<M: Model> Select<M> {
             eager_loader: _,
             _marker: _,
         } = self;
-
-        let (joins, where_clause) = Self::model_scope(joins, where_clause);
 
         SelectQuery {
             table: M::TABLE_NAME.to_string(),
@@ -1631,25 +1720,37 @@ impl<M: Model> Select<M> {
         })
     }
 
+    #[allow(clippy::result_large_err)]
+    fn eager_exists_sql(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        let (select, params) = self.eager_identity_select(dialect)?;
+        if self.offset.is_some() {
+            // Keep DISTINCT below EXISTS: SQLite otherwise applies OFFSET to duplicate join rows.
+            Ok((format!("SELECT 1 FROM ({select}) AS exists_rows"), params))
+        } else {
+            Ok((select, params))
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn exists_sql(self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        if self.has_eager_includes() {
+            self.eager_exists_sql(dialect)
+        } else {
+            Ok(self
+                .into_query()
+                .build_exists_subquery_with_dialect(dialect))
+        }
+    }
+
     /// Check whether this SELECT returns a row, including LIMIT and OFFSET.
     pub async fn exists<C: Connection>(
         self,
         cx: &Cx,
         conn: &C,
     ) -> Outcome<bool, sqlmodel_core::Error> {
-        let (select, params) = if self.has_eager_includes() {
-            match self.eager_identity_select(conn.dialect()) {
-                Ok((select, params)) if self.offset.is_some() => {
-                    // Keep DISTINCT below EXISTS: SQLite can otherwise drop
-                    // it and apply OFFSET to duplicate joined rows.
-                    (format!("SELECT 1 FROM ({select}) AS exists_rows"), params)
-                }
-                Ok(query) => query,
-                Err(error) => return Outcome::Err(error),
-            }
-        } else {
-            self.into_query()
-                .build_exists_subquery_with_dialect(conn.dialect())
+        let (select, params) = match self.exists_sql(conn.dialect()) {
+            Ok(query) => query,
+            Err(error) => return Outcome::Err(error),
         };
         let sql = format!("SELECT EXISTS ({select})");
         let row = conn.query_one(cx, &sql, &params).await;

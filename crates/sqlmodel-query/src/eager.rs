@@ -62,6 +62,13 @@ impl<T: Model> EagerLoader<T> {
         }
     }
 
+    pub(crate) fn from_paths(includes: Vec<IncludePath>) -> Self {
+        Self {
+            includes,
+            _marker: PhantomData,
+        }
+    }
+
     /// Include a relationship in eager loading.
     ///
     /// # Example
