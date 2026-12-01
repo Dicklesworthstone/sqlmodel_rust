@@ -22,8 +22,13 @@ impl DdlGenerator for SqliteDdlGenerator {
         tracing::debug!(dialect = "sqlite", op = ?op, "Generating DDL");
 
         let statements = match op {
-            SchemaOperation::AlterCheckConstraints { table_info, remove, add } => {
-                let Some(checks) = crate::diff::check_constraints_after(table_info, remove, add) else {
+            SchemaOperation::AlterCheckConstraints {
+                table_info,
+                remove,
+                add,
+            } => {
+                let Some(checks) = crate::diff::check_constraints_after(table_info, remove, add)
+                else {
                     return vec![super::UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
                 };
                 if remove.is_empty() && add.is_empty() {
@@ -31,7 +36,10 @@ impl DdlGenerator for SqliteDdlGenerator {
                 }
                 let mut updated = table_info.clone();
                 updated.check_constraints = checks;
-                let replacement = format!("__sqlmodel_new_{}_checks", sanitize_temp_ident(&updated.name));
+                let replacement = format!(
+                    "__sqlmodel_new_{}_checks",
+                    sanitize_temp_ident(&updated.name)
+                );
                 sqlite_recreate_with_cast(table_info, &updated, &replacement, None)
             }
             SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => {

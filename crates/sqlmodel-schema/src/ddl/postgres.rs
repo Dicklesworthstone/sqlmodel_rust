@@ -54,9 +54,11 @@ impl DdlGenerator for PostgresDdlGenerator {
         tracing::debug!(dialect = "postgres", op = ?op, "Generating DDL");
 
         let statements = match op {
-            SchemaOperation::AlterCheckConstraints { table_info, remove, add } => {
-                super::alter_check_constraints(table_info, remove, add, Dialect::Postgres)
-            }
+            SchemaOperation::AlterCheckConstraints {
+                table_info,
+                remove,
+                add,
+            } => super::alter_check_constraints(table_info, remove, add, Dialect::Postgres),
             SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => {
                 vec![super::UNSUPPORTED_SQLITE_GENERATED_KEY.to_owned()]
             }

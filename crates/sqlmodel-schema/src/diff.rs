@@ -406,7 +406,11 @@ impl SchemaOperation {
                     constraint: constraint.clone(),
                     table_info: self.table_info_after(),
                 }),
-            SchemaOperation::AlterCheckConstraints { table_info, remove, add } => {
+            SchemaOperation::AlterCheckConstraints {
+                table_info,
+                remove,
+                add,
+            } => {
                 check_constraints_after(table_info, remove, add)?;
                 Some(Self::AlterCheckConstraints {
                     table_info: self.table_info_after()?,
@@ -1259,12 +1263,23 @@ fn check_expression_signature(
 ) -> Vec<String> {
     let expression = crate::ddl::model_check_expression(expression);
     if expression.contains(['\\', '$'])
-        || (dialect != Dialect::Sqlite && expression.contains("/*"))
-        || (dialect == Dialect::Mysql && (expression.contains("--") || expression.contains('#')))
+        || expression.contains("/*")
+        || expression.contains("--")
+        || (dialect == Dialect::Mysql && expression.contains('#'))
     {
         return vec![format!("raw:{expression}")];
     }
-    let mut tokens: Vec<String> = crate::introspect::expression_tokens(expression, dialect)
+    let lexical: Vec<_> = crate::introspect::expression_tokens(expression, dialect).collect();
+    let operator = |token: &str| token.len() == 1 && "+-*/<>=~!@#%^&|?:".contains(token);
+    if lexical.windows(2).any(|pair| {
+        operator(pair[0].1) && operator(pair[1].1) && pair[0].0 + pair[0].1.len() != pair[1].0
+    }) {
+        // User-defined PostgreSQL operators retain their token boundaries:
+        // `qty ++ 1` need not mean the same thing as `qty + +1`.
+        return vec![format!("raw:{expression}")];
+    }
+    let mut tokens: Vec<String> = lexical
+        .into_iter()
         .map(|(_, token)| {
             let quoted = token.starts_with(['"', '`', '[']);
             let column_quote = match dialect {
@@ -1280,7 +1295,39 @@ fn check_expression_signature(
             let identifier = token
                 .chars()
                 .next()
-                .is_some_and(|ch| ch.is_alphabetic() || ch == '_');
+                .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+                && !matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "true"
+                        | "false"
+                        | "null"
+                        | "current_date"
+                        | "current_time"
+                        | "current_timestamp"
+                        | "current_user"
+                        | "current_role"
+                        | "session_user"
+                        | "user"
+                        | "localtime"
+                        | "localtimestamp"
+                        | "current_schema"
+                        | "current_catalog"
+                        | "utc_date"
+                        | "utc_time"
+                        | "utc_timestamp"
+                        | "and"
+                        | "or"
+                        | "not"
+                        | "between"
+                        | "case"
+                        | "select"
+                        | "xor"
+                );
+            // SQLite resolves TRUE/FALSE to a column when that column exists;
+            // native databases treat their unquoted forms as boolean values.
+            let identifier = identifier
+                || (dialect == Dialect::Sqlite
+                    && (token.eq_ignore_ascii_case("true") || token.eq_ignore_ascii_case("false")));
             let name = if dialect == Dialect::Postgres && !quoted {
                 name.to_ascii_lowercase()
             } else {
@@ -1323,11 +1370,86 @@ fn check_expression_signature(
         tokens.remove(0);
         tokens.pop();
     }
-    if dialect == Dialect::Postgres {
-        normalize_postgres_text_check(&tokens, columns).unwrap_or(tokens)
-    } else {
-        tokens
+    if tokens
+        .iter()
+        .any(|token| matches!(token.as_str(), "between" | "case" | "select" | "xor"))
+    {
+        return tokens;
     }
+    check_boolean_signature(&tokens, columns, dialect, 0)
+}
+
+/// Normalize only AND/OR precedence and redundant whole-operand grouping.
+/// Arithmetic, custom operators and non-text casts stay opaque operands.
+fn check_boolean_signature(
+    mut tokens: &[String],
+    columns: &[ColumnInfo],
+    dialect: Dialect,
+    nesting: usize,
+) -> Vec<String> {
+    while tokens.first().is_some_and(|token| token == "(")
+        && tokens.last().is_some_and(|token| token == ")")
+    {
+        let mut depth = 0_i64;
+        let wraps_all = tokens.iter().enumerate().all(|(index, token)| {
+            match token.as_str() {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+            depth > 0 || (depth == 0 && index + 1 == tokens.len())
+        });
+        if !wraps_all || tokens.len() < 2 {
+            break;
+        }
+        tokens = &tokens[1..tokens.len() - 1];
+    }
+    // Bound recursion for unusually large user-provided expressions. Beyond
+    // this limit an exact operand comparison is conservative.
+    if nesting < 64 {
+        for operator in ["or", "and"] {
+            let mut depth = 0_i64;
+            let mut boundaries = Vec::new();
+            for (index, token) in tokens.iter().enumerate() {
+                match token.as_str() {
+                    "(" | "[" => depth += 1,
+                    ")" | "]" => depth -= 1,
+                    token if depth == 0 && token == operator => boundaries.push(index),
+                    _ => {}
+                }
+            }
+            if boundaries.is_empty()
+                || boundaries[0] == 0
+                || boundaries.last() == Some(&(tokens.len() - 1))
+            {
+                continue;
+            }
+            let marker = format!("boolean:{operator}");
+            let mut key = vec![marker.clone()];
+            let mut start = 0;
+            for end in boundaries.into_iter().chain(std::iter::once(tokens.len())) {
+                let child =
+                    check_boolean_signature(&tokens[start..end], columns, dialect, nesting + 1);
+                if child.first() == Some(&marker) {
+                    key.extend(child.into_iter().skip(1));
+                } else {
+                    key.push("begin".into());
+                    key.extend(child);
+                    key.push("end".into());
+                }
+                start = end + 1;
+            }
+            return key;
+        }
+    }
+    let operand = if dialect == Dialect::Postgres {
+        normalize_postgres_text_check(tokens, columns).unwrap_or_else(|| tokens.to_vec())
+    } else {
+        tokens.to_vec()
+    };
+    std::iter::once("operand".to_owned())
+        .chain(operand)
+        .collect()
 }
 
 /// PostgreSQL deparses a text literal with an explicit ::text cast and an IN
@@ -1341,8 +1463,7 @@ fn normalize_postgres_text_check(tokens: &[String], columns: &[ColumnInfo]) -> O
                 field.parsed_type.base_type.as_str(),
                 "TEXT" | "VARCHAR" | "CHARACTER VARYING"
             )
-    })
-    {
+    }) {
         return None;
     }
     let literal = |value: &[String]| -> Option<String> {
@@ -1351,10 +1472,7 @@ fn normalize_postgres_text_check(tokens: &[String], columns: &[ColumnInfo]) -> O
             return None;
         }
         if value.len() == 1
-            || (value.len() == 4
-                && value[1] == ":"
-                && value[2] == ":"
-                && value[3] == "text")
+            || (value.len() == 4 && value[1] == ":" && value[2] == ":" && value[3] == "text")
         {
             Some(token.clone())
         } else {
@@ -1413,10 +1531,12 @@ fn diff_check_constraints(
         .iter()
         .map(|signature| {
             !changed_columns.is_empty()
-                && (signature.first().is_some_and(|token| token.starts_with("raw:"))
-                    || changed_columns.iter().any(|column| {
-                        signature.contains(&format!("column:{column}"))
-                    }))
+                && (signature
+                    .first()
+                    .is_some_and(|token| token.starts_with("raw:"))
+                    || changed_columns
+                        .iter()
+                        .any(|column| signature.contains(&format!("column:{column}"))))
         })
         .collect();
     let mut add = Vec::new();
@@ -1426,9 +1546,35 @@ fn diff_check_constraints(
         .chain(&expected.check_constraints)
         .filter_map(|check| check.name.as_ref())
         .map(|name| {
-            if dialect == Dialect::Mysql { name.to_ascii_lowercase() } else { name.clone() }
+            if dialect == Dialect::Mysql {
+                name.to_ascii_lowercase()
+            } else {
+                name.clone()
+            }
         })
         .collect();
+    // MySQL has separate constraint namespaces, making DROP CONSTRAINT
+    // ambiguous when a CHECK shares a name with a foreign/unique key.
+    for table in [current, expected] {
+        for name in table
+            .foreign_keys
+            .iter()
+            .filter_map(|key| key.name.as_ref())
+            .chain(
+                table
+                    .unique_constraints
+                    .iter()
+                    .filter_map(|key| key.name.as_ref()),
+            )
+            .chain(table.indexes.iter().map(|index| &index.name))
+        {
+            used_names.insert(if dialect == Dialect::Mysql {
+                name.to_ascii_lowercase()
+            } else {
+                name.clone()
+            });
+        }
+    }
     // Explicit names own their catalog identities, even when their expression
     // changes. Anonymous expectations may consume only unreserved checks.
     let reserved_names: HashSet<String> = expected
@@ -1436,7 +1582,11 @@ fn diff_check_constraints(
         .iter()
         .filter_map(|check| check.name.as_ref())
         .map(|name| {
-            if dialect == Dialect::Mysql { name.to_ascii_lowercase() } else { name.clone() }
+            if dialect == Dialect::Mysql {
+                name.to_ascii_lowercase()
+            } else {
+                name.clone()
+            }
         })
         .collect();
     let mut expected_checks: Vec<_> = expected.check_constraints.iter().enumerate().collect();
@@ -2476,12 +2626,18 @@ mod tests {
             let mut current = DatabaseSchema::new(dialect);
             current.tables.insert(table.name.clone(), table);
             let mut expected = current.clone();
-            expected.tables.get_mut("inventory").unwrap().check_constraints = vec![CheckConstraintInfo {
+            expected
+                .tables
+                .get_mut("inventory")
+                .unwrap()
+                .check_constraints = vec![CheckConstraintInfo {
                 name: None,
                 expression: "qty >= 5".into(),
             }];
             let operations = schema_diff(&current, &expected).operations;
-            let [SchemaOperation::AlterCheckConstraints { remove, add, .. }] = operations.as_slice() else {
+            let [SchemaOperation::AlterCheckConstraints { remove, add, .. }] =
+                operations.as_slice()
+            else {
                 panic!("CHECK drift was lost: {operations:?}");
             };
             assert_eq!(remove[0].name.as_deref(), Some("original_qty"));
@@ -2494,7 +2650,11 @@ mod tests {
                 (ddl.generate_all(&operations), "qty >= 5"),
                 (ddl.generate_rollback(&operations), "qty >= 0"),
             ] {
-                assert!(statements.iter().any(|sql| sql.contains(&format!("CHECK ({expression})"))));
+                assert!(
+                    statements
+                        .iter()
+                        .any(|sql| sql.contains(&format!("CHECK ({expression})")))
+                );
                 if dialect != Dialect::Sqlite {
                     assert_eq!(statements.len(), 1);
                     assert!(statements[0].contains("DROP CONSTRAINT"));
@@ -2507,23 +2667,48 @@ mod tests {
             migrated.tables.insert("inventory".into(), actual);
             assert!(schema_diff(&migrated, &expected).is_empty());
             let original = operations[0].inverse().unwrap().table_info_after().unwrap();
-            assert_eq!(original.check_constraints, current.tables["inventory"].check_constraints);
+            assert_eq!(
+                original.check_constraints,
+                current.tables["inventory"].check_constraints
+            );
 
-            expected.tables.get_mut("inventory").unwrap().check_constraints.clear();
+            expected
+                .tables
+                .get_mut("inventory")
+                .unwrap()
+                .check_constraints
+                .clear();
             let remove_all = schema_diff(&current, &expected).operations;
-            assert!(remove_all[0].table_info_after().unwrap().check_constraints.is_empty());
-            assert!(ddl.generate_rollback(&remove_all).iter().any(|sql| sql.contains("qty >= 0")));
+            assert!(
+                remove_all[0]
+                    .table_info_after()
+                    .unwrap()
+                    .check_constraints
+                    .is_empty()
+            );
+            assert!(
+                ddl.generate_rollback(&remove_all)
+                    .iter()
+                    .any(|sql| sql.contains("qty >= 0"))
+            );
         }
     }
 
     #[test]
     fn check_matching_keeps_literal_case_grouping_and_constraint_multiplicity() {
         for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
-            let mut table = make_table("inventory", vec![
-                make_column("qty", "INTEGER", false),
-                make_column("label", "TEXT", false),
-            ]);
-            let quoted = if dialect == Dialect::Mysql { "`qty`" } else { "\"qty\"" };
+            let mut table = make_table(
+                "inventory",
+                vec![
+                    make_column("qty", "INTEGER", false),
+                    make_column("label", "TEXT", false),
+                ],
+            );
+            let quoted = if dialect == Dialect::Mysql {
+                "`qty`"
+            } else {
+                "\"qty\""
+            };
             table.check_constraints = vec![CheckConstraintInfo {
                 name: Some("catalog_name".into()),
                 expression: format!("(({quoted} >= 0))"),
@@ -2531,7 +2716,11 @@ mod tests {
             let mut current = DatabaseSchema::new(dialect);
             current.tables.insert("inventory".into(), table);
             let mut expected = current.clone();
-            expected.tables.get_mut("inventory").unwrap().check_constraints = vec![CheckConstraintInfo {
+            expected
+                .tables
+                .get_mut("inventory")
+                .unwrap()
+                .check_constraints = vec![CheckConstraintInfo {
                 name: None,
                 expression: "qty>=0".into(),
             }];
@@ -2540,15 +2729,28 @@ mod tests {
             for (left, right) in [
                 ("label = 'Active'", "label = 'active'"),
                 ("label = 'a b'", "label = 'ab'"),
-                ("(qty > 0 OR qty < -10) AND label = 'x'", "qty > 0 OR (qty < -10 AND label = 'x')"),
+                (
+                    "(qty > 0 OR qty < -10) AND label = 'x'",
+                    "qty > 0 OR (qty < -10 AND label = 'x')",
+                ),
                 ("'qty' = 'qty'", "qty = qty"),
             ] {
-                assert_ne!(check_expression_signature(left, columns, dialect), check_expression_signature(right, columns, dialect));
+                assert_ne!(
+                    check_expression_signature(left, columns, dialect),
+                    check_expression_signature(right, columns, dialect)
+                );
             }
             let duplicate = expected.tables["inventory"].check_constraints[0].clone();
-            expected.tables.get_mut("inventory").unwrap().check_constraints.push(duplicate);
+            expected
+                .tables
+                .get_mut("inventory")
+                .unwrap()
+                .check_constraints
+                .push(duplicate);
             let changes = schema_diff(&current, &expected);
-            assert!(matches!(changes.operations.as_slice(), [SchemaOperation::AlterCheckConstraints { remove, add, .. }] if remove.is_empty() && add.len() == 1));
+            assert!(
+                matches!(changes.operations.as_slice(), [SchemaOperation::AlterCheckConstraints { remove, add, .. }] if remove.is_empty() && add.len() == 1)
+            );
         }
     }
 
@@ -2557,23 +2759,54 @@ mod tests {
         for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
             let mut table = make_table("inventory", vec![make_column("qty", "INTEGER", false)]);
             table.check_constraints = vec![
-                CheckConstraintInfo { name: Some("check_a".into()), expression: "qty >= 0".into() },
-                CheckConstraintInfo { name: Some("check_b".into()), expression: "qty >= 0".into() },
+                CheckConstraintInfo {
+                    name: Some("check_a".into()),
+                    expression: "qty >= 0".into(),
+                },
+                CheckConstraintInfo {
+                    name: Some("check_b".into()),
+                    expression: "qty >= 0".into(),
+                },
             ];
             let mut current = DatabaseSchema::new(dialect);
             current.tables.insert(table.name.clone(), table);
             let mut expected = current.clone();
-            expected.tables.get_mut("inventory").unwrap().check_constraints = vec![
-                CheckConstraintInfo { name: None, expression: "qty >= 0".into() },
-                CheckConstraintInfo { name: Some("check_a".into()), expression: "qty >= 0".into() },
+            expected
+                .tables
+                .get_mut("inventory")
+                .unwrap()
+                .check_constraints = vec![
+                CheckConstraintInfo {
+                    name: None,
+                    expression: "qty >= 0".into(),
+                },
+                CheckConstraintInfo {
+                    name: Some("check_a".into()),
+                    expression: "qty >= 0".into(),
+                },
             ];
             if dialect == Dialect::Mysql {
-                expected.tables.get_mut("inventory").unwrap().check_constraints[1].name = Some("CHECK_A".into());
+                expected
+                    .tables
+                    .get_mut("inventory")
+                    .unwrap()
+                    .check_constraints[1]
+                    .name = Some("CHECK_A".into());
             }
             assert!(schema_diff(&current, &expected).is_empty());
 
-            current.tables.get_mut("inventory").unwrap().check_constraints.pop();
-            expected.tables.get_mut("inventory").unwrap().check_constraints[1].expression = "qty >= 5".into();
+            current
+                .tables
+                .get_mut("inventory")
+                .unwrap()
+                .check_constraints
+                .pop();
+            expected
+                .tables
+                .get_mut("inventory")
+                .unwrap()
+                .check_constraints[1]
+                .expression = "qty >= 5".into();
             let changes = schema_diff(&current, &expected);
             assert!(matches!(
                 changes.operations.as_slice(),
@@ -2590,12 +2823,130 @@ mod tests {
     }
 
     #[test]
+    fn generated_check_names_avoid_other_constraint_names() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let table = make_table("inventory", vec![make_column("qty", "INTEGER", false)]);
+            let mut current = DatabaseSchema::new(dialect);
+            current.tables.insert(table.name.clone(), table);
+            let check = CheckConstraintInfo {
+                name: None,
+                expression: "qty >= 0".into(),
+            };
+            let mut expected = current.clone();
+            expected
+                .tables
+                .get_mut("inventory")
+                .unwrap()
+                .check_constraints
+                .push(check.clone());
+            let initial = schema_diff(&current, &expected);
+            let SchemaOperation::AlterCheckConstraints { add, .. } = &initial.operations[0] else {
+                panic!("missing check")
+            };
+            let reserved = add[0].name.clone().unwrap();
+            current
+                .tables
+                .get_mut("inventory")
+                .unwrap()
+                .unique_constraints
+                .push(UniqueConstraintInfo {
+                    name: Some(reserved.clone()),
+                    columns: vec!["qty".into()],
+                    sqlite_key_collations: vec![],
+                });
+            let mut expected = current.clone();
+            expected
+                .tables
+                .get_mut("inventory")
+                .unwrap()
+                .check_constraints
+                .push(check);
+            let changes = schema_diff(&current, &expected);
+            let [SchemaOperation::AlterCheckConstraints { add, .. }] =
+                changes.operations.as_slice()
+            else {
+                panic!("unexpected operations")
+            };
+            assert_ne!(add[0].name.as_deref(), Some(reserved.as_str()));
+            assert!(add[0].name.as_ref().unwrap().len() <= 63);
+            assert!(
+                !crate::ddl::generator_for_dialect(dialect).generate_all(&changes.operations)[0]
+                    .contains("__sqlmodel_unsupported")
+            );
+        }
+    }
+
+    #[test]
+    fn check_signatures_preserve_operators_values_and_boolean_precedence() {
+        let columns = vec![
+            make_column("qty", "INTEGER", false),
+            make_column("label", "TEXT", false),
+        ];
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            for (source, catalog) in [
+                ("qty >= 0 AND qty <= 150", "(qty >= 0) AND (qty <= 150)"),
+                (
+                    "qty >= 0 AND (qty <= 150 AND label = 'x')",
+                    "(qty >= 0 AND qty <= 150) AND label = 'x'",
+                ),
+            ] {
+                assert_eq!(
+                    check_expression_signature(source, &columns, dialect),
+                    check_expression_signature(catalog, &columns, dialect)
+                );
+            }
+            for (left, right) in [
+                ("qty ++ 1 > 0", "qty + +1 > 0"),
+                (
+                    "qty > 1 OR (qty < 0 AND label = 'x')",
+                    "(qty > 1 OR qty < 0) AND label = 'x'",
+                ),
+                ("qty * (qty + 1) > 0", "qty * qty + 1 > 0"),
+            ] {
+                assert_ne!(
+                    check_expression_signature(left, &columns, dialect),
+                    check_expression_signature(right, &columns, dialect)
+                );
+            }
+        }
+        assert_eq!(
+            check_expression_signature("qty > 0 AND label = 'Active'", &columns, Dialect::Postgres),
+            check_expression_signature(
+                "(qty > 0) AND (label = 'Active'::text)",
+                &columns,
+                Dialect::Postgres
+            ),
+        );
+        let columns = vec![
+            make_column("true", "BOOLEAN", false),
+            make_column("current_role", "TEXT", false),
+        ];
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            for name in ["true", "current_role"] {
+                let quoted = format!("{} IS NOT NULL", dialect.quote_identifier(name));
+                let literal = format!("{name} IS NOT NULL");
+                assert_ne!(
+                    check_expression_signature(&quoted, &columns, dialect),
+                    check_expression_signature(&literal, &columns, dialect)
+                );
+            }
+        }
+        assert_eq!(
+            check_expression_signature("true IS NOT NULL", &columns, Dialect::Sqlite),
+            check_expression_signature("\"true\" IS NOT NULL", &columns, Dialect::Sqlite),
+        );
+    }
+
+    #[test]
     fn postgres_text_check_catalog_casts_and_in_arrays_reach_a_fixpoint() {
         let columns = vec![make_column("label", "TEXT", false)];
         for (source, catalog) in [
             ("label = 'Active'", "(\"label\" = 'Active'::text)"),
             ("label <> 'Inactive'", "label <> 'Inactive'::text"),
-            ("label IN ('Active','Inactive')", "label = ANY (ARRAY['Active'::text, 'Inactive'::text])"),
+            (
+                "label IN ('Active','Inactive')",
+                "label = ANY (ARRAY['Active'::text, 'Inactive'::text])",
+            ),
         ] {
             assert_eq!(
                 check_expression_signature(source, &columns, Dialect::Postgres),
@@ -2616,7 +2967,10 @@ mod tests {
     #[test]
     fn check_changes_surround_column_renames_and_refresh_sqlite_snapshots() {
         let mut table = make_table("inventory", vec![make_column("qty", "INTEGER", false)]);
-        table.check_constraints.push(CheckConstraintInfo { name: None, expression: "qty >= 0".into() });
+        table.check_constraints.push(CheckConstraintInfo {
+            name: None,
+            expression: "qty >= 0".into(),
+        });
         let mut current = DatabaseSchema::new(Dialect::Sqlite);
         current.tables.insert(table.name.clone(), table);
         let mut expected = current.clone();
@@ -2629,7 +2983,12 @@ mod tests {
             SchemaOperation::RenameColumn { .. },
             SchemaOperation::AlterCheckConstraints { remove, .. },
         ] if add.is_empty() && remove.is_empty()));
-        let last = changes.operations.last().unwrap().table_info_after().unwrap();
+        let last = changes
+            .operations
+            .last()
+            .unwrap()
+            .table_info_after()
+            .unwrap();
         assert_eq!(last.columns[0].name, "quantity");
         assert_eq!(last.check_constraints[0].expression, "quantity >= 0");
         let ddl = crate::ddl::generator_for_dialect(Dialect::Sqlite);
@@ -2641,10 +3000,13 @@ mod tests {
     #[test]
     fn mysql_checked_column_changes_preserve_validations_in_one_alter() {
         use crate::ddl::{UNSUPPORTED_CHECK_CONSTRAINTS, generator_for_dialect};
-        let mut table = make_table("inventory", vec![
-            make_column("qty", "INTEGER", false),
-            make_column("label", "TEXT", true),
-        ]);
+        let mut table = make_table(
+            "inventory",
+            vec![
+                make_column("qty", "INTEGER", false),
+                make_column("label", "TEXT", true),
+            ],
+        );
         table.check_constraints.push(CheckConstraintInfo {
             name: Some("valid_qty".into()),
             expression: "qty >= 0".into(),
@@ -2660,7 +3022,12 @@ mod tests {
         assert!(statements[0].contains("MODIFY COLUMN `label` TEXT NOT NULL"));
         assert!(!statements[0].contains("DROP CONSTRAINT"));
 
-        expected.tables.get_mut("inventory").unwrap().check_constraints[0].expression = "qty >= 5".into();
+        expected
+            .tables
+            .get_mut("inventory")
+            .unwrap()
+            .check_constraints[0]
+            .expression = "qty >= 5".into();
         let changes = schema_diff(&current, &expected);
         let statements = ddl.generate_all(&changes.operations);
         assert_eq!(statements.len(), 1);
@@ -2711,10 +3078,20 @@ mod tests {
         use crate::ddl::{UNSUPPORTED_CHECK_CONSTRAINTS, generator_for_dialect};
         for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
             let table = make_table("inventory", vec![make_column("qty", "INTEGER", false)]);
-            let missing = CheckConstraintInfo { name: Some("absent".into()), expression: "qty > 0".into() };
-            let operation = SchemaOperation::AlterCheckConstraints { table_info: table, remove: vec![missing], add: Vec::new() };
+            let missing = CheckConstraintInfo {
+                name: Some("absent".into()),
+                expression: "qty > 0".into(),
+            };
+            let operation = SchemaOperation::AlterCheckConstraints {
+                table_info: table,
+                remove: vec![missing],
+                add: Vec::new(),
+            };
             let ddl = generator_for_dialect(dialect);
-            assert_eq!(ddl.generate_all(&[SchemaOperation::DropTable("keep_me".into()), operation]), [UNSUPPORTED_CHECK_CONSTRAINTS]);
+            assert_eq!(
+                ddl.generate_all(&[SchemaOperation::DropTable("keep_me".into()), operation]),
+                [UNSUPPORTED_CHECK_CONSTRAINTS]
+            );
         }
     }
 

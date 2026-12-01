@@ -193,6 +193,10 @@ pub struct UniqueConstraintInfo {
 }
 
 /// Check constraint information.
+///
+/// This represents ordinary validated, locally declared, enforced CHECKs.
+/// Native introspection rejects validation, inheritance or enforcement
+/// attributes that cannot be preserved by this representation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckConstraintInfo {
     /// Constraint name
@@ -982,6 +986,10 @@ impl Introspector {
     ) -> Outcome<Vec<CheckConstraintInfo>, Error> {
         let sql = "SELECT
                        c.conname AS constraint_name,
+                       CASE WHEN c.convalidated AND NOT c.connoinherit
+                            AND c.conislocal AND c.coninhcount = 0
+                            AND COALESCE((to_jsonb(c)->>'conenforced')::boolean, true)
+                            THEN 'YES' ELSE 'NO' END AS supported,
                        pg_get_expr(c.conbin, c.conrelid, true) AS constraint_definition
                    FROM pg_constraint c
                    JOIN pg_class t ON t.oid = c.conrelid
@@ -1001,25 +1009,10 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let checks = rows
-            .iter()
-            .filter_map(|row| {
-                let definition = row.get_named::<String>("constraint_definition").ok()?;
-                let expression = normalize_check_expression(&definition);
-                if expression.is_empty() {
-                    return None;
-                }
-                Some(CheckConstraintInfo {
-                    name: row
-                        .get_named::<String>("constraint_name")
-                        .ok()
-                        .filter(|s| !s.is_empty()),
-                    expression,
-                })
-            })
-            .collect();
-
-        Outcome::Ok(checks)
+        match decode_native_checks(&rows, "constraint_definition") {
+            Ok(checks) => Outcome::Ok(checks),
+            Err(error) => Outcome::Err(error),
+        }
     }
 
     async fn mysql_check_constraints<C: Connection>(
@@ -1028,20 +1021,42 @@ impl Introspector {
         conn: &C,
         table_name: &str,
     ) -> Outcome<Vec<CheckConstraintInfo>, Error> {
-        let sql = "SELECT
-                 tc.CONSTRAINT_NAME AS constraint_name,
-                 cc.CHECK_CLAUSE AS check_clause
-             FROM information_schema.TABLE_CONSTRAINTS tc
-             JOIN information_schema.CHECK_CONSTRAINTS cc
-               ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA
-              AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
-             WHERE tc.CONSTRAINT_TYPE = 'CHECK'
-               AND tc.TABLE_NAME = ?
-               AND tc.TABLE_SCHEMA = COALESCE(?, DATABASE())
-             ORDER BY tc.CONSTRAINT_NAME";
+        // MySQL records per-constraint ENFORCED; MariaDB has no such column
+        // and instead includes TABLE_NAME in CHECK_CONSTRAINTS. Discover the
+        // catalog shape without issuing unsupported SQL on either server.
+        let capability_sql = "SELECT TABLE_NAME AS catalog_table, COLUMN_NAME AS catalog_column
+            FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'information_schema'
+              AND ((TABLE_NAME = 'TABLE_CONSTRAINTS' AND COLUMN_NAME = 'ENFORCED')
+                OR (TABLE_NAME = 'CHECK_CONSTRAINTS' AND COLUMN_NAME = 'TABLE_NAME'))";
+        let capabilities = match conn.query(cx, capability_sql, &[]).await {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        let mut has_enforced = false;
+        let mut has_table_name = false;
+        for row in capabilities {
+            let (table, column) = match (
+                row.get_named::<String>("catalog_table"),
+                row.get_named::<String>("catalog_column"),
+            ) {
+                (Ok(table), Ok(column)) => (table, column),
+                (Err(error), _) | (_, Err(error)) => return Outcome::Err(error),
+            };
+            has_enforced |= table.eq_ignore_ascii_case("TABLE_CONSTRAINTS")
+                && column.eq_ignore_ascii_case("ENFORCED");
+            has_table_name |= table.eq_ignore_ascii_case("CHECK_CONSTRAINTS")
+                && column.eq_ignore_ascii_case("TABLE_NAME");
+        }
+        let Some(sql) = mysql_check_catalog_sql(has_enforced, has_table_name) else {
+            return Outcome::Err(Error::Custom(
+                "Cannot verify CHECK enforcement for this database catalog; an explicit migration is required".into(),
+            ));
+        };
 
         let rows = match conn
-            .query(cx, sql, &native_table_params(table_name, self.dialect))
+            .query(cx, &sql, &native_table_params(table_name, self.dialect))
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -1050,25 +1065,10 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let checks = rows
-            .iter()
-            .filter_map(|row| {
-                let definition = row.get_named::<String>("check_clause").ok()?;
-                let expression = normalize_check_expression(&definition);
-                if expression.is_empty() {
-                    return None;
-                }
-                Some(CheckConstraintInfo {
-                    name: row
-                        .get_named::<String>("constraint_name")
-                        .ok()
-                        .filter(|s| !s.is_empty()),
-                    expression,
-                })
-            })
-            .collect();
-
-        Outcome::Ok(checks)
+        match decode_native_checks(&rows, "check_clause") {
+            Ok(checks) => Outcome::Ok(checks),
+            Err(error) => Outcome::Err(error),
+        }
     }
 
     async fn table_comment<C: Connection>(
@@ -1778,6 +1778,58 @@ fn normalize_check_expression(definition: &str) -> String {
     crate::ddl::model_check_expression(definition).to_owned()
 }
 
+fn mysql_check_catalog_sql(has_enforced: bool, has_table_name: bool) -> Option<String> {
+    if !has_enforced && !has_table_name {
+        return None;
+    }
+    let supported = if has_enforced { "tc.ENFORCED" } else { "'YES'" };
+    let table_scope = if has_table_name {
+        "AND tc.TABLE_NAME = cc.TABLE_NAME"
+    } else {
+        ""
+    };
+    Some(format!(
+        "SELECT tc.CONSTRAINT_NAME AS constraint_name,
+                {supported} AS supported, cc.CHECK_CLAUSE AS check_clause
+         FROM information_schema.TABLE_CONSTRAINTS tc
+         JOIN information_schema.CHECK_CONSTRAINTS cc
+           ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA
+          AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME {table_scope}
+         WHERE tc.CONSTRAINT_TYPE = 'CHECK'
+           AND tc.TABLE_NAME = ?
+           AND tc.TABLE_SCHEMA = COALESCE(?, DATABASE())
+         ORDER BY tc.CONSTRAINT_NAME"
+    ))
+}
+
+fn decode_native_checks(
+    rows: &[sqlmodel_core::Row],
+    expression_column: &str,
+) -> Result<Vec<CheckConstraintInfo>, Error> {
+    rows.iter()
+        .map(|row| {
+            let name = row.get_named::<String>("constraint_name")?;
+            let supported = row.get_named::<String>("supported")?;
+            if supported != "YES" {
+                return Err(Error::Custom(format!(
+                    "CHECK constraint `{name}` has validation, inheritance or enforcement attributes that automatic migrations cannot preserve; use an explicit migration"
+                )));
+            }
+            let definition = row.get_named::<String>(expression_column)?;
+            let expression = normalize_check_expression(&definition);
+            if name.is_empty() || expression.is_empty() {
+                return Err(Error::Custom(
+                    "Database returned an incomplete CHECK constraint".into(),
+                ));
+            }
+            Ok(CheckConstraintInfo {
+                name: Some(name),
+                expression,
+            })
+        })
+        .collect()
+}
+
 /// SQLite omits constraint names. A single scalar can use the traditional
 /// fk_table_column fallback, but a second constraint on the same column must
 /// be addressable without dropping the first one during a rebuild.
@@ -2065,7 +2117,10 @@ pub(crate) fn sqlite_tokens(input: &str) -> impl Iterator<Item = (usize, &str)> 
     expression_tokens(input, Dialect::Sqlite)
 }
 
-pub(crate) fn expression_tokens(input: &str, dialect: Dialect) -> impl Iterator<Item = (usize, &str)> {
+pub(crate) fn expression_tokens(
+    input: &str,
+    dialect: Dialect,
+) -> impl Iterator<Item = (usize, &str)> {
     let bytes = input.as_bytes();
     let mut i = 0;
     std::iter::from_fn(move || {
@@ -2619,6 +2674,90 @@ mod tests {
                 Outcome::Err(_)
             ));
         }
+    }
+
+    #[test]
+    fn malformed_or_nondefault_native_checks_reject_the_complete_batch() {
+        use sqlmodel_core::{Row, Value};
+        let names = vec![
+            "constraint_name".into(),
+            "expression".into(),
+            "supported".into(),
+        ];
+        let valid = Row::new(
+            names.clone(),
+            vec![
+                Value::Text("floor".into()),
+                Value::Text("score >= 0".into()),
+                Value::Text("YES".into()),
+            ],
+        );
+        assert_eq!(
+            decode_native_checks(std::slice::from_ref(&valid), "expression")
+                .unwrap()
+                .len(),
+            1
+        );
+        for values in [
+            vec![
+                Value::Null,
+                Value::Text("score >= 0".into()),
+                Value::Text("YES".into()),
+            ],
+            vec![
+                Value::Text("floor".into()),
+                Value::Null,
+                Value::Text("YES".into()),
+            ],
+            vec![
+                Value::Text(String::new()),
+                Value::Text("score >= 0".into()),
+                Value::Text("YES".into()),
+            ],
+            vec![
+                Value::Text("floor".into()),
+                Value::Text(String::new()),
+                Value::Text("YES".into()),
+            ],
+            vec![
+                Value::Text("floor".into()),
+                Value::Text("score >= 0".into()),
+                Value::Null,
+            ],
+            vec![
+                Value::Text("floor".into()),
+                Value::Text("score >= 0".into()),
+                Value::Text("NO".into()),
+            ],
+            vec![
+                Value::Text("floor".into()),
+                Value::Text("score >= 0".into()),
+                Value::Text("UNKNOWN".into()),
+            ],
+        ] {
+            assert!(
+                decode_native_checks(
+                    &[valid.clone(), Row::new(names.clone(), values)],
+                    "expression"
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn check_catalog_queries_preserve_mysql_enforcement_and_mariadb_table_scope() {
+        let mysql = mysql_check_catalog_sql(true, false).unwrap();
+        assert!(mysql.contains("tc.ENFORCED AS supported"));
+        assert!(!mysql.contains("cc.TABLE_NAME"));
+        let mariadb = mysql_check_catalog_sql(false, true).unwrap();
+        assert!(mariadb.contains("'YES' AS supported"));
+        assert!(!mariadb.contains("tc.ENFORCED"));
+        assert!(mariadb.contains("AND tc.TABLE_NAME = cc.TABLE_NAME"));
+        let both = mysql_check_catalog_sql(true, true).unwrap();
+        assert!(both.contains("tc.ENFORCED AS supported"));
+        assert!(both.contains("AND tc.TABLE_NAME = cc.TABLE_NAME"));
+        assert!(mysql_check_catalog_sql(false, false).is_none());
     }
 
     #[test]

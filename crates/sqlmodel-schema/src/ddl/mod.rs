@@ -35,8 +35,8 @@ pub(crate) const UNSUPPORTED_PK_REORDER: &str =
 
 use crate::diff::{SchemaOperation, named_composite_keys};
 use crate::introspect::{
-    CheckConstraintInfo, ColumnInfo, Dialect, ForeignKeyInfo, IndexInfo, TableInfo, UniqueConstraintInfo,
-    quote_table_reference, resolve_table_reference,
+    CheckConstraintInfo, ColumnInfo, Dialect, ForeignKeyInfo, IndexInfo, TableInfo,
+    UniqueConstraintInfo, quote_table_reference, resolve_table_reference,
 };
 
 /// Generates DDL SQL statements from schema operations.
@@ -128,15 +128,23 @@ fn mysql_combined_check_change<G: DdlGenerator + ?Sized>(
     // definitions of the same column in one ALTER.
     let mut modified = std::collections::HashMap::new();
     for op in ops {
-        let Some(name) = modified_column_name(op) else { continue };
+        let Some(name) = modified_column_name(op) else {
+            continue;
+        };
         let Some(before) = source.column(name) else {
             return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
         };
-        let column = modified.entry(name.to_owned()).or_insert_with(|| before.clone());
+        let column = modified
+            .entry(name.to_owned())
+            .or_insert_with(|| before.clone());
         match op {
             SchemaOperation::AlterColumnType { to_type, .. } => column.sql_type.clone_from(to_type),
-            SchemaOperation::AlterColumnNullable { to_nullable, .. } => column.nullable = *to_nullable,
-            SchemaOperation::AlterColumnDefault { to_default, .. } => column.default.clone_from(to_default),
+            SchemaOperation::AlterColumnNullable { to_nullable, .. } => {
+                column.nullable = *to_nullable
+            }
+            SchemaOperation::AlterColumnDefault { to_default, .. } => {
+                column.default.clone_from(to_default)
+            }
             _ => {}
         }
     }
@@ -196,7 +204,12 @@ fn mysql_combined_check_change<G: DdlGenerator + ?Sized>(
 
 fn mysql_mixed_check_changes(ops: &[SchemaOperation]) -> bool {
     ops.iter().any(|check| {
-        let SchemaOperation::AlterCheckConstraints { table_info, remove, add } = check else {
+        let SchemaOperation::AlterCheckConstraints {
+            table_info,
+            remove,
+            add,
+        } = check
+        else {
             return false;
         };
         if remove.is_empty() && add.is_empty() {
@@ -219,13 +232,16 @@ fn mysql_mixed_check_changes(ops: &[SchemaOperation]) -> bool {
             ) {
                 return false;
             }
-            let Some((namespace, table)) = op.table().and_then(|table| {
-                crate::introspect::native_table_parts(table, Dialect::Mysql)
-            }) else {
+            let Some((namespace, table)) = op
+                .table()
+                .and_then(|table| crate::introspect::native_table_parts(table, Dialect::Mysql))
+            else {
                 return true;
             };
             table.eq_ignore_ascii_case(&check_table)
-                && namespace.as_deref().zip(check_namespace.as_deref())
+                && namespace
+                    .as_deref()
+                    .zip(check_namespace.as_deref())
                     .is_none_or(|(left, right)| left.eq_ignore_ascii_case(right))
         })
     })
@@ -285,24 +301,57 @@ fn alter_check_constraints(
     let Some(after) = crate::diff::check_constraints_after(table, remove, add) else {
         return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
     };
-    let mut names = std::collections::HashSet::new();
-    if remove
-        .iter()
-        .chain(add)
-        .any(|check| check.name.as_deref().is_none_or(str::is_empty))
-        || after
+    let canonical = |name: &str| {
+        if dialect == Dialect::Mysql {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_owned()
+        }
+    };
+    for checks in [table.check_constraints.as_slice(), after.as_slice()] {
+        let mut names = std::collections::HashSet::new();
+        for check in checks {
+            if model_check_expression(&check.expression).trim().is_empty() {
+                return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
+            }
+            if let Some(name) = &check.name
+                && (name.is_empty()
+                    || name.contains('\0')
+                    || (dialect == Dialect::Postgres && name.len() > 63)
+                    || (dialect == Dialect::Mysql && name.chars().count() > 64)
+                    || !names.insert(canonical(name)))
+            {
+                return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
+            }
+        }
+    }
+    for check in remove.iter().chain(add) {
+        let Some(name) = check.name.as_deref() else {
+            return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
+        };
+        // DROP CONSTRAINT is portable across PostgreSQL, MySQL and MariaDB,
+        // but an actual MySQL name shared by constraint types is ambiguous.
+        if table
+            .foreign_keys
             .iter()
-            .filter_map(|check| check.name.as_ref())
-            .any(|name| {
-                let canonical = if dialect == Dialect::Mysql {
-                    name.to_ascii_lowercase()
-                } else {
-                    name.clone()
-                };
-                !names.insert(canonical)
-            })
-    {
-        return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
+            .filter_map(|key| key.name.as_deref())
+            .chain(
+                table
+                    .unique_constraints
+                    .iter()
+                    .filter_map(|key| key.name.as_deref()),
+            )
+            .chain(
+                table
+                    .indexes
+                    .iter()
+                    .filter(|index| index.unique || index.primary)
+                    .map(|index| index.name.as_str()),
+            )
+            .any(|other| canonical(other) == canonical(name))
+        {
+            return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
+        }
     }
     let mut clauses = Vec::with_capacity(remove.len() + add.len());
     for check in remove {
@@ -311,7 +360,10 @@ fn alter_check_constraints(
     }
     for check in add {
         let name = quote_identifier(check.name.as_deref().expect("validated name"), dialect);
-        clauses.push(format!("ADD CONSTRAINT {name} CHECK ({})", check.expression));
+        clauses.push(format!(
+            "ADD CONSTRAINT {name} CHECK ({})",
+            check.expression
+        ));
     }
     if clauses.is_empty() {
         return Vec::new();
@@ -837,6 +889,112 @@ mod tests {
             sqlite_without_rowid: false,
             sqlite_inline_desc_pk: None,
         }
+    }
+
+    #[test]
+    fn invalid_or_ambiguous_native_check_names_refuse_before_other_statements() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let ddl = generator_for_dialect(dialect);
+            let table = make_table(
+                "checked",
+                vec![make_column("qty", "INTEGER", false)],
+                vec![],
+            );
+            let check = CheckConstraintInfo {
+                name: Some("floor".into()),
+                expression: "qty >= 0".into(),
+            };
+            for name in [
+                None,
+                Some(String::new()),
+                Some("bad\0name".into()),
+                Some("n".repeat(65)),
+            ] {
+                let mut added = check.clone();
+                added.name = name;
+                let op = SchemaOperation::AlterCheckConstraints {
+                    table_info: table.clone(),
+                    remove: vec![],
+                    add: vec![added],
+                };
+                assert_eq!(
+                    ddl.generate_all(&[SchemaOperation::DropTable("keep_me".into()), op]),
+                    [UNSUPPORTED_CHECK_CONSTRAINTS]
+                );
+            }
+            let mut duplicate = table.clone();
+            duplicate.check_constraints = vec![check.clone(), check.clone()];
+            let op = SchemaOperation::AlterCheckConstraints {
+                table_info: duplicate,
+                remove: vec![check.clone(), check.clone()],
+                add: vec![],
+            };
+            assert_eq!(
+                ddl.generate_all(&[SchemaOperation::DropTable("keep_me".into()), op]),
+                [UNSUPPORTED_CHECK_CONSTRAINTS]
+            );
+            let mut collision = table.clone();
+            collision.check_constraints.push(check.clone());
+            collision.unique_constraints.push(UniqueConstraintInfo {
+                name: Some("floor".into()),
+                columns: vec!["qty".into()],
+                sqlite_key_collations: vec![],
+            });
+            let op = SchemaOperation::AlterCheckConstraints {
+                table_info: collision,
+                remove: vec![check.clone()],
+                add: vec![],
+            };
+            assert_eq!(
+                ddl.generate_all(&[SchemaOperation::DropTable("keep_me".into()), op]),
+                [UNSUPPORTED_CHECK_CONSTRAINTS]
+            );
+            let mut unicode = check;
+            unicode.name = Some("é".repeat(32));
+            let op = SchemaOperation::AlterCheckConstraints {
+                table_info: table,
+                remove: vec![],
+                add: vec![unicode],
+            };
+            let sql = ddl.generate_all(&[op]);
+            assert_eq!(
+                sql == [UNSUPPORTED_CHECK_CONSTRAINTS],
+                dialect == Dialect::Postgres,
+                "PostgreSQL counts bytes; MySQL counts characters"
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_check_changes_preserve_duplicate_declarations_and_comment_endings() {
+        let mut table = make_table(
+            "checked",
+            vec![make_column("qty", "INTEGER", false)],
+            vec![],
+        );
+        let check = CheckConstraintInfo {
+            name: None,
+            expression: "qty >= 0 -- keep this newline\n".into(),
+        };
+        table.check_constraints = vec![check.clone(), check.clone()];
+        let op = SchemaOperation::AlterCheckConstraints {
+            table_info: table,
+            remove: vec![check],
+            add: vec![],
+        };
+        let ddl = generator_for_dialect(Dialect::Sqlite);
+        let up = ddl.generate_all(std::slice::from_ref(&op)).join("\n");
+        let down = ddl.generate_rollback(&[op]).join("\n");
+        assert_eq!(
+            up.matches("CHECK (qty >= 0 -- keep this newline\n)")
+                .count(),
+            1
+        );
+        assert_eq!(
+            down.matches("CHECK (qty >= 0 -- keep this newline\n)")
+                .count(),
+            2
+        );
     }
 
     #[test]
