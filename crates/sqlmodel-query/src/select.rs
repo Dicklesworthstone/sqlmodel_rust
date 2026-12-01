@@ -1425,7 +1425,7 @@ impl<M: Model> Select<M> {
         Expr::ModelScalar(Box::new(self.model_subquery(Some(expression))))
     }
 
-    fn model_subquery(self, value: Option<Expr>) -> ModelSubquery {
+    pub(crate) fn model_subquery(self, value: Option<Expr>) -> ModelSubquery {
         let includes = self
             .eager_loader
             .as_ref()
@@ -2795,7 +2795,7 @@ mod tests {
         let (sql, params) = query.build();
         assert_eq!(
             sql,
-            "SELECT * FROM \"employees\" WHERE \"active\" = $1 AND \"employees\".\"type_\" = $2"
+            "SELECT * FROM \"employees\" WHERE (\"active\" = $1) AND \"employees\".\"type_\" = $2"
         );
         assert_eq!(
             params,
@@ -4100,7 +4100,13 @@ mod tests {
                 .build_with_dialect(dialect);
             assert!(concrete.0.contains("UNION ALL"));
             assert!(concrete.0.ends_with(pagination));
-            assert!(concrete.1.is_empty());
+            assert_eq!(
+                concrete.1,
+                [
+                    Value::Text("managers".into()),
+                    Value::Text("engineers".into())
+                ]
+            );
         }
     }
 

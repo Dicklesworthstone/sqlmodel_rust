@@ -4,8 +4,9 @@
 //! WHERE clauses, ORDER BY, computed columns, and other SQL expressions.
 
 use crate::clause::{OrderBy, OrderDirection};
+use crate::select::{ModelSubquery, Select};
 use crate::subquery::SelectQuery;
-use sqlmodel_core::Value;
+use sqlmodel_core::{Model, Value};
 
 /// SQL dialect for generating dialect-specific SQL.
 ///
@@ -112,12 +113,12 @@ pub enum Expr {
     },
 
     /// A one-column model SELECT rendered in the enclosing statement's dialect.
-    ModelScalar(Box<crate::select::ModelSubquery>),
+    ModelScalar(Box<ModelSubquery>),
 
     /// An eager model query tested for existence after deduplicating parent identities.
     EagerExists {
         /// Owned model query and relationship includes.
-        subquery: Box<crate::select::ModelSubquery>,
+        subquery: Box<ModelSubquery>,
         /// Whether this is NOT EXISTS.
         negated: bool,
     },
@@ -130,6 +131,16 @@ pub enum Expr {
         /// The subquery builder
         subquery: Box<SelectQuery>,
         /// Whether this is NOT IN
+        negated: bool,
+    },
+
+    /// Membership in a one-column model projection, including relationship joins.
+    InModelSelect {
+        /// Left operand to test.
+        expr: Box<Expr>,
+        /// Model SELECT and its projected expression.
+        subquery: Box<ModelSubquery>,
+        /// Whether this is NOT IN.
         negated: bool,
     },
 
@@ -1569,6 +1580,26 @@ impl Expr {
         }
     }
 
+    /// Test membership in the values projected by a model SELECT. The
+    /// subquery can return any number of rows and use included relationships.
+    pub fn in_select<M: Model>(self, select: Select<M>, value: Expr) -> Self {
+        self.model_membership(select, value, false)
+    }
+
+    /// Test that this value is absent from the one-column SELECT.
+    /// SQL's normal three-valued NOT IN semantics apply to NULLs.
+    pub fn not_in_select<M: Model>(self, select: Select<M>, value: Expr) -> Self {
+        self.model_membership(select, value, true)
+    }
+
+    fn model_membership<M: Model>(self, select: Select<M>, value: Expr, negated: bool) -> Self {
+        Self::InModelSelect {
+            expr: Box::new(self),
+            subquery: Box::new(select.model_subquery(Some(value))),
+            negated,
+        }
+    }
+
     // ==================== JSON Functions ====================
 
     /// Extract a JSON value by key (returns JSON).
@@ -1807,6 +1838,21 @@ impl Expr {
 
     // ==================== SQL Generation ====================
 
+    fn render_membership(
+        &self,
+        query: (String, Vec<Value>),
+        negated: bool,
+        precedence: u8,
+        dialect: Dialect,
+        params: &mut Vec<Value>,
+        offset: usize,
+    ) -> String {
+        let left = self.build_operand(dialect, params, offset, precedence, false);
+        let inner = embed_query(query, dialect, params, offset);
+        let keyword = if negated { "NOT IN" } else { "IN" };
+        format!("{left} {keyword} ({inner})")
+    }
+
     /// Binding strength of the SQL this expression actually emits. Raw SQL is
     /// an escape hatch whose caller remains responsible for its own grouping.
     fn sql_precedence(&self, dialect: Dialect) -> u8 {
@@ -1823,7 +1869,10 @@ impl Expr {
                 ..
             } if dialect == Dialect::Postgres => 60,
             Expr::Unary { .. } => 100,
-            Expr::In { .. } | Expr::InQuery { .. } | Expr::Like { .. } => match dialect {
+            Expr::In { .. }
+            | Expr::InQuery { .. }
+            | Expr::InModelSelect { .. }
+            | Expr::Like { .. } => match dialect {
                 Dialect::Postgres => 50,
                 Dialect::Sqlite => 30,
                 Dialect::Mysql => 40,
@@ -2150,25 +2199,26 @@ impl Expr {
                 expr,
                 subquery,
                 negated,
-            } => {
-                let expr_sql = expr.build_operand(
-                    dialect,
-                    params,
-                    offset,
-                    self.sql_precedence(dialect),
-                    false,
-                );
-                let (subquery_sql, subquery_params) = subquery.build_with_dialect(dialect);
-                let start_idx = offset + params.len();
-                let adjusted_subquery = if subquery_params.is_empty() {
-                    subquery_sql
-                } else {
-                    adjust_placeholder_indices(&subquery_sql, start_idx, dialect)
-                };
-                params.extend(subquery_params.iter().cloned());
-                let not_str = if *negated { "NOT " } else { "" };
-                format!("{expr_sql} {not_str}IN ({adjusted_subquery})")
-            }
+            } => expr.render_membership(
+                subquery.build_with_dialect(dialect),
+                *negated,
+                self.sql_precedence(dialect),
+                dialect,
+                params,
+                offset,
+            ),
+            Expr::InModelSelect {
+                expr,
+                subquery,
+                negated,
+            } => expr.render_membership(
+                subquery.build(dialect),
+                *negated,
+                self.sql_precedence(dialect),
+                dialect,
+                params,
+                offset,
+            ),
 
             Expr::Raw(sql) => sql.clone(),
 

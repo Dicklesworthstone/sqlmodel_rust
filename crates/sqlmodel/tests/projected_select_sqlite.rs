@@ -243,3 +243,57 @@ fn bound_scalar_subqueries_keep_correlation_and_parameters_in_projection_order()
             assert_eq!(ok(filtered.values::<i64>(&cx, &conn).await), [1]);
         });
 }
+
+#[test]
+fn membership_subqueries_use_all_projected_values_and_keep_null_semantics() {
+    let members = || {
+        let query = select!(Team).eager(EagerLoader::new().include("scores"));
+        let alias = query.eager_alias("scores").unwrap();
+        (
+            query.filter(Expr::qualified(&alias, "points").gt(4_i64)),
+            Expr::qualified(alias, "team_id"),
+        )
+    };
+    let matches = |negated| {
+        let (inner, column) = members();
+        let key = Expr::col("id").add(0_i64);
+        let filter = if negated {
+            key.not_in_select(inner, column)
+        } else {
+            key.in_select(inner, column)
+        };
+        select!(Team)
+            .filter(filter)
+            .order_by(Expr::col("id").asc())
+            .project("id", Expr::col("id"))
+    };
+    for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+        let (sql, params) = matches(false).build_with_dialect(dialect).unwrap();
+        assert!(
+            sql.contains(" IN (SELECT ") && sql.contains("LEFT JOIN"),
+            "{sql}"
+        );
+        assert_eq!(params, [Value::BigInt(0), Value::BigInt(4)]);
+    }
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let conn = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE teams(id INTEGER PRIMARY KEY)",
+                "CREATE TABLE scores(id INTEGER PRIMARY KEY, team_id INTEGER, points INTEGER)",
+                "INSERT INTO teams VALUES (1),(2),(3)",
+                "INSERT INTO scores VALUES (1,1,6),(2,1,7),(3,2,8),(4,NULL,10)",
+            ] {
+                ok(conn.execute(&cx, sql, &[]).await);
+            }
+            assert_eq!(ok(matches(false).values::<i64>(&cx, &conn).await), [1, 2]);
+            assert_eq!(ok(matches(true).values::<i64>(&cx, &conn).await), [3]);
+            let nullable = select!(Team)
+                .filter(Expr::col("id").not_in_select(select!(Score), Expr::col("team_id")))
+                .project("id", Expr::col("id"));
+            assert!(ok(nullable.values::<i64>(&cx, &conn).await).is_empty());
+        });
+}
