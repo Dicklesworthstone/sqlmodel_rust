@@ -2213,3 +2213,135 @@ fn sqlite_generated_expression_and_storage_changes_recompute_and_roll_back() {
         1
     );
 }
+struct SharedScalarForeignKeys;
+
+impl Scenario for SharedScalarForeignKeys {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        use sqlmodel_schema::introspect::ForeignKeyInfo;
+
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let a = unique_table("sfk_a");
+        let b = unique_table("sfk_b");
+        let child = unique_table("sfk_c");
+        let history = unique_table("sfk_h");
+        let tables = [a.as_str(), b.as_str(), child.as_str()];
+        if dialect == Dialect::Sqlite {
+            expect_outcome(conn.execute(cx, "PRAGMA foreign_keys=ON", &[]).await, d);
+        }
+        for sql in [
+            format!("CREATE TABLE {a} (id INTEGER PRIMARY KEY)"),
+            format!("CREATE TABLE {b} (id INTEGER PRIMARY KEY)"),
+            format!("CREATE TABLE {child} (id INTEGER PRIMARY KEY, parent_id INTEGER)"),
+            // Keep MySQL's required supporting index independent from either FK.
+            format!("CREATE INDEX {child}_idx ON {child} (parent_id)"),
+            format!("INSERT INTO {a} VALUES (1),(2)"),
+            format!("INSERT INTO {b} VALUES (1),(3)"),
+            format!("INSERT INTO {child} VALUES (1,1)"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+
+        let original = introspect_ours(cx, conn, dialect, &tables, d).await;
+        let mut both = original.clone();
+        for (suffix, parent) in [("a", &a), ("b", &b)] {
+            both.tables
+                .get_mut(&child)
+                .unwrap()
+                .foreign_keys
+                .push(ForeignKeyInfo {
+                    name: Some(format!("{child}_{suffix}_fk")),
+                    column: "parent_id".into(),
+                    foreign_table: parent.clone(),
+                    foreign_column: "id".into(),
+                    on_delete: None,
+                    on_update: None,
+                });
+        }
+        let ddl = generator_for_dialect(dialect);
+        let diff = schema_diff(&original, &both);
+        assert_eq!(diff.operations.len(), 2, "{d}: {:#?}", diff.operations);
+        let mut add =
+            Migration::from_operations(&diff.operations, &*ddl, "install two scalar references");
+        add.id = "0001_shared_refs".into();
+        let first = MigrationRunner::new(vec![add.clone()]).table_name(&history);
+        expect_outcome(first.migrate(cx, conn).await, d);
+        let live = introspect_ours(cx, conn, dialect, &tables, d).await;
+        assert_eq!(live.tables[&child].foreign_keys.len(), 2, "{d}");
+        assert!(schema_diff(&live, &both).is_empty(), "{d}");
+
+        let mut only_a = live.clone();
+        only_a
+            .tables
+            .get_mut(&child)
+            .unwrap()
+            .foreign_keys
+            .retain(|fk| fk.foreign_table == a);
+        let diff = schema_diff(&live, &only_a);
+        assert!(
+            matches!(
+                diff.operations.as_slice(),
+                [SchemaOperation::DropForeignKey { .. }]
+            ),
+            "{d}: {:?}",
+            diff.operations
+        );
+        let mut remove =
+            Migration::from_operations(&diff.operations, &*ddl, "remove just the second reference");
+        remove.id = "0002_remove_one_ref".into();
+        let second = MigrationRunner::new(vec![add, remove]).table_name(&history);
+        for phase in 0..4 {
+            match phase {
+                1 => {
+                    expect_outcome(second.migrate(cx, conn).await, d);
+                }
+                2 => {
+                    expect_outcome(second.rollback(cx, conn).await, d);
+                }
+                3 => {
+                    expect_outcome(first.rollback(cx, conn).await, d);
+                }
+                _ => {}
+            }
+            let expected = match phase {
+                1 => &only_a,
+                3 => &original,
+                _ => &both,
+            };
+            let actual = introspect_ours(cx, conn, dialect, &tables, d).await;
+            assert!(
+                schema_diff(&actual, expected).is_empty(),
+                "{d}: phase {phase}"
+            );
+            for (key, allowed) in [(2, phase == 1 || phase == 3), (3, phase == 3)] {
+                let sql = format!("INSERT INTO {child} VALUES (9,{key})");
+                let result = conn.execute(cx, &sql, &[]).await;
+                if allowed {
+                    expect_outcome(result, d);
+                    expect_outcome(
+                        conn.execute(cx, &format!("DELETE FROM {child} WHERE id=9"), &[])
+                            .await,
+                        d,
+                    );
+                } else {
+                    assert!(
+                        matches!(result, Outcome::Err(_)),
+                        "{d}: phase {phase}, key {key}"
+                    );
+                }
+            }
+            assert_eq!(count(cx, conn, &child, d).await, 1);
+        }
+        for table in [&history, &child, &a, &b] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                d,
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_scalar_foreign_keys_migrate_and_rollback_independently() {
+    run_on_every_driver(&Cx::for_testing(), &SharedScalarForeignKeys);
+}

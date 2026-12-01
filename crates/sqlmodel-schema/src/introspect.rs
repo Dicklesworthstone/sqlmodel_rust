@@ -417,7 +417,7 @@ impl Introspector {
         conn: &C,
         table_name: &str,
     ) -> Outcome<TableInfo, Error> {
-        let foreign_keys = match self.foreign_keys(cx, conn, table_name).await {
+        let mut foreign_keys = match self.foreign_keys(cx, conn, table_name).await {
             Outcome::Ok(fks) => fks,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -425,6 +425,9 @@ impl Introspector {
         };
 
         let sqlite_catalog = if self.dialect == Dialect::Sqlite {
+            for (index, alias) in sqlite_scalar_fk_aliases(table_name, &foreign_keys) {
+                foreign_keys[index].name = Some(alias);
+            }
             match sqlite_table_catalog(cx, conn, table_name).await {
                 Outcome::Ok(catalog) => catalog,
                 Outcome::Err(e) => return Outcome::Err(e),
@@ -1631,6 +1634,28 @@ fn build_postgres_type(
 
 fn normalize_check_expression(definition: &str) -> String {
     crate::ddl::model_check_expression(definition).to_owned()
+}
+
+/// SQLite omits constraint names. A single scalar can use the traditional
+/// fk_table_column fallback, but a second constraint on the same column must
+/// be addressable without dropping the first one during a rebuild.
+pub(crate) fn sqlite_scalar_fk_aliases(
+    table: &str,
+    keys: &[ForeignKeyInfo],
+) -> Vec<(usize, String)> {
+    let mut occupied: std::collections::HashSet<_> =
+        keys.iter().filter_map(|fk| fk.name.clone()).collect();
+    let mut aliases = Vec::new();
+    for (index, fk) in keys.iter().enumerate().filter(|(_, fk)| fk.name.is_none()) {
+        if !occupied.insert(crate::diff::fk_effective_name(table, fk)) {
+            let mut alias = format!("sqlmodel_sqlite_scalar_{index}");
+            while !occupied.insert(alias.clone()) {
+                alias.push('_');
+            }
+            aliases.push((index, alias));
+        }
+    }
+    aliases
 }
 
 /// PRAGMA foreign_key_list exposes a shared id and a per-member sequence,
