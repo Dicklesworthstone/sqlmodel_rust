@@ -1153,10 +1153,14 @@ fn diff_table(current: &TableInfo, expected: &TableInfo, dialect: Dialect, diff:
         && let Some(key) = expected.sqlite_rowid_alias()
         && current.sqlite_rowid_alias() != Some(key)
     {
-        diff.add_destructive_op(
-            SchemaOperation::UnsupportedSqliteGeneratedKey { table: table.clone(), column: key.to_owned() },
+        let index = diff.add_op(SchemaOperation::UnsupportedSqliteGeneratedKey {
+            table: table.clone(),
+            column: key.to_owned(),
+        });
+        diff.warn(
             WarningSeverity::Warning,
             format!("SQLite key '{table}.{key}' cannot generate the model's IDs; an explicit migration must reconcile its stored primary keys and rowids"),
+            Some(index),
         );
         return;
     }

@@ -2939,8 +2939,13 @@ fn sqlite_legacy_primary_keys_require_an_explicit_generator_migration() {
             }
             let expected = <(Team,) as ModelTuple>::database_schema(Dialect::Sqlite);
             let current = introspect_ours(&cx, &conn, Dialect::Sqlite, &["e2e_fix_teams"], "read legacy table").await;
+            use sqlmodel_schema::diff::{DestructivePolicy, schema_diff_with_policy};
+            for policy in [DestructivePolicy::Skip, DestructivePolicy::Warn, DestructivePolicy::Allow] {
+                let checked = schema_diff_with_policy(&current, &expected, policy);
+                assert!(matches!(checked.operations.as_slice(), [SchemaOperation::UnsupportedSqliteGeneratedKey { table, column }] if table == "e2e_fix_teams" && column == "id"), "{create} / {policy:?}: {:?}", checked.operations);
+                assert!(checked.warnings.iter().any(|warning| warning.message.contains("e2e_fix_teams.id")));
+            }
             let diff = schema_diff(&current, &expected);
-            assert!(matches!(diff.operations.as_slice(), [SchemaOperation::UnsupportedSqliteGeneratedKey { table, column }] if table == "e2e_fix_teams" && column == "id"), "{create}: {:?}", diff.operations);
 
             // A refused change must disable other DDL in the same migration
             // both for exported SQL and for the in-process runner.
