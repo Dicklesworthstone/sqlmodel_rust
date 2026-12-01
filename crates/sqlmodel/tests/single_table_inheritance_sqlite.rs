@@ -202,8 +202,8 @@ fn sti_models_share_one_table_and_children_are_discriminated() {
         assert_eq!(unwrap_outcome(mixed().count(&cx, &conn).await), 1);
         let sibling_only = || select!(Manager).filter(Expr::raw("id = 3 OR id = 99"));
         assert!(!unwrap_outcome(sibling_only().exists(&cx, &conn).await));
-        let embedded =
-            select!(Employee).filter(Expr::col("id").in_query(mixed().columns(&["id"]).into_query()));
+        let embedded = select!(Employee)
+            .filter(Expr::col("id").in_query(mixed().columns(&["id"]).into_query()));
         let matches = unwrap_outcome(embedded.all(&cx, &conn).await);
         assert_eq!(matches.iter().map(|row| row.id).collect::<Vec<_>>(), [2]);
         assert!(

@@ -318,6 +318,17 @@ impl<M: Model> Select<M> {
         self
     }
 
+    /// Return named SQL expressions as result rows. Configure filters, joins,
+    /// grouping and pagination on the select before choosing the projection.
+    /// Included relationships supply their SQL joins, so each matching joined
+    /// row contributes to aggregation and row-level pagination.
+    pub fn project(self, alias: impl Into<String>, expression: Expr) -> ProjectedSelect<M> {
+        ProjectedSelect {
+            select: self,
+            items: vec![(alias.into(), expression)],
+        }
+    }
+
     /// Add a WHERE condition.
     pub fn filter(mut self, expr: Expr) -> Self {
         self.where_clause = Some(match self.where_clause {
@@ -981,7 +992,8 @@ impl<M: Model> Select<M> {
             || (!M::PRIMARY_KEY.is_empty()
                 && (!self.group_by.is_empty()
                     || self.having.is_some()
-                    || (has_collection && (self.where_clause.is_some() || !self.joins.is_empty()))));
+                    || (has_collection
+                        && (self.where_clause.is_some() || !self.joins.is_empty()))));
 
         sql.push_str("SELECT ");
         if self.distinct && !select_parents {
@@ -1259,25 +1271,28 @@ impl<M: Model> Select<M> {
             params.extend(having_params);
         }
 
+        self.append_order_and_page(&mut sql, dialect, &mut params);
+        (sql, params)
+    }
+
+    fn append_order_and_page(&self, sql: &mut String, dialect: Dialect, params: &mut Vec<Value>) {
         // ORDER BY
         if !self.order_by.is_empty() {
             sql.push_str(" ORDER BY ");
             let order_strs: Vec<_> = self
                 .order_by
                 .iter()
-                .map(|o| o.build(dialect, &mut params, 0))
+                .map(|o| o.build(dialect, params, 0))
                 .collect();
             sql.push_str(&order_strs.join(", "));
         }
 
-        append_pagination(&mut sql, dialect, self.limit, self.offset);
+        append_pagination(sql, dialect, self.limit, self.offset);
 
         // FOR UPDATE
         if self.for_update {
             sql.push_str(" FOR UPDATE");
         }
-
-        (sql, params)
     }
 
     /// Convert this SELECT query to an EXISTS expression.
@@ -1653,6 +1668,98 @@ impl<M: Model> Select<M> {
                 Err(e) => Outcome::Err(e),
             },
             None => Outcome::Ok(false),
+        })
+    }
+}
+
+/// A row-oriented SELECT with a nonempty list of named expressions.
+#[derive(Debug, Clone)]
+pub struct ProjectedSelect<M: Model> {
+    select: Select<M>,
+    items: Vec<(String, Expr)>,
+}
+
+impl<M: Model> ProjectedSelect<M> {
+    /// Append an expression to the result. Aliases are quoted as identifiers.
+    pub fn project(mut self, alias: impl Into<String>, expression: Expr) -> Self {
+        self.items.push((alias.into(), expression));
+        self
+    }
+
+    /// Render projection parameters first, followed by the parameters in
+    /// joins, predicates, grouping conditions and ordering.
+    #[allow(clippy::result_large_err)]
+    pub fn build_with_dialect(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        let plan = if self.select.has_eager_includes() {
+            self.select.plan_eager_joins()?
+        } else {
+            Vec::new()
+        };
+        let (joins, filter) = self.select.model_joins_and_filter();
+        let mut params = Vec::new();
+        let columns = self
+            .items
+            .iter()
+            .map(|(alias, expr)| {
+                let expr = expr.build_with_dialect(dialect, &mut params, 0);
+                format!("{expr} AS {}", dialect.quote_identifier(alias))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let distinct = if self.select.distinct {
+            "DISTINCT "
+        } else {
+            ""
+        };
+        let mut sql = format!("SELECT {distinct}{columns}");
+        sql.push_str(&self.select.build_eager_selection(
+            dialect,
+            &plan,
+            &joins,
+            filter.as_ref(),
+            &mut params,
+        )?);
+        self.select
+            .append_order_and_page(&mut sql, dialect, &mut params);
+        Ok((sql, params))
+    }
+
+    /// Execute the projection and return the named columns without model hydration.
+    pub async fn all(
+        self,
+        cx: &Cx,
+        conn: &impl Connection,
+    ) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+        match self.build_with_dialect(conn.dialect()) {
+            Ok((sql, params)) => conn.query(cx, &sql, &params).await,
+            Err(error) => Outcome::Err(error),
+        }
+    }
+
+    /// Execute a one-column projection and decode its value in each row.
+    /// An empty result yields an empty vector. A SQL NULL can be read as `Option<T>`.
+    pub async fn values<T: sqlmodel_core::row::FromValue>(
+        self,
+        cx: &Cx,
+        conn: &impl Connection,
+    ) -> Outcome<Vec<T>, sqlmodel_core::Error> {
+        if self.items.len() != 1 {
+            return Outcome::Err(sqlmodel_core::Error::Custom(
+                "values() requires exactly one projected expression".to_string(),
+            ));
+        }
+        self.all(cx, conn).await.and_then(|rows| {
+            match rows
+                .iter()
+                .map(|row| row.get_as(0))
+                .collect::<sqlmodel_core::Result<_>>()
+            {
+                Ok(values) => Outcome::Ok(values),
+                Err(error) => Outcome::Err(error),
+            }
         })
     }
 }

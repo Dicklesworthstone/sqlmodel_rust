@@ -184,9 +184,9 @@ pub use sqlmodel_query::{
     PolymorphicJoined3, PolymorphicJoined4, PolymorphicJoined5, PolymorphicJoined6,
     PolymorphicJoined7, PolymorphicJoined8, PolymorphicJoinedSelect, PolymorphicJoinedSelect2,
     PolymorphicJoinedSelect3, PolymorphicJoinedSelect4, PolymorphicJoinedSelect5,
-    PolymorphicJoinedSelect6, PolymorphicJoinedSelect7, PolymorphicJoinedSelect8, QueryBuilder,
-    Select, SelectQuery, SetOpType, SetOperation, UnaryOp, UpdateBuilder, Where, WithQuery, delete,
-    insert, insert_many, raw_execute, raw_query, select, update,
+    PolymorphicJoinedSelect6, PolymorphicJoinedSelect7, PolymorphicJoinedSelect8, ProjectedSelect,
+    QueryBuilder, Select, SelectQuery, SetOpType, SetOperation, UnaryOp, UpdateBuilder, Where,
+    WithQuery, delete, insert, insert_many, raw_execute, raw_query, select, update,
 };
 
 pub use sqlmodel_schema::{
@@ -733,6 +733,7 @@ pub mod prelude {
         // Pool
         Pool,
         PoolConfig,
+        ProjectedSelect,
         RegionId,
         Related,
         RelatedMany,
