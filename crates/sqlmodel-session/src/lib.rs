@@ -516,7 +516,9 @@ struct TrackedObject {
     object: Box<dyn Any + Send + Sync>,
     /// Retains the caller's insertion token after a generated key is assigned.
     insert_tracking: Option<InsertTracking>,
-    /// Original serialized state for dirty checking.
+    /// Extract the embedded parent of a joined-table model after type erasure.
+    parent_row: fn(&TrackedObject) -> Option<ModelRow>,
+    /// Original serialized child values followed by any embedded parent values.
     original_state: Option<Vec<u8>>,
     /// Decode database values through the model before serializing a snapshot,
     /// preserving its integer widths, custom conversions and skipped fields.
@@ -552,14 +554,37 @@ struct TrackedObject {
 struct InsertTracking {
     key: ObjectKey,
     assign_key: fn(&mut TrackedObject, &str, i64) -> Result<(), Error>,
-    parent_row: fn(&TrackedObject) -> Option<Vec<(&'static str, Value)>>,
+}
+
+type ModelRow = Vec<(&'static str, Value)>;
+type JoinedParentRow = (&'static str, &'static [sqlmodel_core::FieldInfo], ModelRow);
+
+fn tracked_parent_row<M: Model + 'static>(tracked: &TrackedObject) -> Option<ModelRow> {
+    tracked.object.downcast_ref::<M>()?.joined_parent_row()
+}
+
+// Child columns retain their original positions for dependency and cascade
+// planning. Rollback snapshots also carry the parent's values in field order.
+fn snapshot_values(
+    values: &[Value],
+    parent: Option<&[(&str, Value)]>,
+) -> serde_json::Result<Vec<u8>> {
+    if let Some(parent) = parent {
+        let all: Vec<_> = values
+            .iter()
+            .chain(parent.iter().map(|(_, value)| value))
+            .collect();
+        serde_json::to_vec(&all)
+    } else {
+        serde_json::to_vec(values)
+    }
 }
 
 #[allow(clippy::result_large_err)]
 fn snapshot_model_row<M: Model>(row: &sqlmodel_core::Row) -> Result<Vec<u8>, Error> {
     let model = M::from_row(row)?;
     let values: Vec<_> = model.to_row().into_iter().map(|(_, value)| value).collect();
-    serde_json::to_vec(&values).map_err(|error| {
+    snapshot_values(&values, model.joined_parent_row().as_deref()).map_err(|error| {
         Error::Custom(format!(
             "cannot snapshot a rollback-expired DELETE row: {error}"
         ))
@@ -822,10 +847,54 @@ struct SessionInsert {
 }
 
 impl TrackedObject {
+    fn serialized_values(&self) -> serde_json::Result<Vec<u8>> {
+        snapshot_values(&self.values, (self.parent_row)(self).as_deref())
+    }
+
     fn discriminator(&self) -> Option<(&'static str, &'static str)> {
         self.inheritance
             .discriminator_column
             .zip(self.inheritance.discriminator_value)
+    }
+
+    fn update_statement<'a>(
+        &self,
+        dialect: sqlmodel_core::Dialect,
+        table: &str,
+        fields: &[sqlmodel_core::FieldInfo],
+        row: impl Iterator<Item = (&'a str, &'a Value)>,
+        before: Option<&[Value]>,
+    ) -> Option<(String, Vec<Value>)> {
+        let mut assignments = Vec::new();
+        let mut params = Vec::new();
+        for (index, (column, value)) in row.enumerate() {
+            if self.pk_columns.contains(&column)
+                || before.and_then(|values| values.get(index)) == Some(value)
+                || fields
+                    .iter()
+                    .any(|field| field.column_name == column && field.skip_update)
+            {
+                continue;
+            }
+            params.push(value.clone());
+            assignments.push(format!(
+                "{} = {}",
+                dialect.quote_identifier(column),
+                dialect.placeholder(params.len())
+            ));
+        }
+        if assignments.is_empty() {
+            return None;
+        }
+        let predicate = self.write_predicate(dialect, &mut params);
+        let table = dialect.quote_table(table);
+        Some((
+            format!(
+                "UPDATE {table} SET {} WHERE {predicate}",
+                assignments.join(", ")
+            ),
+            params,
+        ))
     }
 
     fn write_predicate(&self, dialect: sqlmodel_core::Dialect, params: &mut Vec<Value>) -> String {
@@ -892,10 +961,7 @@ impl TrackedObject {
     /// Plan the embedded parent's insert before issuing either half. Both models
     /// represent the same entity, so every supplied key component must agree.
     #[allow(clippy::result_large_err)]
-    fn parent_insert(
-        &self,
-        dialect: sqlmodel_core::Dialect,
-    ) -> Result<Option<SessionInsert>, Error> {
+    fn validated_parent(&self) -> Result<Option<JoinedParentRow>, Error> {
         let Some(parent) = self
             .inheritance
             .parent
@@ -906,12 +972,9 @@ impl TrackedObject {
         let fields = self.inheritance.parent_fields_fn.ok_or_else(|| {
             Error::Custom("joined Session insert requires parent field metadata".into())
         })?();
-        let row = self
-            .insert_tracking
-            .and_then(|tracking| (tracking.parent_row)(self))
-            .ok_or_else(|| {
-                Error::Custom("joined Session insert requires an embedded parent row".into())
-            })?;
+        let row = (self.parent_row)(self).ok_or_else(|| {
+            Error::Custom("joined Session insert requires an embedded parent row".into())
+        })?;
         if self.pk_columns.is_empty()
             || self.pk_columns.len() != self.pk_values.len()
             || fields.iter().filter(|field| field.primary_key).count() != self.pk_columns.len()
@@ -950,6 +1013,17 @@ impl TrackedObject {
                 )));
             }
         }
+        Ok(Some((parent, fields, row)))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn parent_insert(
+        &self,
+        dialect: sqlmodel_core::Dialect,
+    ) -> Result<Option<SessionInsert>, Error> {
+        let Some((parent, fields, row)) = self.validated_parent()? else {
+            return Ok(None);
+        };
         SessionInsert::build(
             dialect,
             parent,
@@ -1243,7 +1317,7 @@ impl<C: Connection> Session<C> {
                 self.pending_delete.retain(|pending| *pending != key);
             }
             if let Some(snapshot) = &tracked.original_state {
-                let changed = serde_json::to_vec(&tracked.values).ok().as_ref() != Some(snapshot);
+                let changed = tracked.serialized_values().ok().as_ref() != Some(snapshot);
                 if changed {
                     tracked.state = ObjectState::Persistent;
                     tracked.expired_attributes = None;
@@ -1299,9 +1373,9 @@ impl<C: Connection> Session<C> {
             insert_tracking: Some(InsertTracking {
                 key,
                 assign_key: assign_generated_key::<M>,
-                parent_row: |tracked| tracked.object.downcast_ref::<M>()?.joined_parent_row(),
             }),
             original_state: None, // New objects have no original state
+            parent_row: tracked_parent_row::<M>,
             snapshot_row: snapshot_model_row::<M>,
             snapshot_query: model_lookup_query::<M>,
             inheritance: M::inheritance(),
@@ -1661,7 +1735,7 @@ impl<C: Connection> Session<C> {
         let values: Vec<Value> = row_data.into_iter().map(|(_, v)| v).collect();
 
         // Serialize values for dirty checking
-        let serialized = serde_json::to_vec(&values).ok();
+        let serialized = snapshot_values(&values, obj.joined_parent_row().as_deref()).ok();
 
         // Extract primary key info
         let pk_cols: Vec<&'static str> = M::PRIMARY_KEY.to_vec();
@@ -1671,6 +1745,7 @@ impl<C: Connection> Session<C> {
             object: Box::new(obj.clone()),
             insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
             original_state: serialized,
+            parent_row: tracked_parent_row::<M>,
             snapshot_row: snapshot_model_row::<M>,
             snapshot_query: model_lookup_query::<M>,
             inheritance: M::inheritance(),
@@ -1805,7 +1880,7 @@ impl<C: Connection> Session<C> {
                 }
 
                 // Compare serialized values
-                let current_state = serde_json::to_vec(&tracked.values).unwrap_or_default();
+                let current_state = tracked.serialized_values().unwrap_or_default();
                 tracked.original_state.as_ref() != Some(&current_state)
             }
         }
@@ -1856,14 +1931,17 @@ impl<C: Connection> Session<C> {
             return Vec::new();
         };
 
-        // Compare each column
+        let parent = (tracked.parent_row)(tracked).unwrap_or_default();
+        let columns = tracked
+            .column_names
+            .iter()
+            .copied()
+            .zip(&tracked.values)
+            .chain(parent.iter().map(|(name, value)| (*name, value)));
         let mut modified = Vec::new();
-        for (i, col) in tracked.column_names.iter().enumerate() {
-            let current = tracked.values.get(i);
-            let original = original_values.get(i);
-
-            if current != original {
-                modified.push(*col);
+        for (i, (column, current)) in columns.enumerate() {
+            if original_values.get(i) != Some(current) && !modified.contains(&column) {
+                modified.push(column);
             }
         }
 
@@ -3416,7 +3494,7 @@ impl<C: Connection> Session<C> {
                         break;
                     }
                 }
-                tracked.original_state = serde_json::to_vec(&tracked.values).ok();
+                tracked.original_state = tracked.serialized_values().ok();
             }
             if persisted_key != *key {
                 if self.identity_map.contains_key(&persisted_key) {
@@ -3460,7 +3538,7 @@ impl<C: Connection> Session<C> {
                 }
 
                 // Check if actually dirty by comparing serialized state
-                let current_state = serde_json::to_vec(&tracked.values).unwrap_or_default();
+                let current_state = tracked.serialized_values().unwrap_or_default();
                 let is_dirty = tracked.original_state.as_ref() != Some(&current_state);
 
                 if !is_dirty {
@@ -3480,93 +3558,102 @@ impl<C: Connection> Session<C> {
                     .original_state
                     .as_deref()
                     .and_then(|bytes| serde_json::from_slice(bytes).ok());
-                let mut set_parts = Vec::new();
-                let mut params = Vec::new();
-                let mut param_idx = 1;
-
-                for (i, col) in tracked.column_names.iter().enumerate() {
-                    let unchanged = snapshot
-                        .as_ref()
-                        .and_then(|before| before.get(i))
-                        .is_some_and(|before| *before == tracked.values[i]);
-                    let never_updated = tracked
-                        .fields
-                        .iter()
-                        .any(|f| f.column_name == *col && f.skip_update);
-                    // Skip primary key, unchanged, and `skip_update` columns in SET
-                    if !tracked.pk_columns.contains(col) && !unchanged && !never_updated {
-                        set_parts.push(format!(
-                            "{} = {}",
-                            dialect.quote_identifier(col),
-                            dialect.placeholder(param_idx)
-                        ));
-                        params.push(tracked.values[i].clone());
-                        param_idx += 1;
-                    }
-                }
-
-                if set_parts.is_empty() {
-                    continue; // No non-PK columns to update
-                }
-
-                let predicate = tracked.write_predicate(dialect, &mut params);
-                let sql = format!(
-                    "UPDATE {} SET {} WHERE {predicate}",
-                    dialect.quote_table(tracked.table_name),
-                    set_parts.join(", "),
+                let parent = match tracked.validated_parent() {
+                    Ok(parent) => parent,
+                    Err(error) => return Outcome::Err(error),
+                };
+                let parent_update = parent.as_ref().and_then(|(table, fields, row)| {
+                    tracked.update_statement(
+                        dialect,
+                        table,
+                        fields,
+                        row.iter().map(|(column, value)| (*column, value)),
+                        snapshot
+                            .as_deref()
+                            .and_then(|values| values.get(tracked.values.len()..)),
+                    )
+                });
+                let child_update = tracked.update_statement(
+                    dialect,
+                    tracked.table_name,
+                    tracked.fields,
+                    tracked.column_names.iter().copied().zip(&tracked.values),
+                    snapshot.as_deref(),
                 );
-
+                if parent_update.is_none() && child_update.is_none() {
+                    continue;
+                }
                 if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                     return outcome;
                 }
-
                 if let Some(error) =
                     arm_flush_write(self.in_transaction, &mut self.rollback_required)
                 {
                     return Outcome::Err(error);
                 }
-                match self.connection.execute(cx, &sql, &params).await {
-                    Outcome::Ok(affected) => {
-                        if affected == 0 && tracked.discriminator().is_some() {
-                            // MySQL counts changed rows. A matching row may already
-                            // contain the new values, so distinguish that case from a
-                            // missing/reclassified subtype with a current locking read.
-                            if dialect != sqlmodel_core::Dialect::Mysql {
+                if parent.is_some() {
+                    // Protect the shared base even for a parent-only edit. A
+                    // removed child must never let its stale clone edit the base.
+                    match Self::lock_joined_row(&self.connection, cx, tracked).await {
+                        Outcome::Ok(_) => {}
+                        Outcome::Err(error) => return Outcome::Err(error),
+                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                    }
+                }
+                for (sql, params) in [parent_update, child_update].into_iter().flatten() {
+                    if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx)
+                    {
+                        return outcome;
+                    }
+                    let affected = match self.connection.execute(cx, &sql, &params).await {
+                        Outcome::Ok(affected) => affected,
+                        Outcome::Err(error) => return Outcome::Err(error),
+                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                    };
+                    if affected == 0 && parent.is_some() && dialect != sqlmodel_core::Dialect::Mysql
+                    {
+                        return Outcome::Err(Error::Custom(
+                            "joined Session update did not affect the locked row".into(),
+                        ));
+                    }
+                    if affected == 0 && tracked.discriminator().is_some() {
+                        // MySQL counts changed rows. A matching row may already
+                        // contain the new values, so distinguish that case from a
+                        // missing/reclassified subtype with a current locking read.
+                        if dialect != sqlmodel_core::Dialect::Mysql {
+                            return Outcome::Err(tracked.missing_subtype());
+                        }
+                        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) =
+                            enforce_budget(cx)
+                        {
+                            return outcome;
+                        }
+                        let mut bindings = Vec::new();
+                        let predicate = tracked.write_predicate(dialect, &mut bindings);
+                        let lookup = format!(
+                            "SELECT 1 FROM {} WHERE {predicate} FOR UPDATE",
+                            dialect.quote_table(tracked.table_name)
+                        );
+                        match self.connection.query(cx, &lookup, &bindings).await {
+                            Outcome::Ok(rows) if rows.is_empty() => {
                                 return Outcome::Err(tracked.missing_subtype());
                             }
-                            if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) =
-                                enforce_budget(cx)
-                            {
-                                return outcome;
-                            }
-                            let mut bindings = Vec::new();
-                            let predicate = tracked.write_predicate(dialect, &mut bindings);
-                            let lookup = format!(
-                                "SELECT 1 FROM {} WHERE {predicate} FOR UPDATE",
-                                dialect.quote_table(tracked.table_name)
-                            );
-                            match self.connection.query(cx, &lookup, &bindings).await {
-                                Outcome::Ok(rows) if rows.is_empty() => {
-                                    return Outcome::Err(tracked.missing_subtype());
-                                }
-                                Outcome::Ok(_) => {}
-                                Outcome::Err(error) => return Outcome::Err(error),
-                                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-                            }
-                        }
-                        let previous = tracked.original_state.replace(current_state);
-                        if self.in_transaction
-                            && !self.inserted_in_transaction.contains(key)
-                            && !self.deleted_in_transaction.contains_key(key)
-                            && let Some(snapshot) = previous
-                        {
-                            self.rollback_snapshots.entry(*key).or_insert(snapshot);
+                            Outcome::Ok(_) => {}
+                            Outcome::Err(error) => return Outcome::Err(error),
+                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
                         }
                     }
-                    Outcome::Err(e) => return Outcome::Err(e),
-                    Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => return Outcome::Panicked(p),
+                }
+                let previous = tracked.original_state.replace(current_state);
+                if self.in_transaction
+                    && !self.inserted_in_transaction.contains(key)
+                    && !self.deleted_in_transaction.contains_key(key)
+                    && let Some(snapshot) = previous
+                {
+                    self.rollback_snapshots.entry(*key).or_insert(snapshot);
                 }
             }
         }
@@ -4213,12 +4300,13 @@ impl<C: Connection> Session<C> {
             let values: Vec<Value> = row_data.into_iter().map(|(_, v)| v).collect();
 
             // Serialize values for dirty checking (must match format used in flush)
-            let serialized = serde_json::to_vec(&values).ok();
+            let serialized = snapshot_values(&values, obj.joined_parent_row().as_deref()).ok();
 
             let tracked = TrackedObject {
                 object: Box::new(obj.clone()),
                 insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
                 original_state: serialized,
+                parent_row: tracked_parent_row::<T>,
                 snapshot_row: snapshot_model_row::<T>,
                 snapshot_query: model_lookup_query::<T>,
                 inheritance: T::inheritance(),
@@ -4682,12 +4770,14 @@ impl<C: Connection> Session<C> {
                 let values: Vec<Value> = row_data.into_iter().map(|(_, v)| v).collect();
 
                 // Serialize values for dirty checking (must match format used in flush)
-                let serialized = serde_json::to_vec(&values).ok();
+                let serialized =
+                    snapshot_values(&values, child.joined_parent_row().as_deref()).ok();
 
                 TrackedObject {
                     object: Box::new(child.clone()),
                     insert_tracking: None,
                     original_state: serialized,
+                    parent_row: tracked_parent_row::<Child>,
                     snapshot_row: snapshot_model_row::<Child>,
                     snapshot_query: model_lookup_query::<Child>,
                     inheritance: Child::inheritance(),
@@ -9382,6 +9472,7 @@ mod tests {
                 original_state: None,
                 state: ObjectState::Persistent,
                 table_name: TeamComposite::TABLE_NAME,
+                parent_row: tracked_parent_row::<TeamComposite>,
                 snapshot_row: snapshot_model_row::<TeamComposite>,
                 snapshot_query: model_lookup_query::<TeamComposite>,
                 inheritance: TeamComposite::inheritance(),
@@ -9417,6 +9508,7 @@ mod tests {
                     original_state: None,
                     state: ObjectState::Persistent,
                     table_name: HeroCompositeChild::TABLE_NAME,
+                    parent_row: tracked_parent_row::<HeroCompositeChild>,
                     snapshot_row: snapshot_model_row::<HeroCompositeChild>,
                     snapshot_query: model_lookup_query::<HeroCompositeChild>,
                     inheritance: HeroCompositeChild::inheritance(),
@@ -9491,6 +9583,7 @@ mod tests {
                 original_state: None,
                 state: ObjectState::Persistent,
                 table_name: TeamCompositePassive::TABLE_NAME,
+                parent_row: tracked_parent_row::<TeamCompositePassive>,
                 snapshot_row: snapshot_model_row::<TeamCompositePassive>,
                 snapshot_query: model_lookup_query::<TeamCompositePassive>,
                 inheritance: TeamCompositePassive::inheritance(),
@@ -9517,6 +9610,7 @@ mod tests {
                 original_state: None,
                 state: ObjectState::Persistent,
                 table_name: HeroCompositeChild::TABLE_NAME,
+                parent_row: tracked_parent_row::<HeroCompositeChild>,
                 snapshot_row: snapshot_model_row::<HeroCompositeChild>,
                 snapshot_query: model_lookup_query::<HeroCompositeChild>,
                 inheritance: HeroCompositeChild::inheritance(),
@@ -9692,6 +9786,7 @@ mod tests {
                 original_state: None,
                 state: ObjectState::Persistent,
                 table_name: MmParentComposite::TABLE_NAME,
+                parent_row: tracked_parent_row::<MmParentComposite>,
                 snapshot_row: snapshot_model_row::<MmParentComposite>,
                 snapshot_query: model_lookup_query::<MmParentComposite>,
                 inheritance: MmParentComposite::inheritance(),

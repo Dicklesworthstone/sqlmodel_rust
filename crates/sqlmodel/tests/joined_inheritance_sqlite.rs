@@ -561,3 +561,73 @@ fn session_delete_of_joined_child_checks_its_identity_and_recovers_both_tables()
         assert_eq!(rows[1].get_as::<i64>(0).unwrap(), 3);
     });
 }
+
+#[test]
+fn session_flushes_joined_parent_edits_and_rolls_back_both_tables() {
+    let _guard = TRACING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().expect("SQLite");
+        for sql in [
+            "CREATE TABLE people_with_keys (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE students_with_keys (id INTEGER PRIMARY KEY REFERENCES people_with_keys(id), course TEXT UNIQUE)",
+            "INSERT INTO people_with_keys VALUES (10, 'Ava'), (11, 'Ben')",
+            "INSERT INTO students_with_keys VALUES (10, 'Biology'), (11, 'Physics')",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let mut student = unwrap_outcome(session.get::<GeneratedStudent>(&cx, 10_i64).await).unwrap();
+        student.person.name = "Avery".into();
+        session.add(&student);
+        assert_eq!(session.modified_attributes(&student), vec!["name"]);
+        // A parent-only edit must leave a newer child column alone.
+        unwrap_outcome(session.connection().execute(
+            &cx, "UPDATE students_with_keys SET course = 'Ecology' WHERE id = 10", &[]
+        ).await);
+        unwrap_outcome(session.commit(&cx).await);
+        let mut student = unwrap_outcome(session.get::<GeneratedStudent>(&cx, 10_i64).await).unwrap();
+        assert_eq!(student.person.name, "Avery");
+        assert_eq!(student.course, "Ecology");
+
+        student.person.name = "Tentative".into();
+        student.course = "History".into();
+        session.mark_dirty(&student);
+        unwrap_outcome(session.flush(&cx).await);
+        let row = unwrap_outcome(session.connection().query_one(&cx,
+            "SELECT p.name, s.course FROM people_with_keys p JOIN students_with_keys s ON s.id = p.id WHERE p.id = 10", &[]
+        ).await).unwrap();
+        assert_eq!(row.get_as::<String>(0).unwrap(), "Tentative");
+        assert_eq!(row.get_as::<String>(1).unwrap(), "History");
+        unwrap_outcome(session.rollback(&cx).await);
+        let mut student = unwrap_outcome(session.get::<GeneratedStudent>(&cx, 10_i64).await).unwrap();
+        assert_eq!(student.person.name, "Avery");
+        assert_eq!(student.course, "Ecology");
+
+        student.person.name = "Must roll back".into();
+        student.course = "Physics".into();
+        session.mark_dirty(&student);
+        assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+        assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+        unwrap_outcome(session.rollback(&cx).await);
+        let mut student = unwrap_outcome(session.get::<GeneratedStudent>(&cx, 10_i64).await).unwrap();
+        assert_eq!(student.person.name, "Avery");
+        assert_eq!(student.course, "Ecology");
+
+        // A stale child identity does not authorize an update to the base.
+        unwrap_outcome(session.connection().execute(
+            &cx, "DELETE FROM students_with_keys WHERE id = 10", &[]
+        ).await);
+        student.person.name = "Stale".into();
+        session.mark_dirty(&student);
+        assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+        let row = unwrap_outcome(session.connection().query_one(
+            &cx, "SELECT name FROM people_with_keys WHERE id = 10", &[]
+        ).await).unwrap();
+        assert_eq!(row.get_as::<String>(0).unwrap(), "Avery");
+        unwrap_outcome(session.rollback(&cx).await);
+    });
+}
