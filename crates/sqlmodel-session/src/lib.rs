@@ -3088,19 +3088,33 @@ impl<C: Connection> Session<C> {
                             ));
                             continue;
                         }
-                        if let [value] = source.as_slice() {
+                        let inheritance = (rel.related_inheritance_fn)();
+                        let subtype = inheritance
+                            .discriminator_column
+                            .zip(inheritance.discriminator_value);
+                        if let [value] = source.as_slice()
+                            && subtype.is_none()
+                        {
                             cascade_child_deletes_single
                                 .entry((rel.related_table, target_columns[0]))
                                 .or_default()
                                 .push(value.clone());
                         } else {
+                            let mut columns = target_columns.to_vec();
+                            let mut tuple = source;
+                            if let Some((tag, kind)) = subtype {
+                                // A shared table's FK also matches sibling kinds.
+                                // Use the same typed tuple for SQL and cache cleanup.
+                                columns.push(tag);
+                                tuple.push(Value::from(kind));
+                            }
                             cascade_child_deletes_composite
                                 .entry(CascadeChildDeleteKey {
                                     table: rel.related_table,
-                                    fk_cols: target_columns.to_vec(),
+                                    fk_cols: columns,
                                 })
                                 .or_default()
-                                .push(source);
+                                .push(tuple);
                         }
                     }
                     sqlmodel_core::RelationshipKind::ManyToMany => {

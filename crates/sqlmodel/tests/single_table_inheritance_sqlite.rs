@@ -207,8 +207,8 @@ fn sti_models_share_one_table_and_children_are_discriminated() {
         );
 
         let mut session = Session::new(conn);
-        let manager = unwrap_outcome(session.get::<Manager>(&cx, 2_i64).await)
-            .expect("manager subtype");
+        let manager =
+            unwrap_outcome(session.get::<Manager>(&cx, 2_i64).await).expect("manager subtype");
         assert_eq!(manager, managers[0]);
         assert!(unwrap_outcome(session.get::<Engineer>(&cx, 2_i64).await).is_none());
         assert!(unwrap_outcome(session.get::<Manager>(&cx, 3_i64).await).is_none());
@@ -225,7 +225,11 @@ fn sti_models_share_one_table_and_children_are_discriminated() {
         unwrap_outcome(
             session
                 .connection()
-                .execute(&cx, "UPDATE employees SET kind = 'engineer' WHERE id = 2", &[])
+                .execute(
+                    &cx,
+                    "UPDATE employees SET kind = 'engineer' WHERE id = 2",
+                    &[],
+                )
                 .await,
         );
         assert!(unwrap_outcome(session.refresh(&cx, &manager).await).is_none());
@@ -413,5 +417,55 @@ fn session_subtype_writes_preserve_reclassified_rows_and_their_dependents() {
             session.connection().query(&cx, "SELECT id FROM assignments", &[]).await,
         );
         assert!(assignments.is_empty());
+    });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(inherits = "Employee", discriminator_value = "report")]
+struct Report {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    name: String,
+    office_id: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "offices")]
+struct Office {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(model = "Report", remote_key = "office_id", cascade_delete))]
+    reports: RelatedMany<Report>,
+}
+
+#[test]
+fn active_cascade_to_a_subtype_only_deletes_and_detaches_its_matching_kind() {
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for statement in [
+            "CREATE TABLE offices (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT, kind TEXT, office_id INTEGER, specialty TEXT)",
+            "INSERT INTO offices VALUES (1), (2)",
+            "INSERT INTO employees VALUES (11, 'A', 'report', 1, NULL), (12, 'B', 'engineer', 1, 'QA'), (13, 'C', 'report', 2, NULL)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, statement, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let office = unwrap_outcome(session.get::<Office>(&cx, 1_i64).await).unwrap();
+        let report = unwrap_outcome(session.get::<Report>(&cx, 11_i64).await).unwrap();
+        let other = unwrap_outcome(session.get::<Report>(&cx, 13_i64).await).unwrap();
+        let engineer = unwrap_outcome(session.get::<Engineer>(&cx, 12_i64).await).unwrap();
+        session.delete(&office);
+        unwrap_outcome(session.flush(&cx).await);
+        assert_eq!(count_where(&cx, session.connection(), "id = 11").await, 0);
+        assert_eq!(count_where(&cx, session.connection(), "id IN (12, 13)").await, 2);
+        assert!(!session.contains(&report));
+        assert!(session.contains(&other));
+        assert!(session.contains(&engineer));
+        unwrap_outcome(session.rollback(&cx).await);
+        assert_eq!(count_where(&cx, session.connection(), "id = 11").await, 1);
+        assert!(session.contains(&report));
     });
 }
