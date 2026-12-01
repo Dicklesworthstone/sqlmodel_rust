@@ -249,8 +249,8 @@ fn sqlite_joined_inheritance_select_hydrates_parent_and_polymorphic_base() {
         );
 
         let mut session = Session::new(conn);
-        let loaded = unwrap_outcome(session.get::<Student>(&cx, 1_i64).await)
-            .expect("joined student");
+        let loaded =
+            unwrap_outcome(session.get::<Student>(&cx, 1_i64).await).expect("joined student");
         assert_eq!(loaded, students[0]);
         assert!(unwrap_outcome(session.get::<Student>(&cx, 2_i64).await).is_none());
         unwrap_outcome(
@@ -258,7 +258,10 @@ fn sqlite_joined_inheritance_select_hydrates_parent_and_polymorphic_base() {
                 .connection()
                 .execute(
                     &cx,
-                    &format!("UPDATE {} SET name = 'Alicia' WHERE id = 1", Person::TABLE_NAME),
+                    &format!(
+                        "UPDATE {} SET name = 'Alicia' WHERE id = 1",
+                        Person::TABLE_NAME
+                    ),
                     &[],
                 )
                 .await,
@@ -425,7 +428,9 @@ struct GeneratedStudent {
 
 #[test]
 fn session_add_inserts_both_joined_rows_and_tracks_the_parent_generated_key() {
-    let _guard = TRACING_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = TRACING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let rt = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();
     rt.block_on(async {
@@ -483,5 +488,76 @@ fn session_add_inserts_both_joined_rows_and_tracks_the_parent_generated_key() {
         ));
         unwrap_outcome(session.rollback(&cx).await);
         assert!(unwrap_outcome(session.get::<GeneratedPerson>(&cx, 51_i64).await).is_none());
+    });
+}
+
+#[test]
+fn session_delete_of_joined_child_checks_its_identity_and_recovers_both_tables() {
+    let _guard = TRACING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().expect("SQLite");
+        for statement in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE people_with_keys (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE students_with_keys (id INTEGER PRIMARY KEY REFERENCES people_with_keys(id), course TEXT)",
+            "CREATE TABLE faculty (id INTEGER PRIMARY KEY REFERENCES people_with_keys(id))",
+            "CREATE TABLE blockers (id INTEGER PRIMARY KEY REFERENCES people_with_keys(id))",
+            "INSERT INTO people_with_keys VALUES (1, 'Target'), (2, 'Sibling'), (3, 'Moved')",
+            "INSERT INTO students_with_keys VALUES (1, 'History'), (3, 'Science')",
+            "INSERT INTO faculty VALUES (2)",
+            "INSERT INTO blockers VALUES (1)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, statement, &[]).await);
+        }
+
+        let mut session = Session::new(conn);
+        let moved = unwrap_outcome(session.get::<GeneratedStudent>(&cx, 3_i64).await).unwrap();
+        for statement in [
+            "DELETE FROM students_with_keys WHERE id = 3",
+            "INSERT INTO faculty VALUES (3)",
+        ] {
+            unwrap_outcome(session.connection().execute(&cx, statement, &[]).await);
+        }
+        session.delete(&moved);
+        assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message)) if message.contains("both its child and parent")));
+        unwrap_outcome(session.rollback(&cx).await);
+        assert!(unwrap_outcome(session.get::<GeneratedPerson>(&cx, 3_i64).await).is_some());
+
+        // The second DELETE fails after the first was acknowledged. Rollback
+        // restores the child and keeps the cached base reloadable.
+        let target = unwrap_outcome(session.get::<GeneratedStudent>(&cx, 1_i64).await).unwrap();
+        let base = unwrap_outcome(session.get::<GeneratedPerson>(&cx, 1_i64).await).unwrap();
+        session.delete(&target);
+        assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+        assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+        unwrap_outcome(session.rollback(&cx).await);
+        assert!(unwrap_outcome(session.get::<GeneratedStudent>(&cx, 1_i64).await).is_some());
+        assert!(unwrap_outcome(session.get::<GeneratedPerson>(&cx, 1_i64).await).is_some());
+        unwrap_outcome(session.connection().execute(&cx, "DELETE FROM blockers", &[]).await);
+
+        // Scheduling both views in base-first order still deletes child first.
+        session.delete(&base);
+        session.delete(&target);
+        unwrap_outcome(session.flush(&cx).await);
+        assert!(!session.contains(&base));
+        assert!(!session.contains(&target));
+        unwrap_outcome(session.rollback(&cx).await);
+        assert!(unwrap_outcome(session.get::<GeneratedPerson>(&cx, 1_i64).await).is_some());
+        assert!(unwrap_outcome(session.get::<GeneratedStudent>(&cx, 1_i64).await).is_some());
+
+        session.delete(&target);
+        unwrap_outcome(session.commit(&cx).await);
+        assert!(unwrap_outcome(session.get::<GeneratedStudent>(&cx, 1_i64).await).is_none());
+        assert!(unwrap_outcome(session.get::<GeneratedPerson>(&cx, 1_i64).await).is_none());
+        let rows = unwrap_outcome(session.connection().query(
+            &cx, "SELECT faculty.id FROM faculty JOIN people_with_keys USING (id) ORDER BY faculty.id", &[]
+        ).await);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 2);
+        assert_eq!(rows[1].get_as::<i64>(0).unwrap(), 3);
     });
 }

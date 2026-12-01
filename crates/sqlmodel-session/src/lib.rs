@@ -874,7 +874,11 @@ impl TrackedObject {
     fn insert_statement(&self, dialect: sqlmodel_core::Dialect) -> Result<SessionInsert, Error> {
         self.validate_discriminator()?;
         let joined = self.inheritance.strategy.requires_join() && self.inheritance.parent.is_some();
-        let required_keys = if joined { self.pk_columns.as_slice() } else { &[] };
+        let required_keys = if joined {
+            self.pk_columns.as_slice()
+        } else {
+            &[]
+        };
         SessionInsert::build(
             dialect,
             self.table_name,
@@ -888,34 +892,62 @@ impl TrackedObject {
     /// Plan the embedded parent's insert before issuing either half. Both models
     /// represent the same entity, so every supplied key component must agree.
     #[allow(clippy::result_large_err)]
-    fn parent_insert(&self, dialect: sqlmodel_core::Dialect) -> Result<Option<SessionInsert>, Error> {
-        let Some(parent) = self.inheritance.parent.filter(|_| self.inheritance.strategy.requires_join()) else {
+    fn parent_insert(
+        &self,
+        dialect: sqlmodel_core::Dialect,
+    ) -> Result<Option<SessionInsert>, Error> {
+        let Some(parent) = self
+            .inheritance
+            .parent
+            .filter(|_| self.inheritance.strategy.requires_join())
+        else {
             return Ok(None);
         };
         let fields = self.inheritance.parent_fields_fn.ok_or_else(|| {
             Error::Custom("joined Session insert requires parent field metadata".into())
         })?();
-        let row = self.insert_tracking.and_then(|tracking| (tracking.parent_row)(self))
-            .ok_or_else(|| Error::Custom("joined Session insert requires an embedded parent row".into()))?;
-        if self.pk_columns.is_empty() || self.pk_columns.len() != self.pk_values.len()
-            || fields.iter().filter(|field| field.primary_key).count() != self.pk_columns.len() {
-            return Err(Error::Custom("joined parent and child primary keys must match".into()));
+        let row = self
+            .insert_tracking
+            .and_then(|tracking| (tracking.parent_row)(self))
+            .ok_or_else(|| {
+                Error::Custom("joined Session insert requires an embedded parent row".into())
+            })?;
+        if self.pk_columns.is_empty()
+            || self.pk_columns.len() != self.pk_values.len()
+            || fields.iter().filter(|field| field.primary_key).count() != self.pk_columns.len()
+        {
+            return Err(Error::Custom(
+                "joined parent and child primary keys must match".into(),
+            ));
         }
         for (column, child_key) in self.pk_columns.iter().zip(&self.pk_values) {
-            let key_field = fields.iter().find(|field| field.primary_key && field.column_name == *column);
-            let parent_key = row.iter().find(|(name, _)| name == column).map(|(_, value)| value);
+            let key_field = fields
+                .iter()
+                .find(|field| field.primary_key && field.column_name == *column);
+            let parent_key = row
+                .iter()
+                .find(|(name, _)| name == column)
+                .map(|(_, value)| value);
             let Some((field, parent_key)) = key_field.zip(parent_key) else {
-                return Err(Error::Custom(format!("missing shared joined primary key {column}")));
+                return Err(Error::Custom(format!(
+                    "missing shared joined primary key {column}"
+                )));
             };
             let placeholders = matches!(parent_key, Value::Null | Value::Default)
                 && matches!(child_key, Value::Null | Value::Default);
-            let matches = parent_key == child_key || parent_key.as_i64().zip(child_key.as_i64()).is_some_and(|(a, b)| a == b);
+            let matches = parent_key == child_key
+                || parent_key
+                    .as_i64()
+                    .zip(child_key.as_i64())
+                    .is_some_and(|(a, b)| a == b);
             if (placeholders && !field.auto_increment)
                 || (!placeholders && !matches)
                 || (field.skip_insert && !field.auto_increment)
                 || !self.column_names.contains(column)
             {
-                return Err(Error::Custom(format!("joined parent and child require the same primary key {column}")));
+                return Err(Error::Custom(format!(
+                    "joined parent and child require the same primary key {column}"
+                )));
             }
         }
         SessionInsert::build(
@@ -925,7 +957,8 @@ impl TrackedObject {
             row.iter().map(|(column, value)| (*column, value)),
             None,
             &[],
-        ).map(Some)
+        )
+        .map(Some)
     }
 }
 
@@ -945,7 +978,9 @@ impl SessionInsert {
         for (column, value) in row {
             if required_keys.contains(&column) {
                 if matches!(value, Value::Null | Value::Default) {
-                    return Err(Error::Custom(format!("joined child is missing primary key {column}")));
+                    return Err(Error::Custom(format!(
+                        "joined child is missing primary key {column}"
+                    )));
                 }
                 columns.push(dialect.quote_identifier(column));
                 values.push(value.clone());
@@ -1236,7 +1271,9 @@ impl<C: Connection> Session<C> {
         // row. The database assigns its actual identity during flush.
         let inheritance = M::inheritance();
         let key_fields = if inheritance.strategy.requires_join() && inheritance.parent.is_some() {
-            inheritance.parent_fields_fn.map_or_else(M::fields, |fields| fields())
+            inheritance
+                .parent_fields_fn
+                .map_or_else(M::fields, |fields| fields())
         } else {
             M::fields()
         };
@@ -2084,6 +2121,56 @@ impl<C: Connection> Session<C> {
         }
     }
 
+    /// Lock the specific joined entity before either physical row, or its
+    /// dependents, can change. The caller owns the transaction and has armed
+    /// its rollback guard before this potentially locking read.
+    async fn lock_joined_row(
+        connection: &C,
+        cx: &Cx,
+        tracked: &TrackedObject,
+    ) -> Outcome<sqlmodel_core::Row, Error> {
+        let Some(fields) = tracked.inheritance.parent_fields_fn else {
+            return Outcome::Err(Error::Custom(
+                "joined write requires parent field metadata".into(),
+            ));
+        };
+        let fields = fields();
+        if tracked.pk_columns.is_empty()
+            || tracked.pk_columns.len() != tracked.pk_values.len()
+            || tracked
+                .pk_values
+                .iter()
+                .any(|key| matches!(key, Value::Null | Value::Default))
+            || fields.iter().filter(|field| field.primary_key).count() != tracked.pk_columns.len()
+            || !tracked.pk_columns.iter().all(|name| {
+                fields
+                    .iter()
+                    .any(|field| field.primary_key && field.column_name == *name)
+            })
+        {
+            return Outcome::Err(Error::Custom(
+                "joined write requires complete matching primary keys".into(),
+            ));
+        }
+        let dialect = connection.dialect();
+        let (mut sql, params) = (tracked.snapshot_query)(dialect, &tracked.pk_values);
+        if dialect != sqlmodel_core::Dialect::Sqlite {
+            sql.push_str(" FOR UPDATE");
+        }
+        match connection.query(cx, &sql, &params).await {
+            Outcome::Ok(rows) => match rows.into_iter().next() {
+                Some(row) => Outcome::Ok(row),
+                None => Outcome::Err(Error::Custom(format!(
+                    "joined row in {} no longer has both its child and parent",
+                    tracked.table_name
+                ))),
+            },
+            Outcome::Err(error) => Outcome::Err(error),
+            Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => Outcome::Panicked(payload),
+        }
+    }
+
     /// Resolve the parent side in relationship declaration order. An alternate
     /// key can change independently of the Session's clone. Read it from the
     /// actual row in the deleting transaction, locking it until finalization.
@@ -2092,6 +2179,7 @@ impl<C: Connection> Session<C> {
         in_transaction: bool,
         cx: &Cx,
         parent: &TrackedObject,
+        joined_row: Option<&sqlmodel_core::Row>,
         relationship: &'static sqlmodel_core::RelationshipInfo,
         target_columns: &[&str],
     ) -> Outcome<Option<Vec<Value>>, Error> {
@@ -2150,6 +2238,33 @@ impl<C: Connection> Session<C> {
         if parent.discriminator().is_none()
             && let Some(values) = primary_values
         {
+            return Outcome::Ok(Some(values));
+        }
+        if let Some(row) = joined_row {
+            // The joined projection already contains the current alternate key
+            // under its physical table alias. Reuse the locked version.
+            let mut values = Vec::with_capacity(local.len());
+            for column in local {
+                let table = if parent
+                    .fields
+                    .iter()
+                    .any(|field| field.column_name == *column)
+                {
+                    parent.table_name
+                } else if let Some(base) = parent.inheritance.parent {
+                    base
+                } else {
+                    return Outcome::Err(invalid("missing joined parent table"));
+                };
+                match row.get_named::<Value>(&format!("{table}__{column}")) {
+                    Ok(Value::Null) => return Outcome::Ok(None),
+                    Ok(Value::Default) => {
+                        return Outcome::Err(invalid("database returned a DEFAULT key"));
+                    }
+                    Ok(value) => values.push(value),
+                    Err(error) => return Outcome::Err(error),
+                }
+            }
             return Outcome::Ok(Some(values));
         }
         if !in_transaction {
@@ -2307,7 +2422,11 @@ impl<C: Connection> Session<C> {
                 "relationship lookup needs a complete key within the statement bind limit".into(),
             ));
         };
-        let per_batch = if width == 1 { per_batch } else { per_batch.min(500) };
+        let per_batch = if width == 1 {
+            per_batch
+        } else {
+            per_batch.min(500)
+        };
         let mut rows = Vec::new();
         for (index, chunk) in keys.chunks(per_batch).enumerate() {
             let (sql, params) = match build(chunk) {
@@ -2775,6 +2894,8 @@ impl<C: Connection> Session<C> {
         let mut passive_children: HashMap<ObjectKey, Vec<(CascadeChildDeleteKey, Vec<Value>)>> =
             HashMap::new();
 
+        let mut base_aliases: HashMap<ObjectKey, Vec<ObjectKey>> = HashMap::new();
+        let mut covered_base_deletes = std::collections::HashSet::new();
         for key in &deletes {
             let Some(tracked) = self.identity_map.get(key) else {
                 continue;
@@ -2782,6 +2903,54 @@ impl<C: Connection> Session<C> {
             if tracked.state != ObjectState::Deleted {
                 continue;
             }
+            let joined_row = if let Some(base) = tracked
+                .inheritance
+                .parent
+                .filter(|_| tracked.inheritance.strategy.requires_join())
+            {
+                if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                    return outcome;
+                }
+                if let Some(error) =
+                    arm_flush_write(self.in_transaction, &mut self.rollback_required)
+                {
+                    return Outcome::Err(error);
+                }
+                let row = match Self::lock_joined_row(&self.connection, cx, tracked).await {
+                    Outcome::Ok(row) => row,
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                };
+                // A separately tracked base is the same database row. Remove
+                // its identity only after the two table DELETEs are acknowledged.
+                for (base_key, candidate) in &self.identity_map {
+                    if candidate.table_name != base
+                        || candidate.state == ObjectState::New
+                        || candidate.pk_columns.len() != tracked.pk_columns.len()
+                    {
+                        continue;
+                    }
+                    let same_key = candidate.pk_columns.iter().zip(&candidate.pk_values).all(
+                        |(name, value)| {
+                            tracked
+                                .pk_columns
+                                .iter()
+                                .position(|column| column == name)
+                                .is_some_and(|i| {
+                                    CollectionBatchKeys::equivalent(value, &tracked.pk_values[i])
+                                })
+                        },
+                    );
+                    if same_key && candidate.pk_values.len() == tracked.pk_values.len() {
+                        base_aliases.entry(*key).or_default().push(*base_key);
+                        covered_base_deletes.insert(*base_key);
+                    }
+                }
+                Some(row)
+            } else {
+                None
+            };
             for rel in tracked.relationships {
                 if !rel.cascade_delete || rel.is_passive_deletes_all() {
                     continue;
@@ -2814,6 +2983,7 @@ impl<C: Connection> Session<C> {
                     self.in_transaction,
                     cx,
                     tracked,
+                    joined_row.as_ref(),
                     rel,
                     target_columns,
                 )
@@ -3085,6 +3255,9 @@ impl<C: Connection> Session<C> {
         }
 
         for key in &deletes {
+            if covered_base_deletes.contains(key) {
+                continue;
+            }
             if let Some(tracked) = self.identity_map.get(key) {
                 // Skip if object was un-deleted (state changed from Deleted)
                 if tracked.state != ObjectState::Deleted {
@@ -3105,45 +3278,57 @@ impl<C: Connection> Session<C> {
 
                 let mut params = Vec::new();
                 let predicate = tracked.write_predicate(dialect, &mut params);
-                let sql = format!(
-                    "DELETE FROM {} WHERE {predicate}",
-                    dialect.quote_table(tracked.table_name),
-                );
-
-                if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
-                    return outcome;
-                }
-                if let Some(error) =
-                    arm_flush_write(self.in_transaction, &mut self.rollback_required)
-                {
-                    return Outcome::Err(error);
-                }
-                match self.connection.execute(cx, &sql, &params).await {
-                    Outcome::Ok(0) if tracked.discriminator().is_some() => {
-                        return Outcome::Err(tracked.missing_subtype());
+                let base = tracked
+                    .inheritance
+                    .parent
+                    .filter(|_| tracked.inheritance.strategy.requires_join());
+                for table in std::iter::once(tracked.table_name).chain(base) {
+                    let sql = format!(
+                        "DELETE FROM {} WHERE {predicate}",
+                        dialect.quote_table(table)
+                    );
+                    if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx)
+                    {
+                        return outcome;
                     }
-                    Outcome::Ok(_) => {
-                        // Record acknowledged progress before any later work
-                        // can suspend or unwind. A resumed flush must not issue
-                        // this parent DELETE again.
-                        self.pending_delete.retain(|pending| pending != key);
-                        self.forget_deleted_object(key);
+                    if let Some(error) =
+                        arm_flush_write(self.in_transaction, &mut self.rollback_required)
+                    {
+                        return Outcome::Err(error);
+                    }
+                    match self.connection.execute(cx, &sql, &params).await {
+                        Outcome::Ok(0) if tracked.discriminator().is_some() => {
+                            return Outcome::Err(tracked.missing_subtype());
+                        }
+                        Outcome::Ok(count) if base.is_some() && count != 1 => {
+                            return Outcome::Err(Error::Custom(format!(
+                                "joined DELETE expected one row in {table}, affected {count}"
+                            )));
+                        }
+                        Outcome::Ok(_) => {}
+                        Outcome::Err(error) => return Outcome::Err(error),
+                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                    }
+                }
 
-                        // PassiveDeletes::Passive orphan tracking: the DB will delete children,
-                        // so eagerly detach them from the identity map after the parent delete succeeds.
-                        if let Some(groups) = passive_children.remove(key) {
-                            for (target, tuple) in groups {
-                                self.detach_cascaded_children(
-                                    target.table,
-                                    &target.fk_cols,
-                                    std::slice::from_ref(&tuple),
-                                );
-                            }
+                // For joined children, both rows must be gone before a tracked
+                // identity or its passive dependents can be detached.
+                let mut removed = base_aliases.remove(key).unwrap_or_default();
+                removed.push(*key);
+                for deleted in removed {
+                    self.pending_delete.retain(|pending| pending != &deleted);
+                    self.pending_dirty.retain(|pending| pending != &deleted);
+                    self.forget_deleted_object(&deleted);
+                    if let Some(groups) = passive_children.remove(&deleted) {
+                        for (target, tuple) in groups {
+                            self.detach_cascaded_children(
+                                target.table,
+                                &target.fk_cols,
+                                std::slice::from_ref(&tuple),
+                            );
                         }
                     }
-                    Outcome::Err(e) => return Outcome::Err(e),
-                    Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => return Outcome::Panicked(p),
                 }
             }
         }
@@ -3166,30 +3351,45 @@ impl<C: Connection> Session<C> {
                 // only after its database-assigned parent key has reached the model.
                 loop {
                     let writing_parent = parent.is_some();
-                    let insert = match parent.take().map_or_else(|| tracked.insert_statement(dialect), Ok) {
+                    let insert = match parent
+                        .take()
+                        .map_or_else(|| tracked.insert_statement(dialect), Ok)
+                    {
                         Ok(insert) => insert,
                         Err(error) => return Outcome::Err(error),
                     };
-                    if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                    if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx)
+                    {
                         return outcome;
                     }
-                    if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
+                    if let Some(error) =
+                        arm_flush_write(self.in_transaction, &mut self.rollback_required)
+                    {
                         return Outcome::Err(error);
                     }
                     let generated = if let Some(column) = insert.generated_column {
                         let Some(tracking) = tracked.insert_tracking else {
                             return Outcome::Err(Error::Custom(
-                                "Session has no generated-key assignment callback for this model".into()
+                                "Session has no generated-key assignment callback for this model"
+                                    .into(),
                             ));
                         };
-                        match self.connection.insert(cx, &insert.sql, &insert.values).await {
+                        match self
+                            .connection
+                            .insert(cx, &insert.sql, &insert.values)
+                            .await
+                        {
                             Outcome::Ok(id) => Some((tracking, column, id)),
                             Outcome::Err(error) => return Outcome::Err(error),
                             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                             Outcome::Panicked(payload) => return Outcome::Panicked(payload),
                         }
                     } else {
-                        match self.connection.execute(cx, &insert.sql, &insert.values).await {
+                        match self
+                            .connection
+                            .execute(cx, &insert.sql, &insert.values)
+                            .await
+                        {
                             Outcome::Ok(_) => None,
                             Outcome::Err(error) => return Outcome::Err(error),
                             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
