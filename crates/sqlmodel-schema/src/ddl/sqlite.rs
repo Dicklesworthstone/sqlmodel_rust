@@ -22,13 +22,16 @@ impl DdlGenerator for SqliteDdlGenerator {
         tracing::debug!(dialect = "sqlite", op = ?op, "Generating DDL");
 
         let statements = match op {
+            SchemaOperation::UnsupportedTableIdentity { .. } => {
+                vec![super::UNSUPPORTED_TABLE_IDENTITY.to_owned()]
+            }
             SchemaOperation::SetCompositeForeignKey {
                 replaces,
                 members,
                 table_info,
             } => {
                 let parts: Vec<_> = members.iter().collect();
-                if super::composite_fk_clause(&parts, Dialect::Sqlite).is_none()
+                if super::composite_fk_clause(&table_info.name, &parts, Dialect::Sqlite).is_none()
                     || replaces.as_ref().is_some_and(|name| {
                         !crate::diff::named_composite_keys(&table_info.foreign_keys)
                             .contains_key(name.as_str())

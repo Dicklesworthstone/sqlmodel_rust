@@ -5,7 +5,7 @@
 use super::{
     DdlGenerator, format_column_def, format_fk_constraint, generate_add_column,
     generate_create_index, generate_create_table, generate_drop_index, generate_drop_table,
-    generate_rename_column, generate_rename_table, quote_identifier,
+    generate_rename_column, generate_rename_table, quote_identifier, quote_table_reference,
 };
 use crate::diff::SchemaOperation;
 use crate::introspect::Dialect;
@@ -22,6 +22,9 @@ impl DdlGenerator for MysqlDdlGenerator {
         tracing::debug!(dialect = "mysql", op = ?op, "Generating DDL");
 
         let statements = match op {
+            SchemaOperation::UnsupportedTableIdentity { .. } => {
+                vec![super::UNSUPPORTED_TABLE_IDENTITY.to_owned()]
+            }
             SchemaOperation::SetCompositeForeignKey {
                 replaces,
                 members,
@@ -63,7 +66,7 @@ impl DdlGenerator for MysqlDdlGenerator {
             SchemaOperation::DropColumn { table, column, .. } => {
                 vec![format!(
                     "ALTER TABLE {} DROP COLUMN {}",
-                    quote_identifier(table, Dialect::Mysql),
+                    quote_table_reference(table, Dialect::Mysql),
                     quote_identifier(column, Dialect::Mysql)
                 )]
             }
@@ -76,7 +79,7 @@ impl DdlGenerator for MysqlDdlGenerator {
                 // MySQL uses MODIFY COLUMN for type changes
                 vec![format!(
                     "ALTER TABLE {} MODIFY COLUMN {} {}",
-                    quote_identifier(table, Dialect::Mysql),
+                    quote_table_reference(table, Dialect::Mysql),
                     quote_identifier(column, Dialect::Mysql),
                     to_type
                 )]
@@ -93,7 +96,7 @@ impl DdlGenerator for MysqlDdlGenerator {
                 col.nullable = *to_nullable;
                 vec![format!(
                     "ALTER TABLE {} MODIFY COLUMN {}",
-                    quote_identifier(table, Dialect::Mysql),
+                    quote_table_reference(table, Dialect::Mysql),
                     format_column_def(&col, Dialect::Mysql)
                 )]
             }
@@ -107,14 +110,14 @@ impl DdlGenerator for MysqlDdlGenerator {
                 if let Some(default) = to_default {
                     vec![format!(
                         "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}",
-                        quote_identifier(table, Dialect::Mysql),
+                        quote_table_reference(table, Dialect::Mysql),
                         quote_identifier(column, Dialect::Mysql),
                         default
                     )]
                 } else {
                     vec![format!(
                         "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT",
-                        quote_identifier(table, Dialect::Mysql),
+                        quote_table_reference(table, Dialect::Mysql),
                         quote_identifier(column, Dialect::Mysql)
                     )]
                 }
@@ -131,14 +134,14 @@ impl DdlGenerator for MysqlDdlGenerator {
                     .collect();
                 vec![format!(
                     "ALTER TABLE {} ADD PRIMARY KEY ({})",
-                    quote_identifier(table, Dialect::Mysql),
+                    quote_table_reference(table, Dialect::Mysql),
                     cols.join(", ")
                 )]
             }
             SchemaOperation::DropPrimaryKey { table, .. } => {
                 vec![format!(
                     "ALTER TABLE {} DROP PRIMARY KEY",
-                    quote_identifier(table, Dialect::Mysql)
+                    quote_table_reference(table, Dialect::Mysql)
                 )]
             }
 
@@ -150,15 +153,15 @@ impl DdlGenerator for MysqlDdlGenerator {
                     .unwrap_or_else(|| format!("fk_{}_{}", table, fk.column));
                 vec![format!(
                     "ALTER TABLE {} ADD CONSTRAINT {} {}",
-                    quote_identifier(table, Dialect::Mysql),
+                    quote_table_reference(table, Dialect::Mysql),
                     quote_identifier(&constraint_name, Dialect::Mysql),
-                    format_fk_constraint(fk, Dialect::Mysql)
+                    format_fk_constraint(table, fk, Dialect::Mysql)
                 )]
             }
             SchemaOperation::DropForeignKey { table, name, .. } => {
                 vec![format!(
                     "ALTER TABLE {} DROP FOREIGN KEY {}",
-                    quote_identifier(table, Dialect::Mysql),
+                    quote_table_reference(table, Dialect::Mysql),
                     quote_identifier(name, Dialect::Mysql)
                 )]
             }
@@ -178,7 +181,7 @@ impl DdlGenerator for MysqlDdlGenerator {
                     .unwrap_or_else(|| format!("uk_{}_{}", table, constraint.columns.join("_")));
                 vec![format!(
                     "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({})",
-                    quote_identifier(table, Dialect::Mysql),
+                    quote_table_reference(table, Dialect::Mysql),
                     quote_identifier(&name, Dialect::Mysql),
                     cols.join(", ")
                 )]
@@ -187,7 +190,7 @@ impl DdlGenerator for MysqlDdlGenerator {
                 // MySQL drops unique constraints via DROP INDEX
                 vec![format!(
                     "ALTER TABLE {} DROP INDEX {}",
-                    quote_identifier(table, Dialect::Mysql),
+                    quote_table_reference(table, Dialect::Mysql),
                     quote_identifier(name, Dialect::Mysql)
                 )]
             }

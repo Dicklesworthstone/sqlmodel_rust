@@ -22,10 +22,13 @@ pub(crate) const IRREVERSIBLE_DOWN: &str = "SELECT __sqlmodel_no_automatic_rollb
 
 pub(crate) const UNSUPPORTED_COMPOSITE_FK: &str =
     "SELECT __sqlmodel_unsupported_composite_foreign_key__()";
+pub(crate) const UNSUPPORTED_TABLE_IDENTITY: &str =
+    "SELECT __sqlmodel_unsupported_table_identity__()";
 
 use crate::diff::{SchemaOperation, named_composite_keys};
 use crate::introspect::{
     ColumnInfo, Dialect, ForeignKeyInfo, IndexInfo, TableInfo, UniqueConstraintInfo,
+    quote_table_reference, resolve_table_reference,
 };
 
 /// Generates DDL SQL statements from schema operations.
@@ -43,8 +46,13 @@ pub trait DdlGenerator {
         let mut statements = Vec::new();
         for op in ops {
             let generated = self.generate(op);
-            if generated.iter().any(|sql| sql == UNSUPPORTED_COMPOSITE_FK) {
-                return vec![UNSUPPORTED_COMPOSITE_FK.to_owned()];
+            if let Some(refusal) = generated.iter().find(|sql| {
+                matches!(
+                    sql.as_str(),
+                    UNSUPPORTED_COMPOSITE_FK | UNSUPPORTED_TABLE_IDENTITY
+                )
+            }) {
+                return vec![refusal.clone()];
             }
             statements.extend(generated);
         }
@@ -59,7 +67,13 @@ pub trait DdlGenerator {
     fn generate_rollback(&self, ops: &[SchemaOperation]) -> Vec<String> {
         let mut inverses = Vec::new();
         for op in ops.iter().rev() {
-            let Some(inverse) = op.inverse() else {
+            let inverse = match self.dialect() {
+                "postgres" => op.inverse_with_dialect(Dialect::Postgres),
+                "mysql" => op.inverse_with_dialect(Dialect::Mysql),
+                "sqlite" => op.inverse_with_dialect(Dialect::Sqlite),
+                _ => op.inverse(),
+            };
+            let Some(inverse) = inverse else {
                 return vec![IRREVERSIBLE_DOWN.to_owned()];
             };
             inverses.push(inverse);
@@ -175,8 +189,9 @@ fn format_referential_action(action: Option<&String>) -> &str {
 }
 
 /// Format a foreign key constraint clause.
-fn format_fk_constraint(fk: &ForeignKeyInfo, dialect: Dialect) -> String {
+fn format_fk_constraint(table: &str, fk: &ForeignKeyInfo, dialect: Dialect) -> String {
     format_fk_columns(
+        table,
         fk,
         dialect,
         &quote_identifier(&fk.column, dialect),
@@ -184,8 +199,17 @@ fn format_fk_constraint(fk: &ForeignKeyInfo, dialect: Dialect) -> String {
     )
 }
 
-fn format_fk_columns(fk: &ForeignKeyInfo, dialect: Dialect, source: &str, target: &str) -> String {
-    let table = quote_identifier(&fk.foreign_table, dialect);
+fn format_fk_columns(
+    owner: &str,
+    fk: &ForeignKeyInfo,
+    dialect: Dialect,
+    source: &str,
+    target: &str,
+) -> String {
+    let table = quote_table_reference(
+        &resolve_table_reference(&fk.foreign_table, owner, dialect),
+        dialect,
+    );
     let mut sql = format!("FOREIGN KEY ({source}) REFERENCES {table}");
     if !fk.references_implicit_primary_key() {
         sql.push_str(&format!("({target})"));
@@ -204,7 +228,11 @@ fn format_fk_columns(fk: &ForeignKeyInfo, dialect: Dialect, source: &str, target
     sql
 }
 
-fn composite_fk_clause(members: &[&ForeignKeyInfo], dialect: Dialect) -> Option<String> {
+fn composite_fk_clause(
+    table: &str,
+    members: &[&ForeignKeyInfo],
+    dialect: Dialect,
+) -> Option<String> {
     let [first, _, ..] = members else { return None };
     let name = first.name.as_deref()?;
     if members.iter().any(|fk| {
@@ -226,7 +254,13 @@ fn composite_fk_clause(members: &[&ForeignKeyInfo], dialect: Dialect) -> Option<
         .iter()
         .map(|fk| quote_identifier(&fk.foreign_column, dialect))
         .collect();
-    let clause = format_fk_columns(first, dialect, &source.join(", "), &target.join(", "));
+    let clause = format_fk_columns(
+        table,
+        first,
+        dialect,
+        &source.join(", "),
+        &target.join(", "),
+    );
     Some(format!(
         "CONSTRAINT {} {clause}",
         quote_identifier(name, dialect)
@@ -240,7 +274,7 @@ fn alter_composite_fk(
     dialect: Dialect,
 ) -> Vec<String> {
     let members: Vec<_> = members.iter().collect();
-    let Some(clause) = composite_fk_clause(&members, dialect) else {
+    let Some(clause) = composite_fk_clause(table, &members, dialect) else {
         return vec![UNSUPPORTED_COMPOSITE_FK.to_owned()];
     };
     let drop = replaces.map_or_else(String::new, |old| {
@@ -253,7 +287,7 @@ fn alter_composite_fk(
     });
     vec![format!(
         "ALTER TABLE {} {drop}ADD {clause}",
-        quote_identifier(table, dialect)
+        quote_table_reference(table, dialect)
     )]
 }
 
@@ -372,17 +406,20 @@ fn generate_create_table_with_if_not_exists(
             .as_deref()
             .is_some_and(|name| groups.contains_key(name))
         {
-            parts.push(format!("  {}", format_fk_constraint(fk, dialect)));
+            parts.push(format!(
+                "  {}",
+                format_fk_constraint(&table.name, fk, dialect)
+            ));
         }
     }
     for members in groups.values() {
-        let Some(clause) = composite_fk_clause(members, dialect) else {
+        let Some(clause) = composite_fk_clause(&table.name, members, dialect) else {
             return UNSUPPORTED_COMPOSITE_FK.to_owned();
         };
         parts.push(format!("  {clause}"));
     }
 
-    let table_name = quote_identifier(&table.name, dialect);
+    let table_name = quote_table_reference(&table.name, dialect);
     let ine = if if_not_exists { " IF NOT EXISTS" } else { "" };
     let options = match (dialect, table.sqlite_strict, table.sqlite_without_rowid) {
         (Dialect::Sqlite, true, true) => " STRICT, WITHOUT ROWID",
@@ -412,7 +449,7 @@ fn generate_drop_table(table_name: &str, dialect: Dialect) -> String {
     tracing::debug!(table = %table_name, "Generating DROP TABLE DDL");
     format!(
         "DROP TABLE IF EXISTS {}",
-        quote_identifier(table_name, dialect)
+        quote_table_reference(table_name, dialect)
     )
 }
 
@@ -427,12 +464,12 @@ fn generate_rename_table(from: &str, to: &str, dialect: Dialect) -> String {
         ),
         Dialect::Mysql => format!(
             "RENAME TABLE {} TO {}",
-            quote_identifier(from, dialect),
-            quote_identifier(to, dialect)
+            quote_table_reference(from, dialect),
+            quote_table_reference(&resolve_table_reference(to, from, dialect), dialect)
         ),
         Dialect::Postgres => format!(
             "ALTER TABLE {} RENAME TO {}",
-            quote_identifier(from, dialect),
+            quote_table_reference(from, dialect),
             quote_identifier(to, dialect)
         ),
     }
@@ -443,7 +480,7 @@ fn generate_add_column(table: &str, column: &ColumnInfo, dialect: Dialect) -> St
     tracing::debug!(table = %table, column = %column.name, "Generating ADD COLUMN DDL");
     format!(
         "ALTER TABLE {} ADD COLUMN {}",
-        quote_identifier(table, dialect),
+        quote_table_reference(table, dialect),
         format_column_def(column, dialect)
     )
 }
@@ -463,13 +500,13 @@ fn generate_rename_column(table: &str, from: &str, to: &str, dialect: Dialect) -
         }
         Dialect::Mysql => format!(
             "ALTER TABLE {} RENAME COLUMN {} TO {}",
-            quote_identifier(table, dialect),
+            quote_table_reference(table, dialect),
             quote_identifier(from, dialect),
             quote_identifier(to, dialect)
         ),
         Dialect::Postgres => format!(
             "ALTER TABLE {} RENAME COLUMN {} TO {}",
-            quote_identifier(table, dialect),
+            quote_table_reference(table, dialect),
             quote_identifier(from, dialect),
             quote_identifier(to, dialect)
         ),
@@ -530,7 +567,7 @@ fn generate_create_index(table: &str, index: &IndexInfo, dialect: Dialect) -> St
         "CREATE {}INDEX {} ON {}{}({})",
         unique,
         quote_identifier(&index.name, dialect),
-        quote_identifier(table, dialect),
+        quote_table_reference(table, dialect),
         using,
         cols.join(", ")
     )
@@ -547,12 +584,19 @@ fn generate_drop_index(table: &str, index_name: &str, dialect: Dialect) -> Strin
         Dialect::Mysql => format!(
             "DROP INDEX {} ON {}",
             quote_identifier(index_name, dialect),
-            quote_identifier(table, dialect)
+            quote_table_reference(table, dialect)
         ),
-        Dialect::Postgres => format!(
-            "DROP INDEX IF EXISTS {}",
-            quote_identifier(index_name, dialect)
-        ),
+        Dialect::Postgres => {
+            let index = match crate::introspect::native_table_parts(table, dialect) {
+                Some((Some(namespace), _)) => format!(
+                    "{}.{}",
+                    quote_identifier(&namespace, dialect),
+                    quote_identifier(index_name, dialect)
+                ),
+                _ => quote_identifier(index_name, dialect),
+            };
+            format!("DROP INDEX IF EXISTS {index}")
+        }
     }
 }
 
@@ -737,6 +781,165 @@ mod tests {
     fn test_generate_drop_table() {
         let sql = generate_drop_table("heroes", Dialect::Sqlite);
         assert_eq!(sql, "DROP TABLE IF EXISTS \"heroes\"");
+    }
+
+    #[test]
+    fn qualified_native_tables_and_foreign_keys_keep_their_namespaces() {
+        use crate::diff::schema_diff;
+        use crate::introspect::DatabaseSchema;
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let generator = generator_for_dialect(dialect);
+            let q = |name: &str| dialect.quote_identifier(name);
+            let table_name = format!("{}.{}", q("tenant.db"), q("child"));
+            let mut table = make_table(
+                &table_name,
+                vec![
+                    make_column("tenant", "INTEGER", false),
+                    make_column("parent_id", "INTEGER", false),
+                ],
+                vec!["tenant", "parent_id"],
+            );
+            for column in ["tenant", "parent_id"] {
+                table.foreign_keys.push(ForeignKeyInfo {
+                    name: Some("fk_parent".into()),
+                    column: column.into(),
+                    foreign_table: "archive.parent".into(),
+                    foreign_column: column.into(),
+                    on_delete: Some("CASCADE".into()),
+                    on_update: None,
+                });
+            }
+            let create = generator.generate(&SchemaOperation::CreateTable(table.clone()));
+            assert!(create[0].contains(&format!("CREATE TABLE IF NOT EXISTS {table_name}")));
+            assert!(create[0].contains(&format!("REFERENCES {}.{}", q("archive"), q("parent"))));
+            let mut current = DatabaseSchema::new(dialect);
+            current.tables.insert(table_name.clone(), table.clone());
+            let mut expected = current.clone();
+            for fk in &mut expected.tables.get_mut(&table_name).unwrap().foreign_keys {
+                fk.foreign_table = format!("{}.{}", q("archive"), q("parent"));
+            }
+            assert!(
+                schema_diff(&current, &expected).is_empty(),
+                "quoted names compare by component"
+            );
+            for fk in &mut expected.tables.get_mut(&table_name).unwrap().foreign_keys {
+                fk.foreign_table = "replacement.parent".into();
+            }
+            let changes = schema_diff(&current, &expected);
+            assert_eq!(changes.operations.len(), 1);
+            let up = generator.generate_all(&changes.operations);
+            let down = generator.generate_rollback(&changes.operations);
+            assert_eq!(up.len(), 1);
+            assert_eq!(down.len(), 1);
+            assert!(up[0].starts_with(&format!("ALTER TABLE {table_name} ")));
+            assert!(up[0].contains(&format!("REFERENCES {}.{}", q("replacement"), q("parent"))));
+            assert!(down[0].contains(&format!("REFERENCES {}.{}", q("archive"), q("parent"))));
+
+            // A local target on an explicitly qualified source is emitted in
+            // that namespace and compares equal to catalog qualification.
+            for fk in &mut current.tables.get_mut(&table_name).unwrap().foreign_keys {
+                fk.foreign_table = format!("{}.{}", q("tenant.db"), q("parent"));
+            }
+            for fk in &mut expected.tables.get_mut(&table_name).unwrap().foreign_keys {
+                fk.foreign_table = "parent".into();
+            }
+            assert!(schema_diff(&current, &expected).is_empty());
+            let create = generator.generate(&SchemaOperation::CreateTable(
+                expected.tables[&table_name].clone(),
+            ));
+            assert!(create[0].contains(&format!("REFERENCES {}.{}", q("tenant.db"), q("parent"))));
+        }
+    }
+
+    #[test]
+    fn postgres_qualified_rename_and_rollback_retain_both_namespaces() {
+        let generator = PostgresDdlGenerator;
+        let within = SchemaOperation::RenameTable {
+            from: "tenant.old".into(),
+            to: "tenant.new".into(),
+        };
+        assert_eq!(
+            generator.generate(&within),
+            vec!["ALTER TABLE \"tenant\".\"old\" RENAME TO \"new\""]
+        );
+        assert_eq!(
+            generator.generate_rollback(&[within]),
+            vec!["ALTER TABLE \"tenant\".\"new\" RENAME TO \"old\""]
+        );
+        let relative = SchemaOperation::RenameTable {
+            from: "tenant.old".into(),
+            to: "new".into(),
+        };
+        assert!(relative.inverse().is_none());
+        assert_eq!(
+            generator.generate(&relative.inverse_with_dialect(Dialect::Postgres).unwrap()),
+            vec!["ALTER TABLE \"tenant\".\"new\" RENAME TO \"old\""]
+        );
+        assert_eq!(
+            SqliteDdlGenerator.generate(&relative.inverse_with_dialect(Dialect::Sqlite).unwrap()),
+            vec!["ALTER TABLE \"new\" RENAME TO \"tenant.old\""]
+        );
+        assert_eq!(
+            generator.generate_rollback(&[relative]),
+            vec!["ALTER TABLE \"tenant\".\"new\" RENAME TO \"old\""]
+        );
+        let moved = SchemaOperation::RenameTable {
+            from: "tenant.old".into(),
+            to: "archive.new".into(),
+        };
+        assert_eq!(
+            generator.generate(&moved),
+            vec![
+                "ALTER TABLE \"tenant\".\"old\" SET SCHEMA \"archive\"",
+                "ALTER TABLE \"archive\".\"old\" RENAME TO \"new\""
+            ]
+        );
+        assert_eq!(
+            generator.generate_rollback(&[moved]),
+            vec![
+                "ALTER TABLE \"archive\".\"new\" SET SCHEMA \"tenant\"",
+                "ALTER TABLE \"tenant\".\"new\" RENAME TO \"old\""
+            ]
+        );
+        let unknown_source = SchemaOperation::RenameTable {
+            from: "old".into(),
+            to: "archive.new".into(),
+        };
+        assert!(unknown_source.inverse().is_none());
+        assert!(
+            unknown_source
+                .inverse_with_dialect(Dialect::Postgres)
+                .is_none()
+        );
+        assert_eq!(
+            generator.generate_rollback(&[unknown_source]),
+            vec![IRREVERSIBLE_DOWN]
+        );
+        assert_eq!(
+            generate_drop_index("tenant.child", "same_name", Dialect::Postgres),
+            "DROP INDEX IF EXISTS \"tenant\".\"same_name\""
+        );
+    }
+
+    #[test]
+    fn ambiguous_table_identity_refuses_the_entire_plan() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+            let generator = generator_for_dialect(dialect);
+            let operations = [
+                SchemaOperation::DropTable("valuable".into()),
+                SchemaOperation::UnsupportedTableIdentity {
+                    name: "child / tenant.child".into(),
+                },
+            ];
+            assert_eq!(
+                generator.generate_all(&operations),
+                vec![UNSUPPORTED_TABLE_IDENTITY]
+            );
+            assert_eq!(
+                generator.generate_rollback(&operations),
+                vec![IRREVERSIBLE_DOWN]
+            );
+        }
     }
 
     #[test]

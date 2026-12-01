@@ -21,6 +21,10 @@ pub struct DatabaseSchema {
     pub tables: HashMap<String, TableInfo>,
     /// Database dialect
     pub dialect: Dialect,
+    /// Namespace in which unqualified native table names were resolved.
+    /// Introspector records current_schema()/DATABASE(); hand-built snapshots
+    /// can supply it to compare qualified models without guessing identities.
+    pub default_namespace: Option<String>,
 }
 
 impl DatabaseSchema {
@@ -29,6 +33,7 @@ impl DatabaseSchema {
         Self {
             tables: HashMap::new(),
             dialect,
+            default_namespace: None,
         }
     }
 
@@ -199,7 +204,8 @@ pub struct CheckConstraintInfo {
 /// Information about a database table.
 #[derive(Debug, Clone)]
 pub struct TableInfo {
-    /// Table name
+    /// Table name. PostgreSQL and MySQL accept schema/database-qualified
+    /// references, with quoted components to retain literal dots.
     pub name: String,
     /// Columns in the table
     pub columns: Vec<ColumnInfo>,
@@ -304,7 +310,8 @@ pub struct ForeignKeyInfo {
     pub name: Option<String>,
     /// Local column name
     pub column: String,
-    /// Referenced table
+    /// Referenced table. Native database targets outside the default namespace
+    /// retain their qualification; quoted components preserve literal dots.
     pub foreign_table: String,
     /// Referenced column, or [`Self::IMPLICIT_PRIMARY_KEY`] for a SQLite
     /// REFERENCES clause whose target column list was omitted.
@@ -405,6 +412,13 @@ impl Introspector {
         let names: Vec<String> = rows
             .iter()
             .filter_map(|row| row.get(0).and_then(|v| v.as_str().map(String::from)))
+            .map(|name| {
+                if self.dialect == Dialect::Sqlite {
+                    name
+                } else {
+                    encode_identifier_parts(&[name], self.dialect)
+                }
+            })
             .collect();
 
         Outcome::Ok(names)
@@ -417,6 +431,12 @@ impl Introspector {
         conn: &C,
         table_name: &str,
     ) -> Outcome<TableInfo, Error> {
+        if self.dialect != Dialect::Sqlite && native_table_parts(table_name, self.dialect).is_none()
+        {
+            return Outcome::Err(Error::Custom(format!(
+                "Invalid qualified table reference: {table_name:?}"
+            )));
+        }
         let mut foreign_keys = match self.foreign_keys(cx, conn, table_name).await {
             Outcome::Ok(fks) => fks,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -595,16 +615,12 @@ impl Introspector {
                    JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord) ON true
                    JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = u.attnum
                    WHERE t.relname = $1
-                     AND n.nspname = current_schema()
+                     AND n.nspname = COALESCE($2::text, current_schema()::text)
                      AND c.contype = 'u'
                    ORDER BY c.conname, u.ord";
 
         let rows = match conn
-            .query(
-                cx,
-                sql,
-                &[sqlmodel_core::Value::Text(table_name.to_string())],
-            )
+            .query(cx, sql, &native_table_params(table_name, self.dialect))
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -647,14 +663,35 @@ impl Introspector {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<DatabaseSchema, Error> {
+        let mut schema = DatabaseSchema::new(self.dialect);
+        if self.dialect != Dialect::Sqlite {
+            let sql = if self.dialect == Dialect::Postgres {
+                "SELECT current_schema() AS namespace"
+            } else {
+                "SELECT DATABASE() AS namespace"
+            };
+            let row = match conn.query_one(cx, sql, &[]).await {
+                Outcome::Ok(Some(row)) => row,
+                Outcome::Ok(None) => {
+                    return Outcome::Err(Error::Custom(
+                        "Database omitted its default namespace".into(),
+                    ));
+                }
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+            schema.default_namespace = match row.get_named::<Option<String>>("namespace") {
+                Ok(namespace) => namespace,
+                Err(error) => return Outcome::Err(error),
+            };
+        }
         let table_names = match self.table_names(cx, conn).await {
             Outcome::Ok(names) => names,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-
-        let mut schema = DatabaseSchema::new(self.dialect);
 
         for name in table_names {
             let info = match self.table_info(cx, conn, &name).await {
@@ -682,7 +719,11 @@ impl Introspector {
         // An unknown definition also needs the extended metadata to avoid
         // silently overlooking a generated field.
         let extended = table_sql.is_empty() || !expressions.is_empty();
-        let pragma = if extended { "table_xinfo" } else { "table_info" };
+        let pragma = if extended {
+            "table_xinfo"
+        } else {
+            "table_info"
+        };
         let sql = format!("PRAGMA {pragma}({})", quote_sqlite_identifier(table_name));
         let rows = match conn.query(cx, &sql, &[]).await {
             Outcome::Ok(rows) => rows,
@@ -700,20 +741,30 @@ impl Introspector {
         for row in &rows {
             let column = (|| -> Result<Option<ColumnInfo>, Error> {
                 let name = row.get_named::<String>("name")?;
-                let hidden = if extended { row.get_named::<i64>("hidden")? } else { 0 };
+                let hidden = if extended {
+                    row.get_named::<i64>("hidden")?
+                } else {
+                    0
+                };
                 let mode = match hidden {
                     0 => None,
                     1 => return Ok(None), // Virtual-table module's private column.
                     2 => Some("VIRTUAL"),
                     3 => Some("STORED"),
-                    _ => return Err(Error::Custom(format!("Unknown SQLite column role {hidden} on {table_name}.{name}"))),
+                    _ => {
+                        return Err(Error::Custom(format!(
+                            "Unknown SQLite column role {hidden} on {table_name}.{name}"
+                        )));
+                    }
                 };
                 let sqlite_generated = match mode {
                     None => None,
                     Some(mode) => {
-                        let expression = expressions.remove(&name).ok_or_else(|| Error::Custom(format!(
-                            "Missing generated expression for SQLite column {table_name}.{name}"
-                        )))?;
+                        let expression = expressions.remove(&name).ok_or_else(|| {
+                            Error::Custom(format!(
+                                "Missing generated expression for SQLite column {table_name}.{name}"
+                            ))
+                        })?;
                         Some(format!("GENERATED ALWAYS AS ({expression}) {mode}"))
                     }
                 };
@@ -746,7 +797,9 @@ impl Introspector {
             }
         }
         if !expressions.is_empty() {
-            return Outcome::Err(Error::Custom(format!("SQLite omitted generated columns from table_xinfo for {table_name}")));
+            return Outcome::Err(Error::Custom(format!(
+                "SQLite omitted generated columns from table_xinfo for {table_name}"
+            )));
         }
         Outcome::Ok(columns)
     }
@@ -776,15 +829,11 @@ impl Introspector {
                    JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = c.ordinal_position
                    LEFT JOIN pg_catalog.pg_description d ON d.classoid = 'pg_catalog.pg_class'::regclass
                        AND d.objoid = t.oid AND d.objsubid = a.attnum
-                   WHERE c.table_name = $1 AND c.table_schema = current_schema()
+                   WHERE c.table_name = $1 AND c.table_schema = COALESCE($2::text, current_schema()::text)
                    ORDER BY c.ordinal_position";
 
         let rows = match conn
-            .query(
-                cx,
-                sql,
-                &[sqlmodel_core::Value::Text(table_name.to_string())],
-            )
+            .query(cx, sql, &native_table_params(table_name, self.dialect))
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -849,16 +898,13 @@ impl Introspector {
                         ON kcu.constraint_name = tc.constraint_name
                        AND kcu.constraint_schema = tc.constraint_schema
                        AND kcu.table_name = tc.table_name
+                       AND kcu.table_schema = tc.table_schema
                       WHERE tc.constraint_type = 'PRIMARY KEY'
                         AND tc.table_name = $1
-                        AND tc.table_schema = current_schema()
+                        AND tc.table_schema = COALESCE($2::text, current_schema()::text)
                       ORDER BY kcu.ordinal_position";
         let pk_rows = match conn
-            .query(
-                cx,
-                pk_sql,
-                &[sqlmodel_core::Value::Text(table_name.to_string())],
-            )
+            .query(cx, pk_sql, &native_table_params(table_name, self.dialect))
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -885,7 +931,7 @@ impl Introspector {
         // Use SHOW FULL COLUMNS to get comments
         let sql = format!(
             "SHOW FULL COLUMNS FROM {}",
-            quote_mysql_identifier(table_name)
+            quote_table_reference(table_name, self.dialect)
         );
         let rows = match conn.query(cx, &sql, &[]).await {
             Outcome::Ok(rows) => rows,
@@ -941,16 +987,12 @@ impl Introspector {
                    JOIN pg_class t ON t.oid = c.conrelid
                    JOIN pg_namespace n ON n.oid = t.relnamespace
                    WHERE t.relname = $1
-                     AND n.nspname = current_schema()
+                     AND n.nspname = COALESCE($2::text, current_schema()::text)
                      AND c.contype = 'c'
                    ORDER BY c.conname";
 
         let rows = match conn
-            .query(
-                cx,
-                sql,
-                &[sqlmodel_core::Value::Text(table_name.to_string())],
-            )
+            .query(cx, sql, &native_table_params(table_name, self.dialect))
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -994,16 +1036,12 @@ impl Introspector {
                ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA
               AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
              WHERE tc.CONSTRAINT_TYPE = 'CHECK'
-               AND tc.TABLE_SCHEMA = DATABASE()
                AND tc.TABLE_NAME = ?
+               AND tc.TABLE_SCHEMA = COALESCE(?, DATABASE())
              ORDER BY tc.CONSTRAINT_NAME";
 
         let rows = match conn
-            .query(
-                cx,
-                sql,
-                &[sqlmodel_core::Value::Text(table_name.to_string())],
-            )
+            .query(cx, sql, &native_table_params(table_name, self.dialect))
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -1057,15 +1095,11 @@ impl Introspector {
                    FROM pg_class c
                    JOIN pg_namespace n ON n.oid = c.relnamespace
                    WHERE c.relname = $1
-                     AND n.nspname = current_schema()
+                     AND n.nspname = COALESCE($2::text, current_schema()::text)
                    LIMIT 1";
 
         let rows = match conn
-            .query(
-                cx,
-                sql,
-                &[sqlmodel_core::Value::Text(table_name.to_string())],
-            )
+            .query(cx, sql, &native_table_params(table_name, self.dialect))
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -1090,16 +1124,12 @@ impl Introspector {
     ) -> Outcome<Option<String>, Error> {
         let sql = "SELECT TABLE_COMMENT AS table_comment
              FROM information_schema.TABLES
-             WHERE TABLE_SCHEMA = DATABASE()
-               AND TABLE_NAME = ?
+             WHERE TABLE_NAME = ?
+               AND TABLE_SCHEMA = COALESCE(?, DATABASE())
              LIMIT 1";
 
         let rows = match conn
-            .query(
-                cx,
-                sql,
-                &[sqlmodel_core::Value::Text(table_name.to_string())],
-            )
+            .query(cx, sql, &native_table_params(table_name, self.dialect))
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -1184,6 +1214,8 @@ impl Introspector {
         // Unnest them together to preserve pairs, even for non-PK targets.
         let sql = "SELECT c.conname AS constraint_name,
                        src_col.attname AS column_name,
+                       ns.nspname AS source_schema,
+                       dst_ns.nspname AS foreign_schema,
                        dst.relname AS foreign_table_name,
                        dst_col.attname AS foreign_column_name,
                        CASE c.confdeltype
@@ -1198,22 +1230,19 @@ impl Introspector {
                    JOIN pg_catalog.pg_class src ON src.oid = c.conrelid
                    JOIN pg_catalog.pg_namespace ns ON ns.oid = src.relnamespace
                    JOIN pg_catalog.pg_class dst ON dst.oid = c.confrelid
+                   JOIN pg_catalog.pg_namespace dst_ns ON dst_ns.oid = dst.relnamespace
                    CROSS JOIN LATERAL unnest(c.conkey, c.confkey)
                        WITH ORDINALITY AS pair(src_num, dst_num, ord)
                    JOIN pg_catalog.pg_attribute src_col ON src_col.attrelid = src.oid
                        AND src_col.attnum = pair.src_num
                    JOIN pg_catalog.pg_attribute dst_col ON dst_col.attrelid = dst.oid
                        AND dst_col.attnum = pair.dst_num
-                   WHERE c.contype = 'f' AND ns.nspname = current_schema()
+                   WHERE c.contype = 'f' AND ns.nspname = COALESCE($2::text, current_schema()::text)
                        AND src.relname = $1
                    ORDER BY c.conname, pair.ord";
 
         let rows = match conn
-            .query(
-                cx,
-                sql,
-                &[sqlmodel_core::Value::Text(table_name.to_string())],
-            )
+            .query(cx, sql, &native_table_params(table_name, self.dialect))
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -1222,28 +1251,7 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let fks: Vec<ForeignKeyInfo> = rows
-            .iter()
-            .filter_map(|row| {
-                let name = row.get_named::<String>("constraint_name").ok();
-                let column = row.get_named::<String>("column_name").ok()?;
-                let foreign_table = row.get_named::<String>("foreign_table_name").ok()?;
-                let foreign_column = row.get_named::<String>("foreign_column_name").ok()?;
-                let on_delete = row.get_named::<String>("delete_rule").ok();
-                let on_update = row.get_named::<String>("update_rule").ok();
-
-                Some(ForeignKeyInfo {
-                    name,
-                    column,
-                    foreign_table,
-                    foreign_column,
-                    on_delete: on_delete.filter(|s| s != "NO ACTION"),
-                    on_update: on_update.filter(|s| s != "NO ACTION"),
-                })
-            })
-            .collect();
-
-        Outcome::Ok(fks)
+        native_foreign_keys(&rows, table_name, self.dialect)
     }
 
     async fn mysql_foreign_keys<C: Connection>(
@@ -1258,8 +1266,10 @@ impl Introspector {
         let sql = "SELECT
                        kcu.constraint_name AS constraint_name,
                        kcu.column_name AS column_name,
-                       kcu.referenced_table_name AS referenced_table_name,
-                       kcu.referenced_column_name AS referenced_column_name,
+                       kcu.table_schema AS source_schema,
+                       kcu.referenced_table_schema AS foreign_schema,
+                       kcu.referenced_table_name AS foreign_table_name,
+                       kcu.referenced_column_name AS foreign_column_name,
                        rc.delete_rule AS delete_rule,
                        rc.update_rule AS update_rule
                    FROM information_schema.key_column_usage AS kcu
@@ -1267,17 +1277,13 @@ impl Introspector {
                        ON rc.constraint_name = kcu.constraint_name
                        AND rc.constraint_schema = kcu.constraint_schema
                        AND rc.table_name = kcu.table_name
-                   WHERE kcu.table_schema = DATABASE()
-                       AND kcu.table_name = ?
+                   WHERE kcu.table_name = ?
+                       AND kcu.table_schema = COALESCE(?, DATABASE())
                        AND kcu.referenced_table_name IS NOT NULL
                    ORDER BY kcu.constraint_name, kcu.ordinal_position";
 
         let rows = match conn
-            .query(
-                cx,
-                sql,
-                &[sqlmodel_core::Value::Text(table_name.to_string())],
-            )
+            .query(cx, sql, &native_table_params(table_name, self.dialect))
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -1286,28 +1292,7 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let fks: Vec<ForeignKeyInfo> = rows
-            .iter()
-            .filter_map(|row| {
-                let name = row.get_named::<String>("constraint_name").ok();
-                let column = row.get_named::<String>("column_name").ok()?;
-                let foreign_table = row.get_named::<String>("referenced_table_name").ok()?;
-                let foreign_column = row.get_named::<String>("referenced_column_name").ok()?;
-                let on_delete = row.get_named::<String>("delete_rule").ok();
-                let on_update = row.get_named::<String>("update_rule").ok();
-
-                Some(ForeignKeyInfo {
-                    name,
-                    column,
-                    foreign_table,
-                    foreign_column,
-                    on_delete: on_delete.filter(|s| s != "NO ACTION"),
-                    on_update: on_update.filter(|s| s != "NO ACTION"),
-                })
-            })
-            .collect();
-
-        Outcome::Ok(fks)
+        native_foreign_keys(&rows, table_name, self.dialect)
     }
 
     // ========================================================================
@@ -1471,7 +1456,7 @@ impl Introspector {
                    JOIN pg_am am ON i.relam = am.oid
                    JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
                    WHERE t.relname = $1
-                       AND n.nspname = current_schema()
+                       AND n.nspname = COALESCE($2::text, current_schema()::text)
                        AND t.relkind = 'r'
                        AND NOT EXISTS (
                            SELECT 1
@@ -1483,11 +1468,7 @@ impl Introspector {
                    ORDER BY i.relname, k.ord";
 
         let rows = match conn
-            .query(
-                cx,
-                sql,
-                &[sqlmodel_core::Value::Text(table_name.to_string())],
-            )
+            .query(cx, sql, &native_table_params(table_name, self.dialect))
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -1533,7 +1514,10 @@ impl Introspector {
         conn: &C,
         table_name: &str,
     ) -> Outcome<Vec<IndexInfo>, Error> {
-        let sql = format!("SHOW INDEX FROM {}", quote_mysql_identifier(table_name));
+        let sql = format!(
+            "SHOW INDEX FROM {}",
+            quote_table_reference(table_name, self.dialect)
+        );
         let rows = match conn.query(cx, &sql, &[]).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -1594,11 +1578,169 @@ impl Introspector {
 // Helper Functions
 // ============================================================================
 
+/// Split a native reference without treating quoted dots as separators.
+pub(crate) fn identifier_parts(name: &str, dialect: Dialect) -> Option<Vec<String>> {
+    let quote = if dialect == Dialect::Mysql { '`' } else { '"' };
+    let mut chars = name.chars().peekable();
+    let mut parts = Vec::new();
+    loop {
+        let mut part = String::new();
+        if chars.peek() == Some(&quote) {
+            chars.next();
+            loop {
+                match chars.next()? {
+                    ch if ch == quote => {
+                        if chars.peek() == Some(&quote) {
+                            chars.next();
+                            part.push(quote);
+                        } else {
+                            break;
+                        }
+                    }
+                    ch => part.push(ch),
+                }
+            }
+            if chars.peek().is_some_and(|ch| *ch != '.') {
+                return None;
+            }
+        } else {
+            while chars.peek().is_some_and(|ch| *ch != '.') {
+                part.push(chars.next()?);
+            }
+        }
+        if part.is_empty() {
+            return None;
+        }
+        parts.push(part);
+        match chars.next() {
+            Some('.') => {}
+            None => return Some(parts),
+            Some(_) => return None,
+        }
+    }
+}
+
+pub(crate) fn native_table_parts(name: &str, dialect: Dialect) -> Option<(Option<String>, String)> {
+    let mut parts = identifier_parts(name, dialect)?;
+    if !(1..=2).contains(&parts.len()) {
+        return None;
+    }
+    let table = parts.pop()?;
+    Some((parts.pop(), table))
+}
+
+/// SQLite retains its literal-name contract; it cannot declare cross-database FKs.
+pub(crate) fn quote_table_reference(name: &str, dialect: Dialect) -> String {
+    if dialect == Dialect::Sqlite {
+        return dialect.quote_identifier(name);
+    }
+    identifier_parts(name, dialect).map_or_else(
+        || dialect.quote_identifier(name),
+        |parts| {
+            parts
+                .iter()
+                .map(|part| dialect.quote_identifier(part))
+                .collect::<Vec<_>>()
+                .join(".")
+        },
+    )
+}
+
+fn native_table_params(name: &str, dialect: Dialect) -> [sqlmodel_core::Value; 2] {
+    // table_info validates before any catalog query is dispatched.
+    let (schema, table) = native_table_parts(name, dialect).expect("validated table reference");
+    [
+        sqlmodel_core::Value::Text(table),
+        schema.map_or(sqlmodel_core::Value::Null, sqlmodel_core::Value::Text),
+    ]
+}
+
+pub(crate) fn encode_identifier_parts(parts: &[String], dialect: Dialect) -> String {
+    let quote = if dialect == Dialect::Mysql { '`' } else { '"' };
+    if parts
+        .iter()
+        .any(|part| part.contains('.') || part.starts_with(quote))
+    {
+        parts
+            .iter()
+            .map(|part| dialect.quote_identifier(part))
+            .collect::<Vec<_>>()
+            .join(".")
+    } else {
+        parts.join(".")
+    }
+}
+
+/// An unqualified FK target in schema metadata belongs to the source table's
+/// explicit namespace. Emit that namespace rather than relying on search_path.
+pub(crate) fn resolve_table_reference(target: &str, source: &str, dialect: Dialect) -> String {
+    if dialect != Dialect::Sqlite
+        && let Some((Some(namespace), _)) = native_table_parts(source, dialect)
+        && let Some((None, table)) = native_table_parts(target, dialect)
+    {
+        return encode_identifier_parts(&[namespace, table], dialect);
+    }
+    target.to_owned()
+}
+
+fn catalog_foreign_table(
+    source: &str,
+    source_schema: &str,
+    foreign_schema: &str,
+    target: &str,
+    dialect: Dialect,
+) -> String {
+    let qualified_source =
+        native_table_parts(source, dialect).is_some_and(|(namespace, _)| namespace.is_some());
+    let parts = if qualified_source || foreign_schema != source_schema {
+        vec![foreign_schema.to_owned(), target.to_owned()]
+    } else {
+        vec![target.to_owned()]
+    };
+    encode_identifier_parts(&parts, dialect)
+}
+
+fn native_foreign_keys(
+    rows: &[sqlmodel_core::Row],
+    table_name: &str,
+    dialect: Dialect,
+) -> Outcome<Vec<ForeignKeyInfo>, Error> {
+    let keys = rows
+        .iter()
+        .map(|row| {
+            let source_schema = row.get_named::<String>("source_schema")?;
+            let foreign_schema = row.get_named::<String>("foreign_schema")?;
+            let target = row.get_named::<String>("foreign_table_name")?;
+            let on_delete = row.get_named::<String>("delete_rule")?;
+            let on_update = row.get_named::<String>("update_rule")?;
+            Ok(ForeignKeyInfo {
+                name: Some(row.get_named::<String>("constraint_name")?),
+                column: row.get_named::<String>("column_name")?,
+                foreign_table: catalog_foreign_table(
+                    table_name,
+                    &source_schema,
+                    &foreign_schema,
+                    &target,
+                    dialect,
+                ),
+                foreign_column: row.get_named::<String>("foreign_column_name")?,
+                on_delete: (on_delete != "NO ACTION").then_some(on_delete),
+                on_update: (on_update != "NO ACTION").then_some(on_update),
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>();
+    match keys {
+        Ok(keys) => Outcome::Ok(keys),
+        Err(error) => Outcome::Err(error),
+    }
+}
+
 fn quote_sqlite_identifier(name: &str) -> String {
     let escaped = name.replace('"', "\"\"");
     format!("\"{escaped}\"")
 }
 
+#[cfg(test)]
 fn quote_mysql_identifier(name: &str) -> String {
     let escaped = name.replace('`', "``");
     format!("`{escaped}`")
@@ -1720,7 +1862,9 @@ fn sqlite_generated_expressions(sql: &str) -> HashMap<String, &str> {
             ")" if depth == 0 => break,
             ")" => {
                 depth -= 1;
-                if depth == 0 && let (Some(name), Some(start)) = (column, expression_start.take()) {
+                if depth == 0
+                    && let (Some(name), Some(start)) = (column, expression_start.take())
+                {
                     expressions.insert(sqlite_constraint_name(name), &sql[start..offset]);
                 }
             }
@@ -1729,9 +1873,11 @@ fn sqlite_generated_expressions(sql: &str) -> HashMap<String, &str> {
                 expression_start = None;
             }
             _ if depth == 0 && column.is_none() => column = Some(token),
-            _ if depth == 0 && token.eq_ignore_ascii_case("AS")
-                && let Some(&(start, "(")) = tokens.peek() => {
-                    expression_start = Some(start + 1);
+            _ if depth == 0
+                && token.eq_ignore_ascii_case("AS")
+                && let Some(&(start, "(")) = tokens.peek() =>
+            {
+                expression_start = Some(start + 1);
             }
             _ => {}
         }
@@ -2342,6 +2488,125 @@ mod tests {
     fn test_quote_mysql_identifier_preserves_special_chars() {
         assert_eq!(quote_mysql_identifier("my-table"), "`my-table`");
         assert_eq!(quote_mysql_identifier("my`table"), "`my``table`");
+    }
+
+    #[test]
+    fn native_references_preserve_namespace_boundaries_and_literal_dots() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let q = |name: &str| dialect.quote_identifier(name);
+            let reference = format!("{}.{}", q("tenant.db"), q("odd\"`table"));
+            assert_eq!(
+                native_table_parts(&reference, dialect),
+                Some((Some("tenant.db".into()), "odd\"`table".into()))
+            );
+            assert_eq!(quote_table_reference(&reference, dialect), reference);
+            assert_eq!(
+                native_table_params(&reference, dialect),
+                [
+                    sqlmodel_core::Value::Text("odd\"`table".into()),
+                    sqlmodel_core::Value::Text("tenant.db".into())
+                ]
+            );
+            assert_eq!(
+                native_table_params("child", dialect),
+                [
+                    sqlmodel_core::Value::Text("child".into()),
+                    sqlmodel_core::Value::Null
+                ]
+            );
+            assert_eq!(
+                quote_table_reference("tenant.child", dialect),
+                format!("{}.{}", q("tenant"), q("child"))
+            );
+            for invalid in ["", ".child", "tenant.", "a.b.c"] {
+                assert!(native_table_parts(invalid, dialect).is_none(), "{invalid}");
+            }
+            assert_eq!(
+                resolve_table_reference(&q("parent.with.dot"), "tenant.child", dialect),
+                format!("{}.{}", q("tenant"), q("parent.with.dot"))
+            );
+        }
+        assert_eq!(
+            quote_table_reference("literal.dot", Dialect::Sqlite),
+            "\"literal.dot\""
+        );
+    }
+
+    #[test]
+    fn foreign_catalog_targets_keep_cross_namespace_identity() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            assert_eq!(
+                catalog_foreign_table("child", "tenant", "tenant", "parent", dialect),
+                "parent"
+            );
+            assert_eq!(
+                catalog_foreign_table("child", "tenant", "archive", "parent", dialect),
+                "archive.parent"
+            );
+            assert_eq!(
+                catalog_foreign_table("tenant.child", "tenant", "tenant", "parent", dialect),
+                "tenant.parent"
+            );
+            let quoted = format!(
+                "{}.{}",
+                dialect.quote_identifier("archive.with.dot"),
+                dialect.quote_identifier("parent")
+            );
+            assert_eq!(
+                catalog_foreign_table("child", "tenant", "archive.with.dot", "parent", dialect),
+                quoted
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_native_foreign_key_metadata_fails_the_entire_batch() {
+        use sqlmodel_core::{Row, Value};
+        let names = [
+            "constraint_name",
+            "column_name",
+            "source_schema",
+            "foreign_schema",
+            "foreign_table_name",
+            "foreign_column_name",
+            "delete_rule",
+            "update_rule",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let values = [
+            "fk_parent",
+            "parent_id",
+            "tenant",
+            "archive",
+            "parent",
+            "id",
+            "CASCADE",
+            "NO ACTION",
+        ]
+        .map(|value| Value::Text(value.into()))
+        .to_vec();
+        let valid = Row::new(names.clone(), values.clone());
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let Outcome::Ok(keys) =
+                native_foreign_keys(std::slice::from_ref(&valid), "tenant.child", dialect)
+            else {
+                panic!("valid metadata")
+            };
+            assert_eq!(keys[0].foreign_table, "archive.parent");
+            assert_eq!(keys[0].on_delete.as_deref(), Some("CASCADE"));
+            assert_eq!(keys[0].on_update, None);
+            let mut malformed = values.clone();
+            malformed[3] = Value::Null;
+            assert!(matches!(
+                native_foreign_keys(
+                    &[valid.clone(), Row::new(names.clone(), malformed)],
+                    "tenant.child",
+                    dialect
+                ),
+                Outcome::Err(_)
+            ));
+        }
     }
 
     #[test]

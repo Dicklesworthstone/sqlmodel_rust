@@ -1561,6 +1561,325 @@ fn composite_primary_key_order_survives_introspection_and_migration() {
 /// including when independent relationships share a tenant column.
 struct CompositeForeignKeyMigrations;
 
+/// Identically named tables and constraints in two namespaces must stay
+/// distinct throughout introspection, forward migration and rollback.
+struct NativeNamespaceMigrations;
+
+impl Scenario for NativeNamespaceMigrations {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let dialect = driver.dialect();
+        let d = driver.name();
+        let left = unique_table("e2e_ns_left");
+        let right = unique_table("e2e_ns_right");
+        let moved = unique_table("e2e_ns_moved");
+        let history = unique_table("e2e_ns_history");
+        let namespace_kind = if dialect == Dialect::Postgres {
+            "SCHEMA"
+        } else {
+            "DATABASE"
+        };
+        let q = |name: &str| dialect.quote_identifier(name);
+        let qualified = |namespace: &str, table: &str| format!("{}.{}", q(namespace), q(table));
+        let lp = qualified(&left, "parent");
+        let rp = qualified(&right, "parent");
+        let lc = qualified(&left, "child");
+        let rc = qualified(&right, "child");
+        for namespace in [&left, &right, &moved] {
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("CREATE {namespace_kind} {}", q(namespace)),
+                    &[],
+                )
+                .await,
+                d,
+            );
+        }
+        for sql in [
+            format!(
+                "CREATE TABLE {lp} (tenant INTEGER NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (id, tenant))"
+            ),
+            format!(
+                "CREATE TABLE {rp} (tenant INTEGER NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (id, tenant))"
+            ),
+            format!(
+                "CREATE TABLE {lc} (id INTEGER PRIMARY KEY, tenant INTEGER, parent_id INTEGER, CONSTRAINT same_parent_fk FOREIGN KEY (parent_id, tenant) REFERENCES {rp}(id, tenant) ON DELETE CASCADE, CONSTRAINT same_check CHECK (tenant >= 0))"
+            ),
+            format!(
+                "CREATE TABLE {rc} (id INTEGER PRIMARY KEY, tenant INTEGER, parent_id INTEGER, CONSTRAINT same_parent_fk FOREIGN KEY (parent_id, tenant) REFERENCES {rp}(id, tenant) ON DELETE CASCADE, CONSTRAINT same_check CHECK (tenant >= 0))"
+            ),
+            format!("CREATE INDEX same_child_idx ON {lc}(tenant)"),
+            format!("CREATE INDEX same_child_idx ON {rc}(tenant)"),
+            format!("INSERT INTO {lp} VALUES (1,20)"),
+            format!("INSERT INTO {rp} VALUES (1,10)"),
+            format!("INSERT INTO {lc} VALUES (1,1,10)"),
+            format!("INSERT INTO {rc} VALUES (1,1,10)"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, &format!("{d}: {sql}"));
+        }
+        let namespace_sql = if dialect == Dialect::Postgres {
+            "SELECT current_schema() AS namespace"
+        } else {
+            "SELECT DATABASE() AS namespace"
+        };
+        let default_namespace = expect_outcome(conn.query_one(cx, namespace_sql, &[]).await, d)
+            .unwrap()
+            .get_named::<String>("namespace")
+            .unwrap();
+        let set_namespace = |name: &str| {
+            if dialect == Dialect::Postgres {
+                format!("SET search_path TO {}", q(name))
+            } else {
+                format!("USE {}", q(name))
+            }
+        };
+        expect_outcome(conn.execute(cx, &set_namespace(&left), &[]).await, d);
+        let introspector = Introspector::new(dialect);
+        let captured = expect_outcome(introspector.introspect_all(cx, conn).await, d);
+        assert_eq!(captured.default_namespace.as_deref(), Some(left.as_str()));
+        let mut qualified_model = captured.clone();
+        qualified_model.default_namespace = None;
+        let mut renamed_spelling = qualified_model.tables.remove("child").unwrap();
+        renamed_spelling.name = lc.clone();
+        let mut extra = renamed_spelling
+            .columns
+            .iter()
+            .find(|column| column.name == "tenant")
+            .unwrap()
+            .clone();
+        extra.name = "extra".into();
+        renamed_spelling.columns.push(extra);
+        qualified_model.tables.insert(lc.clone(), renamed_spelling);
+        let qualified_change = schema_diff(&captured, &qualified_model);
+        assert!(
+            matches!(qualified_change.operations.as_slice(), [SchemaOperation::AddColumn { column, .. }] if column.name == "extra"),
+            "{d}: quoted/default namespace aliases must never cause CREATE/DROP"
+        );
+        let generator = generator_for_dialect(dialect);
+        for sql in generator
+            .generate_all(&qualified_change.operations)
+            .into_iter()
+            .chain(generator.generate_rollback(&qualified_change.operations))
+        {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let mut unknown_namespace = captured;
+        unknown_namespace.default_namespace = None;
+        let ambiguous = schema_diff(&unknown_namespace, &qualified_model);
+        assert!(matches!(
+            ambiguous.operations.as_slice(),
+            [SchemaOperation::UnsupportedTableIdentity { .. }]
+        ));
+        expect_outcome(
+            conn.execute(cx, &set_namespace(&default_namespace), &[])
+                .await,
+            d,
+        );
+        let refusal = Migration::from_operations(
+            &ambiguous.operations,
+            &*generator,
+            "refuse ambiguous table identity",
+        );
+        let refused = MigrationRunner::new(vec![refusal]).table_name(&history);
+        assert!(matches!(refused.migrate(cx, conn).await, Outcome::Err(_)));
+        assert_eq!(
+            count(cx, conn, &lc, d).await,
+            1,
+            "{d}: refused plan retains source data"
+        );
+        assert_eq!(
+            count(cx, conn, &q(&history), d).await,
+            0,
+            "{d}: refused plan is never recorded"
+        );
+        let names = [
+            format!("{left}.parent"),
+            format!("{right}.parent"),
+            format!("{left}.child"),
+            format!("{right}.child"),
+        ];
+        let mut original = DatabaseSchema::new(dialect);
+        for name in &names {
+            let table = expect_outcome(introspector.table_info(cx, conn, name).await, d);
+            original.tables.insert(name.clone(), table);
+        }
+        for name in [&names[2], &names[3]] {
+            let child = &original.tables[name];
+            assert_eq!(child.foreign_keys.len(), 2, "{d}: {name}");
+            assert_eq!(child.check_constraints.len(), 1, "{d}: {name}");
+            assert_eq!(child.primary_key, vec!["id"]);
+            assert!(
+                child
+                    .foreign_keys
+                    .iter()
+                    .all(|fk| fk.foreign_table == names[1]),
+                "{d}: namespace must survive catalog decoding"
+            );
+            assert_eq!(
+                child
+                    .foreign_keys
+                    .iter()
+                    .map(|fk| fk.column.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["parent_id", "tenant"]
+            );
+        }
+        assert_eq!(original.tables[&names[0]].primary_key, vec!["id", "tenant"]);
+        let mut expected = original.clone();
+        for fk in &mut expected.tables.get_mut(&names[2]).unwrap().foreign_keys {
+            fk.on_delete = Some("SET NULL".into());
+        }
+        let changes = schema_diff(&original, &expected);
+        assert_eq!(changes.operations.len(), 1, "{d}: {changes:?}");
+        let generator = generator_for_dialect(dialect);
+        let mut migration = Migration::from_operations(
+            &changes.operations,
+            &*generator,
+            "change a cross-namespace tuple FK",
+        );
+        migration.id = "0001_namespace_fk".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        for (phase, desired) in [("up", &expected), ("down", &original)] {
+            if phase == "down" {
+                expect_outcome(runner.rollback(cx, conn).await, d);
+            }
+            let mut actual = DatabaseSchema::new(dialect);
+            for name in &names {
+                actual.tables.insert(
+                    name.clone(),
+                    expect_outcome(introspector.table_info(cx, conn, name).await, d),
+                );
+            }
+            assert!(
+                schema_diff(&actual, desired).is_empty(),
+                "{d}: {phase} fixpoint"
+            );
+            assert!(
+                matches!(
+                    conn.execute(cx, &format!("INSERT INTO {lc} VALUES (2,1,20)"), &[])
+                        .await,
+                    Outcome::Err(_)
+                ),
+                "{d}: {phase}: same-named parent in wrong namespace cannot satisfy FK"
+            );
+            if phase == "up" {
+                expect_outcome(
+                    conn.execute(
+                        cx,
+                        &format!("DELETE FROM {rp} WHERE id=10 AND tenant=1"),
+                        &[],
+                    )
+                    .await,
+                    d,
+                );
+                let row = expect_outcome(
+                    conn.query_one(
+                        cx,
+                        &format!("SELECT tenant, parent_id FROM {lc} WHERE id=1"),
+                        &[],
+                    )
+                    .await,
+                    d,
+                )
+                .unwrap();
+                assert_eq!(row.get_named::<Option<i64>>("tenant").unwrap(), None);
+                assert_eq!(row.get_named::<Option<i64>>("parent_id").unwrap(), None);
+                expect_outcome(
+                    conn.execute(cx, &format!("INSERT INTO {rp} VALUES (1,10)"), &[])
+                        .await,
+                    d,
+                );
+                expect_outcome(
+                    conn.execute(
+                        cx,
+                        &format!("UPDATE {lc} SET tenant=1, parent_id=10 WHERE id=1"),
+                        &[],
+                    )
+                    .await,
+                    d,
+                );
+            }
+        }
+        let rename = SchemaOperation::RenameTable {
+            from: names[2].clone(),
+            to: format!("{moved}.moved_child"),
+        };
+        let mut migration =
+            Migration::from_operations(&[rename], &*generator, "move and rename a qualified table");
+        migration.id = "0002_namespace_rename".into();
+        let rename_runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(rename_runner.migrate(cx, conn).await, d);
+        assert_eq!(
+            count(cx, conn, &qualified(&moved, "moved_child"), d).await,
+            1
+        );
+        expect_outcome(rename_runner.rollback(cx, conn).await, d);
+        assert_eq!(count(cx, conn, &lc, d).await, 1);
+        for sql in generator.generate(&SchemaOperation::DropIndex {
+            table: names[2].clone(),
+            name: "same_child_idx".into(),
+        }) {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let left_child = expect_outcome(introspector.table_info(cx, conn, &names[2]).await, d);
+        let right_child = expect_outcome(introspector.table_info(cx, conn, &names[3]).await, d);
+        assert!(
+            left_child
+                .indexes
+                .iter()
+                .all(|index| index.name != "same_child_idx")
+        );
+        assert!(
+            right_child
+                .indexes
+                .iter()
+                .any(|index| index.name == "same_child_idx")
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("DELETE FROM {rp} WHERE id=10 AND tenant=1"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        assert_eq!(
+            count(cx, conn, &lc, d).await,
+            0,
+            "{d}: restored CASCADE still targets remote parent"
+        );
+        assert_eq!(
+            count(cx, conn, &lp, d).await,
+            1,
+            "{d}: decoy parent retained"
+        );
+        for table in [&lc, &rc, &lp, &rp, &q(&history)] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                d,
+            );
+        }
+        for namespace in [&left, &right, &moved] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP {namespace_kind} {}", q(namespace)), &[])
+                    .await,
+                d,
+            );
+        }
+    }
+}
+
+#[test]
+fn native_namespaces_preserve_constraints_and_migration_targets() {
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() != Dialect::Sqlite)
+        .collect();
+    run_on_drivers(&Cx::for_testing(), &drivers, &NativeNamespaceMigrations);
+}
+
 impl Scenario for CompositeForeignKeyMigrations {
     async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
         use sqlmodel_schema::introspect::ForeignKeyInfo;

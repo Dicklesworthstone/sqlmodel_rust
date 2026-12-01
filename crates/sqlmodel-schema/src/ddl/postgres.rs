@@ -5,13 +5,45 @@
 use super::{
     DdlGenerator, format_fk_constraint, generate_add_column, generate_create_index,
     generate_create_table, generate_drop_index, generate_drop_table, generate_rename_column,
-    generate_rename_table, quote_identifier,
+    quote_identifier, quote_table_reference,
 };
 use crate::diff::SchemaOperation;
 use crate::introspect::Dialect;
 
 /// DDL generator for PostgreSQL.
 pub struct PostgresDdlGenerator;
+
+fn generate_rename_table(from: &str, to: &str) -> Vec<String> {
+    let dialect = Dialect::Postgres;
+    let (Some((from_schema, from_name)), Some((to_schema, to_name))) = (
+        crate::introspect::native_table_parts(from, dialect),
+        crate::introspect::native_table_parts(to, dialect),
+    ) else {
+        return vec![super::UNSUPPORTED_TABLE_IDENTITY.to_owned()];
+    };
+    let mut table = quote_table_reference(from, dialect);
+    let mut statements = Vec::new();
+    if let Some(namespace) = to_schema
+        && from_schema.as_deref() != Some(namespace.as_str())
+    {
+        statements.push(format!(
+            "ALTER TABLE {table} SET SCHEMA {}",
+            quote_identifier(&namespace, dialect)
+        ));
+        table = format!(
+            "{}.{}",
+            quote_identifier(&namespace, dialect),
+            quote_identifier(&from_name, dialect)
+        );
+    }
+    if from_name != to_name {
+        statements.push(format!(
+            "ALTER TABLE {table} RENAME TO {}",
+            quote_identifier(&to_name, dialect)
+        ));
+    }
+    statements
+}
 
 impl DdlGenerator for PostgresDdlGenerator {
     fn dialect(&self) -> &'static str {
@@ -22,6 +54,9 @@ impl DdlGenerator for PostgresDdlGenerator {
         tracing::debug!(dialect = "postgres", op = ?op, "Generating DDL");
 
         let statements = match op {
+            SchemaOperation::UnsupportedTableIdentity { .. } => {
+                vec![super::UNSUPPORTED_TABLE_IDENTITY.to_owned()]
+            }
             SchemaOperation::SetCompositeForeignKey {
                 replaces,
                 members,
@@ -52,9 +87,7 @@ impl DdlGenerator for PostgresDdlGenerator {
             SchemaOperation::DropTable(name) => {
                 vec![generate_drop_table(name, Dialect::Postgres)]
             }
-            SchemaOperation::RenameTable { from, to } => {
-                vec![generate_rename_table(from, to, Dialect::Postgres)]
-            }
+            SchemaOperation::RenameTable { from, to } => generate_rename_table(from, to),
 
             // Columns
             SchemaOperation::AddColumn { table, column } => {
@@ -63,7 +96,7 @@ impl DdlGenerator for PostgresDdlGenerator {
             SchemaOperation::DropColumn { table, column, .. } => {
                 vec![format!(
                     "ALTER TABLE {} DROP COLUMN {}",
-                    quote_identifier(table, Dialect::Postgres),
+                    quote_table_reference(table, Dialect::Postgres),
                     quote_identifier(column, Dialect::Postgres)
                 )]
             }
@@ -77,7 +110,7 @@ impl DdlGenerator for PostgresDdlGenerator {
                 // USING clause may be needed for type conversion
                 vec![format!(
                     "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
-                    quote_identifier(table, Dialect::Postgres),
+                    quote_table_reference(table, Dialect::Postgres),
                     quote_identifier(column, Dialect::Postgres),
                     to_type
                 )]
@@ -96,7 +129,7 @@ impl DdlGenerator for PostgresDdlGenerator {
                 };
                 vec![format!(
                     "ALTER TABLE {} ALTER COLUMN {} {}",
-                    quote_identifier(table, Dialect::Postgres),
+                    quote_table_reference(table, Dialect::Postgres),
                     quote_identifier(&column.name, Dialect::Postgres),
                     action
                 )]
@@ -111,14 +144,14 @@ impl DdlGenerator for PostgresDdlGenerator {
                 if let Some(default) = to_default {
                     vec![format!(
                         "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}",
-                        quote_identifier(table, Dialect::Postgres),
+                        quote_table_reference(table, Dialect::Postgres),
                         quote_identifier(column, Dialect::Postgres),
                         default
                     )]
                 } else {
                     vec![format!(
                         "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT",
-                        quote_identifier(table, Dialect::Postgres),
+                        quote_table_reference(table, Dialect::Postgres),
                         quote_identifier(column, Dialect::Postgres)
                     )]
                 }
@@ -136,16 +169,18 @@ impl DdlGenerator for PostgresDdlGenerator {
                 // PostgreSQL auto-generates constraint name as {table}_pkey
                 vec![format!(
                     "ALTER TABLE {} ADD PRIMARY KEY ({})",
-                    quote_identifier(table, Dialect::Postgres),
+                    quote_table_reference(table, Dialect::Postgres),
                     cols.join(", ")
                 )]
             }
             SchemaOperation::DropPrimaryKey { table, .. } => {
                 // PostgreSQL requires the constraint name, which is typically {table}_pkey
-                let constraint_name = format!("{}_pkey", table);
+                let local_table = crate::introspect::native_table_parts(table, Dialect::Postgres)
+                    .map_or_else(|| table.clone(), |(_, name)| name);
+                let constraint_name = format!("{local_table}_pkey");
                 vec![format!(
                     "ALTER TABLE {} DROP CONSTRAINT {}",
-                    quote_identifier(table, Dialect::Postgres),
+                    quote_table_reference(table, Dialect::Postgres),
                     quote_identifier(&constraint_name, Dialect::Postgres)
                 )]
             }
@@ -158,15 +193,15 @@ impl DdlGenerator for PostgresDdlGenerator {
                     .unwrap_or_else(|| format!("fk_{}_{}", table, fk.column));
                 vec![format!(
                     "ALTER TABLE {} ADD CONSTRAINT {} {}",
-                    quote_identifier(table, Dialect::Postgres),
+                    quote_table_reference(table, Dialect::Postgres),
                     quote_identifier(&constraint_name, Dialect::Postgres),
-                    format_fk_constraint(fk, Dialect::Postgres)
+                    format_fk_constraint(table, fk, Dialect::Postgres)
                 )]
             }
             SchemaOperation::DropForeignKey { table, name, .. } => {
                 vec![format!(
                     "ALTER TABLE {} DROP CONSTRAINT {}",
-                    quote_identifier(table, Dialect::Postgres),
+                    quote_table_reference(table, Dialect::Postgres),
                     quote_identifier(name, Dialect::Postgres)
                 )]
             }
@@ -186,7 +221,7 @@ impl DdlGenerator for PostgresDdlGenerator {
                     .unwrap_or_else(|| format!("uk_{}_{}", table, constraint.columns.join("_")));
                 vec![format!(
                     "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({})",
-                    quote_identifier(table, Dialect::Postgres),
+                    quote_table_reference(table, Dialect::Postgres),
                     quote_identifier(&name, Dialect::Postgres),
                     cols.join(", ")
                 )]
@@ -194,7 +229,7 @@ impl DdlGenerator for PostgresDdlGenerator {
             SchemaOperation::DropUnique { table, name, .. } => {
                 vec![format!(
                     "ALTER TABLE {} DROP CONSTRAINT {}",
-                    quote_identifier(table, Dialect::Postgres),
+                    quote_table_reference(table, Dialect::Postgres),
                     quote_identifier(name, Dialect::Postgres)
                 )]
             }

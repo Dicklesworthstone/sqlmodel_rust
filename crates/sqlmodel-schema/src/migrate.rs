@@ -6,7 +6,10 @@
 //! - Running migrations against a database
 //! - Tracking applied migrations
 
-use crate::ddl::{DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN, UNSUPPORTED_COMPOSITE_FK};
+use crate::ddl::{
+    DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN, UNSUPPORTED_COMPOSITE_FK,
+    UNSUPPORTED_TABLE_IDENTITY,
+};
 use crate::diff::SchemaOperation;
 use asupersync::{Cx, Outcome};
 use sqlmodel_core::Dialect;
@@ -1344,6 +1347,14 @@ impl MigrationRunner {
         let direction = direction.name();
         let dialect = conn.dialect();
         let statements = split_statements_with_dialect(script, dialect);
+        if statements
+            .iter()
+            .any(|s| without_leading_comments(s, dialect).trim() == UNSUPPORTED_TABLE_IDENTITY)
+        {
+            return Outcome::Err(Error::Custom(format!(
+                "migration `{id}` {direction} has ambiguous, duplicated or invalid table identities; supply the default namespace and unique table names"
+            )));
+        }
         if statements
             .iter()
             .any(|s| without_leading_comments(s, dialect).trim() == UNSUPPORTED_COMPOSITE_FK)

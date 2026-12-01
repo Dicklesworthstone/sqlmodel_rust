@@ -105,12 +105,14 @@ pub fn table_schema_from_fields(
 
         // Extract foreign key if present
         if let Some(fk_ref) = field.foreign_key
-            && let Some((ref_table, ref_col)) = parse_fk_reference(fk_ref)
+            && let Some((ref_table, ref_col)) = parse_fk_reference(fk_ref, dialect)
         {
             foreign_keys.push(ForeignKeyInfo {
                 name: Some(format!("fk_{}_{}", table_name, field.column_name)),
                 column: field.column_name.to_string(),
-                foreign_table: ref_table,
+                foreign_table: crate::introspect::resolve_table_reference(
+                    &ref_table, table_name, dialect,
+                ),
                 foreign_column: ref_col,
                 on_delete: field.on_delete.map(|a| a.as_sql().to_string()),
                 on_update: field.on_update.map(|a| a.as_sql().to_string()),
@@ -159,13 +161,19 @@ pub fn table_schema_from_fields(
 }
 
 /// Parse a foreign key reference string (e.g., "users.id") into (table, column).
-fn parse_fk_reference(reference: &str) -> Option<(String, String)> {
-    let parts: Vec<&str> = reference.split('.').collect();
-    if parts.len() == 2 {
-        Some((parts[0].to_string(), parts[1].to_string()))
-    } else {
-        None
+pub(crate) fn parse_fk_reference(reference: &str, dialect: Dialect) -> Option<(String, String)> {
+    let mut parts = crate::introspect::identifier_parts(reference, dialect)?;
+    let max = if dialect == Dialect::Sqlite { 2 } else { 3 };
+    if !(2..=max).contains(&parts.len()) {
+        return None;
     }
+    let column = parts.pop()?;
+    let table = if dialect == Dialect::Sqlite {
+        parts.pop()?
+    } else {
+        crate::introspect::encode_identifier_parts(&parts, dialect)
+    };
+    Some((table, column))
 }
 
 // ============================================================================
@@ -605,14 +613,22 @@ mod tests {
     #[test]
     fn test_parse_fk_reference() {
         assert_eq!(
-            parse_fk_reference("users.id"),
+            parse_fk_reference("users.id", Dialect::Postgres),
             Some(("users".to_string(), "id".to_string()))
         );
         assert_eq!(
-            parse_fk_reference("teams.team_id"),
+            parse_fk_reference("teams.team_id", Dialect::Postgres),
             Some(("teams".to_string(), "team_id".to_string()))
         );
-        assert_eq!(parse_fk_reference("invalid"), None);
-        assert_eq!(parse_fk_reference("too.many.parts"), None);
+        assert_eq!(parse_fk_reference("invalid", Dialect::Postgres), None);
+        assert_eq!(parse_fk_reference("too.many.parts", Dialect::Sqlite), None);
+        assert_eq!(
+            parse_fk_reference("tenant.users.id", Dialect::Postgres),
+            Some(("tenant.users".into(), "id".into()))
+        );
+        assert_eq!(
+            parse_fk_reference("`tenant.db`.`user.table`.`user.id`", Dialect::Mysql),
+            Some(("`tenant.db`.`user.table`".into(), "user.id".into()))
+        );
     }
 }

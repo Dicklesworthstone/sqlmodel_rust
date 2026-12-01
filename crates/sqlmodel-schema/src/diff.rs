@@ -31,6 +31,9 @@ fn unique_effective_name(table: &str, constraint: &UniqueConstraintInfo) -> Stri
 #[derive(Debug, Clone)]
 pub enum SchemaOperation {
     // Tables
+    /// Namespace metadata is missing, duplicated or malformed; automatic
+    /// migration must stop before exposing potentially destructive SQL.
+    UnsupportedTableIdentity { name: String },
     /// Create a new table.
     CreateTable(TableInfo),
     /// Drop an existing table.
@@ -194,17 +197,31 @@ impl SchemaOperation {
     /// original schema and data cannot be reconstructed from the operation alone.
     /// Inverses of recreate-based operations carry the table snapshot as it is
     /// after the forward operation, so SQLite can rebuild the table on rollback.
+    /// Mixed qualified/unqualified renames require [`Self::inverse_with_dialect`]
+    /// because a dot can be either a native namespace separator or a literal
+    /// SQLite table-name character.
     pub fn inverse(&self) -> Option<Self> {
         match self {
             SchemaOperation::CreateTable(table) => {
                 Some(SchemaOperation::DropTable(table.name.clone()))
             }
             SchemaOperation::DropTable(_)
+            | SchemaOperation::UnsupportedTableIdentity { .. }
             | SchemaOperation::UnsupportedCompositeForeignKey { .. } => None,
-            SchemaOperation::RenameTable { from, to } => Some(SchemaOperation::RenameTable {
-                from: to.clone(),
-                to: from.clone(),
-            }),
+            SchemaOperation::RenameTable { from, to } => {
+                let qualified = |name: &str| {
+                    [Dialect::Postgres, Dialect::Mysql]
+                        .into_iter()
+                        .any(|dialect| {
+                            crate::introspect::native_table_parts(name, dialect)
+                                .is_some_and(|(namespace, _)| namespace.is_some())
+                        })
+                };
+                (qualified(from) == qualified(to)).then(|| SchemaOperation::RenameTable {
+                    from: to.clone(),
+                    to: from.clone(),
+                })
+            }
             SchemaOperation::AddColumn { table, column } => Some(SchemaOperation::DropColumn {
                 table: table.clone(),
                 column: column.name.clone(),
@@ -371,12 +388,37 @@ impl SchemaOperation {
         }
     }
 
+    /// Resolve namespace-relative rename inverses under a known dialect.
+    /// A move out of an implicit source namespace has no automatic inverse:
+    /// its original namespace cannot be recovered from the operation alone.
+    pub fn inverse_with_dialect(&self, dialect: Dialect) -> Option<Self> {
+        if let Self::RenameTable { from, to } = self {
+            if dialect == Dialect::Sqlite {
+                return Some(Self::RenameTable {
+                    from: to.clone(),
+                    to: from.clone(),
+                });
+            }
+            let (source_namespace, _) = crate::introspect::native_table_parts(from, dialect)?;
+            let (target_namespace, _) = crate::introspect::native_table_parts(to, dialect)?;
+            if source_namespace.is_none() && target_namespace.is_some() {
+                return None;
+            }
+            return Some(Self::RenameTable {
+                from: crate::introspect::resolve_table_reference(to, from, dialect),
+                to: from.clone(),
+            });
+        }
+        self.inverse()
+    }
+
     /// Get the table this operation affects.
     pub fn table(&self) -> Option<&str> {
         match self {
             SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. } => Some(&table_info.name),
             SchemaOperation::CreateTable(t) => Some(&t.name),
+            SchemaOperation::UnsupportedTableIdentity { name } => Some(name),
             SchemaOperation::DropTable(name) => Some(name),
             SchemaOperation::RenameTable { from, .. } => Some(from),
             SchemaOperation::UnsupportedCompositeForeignKey { table, .. }
@@ -414,7 +456,8 @@ impl SchemaOperation {
         // 12. Add foreign keys
         // 13. Drop tables (last, after FK removal)
         match self {
-            SchemaOperation::UnsupportedCompositeForeignKey { .. } => 0,
+            SchemaOperation::UnsupportedCompositeForeignKey { .. }
+            | SchemaOperation::UnsupportedTableIdentity { .. } => 0,
             SchemaOperation::DropForeignKey { .. } => 1,
             SchemaOperation::DropIndex { .. } => 2,
             SchemaOperation::DropUnique { .. } => 3,
@@ -681,7 +724,7 @@ pub fn schema_diff(current: &DatabaseSchema, expected: &DatabaseSchema) -> Schem
 /// reference (within the given set); ties and tables outside any dependency
 /// chain are ordered by name, so the result is deterministic. A reference
 /// cycle cannot be satisfied; the tables involved keep name order.
-fn order_tables_by_foreign_keys(mut tables: Vec<&TableInfo>) -> Vec<&TableInfo> {
+fn order_tables_by_foreign_keys(mut tables: Vec<&TableInfo>, dialect: Dialect) -> Vec<&TableInfo> {
     tables.sort_by(|a, b| a.name.cmp(&b.name));
     let mut ordered: Vec<&TableInfo> = Vec::with_capacity(tables.len());
     let mut placed: HashSet<&str> = HashSet::new();
@@ -689,9 +732,22 @@ fn order_tables_by_foreign_keys(mut tables: Vec<&TableInfo>) -> Vec<&TableInfo> 
         let next = tables.iter().find(|t| {
             !placed.contains(t.name.as_str())
                 && t.foreign_keys.iter().all(|fk| {
-                    fk.foreign_table == t.name
-                        || placed.contains(fk.foreign_table.as_str())
-                        || !tables.iter().any(|o| o.name == fk.foreign_table)
+                    let target = crate::introspect::quote_table_reference(
+                        &crate::introspect::resolve_table_reference(
+                            &fk.foreign_table,
+                            &t.name,
+                            dialect,
+                        ),
+                        dialect,
+                    );
+                    tables
+                        .iter()
+                        .find(|other| {
+                            crate::introspect::quote_table_reference(&other.name, dialect) == target
+                        })
+                        .is_none_or(|other| {
+                            other.name == t.name || placed.contains(other.name.as_str())
+                        })
                 })
         });
         // No table is free of unplaced references: a cycle. Take the first
@@ -727,6 +783,38 @@ impl SchemaDiffer {
     }
 
     pub fn diff(&self, current: &DatabaseSchema, expected: &DatabaseSchema) -> SchemaDiff {
+        let mut diff = SchemaDiff::new(self.destructive_policy);
+        let native = if expected.dialect == Dialect::Sqlite {
+            None
+        } else {
+            let current_native =
+                canonical_native_schema(current, current.default_namespace.as_deref());
+            let expected_native = canonical_native_schema(
+                expected,
+                expected
+                    .default_namespace
+                    .as_deref()
+                    .or(current.default_namespace.as_deref()),
+            );
+            match (current_native, expected_native) {
+                (Ok(current), Ok(expected)) => {
+                    if let Some(name) = ambiguous_native_identity(&current, &expected) {
+                        diff.add_op(SchemaOperation::UnsupportedTableIdentity { name });
+                        return diff;
+                    }
+                    Some((current, expected))
+                }
+                (Err(name), _) | (_, Err(name)) => {
+                    diff.add_op(SchemaOperation::UnsupportedTableIdentity { name });
+                    return diff;
+                }
+            }
+        };
+        let (current, expected) = native
+            .as_ref()
+            .map_or((current, expected), |(current, expected)| {
+                (current, expected)
+            });
         // Old and hand-built SQLite snapshots can contain several unnamed
         // scalar constraints on one column. Give the differ and its rebuild
         // simulation the same individually addressable constraint names.
@@ -747,8 +835,6 @@ impl SchemaDiffer {
             }
         }
         let current = snapshot.as_ref();
-        let mut diff = SchemaDiff::new(self.destructive_policy);
-
         // Detect table renames (identical structure, different name).
         let renames = detect_table_renames(current, expected, expected.dialect);
         let mut renamed_from: HashSet<&str> = HashSet::new();
@@ -774,7 +860,7 @@ impl SchemaDiffer {
             })
             .map(|(_, table)| table)
             .collect();
-        for table in order_tables_by_foreign_keys(new_tables) {
+        for table in order_tables_by_foreign_keys(new_tables, expected.dialect) {
             diff.add_op(SchemaOperation::CreateTable(table.clone()));
         }
 
@@ -788,7 +874,7 @@ impl SchemaDiffer {
             })
             .map(|(_, table)| table)
             .collect();
-        for table in order_tables_by_foreign_keys(dropped_tables)
+        for table in order_tables_by_foreign_keys(dropped_tables, current.dialect)
             .into_iter()
             .rev()
         {
@@ -815,6 +901,70 @@ impl SchemaDiffer {
 
         diff
     }
+}
+
+/// Canonicalize component spelling before table matching. Otherwise a quoted
+/// alias plus a column change could become CREATE IF NOT EXISTS followed by
+/// DROP of the very same physical table.
+fn canonical_native_schema(
+    schema: &DatabaseSchema,
+    namespace: Option<&str>,
+) -> Result<DatabaseSchema, String> {
+    let canonical = |name: &str| {
+        let (owner, table) = crate::introspect::native_table_parts(name, schema.dialect)?;
+        let parts: Vec<_> = owner
+            .or_else(|| namespace.map(str::to_owned))
+            .into_iter()
+            .chain(std::iter::once(table))
+            .collect();
+        Some(crate::introspect::encode_identifier_parts(
+            &parts,
+            schema.dialect,
+        ))
+    };
+    let mut result = DatabaseSchema::new(schema.dialect);
+    result.default_namespace = namespace.map(str::to_owned);
+    for (key, table) in &schema.tables {
+        let name = canonical(&table.name).ok_or_else(|| table.name.clone())?;
+        if canonical(key).as_deref() != Some(name.as_str()) || result.tables.contains_key(&name) {
+            return Err(name);
+        }
+        let mut table = table.clone();
+        table.name = name.clone();
+        for fk in &mut table.foreign_keys {
+            fk.foreign_table = crate::introspect::resolve_table_reference(
+                &fk.foreign_table,
+                &table.name,
+                schema.dialect,
+            );
+            let parts = crate::introspect::identifier_parts(&fk.foreign_table, schema.dialect)
+                .filter(|parts| parts.len() <= 2)
+                .ok_or_else(|| fk.foreign_table.clone())?;
+            fk.foreign_table = crate::introspect::encode_identifier_parts(&parts, schema.dialect);
+        }
+        result.tables.insert(name, table);
+    }
+    Ok(result)
+}
+
+/// An unqualified snapshot with no recorded default namespace cannot prove
+/// that a same-leaf qualified table is different. Refuse to create/drop either.
+fn ambiguous_native_identity(
+    current: &DatabaseSchema,
+    expected: &DatabaseSchema,
+) -> Option<String> {
+    for left in current.tables.keys() {
+        let (left_namespace, left_table) =
+            crate::introspect::native_table_parts(left, current.dialect)?;
+        for right in expected.tables.keys() {
+            let (right_namespace, right_table) =
+                crate::introspect::native_table_parts(right, expected.dialect)?;
+            if left_table == right_table && left_namespace.is_some() != right_namespace.is_some() {
+                return Some(format!("{left} / {right}"));
+            }
+        }
+    }
+    None
 }
 
 fn sqlite_apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
@@ -951,6 +1101,7 @@ fn sqlite_apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
         SchemaOperation::CreateTable(_)
         | SchemaOperation::DropTable(_)
         | SchemaOperation::RenameTable { .. }
+        | SchemaOperation::UnsupportedTableIdentity { .. }
         | SchemaOperation::UnsupportedCompositeForeignKey { .. } => {}
     }
 }
@@ -1224,7 +1375,7 @@ fn diff_foreign_keys(
                 && members
                     .iter()
                     .zip(wanted.iter())
-                    .all(|(a, b)| a.column == b.column && fk_matches(dialect, a, b))
+                    .all(|(a, b)| a.column == b.column && fk_matches(table, dialect, a, b))
         });
         if let Some((&wanted_name, _)) = matching {
             matched_groups.insert(wanted_name);
@@ -1381,7 +1532,8 @@ fn diff_scalar_foreign_keys(
                             .name
                             .as_deref()
                             .is_some_and(|name| named_targets.contains(name)));
-                (fk.name == wanted.name || can_ignore_name) && fk_matches(dialect, fk, wanted)
+                (fk.name == wanted.name || can_ignore_name)
+                    && fk_matches(&table.name, dialect, fk, wanted)
             }) else {
                 return true;
             };
@@ -1448,8 +1600,24 @@ fn normalize_fk_action(dialect: Dialect, action: Option<&str>) -> Option<String>
 }
 
 /// Check if two foreign keys match under `dialect`'s referential-action semantics.
-fn fk_matches(dialect: Dialect, current: &ForeignKeyInfo, expected: &ForeignKeyInfo) -> bool {
-    current.foreign_table == expected.foreign_table
+fn fk_matches(
+    table: &str,
+    dialect: Dialect,
+    current: &ForeignKeyInfo,
+    expected: &ForeignKeyInfo,
+) -> bool {
+    let same_target = if dialect == Dialect::Sqlite {
+        current.foreign_table == expected.foreign_table
+    } else {
+        let target = |name: &str| {
+            crate::introspect::quote_table_reference(
+                &crate::introspect::resolve_table_reference(name, table, dialect),
+                dialect,
+            )
+        };
+        target(&current.foreign_table) == target(&expected.foreign_table)
+    };
+    same_target
         && current.foreign_column == expected.foreign_column
         && normalize_fk_action(dialect, current.on_delete.as_deref())
             == normalize_fk_action(dialect, expected.on_delete.as_deref())
@@ -1673,9 +1841,17 @@ fn table_signature(table: &TableInfo, dialect: Dialect) -> String {
         .map(|fk| {
             let on_delete = fk.on_delete.as_deref().unwrap_or("");
             let on_update = fk.on_update.as_deref().unwrap_or("");
+            let target = crate::introspect::quote_table_reference(
+                &crate::introspect::resolve_table_reference(
+                    &fk.foreign_table,
+                    &table.name,
+                    dialect,
+                ),
+                dialect,
+            );
             format!(
                 "{}->{}.{}:{}:{}",
-                fk.column, fk.foreign_table, fk.foreign_column, on_delete, on_update
+                fk.column, target, fk.foreign_column, on_delete, on_update
             )
         })
         .collect();
@@ -3347,6 +3523,9 @@ mod tests {
 
     #[test]
     fn test_fk_default_action_normalization_mysql_mariadb() {
+        let fk_matches = |dialect, current: &ForeignKeyInfo, expected: &ForeignKeyInfo| {
+            super::fk_matches("memberships", dialect, current, expected)
+        };
         let make_fk = |on_delete: Option<&str>, on_update: Option<&str>| ForeignKeyInfo {
             name: Some("fk_memberships_team_id".to_string()),
             column: "team_id".to_string(),
@@ -3424,5 +3603,127 @@ mod tests {
             "MariaDB default RESTRICT on omitted ON UPDATE must reach fixpoint, got {:?}",
             diff.operations
         );
+    }
+
+    #[test]
+    fn namespace_qualification_preserves_table_dependency_order() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            for target in [
+                "z_parent".to_owned(),
+                format!(
+                    "{}.{}",
+                    dialect.quote_identifier("tenant"),
+                    dialect.quote_identifier("z_parent")
+                ),
+            ] {
+                let mut parent =
+                    make_table("tenant.z_parent", vec![make_column("id", "INTEGER", false)]);
+                parent.primary_key = vec!["id".into()];
+                let mut child = make_table(
+                    "tenant.a_child",
+                    vec![make_column("parent_id", "INTEGER", false)],
+                );
+                child.foreign_keys.push(ForeignKeyInfo {
+                    name: Some("fk_parent".into()),
+                    column: "parent_id".into(),
+                    foreign_table: target,
+                    foreign_column: "id".into(),
+                    on_delete: None,
+                    on_update: None,
+                });
+                let empty = DatabaseSchema::new(dialect);
+                let mut populated = DatabaseSchema::new(dialect);
+                populated.tables.insert(parent.name.clone(), parent);
+                populated.tables.insert(child.name.clone(), child);
+                let up = schema_diff(&empty, &populated);
+                assert!(
+                    matches!(up.operations.as_slice(), [SchemaOperation::CreateTable(parent), SchemaOperation::CreateTable(child)] if parent.name == "tenant.z_parent" && child.name == "tenant.a_child")
+                );
+                let down = schema_diff(&populated, &empty);
+                assert!(
+                    matches!(down.operations.as_slice(), [SchemaOperation::DropTable(child), SchemaOperation::DropTable(parent)] if child == "tenant.a_child" && parent == "tenant.z_parent")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equivalent_native_table_spellings_never_create_or_drop_the_same_table() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            for known_namespace in [false, true] {
+                let source = if known_namespace {
+                    "child"
+                } else {
+                    "tenant.child"
+                };
+                let mut current = DatabaseSchema::new(dialect);
+                current.default_namespace = known_namespace.then(|| "tenant".to_owned());
+                let table = make_table(source, vec![make_column("id", "INTEGER", false)]);
+                current.tables.insert(source.into(), table.clone());
+                let mut expected = DatabaseSchema::new(dialect);
+                let mut table = table;
+                table.name = format!(
+                    "{}.{}",
+                    dialect.quote_identifier("tenant"),
+                    dialect.quote_identifier("child")
+                );
+                table.columns.push(make_column("extra", "INTEGER", true));
+                expected.tables.insert(table.name.clone(), table);
+                let changes = schema_diff(&current, &expected);
+                assert!(
+                    matches!(changes.operations.as_slice(), [SchemaOperation::AddColumn { table, column }] if table == "tenant.child" && column.name == "extra"),
+                    "{changes:?}"
+                );
+                if known_namespace {
+                    current.default_namespace = None;
+                    assert!(matches!(
+                        schema_diff(&current, &expected).operations.as_slice(),
+                        [SchemaOperation::UnsupportedTableIdentity { .. }]
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_native_aliases_and_namespace_changing_fk_signatures_are_not_guessed() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let mut current = DatabaseSchema::new(dialect);
+            let mut source = make_table(
+                "tenant.old",
+                vec![make_column("parent_id", "INTEGER", false)],
+            );
+            source.foreign_keys.push(ForeignKeyInfo {
+                name: Some("fk_parent".into()),
+                column: "parent_id".into(),
+                foreign_table: "parent".into(),
+                foreign_column: "id".into(),
+                on_delete: None,
+                on_update: None,
+            });
+            current.tables.insert(source.name.clone(), source.clone());
+            let mut expected = DatabaseSchema::new(dialect);
+            let mut target = source.clone();
+            target.name = "archive.new".into();
+            expected.tables.insert(target.name.clone(), target);
+            let changes = schema_diff(&current, &expected);
+            assert!(
+                changes
+                    .operations
+                    .iter()
+                    .all(|operation| !matches!(operation, SchemaOperation::RenameTable { .. })),
+                "moving would retain tenant.parent, not archive.parent"
+            );
+            source.name = format!(
+                "{}.{}",
+                dialect.quote_identifier("tenant"),
+                dialect.quote_identifier("old")
+            );
+            current.tables.insert(source.name.clone(), source);
+            assert!(matches!(
+                schema_diff(&current, &expected).operations.as_slice(),
+                [SchemaOperation::UnsupportedTableIdentity { .. }]
+            ));
+        }
     }
 }

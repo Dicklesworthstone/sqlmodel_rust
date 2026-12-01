@@ -74,7 +74,10 @@ impl<M: Model> CreateTable<M> {
             sql.push_str("IF NOT EXISTS ");
         }
 
-        sql.push_str(&q(M::TABLE_NAME));
+        sql.push_str(&crate::introspect::quote_table_reference(
+            M::TABLE_NAME,
+            self.dialect,
+        ));
         sql.push_str(" (\n");
 
         let fields = M::fields();
@@ -114,32 +117,33 @@ impl<M: Model> CreateTable<M> {
                 constraints.push(constraint);
             }
 
-            if let Some(fk) = field.foreign_key {
-                let parts: Vec<&str> = fk.split('.').collect();
-                if parts.len() == 2 {
-                    let constraint_name = format!("fk_{}_{}", M::TABLE_NAME, field.column_name);
-                    let mut fk_sql = format!(
-                        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}({})",
-                        q(&constraint_name),
-                        q(field.column_name),
-                        q(parts[0]),
-                        q(parts[1])
-                    );
+            if let Some(fk) = field.foreign_key
+                && let Some((table, column)) = crate::expected::parse_fk_reference(fk, self.dialect)
+            {
+                let table =
+                    crate::introspect::resolve_table_reference(&table, M::TABLE_NAME, self.dialect);
+                let constraint_name = format!("fk_{}_{}", M::TABLE_NAME, field.column_name);
+                let mut fk_sql = format!(
+                    "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}({})",
+                    q(&constraint_name),
+                    q(field.column_name),
+                    crate::introspect::quote_table_reference(&table, self.dialect),
+                    q(&column)
+                );
 
-                    // Add ON DELETE action if specified
-                    if let Some(on_delete) = field.on_delete {
-                        fk_sql.push_str(" ON DELETE ");
-                        fk_sql.push_str(on_delete.as_sql());
-                    }
-
-                    // Add ON UPDATE action if specified
-                    if let Some(on_update) = field.on_update {
-                        fk_sql.push_str(" ON UPDATE ");
-                        fk_sql.push_str(on_update.as_sql());
-                    }
-
-                    constraints.push(fk_sql);
+                // Add ON DELETE action if specified
+                if let Some(on_delete) = field.on_delete {
+                    fk_sql.push_str(" ON DELETE ");
+                    fk_sql.push_str(on_delete.as_sql());
                 }
+
+                // Add ON UPDATE action if specified
+                if let Some(on_update) = field.on_update {
+                    fk_sql.push_str(" ON UPDATE ");
+                    fk_sql.push_str(on_update.as_sql());
+                }
+
+                constraints.push(fk_sql);
             }
         }
 
@@ -158,7 +162,14 @@ impl<M: Model> CreateTable<M> {
                     "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}({}) ON DELETE CASCADE",
                     q(&constraint_name),
                     quoted_child_cols.join(", "),
-                    q(parent_table),
+                    crate::introspect::quote_table_reference(
+                        &crate::introspect::resolve_table_reference(
+                            parent_table,
+                            M::TABLE_NAME,
+                            self.dialect
+                        ),
+                        self.dialect
+                    ),
                     quoted_parent_cols.join(", ")
                 );
                 tracing::debug!(
@@ -1484,7 +1495,7 @@ impl SchemaBuilder {
                 if let Some(comment) = field.column_comment {
                     self.statements.push(format!(
                         "COMMENT ON COLUMN {}.{} IS '{}'",
-                        self.dialect.quote_identifier(M::TABLE_NAME),
+                        crate::introspect::quote_table_reference(M::TABLE_NAME, self.dialect),
                         self.dialect.quote_identifier(field.column_name),
                         comment.replace('\'', "''")
                     ));
@@ -1526,7 +1537,7 @@ impl SchemaBuilder {
             unique_str,
             if_not_exists,
             self.dialect.quote_identifier(name),
-            self.dialect.quote_identifier(table),
+            crate::introspect::quote_table_reference(table, self.dialect),
             quoted_cols.join(", ")
         );
         self.statements.push(stmt);
@@ -1543,7 +1554,7 @@ fn alter_table_add_column(dialect: Dialect, table: &str, field: &FieldInfo) -> S
     let sql_type = field.effective_sql_type_for(dialect);
     let mut stmt = format!(
         "ALTER TABLE {} ADD COLUMN {} {}",
-        dialect.quote_identifier(table),
+        crate::introspect::quote_table_reference(table, dialect),
         dialect.quote_identifier(field.column_name),
         sql_type
     );
