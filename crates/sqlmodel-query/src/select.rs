@@ -868,21 +868,30 @@ impl<M: Model> Select<M> {
             .map(|key| dialect.quote_identifier(key))
             .collect::<Vec<_>>()
             .join(", ");
-        let distinct = if self.distinct { "DISTINCT " } else { "" };
+        let unordered_unbounded = !self.has_eager_pagination() && self.order_by.is_empty();
+        let distinct = if self.distinct || unordered_unbounded {
+            "DISTINCT "
+        } else {
+            ""
+        };
         let candidates = format!(
             "SELECT {distinct}{}{}",
             projection.join(", "),
             self.build_eager_selection(dialect, plan, joins, where_clause, params)?
         );
-        let candidates_alias = dialect.quote_identifier("__eager_candidates");
-        let ranked_alias = dialect.quote_identifier("__eager_ranked");
-        let rank_column = dialect.quote_identifier("__eager_rank");
-        let mut page = format!(
-            "SELECT * FROM (SELECT {candidates_alias}.*, ROW_NUMBER() OVER \
-             (PARTITION BY {keys_sql} ORDER BY {order_sql}) AS {rank_column} \
-             FROM ({candidates}) AS {candidates_alias}) AS {ranked_alias} \
-             WHERE {rank_column} = 1 ORDER BY {order_sql}"
-        );
+        let mut page = if unordered_unbounded {
+            candidates
+        } else {
+            let candidates_alias = dialect.quote_identifier("__eager_candidates");
+            let ranked_alias = dialect.quote_identifier("__eager_ranked");
+            let rank_column = dialect.quote_identifier("__eager_rank");
+            format!(
+                "SELECT * FROM (SELECT {candidates_alias}.*, ROW_NUMBER() OVER \
+                 (PARTITION BY {keys_sql} ORDER BY {order_sql}) AS {rank_column} \
+                 FROM ({candidates}) AS {candidates_alias}) AS {ranked_alias} \
+                 WHERE {rank_column} = 1 ORDER BY {order_sql}"
+            )
+        };
         append_pagination(&mut page, dialect, self.limit, self.offset);
 
         let on = M::PRIMARY_KEY
@@ -955,9 +964,23 @@ impl<M: Model> Select<M> {
         // Collect parent table columns (database column names).
         let parent_cols: Vec<&str> = M::fields().iter().map(|f| f.column_name).collect();
 
-        // Paginated queries deduplicate parent identities inside their page.
+        let has_collection = join_info.iter().any(|node| {
+            matches!(
+                node.relationship.kind,
+                sqlmodel_core::RelationshipKind::OneToMany
+                    | sqlmodel_core::RelationshipKind::ManyToMany
+            )
+        });
+        // Qualify keyed parents before hydration if filters could remove child
+        // rows or grouping could collapse the joined rows of a collection.
+        let select_parents = self.has_eager_pagination()
+            || (!M::PRIMARY_KEY.is_empty()
+                && (!self.group_by.is_empty()
+                    || self.having.is_some()
+                    || (has_collection && (self.where_clause.is_some() || !self.joins.is_empty()))));
+
         sql.push_str("SELECT ");
-        if self.distinct && !self.has_eager_pagination() {
+        if self.distinct && !select_parents {
             sql.push_str("DISTINCT ");
         }
 
@@ -999,7 +1022,7 @@ impl<M: Model> Select<M> {
 
         sql.push_str(&col_parts.join(", "));
 
-        if self.has_eager_pagination() {
+        if select_parents {
             let page_alias = self.eager_page_alias(&join_info);
             let (page, on, order) = self.build_eager_page(
                 dialect,
@@ -1018,8 +1041,10 @@ impl<M: Model> Select<M> {
             if let Some(join) = joined_inheritance_join::<M>() {
                 sql.push_str(&join.build_with_dialect(dialect, &mut params, 0));
             }
-            sql.push_str(" ORDER BY ");
-            sql.push_str(&order);
+            if self.has_eager_pagination() || !self.order_by.is_empty() {
+                sql.push_str(" ORDER BY ");
+                sql.push_str(&order);
+            }
             self.append_eager_lock(&mut sql, dialect);
             return Ok((sql, params, join_info));
         }
@@ -1071,10 +1096,13 @@ impl<M: Model> Select<M> {
     ///
     /// LIMIT and OFFSET select distinct parent identities before loading
     /// their relationships, so a page never truncates a child's collection.
-    /// Qualifying JOINs, filters, grouping and HAVING apply to parent selection.
+    /// For keyed models, qualifying JOINs and filters select which parents
+    /// match while every included collection loads in full. GROUP BY and
+    /// HAVING also qualify parents before their relationships are hydrated.
     /// When ordering by a to-many row, the first matching row in that order
     /// determines the parent's position. Primary keys break ordering ties.
-    /// Paginated eager queries require a primary key and window-function support.
+    /// Paginated eager queries require a primary key. Ranking parents for
+    /// pagination or ordering over qualifying joins uses window functions.
     ///
     /// # Example
     ///
@@ -1612,6 +1640,11 @@ impl<M: Model> Select<M> {
     ) -> Outcome<bool, sqlmodel_core::Error> {
         let (select, params) = if self.has_eager_includes() {
             match self.eager_identity_select(conn.dialect()) {
+                Ok((select, params)) if self.offset.is_some() => {
+                    // Keep DISTINCT below EXISTS: SQLite can otherwise drop
+                    // it and apply OFFSET to duplicate joined rows.
+                    (format!("SELECT 1 FROM ({select}) AS exists_rows"), params)
+                }
                 Ok(query) => query,
                 Err(error) => return Outcome::Err(error),
             }

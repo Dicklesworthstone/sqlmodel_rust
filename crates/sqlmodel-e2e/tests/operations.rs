@@ -597,6 +597,29 @@ impl Scenario for Operations {
         );
         assert_complete_eager_teams(&page, &[2, 1], &format!("{d}: eager grouped page"));
 
+        let query = eager_teams();
+        let players = query.eager_alias("players").unwrap();
+        let teams = expect_outcome(
+            query.filter(Expr::qualified(players, "id").le(2)).all(cx, conn).await,
+            d,
+        );
+        assert_complete_eager_teams(&teams, &[1, 2], d);
+
+        // With no ordering or page, a qualifying group can still represent
+        // many children. Hydrate every row of those groups, including an
+        // empty collection for a qualifying parent with no children.
+        let mut teams = expect_outcome(
+            select!(Team)
+                .eager(EagerLoader::new().include("players"))
+                .group_by(&[&grouped_key])
+                .having(Expr::qualified(PLAYERS, "id").count().le(33))
+                .all(cx, conn)
+                .await,
+            d,
+        );
+        teams.sort_by_key(|team| team.id);
+        assert_complete_eager_teams(&teams, &[1, 2, 3, 4], d);
+
         // ---- Explicit Join builder -----------------------------------------
         let navy = player_ids(
             cx,
