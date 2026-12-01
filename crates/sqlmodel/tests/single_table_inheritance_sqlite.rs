@@ -559,3 +559,56 @@ fn instance_dml_filters_guard_the_complete_identity_and_subtype() {
         assert_eq!(count_where(&cx, &conn, "kind = 'engineer'").await, 1);
     });
 }
+
+#[test]
+fn session_bulk_update_refreshes_shared_rows_and_preserves_pending_edits() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT, kind TEXT, department TEXT, specialty TEXT)",
+            "INSERT INTO employees VALUES (1, 'Old', 'manager', 'Sales', NULL)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::with_config(
+            conn,
+            SessionConfig {
+                expire_on_commit: false,
+                ..SessionConfig::default()
+            },
+        );
+        let mut base = unwrap_outcome(session.get::<Employee>(&cx, 1_i64).await).unwrap();
+        let mut manager = unwrap_outcome(session.get::<Manager>(&cx, 1_i64).await).unwrap();
+        manager.department = Some("Support".into());
+        session.mark_dirty(&manager);
+        base.name = "Renamed".into();
+        assert_eq!(
+            unwrap_outcome(session.bulk_update(&cx, std::slice::from_ref(&base)).await),
+            1
+        );
+        assert_eq!(
+            unwrap_outcome(session.get::<Employee>(&cx, 1_i64).await).unwrap().name,
+            "Renamed"
+        );
+        assert_eq!(session.pending_dirty_count(), 1);
+        unwrap_outcome(session.commit(&cx).await);
+        let manager = unwrap_outcome(session.get::<Manager>(&cx, 1_i64).await).unwrap();
+        assert_eq!(
+            (manager.name.as_str(), manager.department.as_deref()),
+            ("Renamed", Some("Support"))
+        );
+
+        base.kind = "engineer".into();
+        unwrap_outcome(session.bulk_update(&cx, &[base]).await);
+        assert!(unwrap_outcome(session.get::<Manager>(&cx, 1_i64).await).is_none());
+        assert!(unwrap_outcome(session.get::<Engineer>(&cx, 1_i64).await).is_some());
+        unwrap_outcome(session.rollback(&cx).await);
+        assert!(unwrap_outcome(session.get::<Engineer>(&cx, 1_i64).await).is_none());
+        assert_eq!(
+            unwrap_outcome(session.get::<Manager>(&cx, 1_i64).await),
+            Some(manager)
+        );
+    });
+}

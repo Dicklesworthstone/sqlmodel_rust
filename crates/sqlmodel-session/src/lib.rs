@@ -6023,11 +6023,61 @@ impl<C: Connection> Session<C> {
         Outcome::Ok(total_inserted)
     }
 
+    /// A bulk UPDATE can change the row behind several tracked model types.
+    /// Keep their dirty baselines for changed-column flushes, and make the next
+    /// clean read reload the row (including its current subtype).
+    fn expire_bulk_update_views<M: Model>(&mut self, models: &[M]) {
+        if self.identity_map.is_empty() || M::PRIMARY_KEY.is_empty() {
+            return;
+        }
+        let mut keys = CollectionBatchKeys::default();
+        for model in models {
+            keys.insert(Value::Array(model.primary_key_value()));
+        }
+        let inheritance = M::inheritance();
+        let parent = inheritance
+            .parent
+            .filter(|_| inheritance.strategy.requires_join());
+        for row in self.identity_map.values_mut() {
+            if !matches!(row.state, ObjectState::Persistent | ObjectState::Expired)
+                || row.pk_columns.len() != M::PRIMARY_KEY.len()
+            {
+                continue;
+            }
+            let row_parent = row
+                .inheritance
+                .parent
+                .filter(|_| row.inheritance.strategy.requires_join());
+            if !std::iter::once(row.table_name)
+                .chain(row_parent)
+                .any(|table| table == M::TABLE_NAME || Some(table) == parent)
+            {
+                continue;
+            }
+            // Map by column name. Two views of one physical row can declare a
+            // composite key in different orders or decode different integer widths.
+            let tuple: Option<Vec<_>> = M::PRIMARY_KEY
+                .iter()
+                .map(|column| {
+                    let index = row.pk_columns.iter().position(|name| name == column)?;
+                    row.pk_values.get(index).cloned()
+                })
+                .collect();
+            if tuple.is_some_and(|values| keys.lookup(&Value::Array(values)).is_some()) {
+                row.shared_row_stale = true;
+                row.state = ObjectState::Expired;
+                row.expired_attributes = None;
+            }
+        }
+    }
+
     /// Bulk update multiple model instances without individual tracking.
     ///
     /// Each model is updated individually using its primary key, but
     /// all updates are executed in a single transaction without going
-    /// through the identity map or change tracking.
+    /// through change tracking. Matching tracked rows, including other model views
+    /// sharing the same physical row, reload on their next clean read. Pending
+    /// edits keep their original snapshots so flush updates only changed columns.
     /// The transaction remains open until [`Self::commit`]; an execution failure
     /// or interruption requires [`Self::rollback`] before more writes run.
     /// With `auto_begin = false`, begin the transaction explicitly.
@@ -6055,6 +6105,9 @@ impl<C: Connection> Session<C> {
             Outcome::Panicked(payload) => return Outcome::Panicked(payload),
         }
 
+        // An interrupted statement can already have changed the physical row.
+        // Expire before issuing SQL so a lost reply never leaves a clean stale clone.
+        self.expire_bulk_update_views(models);
         let mut total_updated: u64 = 0;
         self.rollback_required = true;
         let dialect = self.connection.dialect();
