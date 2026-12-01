@@ -1446,9 +1446,9 @@ fn mysql_returning_mutations_cancel_atomically_at_every_driver_call() {
         };
         exercised = true;
         runtime.block_on(async {
-            // Ordinary UPDATE, primary-key-changing UPDATE, and DELETE each
-            // discover their own call count on the actual network driver.
-            for operation in 0..3 {
+            // UPDATE, key-changing UPDATE, DELETE, and bulk upsert each discover
+            // their own call count on the actual network driver.
+            for operation in 0..4 {
                 let count = mysql_returning_cancel_once(&config, operation, 0).await;
                 assert!(
                     count >= 4,
@@ -1511,13 +1511,27 @@ async fn mysql_returning_cancel_once(
                 .execute_returning(&cx, &wrapped)
                 .await
         }
+        3 => {
+            let values = [item_of(1, "upserted"), item_of(99, "inserted")];
+            insert_many!(&values)
+                .on_conflict_do_update(&["name"])
+                .execute_returning(&cx, &wrapped)
+                .await
+        }
         _ => unreachable!(),
     };
     let count = wrapped.calls_made();
     let log = wrapped.log();
     if cancel_from == 0 {
         let rows = expect_outcome(outcome, "returning sweep baseline");
-        assert_eq!(rows.len(), if operation == 0 { 2 } else { 1 });
+        assert_eq!(
+            rows.len(),
+            if operation == 0 || operation == 3 {
+                2
+            } else {
+                1
+            }
+        );
     } else {
         assert!(
             matches!(outcome, Outcome::Cancelled(_)),
@@ -1571,6 +1585,11 @@ async fn mysql_returning_cancel_once(
             0 => vec![(1, "changed".into(), Some(10)), (2, "changed".into(), None)],
             1 => vec![(2, "beta".into(), None), (42, "alpha".into(), Some(10))],
             2 => vec![(2, "beta".into(), None)],
+            3 => vec![
+                (1, "upserted".into(), Some(10)),
+                (2, "beta".into(), None),
+                (99, "inserted".into(), None),
+            ],
             _ => unreachable!(),
         }
     };

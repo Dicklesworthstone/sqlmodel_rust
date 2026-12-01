@@ -538,16 +538,35 @@ impl Scenario for Operations {
             query.filter(Expr::qualified(players, "id").le(9))
         };
         assert_eq!(
-            expect_outcome(qualifying_teams().limit(0).offset(8).count(cx, conn).await, d),
+            expect_outcome(
+                qualifying_teams().limit(0).offset(8).count(cx, conn).await,
+                d
+            ),
             3
         );
         assert_eq!(
-            expect_outcome(qualifying_teams().offset(2).limit(5).count_page(cx, conn).await, d),
+            expect_outcome(
+                qualifying_teams()
+                    .offset(2)
+                    .limit(5)
+                    .count_page(cx, conn)
+                    .await,
+                d
+            ),
             1
         );
-        assert!(expect_outcome(qualifying_teams().offset(2).exists(cx, conn).await, d));
-        assert!(!expect_outcome(qualifying_teams().offset(3).exists(cx, conn).await, d));
-        assert!(!expect_outcome(qualifying_teams().limit(0).exists(cx, conn).await, d));
+        assert!(expect_outcome(
+            qualifying_teams().offset(2).exists(cx, conn).await,
+            d
+        ));
+        assert!(!expect_outcome(
+            qualifying_teams().offset(3).exists(cx, conn).await,
+            d
+        ));
+        assert!(!expect_outcome(
+            qualifying_teams().limit(0).exists(cx, conn).await,
+            d
+        ));
 
         // Both the eager join and an explicit to-many join qualify parents.
         // Neither may truncate hydration or multiply the number of parents
@@ -600,7 +619,10 @@ impl Scenario for Operations {
         let query = eager_teams();
         let players = query.eager_alias("players").unwrap();
         let teams = expect_outcome(
-            query.filter(Expr::qualified(players, "id").le(2)).all(cx, conn).await,
+            query
+                .filter(Expr::qualified(players, "id").le(2))
+                .all(cx, conn)
+                .await,
             d,
         );
         assert_complete_eager_teams(&teams, &[1, 2], d);
@@ -997,14 +1019,115 @@ impl Scenario for BulkValueSemantics {
         assert_eq!(names, ["explicit-returning", "generated-returning"], "{d}");
         assert_eq!(bulk_values(cx, conn).await.len(), before.len() + 4, "{d}");
         if driver.dialect() == sqlmodel_core::Dialect::Mysql {
-            let before_upsert = bulk_values(cx, conn).await;
-            let unsupported = [bulk_value(None, "would-write", None)];
-            let outcome = insert_many!(&unsupported)
-                .on_conflict_do_update(&["note"])
-                .execute_returning(cx, conn)
-                .await;
-            assert!(matches!(outcome, Outcome::Err(_)));
-            assert_eq!(bulk_values(cx, conn).await, before_upsert);
+            let upserts = [
+                bulk_value(Some(3000), "unused-name", Some("updated")),
+                bulk_value(None, "upsert-generated", Some("inserted")),
+            ];
+            let returned = expect_outcome(
+                insert_many!(&upserts)
+                    .on_conflict_do_update(&["note"])
+                    .execute_returning(cx, conn)
+                    .await,
+                "MySQL upsert RETURNING updates and inserts atomically",
+            );
+            assert_eq!(returned.len(), 2);
+            assert_eq!(returned[0].get_named::<i64>("id").unwrap(), 3000);
+            assert_eq!(
+                returned[0].get_named::<String>("name").unwrap(),
+                "explicit-returning"
+            );
+            assert_eq!(returned[0].get_named::<String>("note").unwrap(), "updated");
+            assert!(returned[1].get_named::<i64>("id").unwrap() > 0);
+            assert_eq!(
+                returned[1].get_named::<String>("name").unwrap(),
+                "upsert-generated"
+            );
+            // The candidate's supplied PK does not identify the row surviving
+            // a conflict on a different unique column.
+            let candidate = bulk_value(Some(90_000), "explicit-returning", Some("by-name"));
+            let row = expect_outcome(
+                insert!(&candidate)
+                    .on_conflict_target_do_update(&["name"], &["note"])
+                    .execute_returning(cx, conn)
+                    .await,
+                "return the unique-target survivor rather than the candidate key",
+            )
+            .expect("surviving row");
+            assert_eq!(row.get_named::<i64>("id").unwrap(), 3000);
+            assert_eq!(row.get_named::<String>("note").unwrap(), "by-name");
+
+            // Each input receives its own post-image, even if a later input
+            // writes the same stored identity again.
+            let repeated = [
+                bulk_value(None, "explicit-returning", Some("first-image")),
+                bulk_value(None, "explicit-returning", Some("last-image")),
+                bulk_value(None, "explicit-returning", Some("last-image")),
+            ];
+            let rows = expect_outcome(
+                insert_many!(&repeated)
+                    .on_conflict_target_do_update(&["name"], &["note"])
+                    .execute_returning(cx, conn)
+                    .await,
+                "preserve sequential upsert images including a no-op update",
+            );
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.get_named::<String>("note").unwrap())
+                    .collect::<Vec<_>>(),
+                ["first-image", "last-image", "last-image"]
+            );
+            assert!(
+                rows.iter()
+                    .all(|row| row.get_named::<i64>("id").unwrap() == 3000)
+            );
+
+            let before_conflict = bulk_values(cx, conn).await;
+            let unrelated = [
+                bulk_value(Some(3000), "unused-name", Some("must-roll-back")),
+                bulk_value(Some(90_000), "explicit-returning", Some("wrong-target")),
+            ];
+            assert!(matches!(
+                insert_many!(&unrelated)
+                    .on_conflict_do_update(&["note"])
+                    .execute_returning(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert_eq!(bulk_values(cx, conn).await, before_conflict);
+            let other_key = bulk_value(Some(3000), "unmatched-name", Some("wrong-target"));
+            assert!(matches!(
+                insert!(&other_key)
+                    .on_conflict_target_do_update(&["name"], &["note"])
+                    .execute_returning(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert_eq!(bulk_values(cx, conn).await, before_conflict);
+
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("CREATE TRIGGER e2e_ops_upsert_redirect BEFORE UPDATE ON {table} FOR EACH ROW SET NEW.id = NEW.id + 100000"),
+                    &[],
+                )
+                .await,
+                "install upsert key redirect trigger",
+            );
+            let redirected = bulk_value(Some(3000), "unused-name", Some("redirected"));
+            assert!(matches!(
+                insert!(&redirected)
+                    .on_conflict_do_update(&["note"])
+                    .execute_returning(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert_eq!(bulk_values(cx, conn).await, before_conflict);
+            expect_outcome(
+                conn.execute(cx, "DROP TRIGGER e2e_ops_upsert_redirect", &[])
+                    .await,
+                "remove upsert key redirect trigger",
+            );
+
             let ignored = [
                 bulk_value(None, "explicit-returning", None),
                 bulk_value(None, "after-ignored", None),
@@ -2322,6 +2445,53 @@ impl Scenario for ReturningIdentities {
                 "remove key redirect trigger",
             );
         }
+        let composite = [
+            ReturningIdentity {
+                tenant: 700,
+                id: 1,
+                label: "same-id-first-tenant".into(),
+            },
+            ReturningIdentity {
+                tenant: 701,
+                id: 1,
+                label: "same-id-other-tenant".into(),
+            },
+        ];
+        expect_outcome(
+            insert_many!(&composite).execute(cx, conn).await,
+            "seed composite upsert identities",
+        );
+        let changed = [
+            ReturningIdentity {
+                tenant: 700,
+                id: 1,
+                label: "updated-tuple".into(),
+            },
+            ReturningIdentity {
+                tenant: 702,
+                id: 1,
+                label: "new-tuple".into(),
+            },
+        ];
+        let rows = expect_outcome(
+            insert_many!(&changed)
+                .on_conflict_target_do_update(&["id", "tenant"], &["label"])
+                .execute_returning(cx, conn)
+                .await,
+            "upsert RETURNING keeps full composite keys and reordered targets",
+        );
+        assert_eq!(
+            returning_identities(&rows),
+            [
+                (700, 1, "updated-tuple".into()),
+                (702, 1, "new-tuple".into())
+            ]
+        );
+        assert!(returning_identity_snapshot(cx, conn).await.contains(&(
+            701,
+            1,
+            "same-id-other-tenant".into()
+        )));
         expect_outcome(
             conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
             "cleanup returning fixture",
@@ -2559,7 +2729,11 @@ impl Scenario for JoinedUpserts {
         if dialect == Dialect::Mysql {
             let mut truncated = joined_rating(None, "Bad width", "bad width");
             truncated.member.category = "more than twelve characters".into();
-            expect_outcome(conn.execute(cx, "SET @joined_upsert_sql_mode = @@SESSION.sql_mode", &[]).await, "save session SQL mode");
+            expect_outcome(
+                conn.execute(cx, "SET @joined_upsert_sql_mode = @@SESSION.sql_mode", &[])
+                    .await,
+                "save session SQL mode",
+            );
             expect_outcome(conn.execute(cx, "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@joined_upsert_sql_mode, ''), 'STRICT_ALL_TABLES')", &[]).await, "exercise strict-mode truncation");
             assert!(
                 matches!(
@@ -2571,7 +2745,11 @@ impl Scenario for JoinedUpserts {
                 ),
                 "strict-mode data truncation must reach the caller"
             );
-            expect_outcome(conn.execute(cx, "SET SESSION sql_mode = @joined_upsert_sql_mode", &[]).await, "restore session SQL mode");
+            expect_outcome(
+                conn.execute(cx, "SET SESSION sql_mode = @joined_upsert_sql_mode", &[])
+                    .await,
+                "restore session SQL mode",
+            );
         }
         let borrowed = expect_outcome(
             conn.begin_with(cx, IsolationLevel::RepeatableRead).await,
@@ -2621,4 +2799,167 @@ fn joined_upserts_write_only_the_surviving_parent_and_child() {
     let ran = run_on_every_driver(&cx, &JoinedUpserts);
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+#[sqlmodel(
+    table = "e2e_ops_upsert_subtypes",
+    inheritance = "single",
+    discriminator = "kind"
+)]
+struct UpsertRecord {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(unique)]
+    name: String,
+    kind: String,
+    note: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(inherits = "UpsertRecord", discriminator_value = "owned")]
+struct OwnedUpsertRecord {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(unique)]
+    name: String,
+    note: String,
+}
+
+struct MysqlSubtypeUpserts;
+
+impl Scenario for MysqlSubtypeUpserts {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        if driver.dialect() != Dialect::Mysql {
+            eprintln!(
+                "{}: MySQL upsert ownership scenario not applicable",
+                driver.name()
+            );
+            return;
+        }
+        let table = driver.dialect().quote_table(UpsertRecord::TABLE_NAME);
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await,
+            "reset subtype upsert fixture",
+        );
+        for sql in SchemaBuilder::new()
+            .dialect(driver.dialect())
+            .create_table::<UpsertRecord>()
+            .create_table::<OwnedUpsertRecord>()
+            .build()
+        {
+            expect_outcome(
+                conn.execute(cx, &sql, &[]).await,
+                "create subtype upsert fixture",
+            );
+        }
+        let seed = [
+            UpsertRecord {
+                id: 1,
+                name: "sibling".into(),
+                kind: "other".into(),
+                note: "sibling-original".into(),
+            },
+            UpsertRecord {
+                id: 2,
+                name: "owned".into(),
+                kind: "owned".into(),
+                note: "owned-original".into(),
+            },
+        ];
+        expect_outcome(
+            insert_many!(&seed).execute(cx, conn).await,
+            "seed subtype owners",
+        );
+        let snapshot = async || {
+            expect_outcome(
+                select!(UpsertRecord)
+                    .order_by(Expr::col("id").asc())
+                    .all(cx, conn)
+                    .await,
+                "snapshot all subtype rows",
+            )
+        };
+        let before = snapshot().await;
+        for (id, target) in [(1, "id"), (99, "name")] {
+            let wrong = OwnedUpsertRecord {
+                id,
+                name: "sibling".into(),
+                note: "must-not-change-sibling".into(),
+            };
+            assert!(matches!(
+                insert!(&wrong)
+                    .on_conflict_target_do_update(&[target], &["note"])
+                    .execute_returning(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert_eq!(snapshot().await, before);
+        }
+        let mixed = [
+            OwnedUpsertRecord {
+                id: 99,
+                name: "owned".into(),
+                note: "must-roll-back".into(),
+            },
+            OwnedUpsertRecord {
+                id: 100,
+                name: "sibling".into(),
+                note: "must-not-change-sibling".into(),
+            },
+        ];
+        assert!(matches!(
+            insert_many!(&mixed)
+                .on_conflict_target_do_update(&["name"], &["note"])
+                .execute_returning(cx, conn)
+                .await,
+            Outcome::Err(_)
+        ));
+        assert_eq!(snapshot().await, before);
+
+        let valid = OwnedUpsertRecord {
+            id: 99,
+            name: "owned".into(),
+            note: "valid-update".into(),
+        };
+        let row = expect_outcome(
+            insert!(&valid)
+                .on_conflict_target_do_update(&["name"], &["note"])
+                .execute_returning(cx, conn)
+                .await,
+            "update matching subtype only",
+        )
+        .unwrap();
+        assert_eq!(row.get_named::<i64>("id").unwrap(), 2);
+        assert_eq!(row.get_named::<String>("kind").unwrap(), "owned");
+        assert_eq!(row.get_named::<String>("note").unwrap(), "valid-update");
+        let before_trigger = snapshot().await;
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("CREATE TRIGGER e2e_ops_upsert_retype BEFORE UPDATE ON {table} FOR EACH ROW SET NEW.kind = 'other'"),
+                &[],
+            )
+            .await,
+            "install subtype redirect trigger",
+        );
+        assert!(matches!(
+            insert!(&valid)
+                .on_conflict_target_do_update(&["name"], &["note"])
+                .execute_returning(cx, conn)
+                .await,
+            Outcome::Err(_)
+        ));
+        assert_eq!(snapshot().await, before_trigger);
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+            "cleanup subtype upsert fixture",
+        );
+    }
+}
+
+#[test]
+fn mysql_upsert_returning_preserves_subtype_ownership() {
+    run_on_every_driver(&Cx::for_testing(), &MysqlSubtypeUpserts);
 }

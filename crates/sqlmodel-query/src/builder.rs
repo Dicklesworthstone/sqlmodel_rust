@@ -907,14 +907,9 @@ async fn mysql_insert_returning<C: Connection, M: Model>(
     if models.is_empty() {
         return Outcome::Ok(Vec::new());
     }
-    if matches!(conflict, Some(OnConflict::DoUpdate { .. })) {
-        return Outcome::Err(sqlmodel_core::Error::Custom(
-            "MySQL bulk INSERT RETURNING cannot identify the surviving row of ON DUPLICATE KEY UPDATE".into()
-        ));
-    }
     let plans = match models
         .iter()
-        .map(MysqlReturningInsert::plan)
+        .map(|model| MysqlReturningPlan::plan(model, conflict))
         .collect::<Result<Vec<_>, _>>()
     {
         Ok(plans) => plans,
@@ -934,10 +929,7 @@ async fn mysql_insert_returning<C: Connection, M: Model>(
     let result = async {
         let mut rows = Vec::with_capacity(models.len());
         for plan in plans {
-            match plan
-                .run(cx, &tx, matches!(conflict, Some(OnConflict::DoNothing)))
-                .await
-            {
+            match plan.run::<_, M>(cx, &tx, conflict).await {
                 Outcome::Ok(Some(row)) => rows.push(row),
                 Outcome::Ok(None) => {}
                 Outcome::Err(error) => return Outcome::Err(error),
@@ -949,6 +941,148 @@ async fn mysql_insert_returning<C: Connection, M: Model>(
     }
     .await;
     finish_dml_transaction(tx, cx, result).await
+}
+
+/// Resolve MySQL upserts by the requested constraint rather than allowing
+/// ON DUPLICATE KEY UPDATE to choose an unrelated UNIQUE index. Each plan is
+/// validated before BEGIN, including every input in a bulk operation.
+enum MysqlReturningPlan {
+    Insert(MysqlReturningInsert),
+    Upsert {
+        row: Vec<(&'static str, Value)>,
+        columns: Vec<&'static str>,
+    },
+}
+
+impl MysqlReturningPlan {
+    #[allow(clippy::result_large_err)]
+    fn plan<M: Model>(
+        model: &M,
+        conflict: Option<&OnConflict>,
+    ) -> Result<Self, sqlmodel_core::Error> {
+        let Some(OnConflict::DoUpdate { columns, target }) = conflict else {
+            return MysqlReturningInsert::plan(model).map(Self::Insert);
+        };
+        let fields = M::fields();
+        let keys = M::PRIMARY_KEY;
+        let row: Vec<_> = model
+            .to_row()
+            .into_iter()
+            .filter(|(name, _)| {
+                !fields
+                    .iter()
+                    .any(|field| field.column_name == *name && field.skip_insert)
+            })
+            .collect();
+        // The insertion path must also have a trustworthy key if no row
+        // matches the selected conflict target.
+        MysqlReturningInsert::for_table(
+            M::TABLE_NAME,
+            fields,
+            keys,
+            &row,
+            (String::new(), Vec::new()),
+        )?;
+        let target_is_pk = target.is_empty()
+            || (target.len() == keys.len()
+                && keys
+                    .iter()
+                    .all(|key| target.iter().any(|name| name.as_str() == *key)));
+        if !target_is_pk
+            && (target.len() != 1
+                || !fields
+                    .iter()
+                    .any(|field| field.unique && field.column_name == target[0]))
+        {
+            return Err(sqlmodel_core::Error::Custom(
+                "MySQL upsert RETURNING requires a primary key or a declared unique field as its conflict target".into(),
+            ));
+        }
+        if keys.len() == 1
+            && fields
+                .iter()
+                .any(|field| field.column_name == keys[0] && field.auto_increment)
+            && row
+                .iter()
+                .any(|(name, value)| *name == keys[0] && value.as_i64() == Some(0))
+        {
+            return Err(sqlmodel_core::Error::Custom(
+                "use NULL to generate a MySQL upsert key, or supply a nonzero key".into(),
+            ));
+        }
+        for name in columns {
+            if !fields.iter().any(|field| {
+                field.column_name == name
+                    && !keys.contains(&field.column_name)
+                    && !field.skip_insert
+                    && !field.skip_update
+                    && row.iter().any(|(column, _)| *column == name.as_str())
+            }) {
+                return Err(sqlmodel_core::Error::Custom(format!(
+                    "unknown or unwritable MySQL upsert RETURNING column '{name}'; primary keys must remain unchanged"
+                )));
+            }
+        }
+        let selected = fields
+            .iter()
+            .filter(|field| {
+                !keys.contains(&field.column_name)
+                    && !field.skip_insert
+                    && !field.skip_update
+                    && row.iter().any(|(column, _)| *column == field.column_name)
+                    && (columns.is_empty() || columns.iter().any(|name| name == field.column_name))
+            })
+            .map(|field| field.column_name)
+            .collect();
+        Ok(Self::Upsert {
+            row,
+            columns: selected,
+        })
+    }
+
+    async fn run<Tx: DmlExecutor, M: Model>(
+        self,
+        cx: &Cx,
+        tx: &Tx,
+        conflict: Option<&OnConflict>,
+    ) -> Outcome<Option<Row>, sqlmodel_core::Error> {
+        let (row, columns) = match self {
+            Self::Insert(plan) => {
+                return plan
+                    .run(cx, tx, matches!(conflict, Some(OnConflict::DoNothing)))
+                    .await;
+            }
+            Self::Upsert { row, columns } => (row, columns),
+        };
+        let Some(OnConflict::DoUpdate { target, .. }) = conflict else {
+            unreachable!()
+        };
+        let key = match mysql_upsert_table(
+            tx,
+            cx,
+            M::TABLE_NAME,
+            M::fields(),
+            M::PRIMARY_KEY,
+            &row,
+            target,
+            &columns,
+            crate::select::sti_discriminator_filter::<M>().as_ref(),
+        )
+        .await
+        {
+            Outcome::Ok(key) => key,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        };
+        let (sql, params) = mysql_returning_readback::<M>(&[key], true);
+        match tx.query_one_dml(cx, &sql, &params).await {
+            Outcome::Ok(None) => Outcome::Err(sqlmodel_core::Error::Custom(
+                "MySQL upsert RETURNING could not re-read the written row".into(),
+            )),
+            result => result,
+        }
+    }
 }
 
 fn rewrite_insert_as_ignore(sql: &mut String) {
@@ -1223,8 +1357,8 @@ fn append_joined_update(
 }
 
 /// Write only the row with this exact key. MySQL's ON DUPLICATE KEY UPDATE
-/// also matches unrelated unique indexes, which can redirect a joined write.
-async fn mysql_write_joined_by_key<Tx: DmlExecutor>(
+/// also matches unrelated unique indexes, which can redirect the write.
+async fn mysql_write_table_by_key<Tx: DmlExecutor>(
     tx: &Tx,
     cx: &Cx,
     table: &'static str,
@@ -1234,10 +1368,14 @@ async fn mysql_write_joined_by_key<Tx: DmlExecutor>(
     row: &[(&'static str, Value)],
     update_columns: &[&str],
     insert_only: bool,
+    ownership: Option<&Expr>,
 ) -> Outcome<(), sqlmodel_core::Error> {
     let dialect = Dialect::Mysql;
-    let (predicate, params) = Where::new(model_key_predicate(keys, key_values.to_vec(), None))
-        .build_with_dialect(dialect, 0);
+    let mut filter = Where::new(model_key_predicate(keys, key_values.to_vec(), None));
+    if let Some(guard) = ownership {
+        filter = filter.and_guard(guard.clone());
+    }
+    let (predicate, params) = filter.build_with_dialect(dialect, 0);
     let table_q = dialect.quote_table(table);
     let lookup = format!("SELECT 1 FROM {table_q} WHERE {predicate} FOR UPDATE");
     let exists = match tx.query_one_dml(cx, &lookup, &params).await {
@@ -1248,7 +1386,7 @@ async fn mysql_write_joined_by_key<Tx: DmlExecutor>(
     };
     if exists && insert_only {
         return Outcome::Err(sqlmodel_core::Error::Custom(
-            "MySQL joined upsert primary key belongs to a different conflict target".into(),
+            "MySQL upsert primary key belongs to a different conflict target or subtype".into(),
         ));
     }
     let (sql, bindings) = if exists {
@@ -1287,7 +1425,7 @@ async fn mysql_write_joined_by_key<Tx: DmlExecutor>(
     match tx.query_one_dml(cx, &lookup, &params).await {
         Outcome::Ok(Some(_)) => Outcome::Ok(()),
         Outcome::Ok(None) => Outcome::Err(sqlmodel_core::Error::Custom(
-            "MySQL joined upsert wrote a different primary key".into(),
+            "MySQL upsert wrote a different primary key or subtype".into(),
         )),
         Outcome::Err(e) => Outcome::Err(e),
         Outcome::Cancelled(r) => Outcome::Cancelled(r),
@@ -1295,7 +1433,7 @@ async fn mysql_write_joined_by_key<Tx: DmlExecutor>(
     }
 }
 
-async fn mysql_upsert_joined_parent<Tx: DmlExecutor>(
+async fn mysql_upsert_table<Tx: DmlExecutor>(
     tx: &Tx,
     cx: &Cx,
     table: &'static str,
@@ -1304,6 +1442,7 @@ async fn mysql_upsert_joined_parent<Tx: DmlExecutor>(
     row: &[(&'static str, Value)],
     target: &[String],
     columns: &[&str],
+    ownership: Option<&Expr>,
 ) -> Outcome<Vec<Value>, sqlmodel_core::Error> {
     let dialect = Dialect::Mysql;
     let explicit = keys
@@ -1321,12 +1460,12 @@ async fn mysql_upsert_joined_parent<Tx: DmlExecutor>(
             .any(|f| f.column_name == keys[0] && f.auto_increment);
     if explicit.is_none() && !auto_key {
         return Outcome::Err(sqlmodel_core::Error::Custom(
-            "incomplete MySQL joined upsert primary key".into(),
+            "incomplete MySQL upsert primary key".into(),
         ));
     }
     if auto_key && explicit.as_ref().is_some_and(|v| v[0].as_i64() == Some(0)) {
         return Outcome::Err(sqlmodel_core::Error::Custom(
-            "use NULL to generate a MySQL joined upsert key, or supply a nonzero key".into(),
+            "use NULL to generate a MySQL upsert key, or supply a nonzero key".into(),
         ));
     }
     let target_is_pk = target.is_empty()
@@ -1339,8 +1478,7 @@ async fn mysql_upsert_joined_parent<Tx: DmlExecutor>(
                 .any(|f| f.unique && f.column_name == target[0])
         {
             return Outcome::Err(sqlmodel_core::Error::Custom(
-                "MySQL joined upsert requires a primary key or a declared unique parent field"
-                    .into(),
+                "MySQL upsert requires a primary key or a declared unique field".into(),
             ));
         }
         let name = &target[0];
@@ -1349,27 +1487,28 @@ async fn mysql_upsert_joined_parent<Tx: DmlExecutor>(
             .find(|(col, _)| *col == name.as_str())
             .map(|(_, v)| v);
         if let Some(value) = value.filter(|v| !matches!(v, Value::Default | Value::Null)) {
+            let mut filter = Where::new(Expr::col(name).eq(value.clone()));
+            if let Some(guard) = ownership {
+                filter = filter.and_guard(guard.clone());
+            }
+            let (predicate, params) = filter.build_with_dialect(dialect, 0);
             let sql = format!(
-                "SELECT {} FROM {} WHERE {} = ? FOR UPDATE",
+                "SELECT {} FROM {} WHERE {predicate} FOR UPDATE",
                 quoted_list(dialect, keys),
                 dialect.quote_table(table),
-                dialect.quote_identifier(name)
             );
-            match tx
-                .query_one_dml(cx, &sql, std::slice::from_ref(value))
-                .await
-            {
+            match tx.query_one_dml(cx, &sql, &params).await {
                 Outcome::Ok(Some(survivor)) => {
                     let Some(found) = (0..keys.len())
                         .map(|i| survivor.get(i).filter(|v| !v.is_null()).cloned())
                         .collect::<Option<Vec<_>>>()
                     else {
                         return Outcome::Err(sqlmodel_core::Error::Custom(
-                            "incomplete MySQL parent key".into(),
+                            "incomplete MySQL upsert key".into(),
                         ));
                     };
-                    return mysql_write_joined_by_key(
-                        tx, cx, table, fields, keys, &found, row, columns, false,
+                    return mysql_write_table_by_key(
+                        tx, cx, table, fields, keys, &found, row, columns, false, ownership,
                     )
                     .await
                     .map(|()| found);
@@ -1382,7 +1521,7 @@ async fn mysql_upsert_joined_parent<Tx: DmlExecutor>(
         }
     }
     if let Some(values) = explicit {
-        return mysql_write_joined_by_key(
+        return mysql_write_table_by_key(
             tx,
             cx,
             table,
@@ -1392,17 +1531,18 @@ async fn mysql_upsert_joined_parent<Tx: DmlExecutor>(
             row,
             columns,
             !target_is_pk,
+            ownership,
         )
         .await
         .map(|()| values);
     }
     // A trigger can assign an ID without updating LAST_INSERT_ID(). Clear the
-    // register before the write so a prior insert can never identify this parent.
+    // register before the write so a prior insert can never identify this row.
     match tx.query_one_dml(cx, "SELECT LAST_INSERT_ID(0)", &[]).await {
         Outcome::Ok(Some(_)) => {}
         Outcome::Ok(None) => {
             return Outcome::Err(sqlmodel_core::Error::Custom(
-                "could not initialize MySQL parent key".into(),
+                "could not initialize MySQL upsert key".into(),
             ));
         }
         Outcome::Err(e) => return Outcome::Err(e),
@@ -1420,15 +1560,23 @@ async fn mysql_upsert_joined_parent<Tx: DmlExecutor>(
         Outcome::Panicked(p) => return Outcome::Panicked(p),
     }
     let pk = dialect.quote_identifier(keys[0]);
-    let lookup = format!(
-        "SELECT {pk} FROM {} WHERE {pk} = LAST_INSERT_ID() AND LAST_INSERT_ID() <> 0 FOR UPDATE",
+    let mut lookup = format!(
+        "SELECT {pk} FROM {} WHERE {pk} = LAST_INSERT_ID() AND LAST_INSERT_ID() <> 0",
         dialect.quote_table(table)
     );
-    match tx.query_one_dml(cx, &lookup, &[]).await {
+    let params = if let Some(guard) = ownership {
+        let (predicate, params) = Where::new(guard.clone()).build_with_dialect(dialect, 0);
+        lookup.push_str(&format!(" AND ({predicate})"));
+        params
+    } else {
+        Vec::new()
+    };
+    lookup.push_str(" FOR UPDATE");
+    match tx.query_one_dml(cx, &lookup, &params).await {
         Outcome::Ok(row) => match row.as_ref().and_then(|r| r.get(0)) {
             Some(key) => Outcome::Ok(vec![key.clone()]),
             None => Outcome::Err(sqlmodel_core::Error::Custom(
-                "could not identify MySQL upserted parent".into(),
+                "could not identify MySQL upserted row".into(),
             )),
         },
         Outcome::Err(e) => Outcome::Err(e),
@@ -1625,7 +1773,7 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
             let selected = select_columns(parent_fields, &parent_cols, columns);
             if dialect == Dialect::Mysql {
                 mysql_parent = Some(
-                    mysql_upsert_joined_parent(
+                    mysql_upsert_table(
                         tx,
                         cx,
                         parent_table,
@@ -1634,6 +1782,7 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
                         &parent,
                         target,
                         &selected,
+                        None,
                     )
                     .await,
                 );
@@ -1699,7 +1848,7 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     if let OnConflict::DoUpdate { columns, .. } = conflict {
         let selected = select_columns(M::fields(), &child_cols, columns);
         if dialect == Dialect::Mysql {
-            return mysql_write_joined_by_key(
+            return mysql_write_table_by_key(
                 tx,
                 cx,
                 M::TABLE_NAME,
@@ -1709,6 +1858,7 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
                 &child,
                 &selected,
                 false,
+                None,
             )
             .await
             .map(|()| (1, Some(parent_key)));
@@ -1798,7 +1948,7 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
                         .into(),
                 ));
             }
-            match mysql_write_joined_by_key(
+            match mysql_write_table_by_key(
                 tx,
                 cx,
                 parent_table,
@@ -1808,6 +1958,7 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
                 &parent_row,
                 &[],
                 true,
+                None,
             )
             .await
             {
@@ -1819,7 +1970,7 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
         } else {
             // With no supplied auto key and the default PK target this helper
             // performs a plain INSERT and verifies the generated parent identity.
-            match mysql_upsert_joined_parent(
+            match mysql_upsert_table(
                 tx,
                 cx,
                 parent_table,
@@ -1828,6 +1979,7 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
                 &parent_row,
                 &[],
                 &[],
+                None,
             )
             .await
             {
@@ -1879,7 +2031,7 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     }
 
     if dialect == Dialect::Mysql {
-        return mysql_write_joined_by_key(
+        return mysql_write_table_by_key(
             tx,
             cx,
             M::TABLE_NAME,
@@ -1889,6 +2041,7 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
             &child_row,
             &[],
             true,
+            None,
         )
         .await
         .map(|()| (1, Some(identity)));
@@ -2219,9 +2372,7 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
         }
 
         let dialect = conn.dialect();
-        if dialect == Dialect::Mysql
-            && !matches!(self.on_conflict, Some(OnConflict::DoUpdate { .. }))
-        {
+        if dialect == Dialect::Mysql {
             return mysql_insert_returning(
                 cx,
                 conn,
@@ -2230,51 +2381,6 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
             )
             .await
             .map(|mut rows| rows.pop());
-        }
-        if dialect == Dialect::Mysql {
-            // MySQL has no RETURNING: insert, then re-read the row by its
-            // primary key (the key given, or the generated id of a single
-            // auto-increment column).
-            self.returning = false;
-            let (sql, params) = self.build_with_dialect(dialect);
-            let id = match conn.insert(cx, &sql, &params).await {
-                Outcome::Ok(id) => id,
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
-            };
-            let pk_cols = M::PRIMARY_KEY;
-            let mut pk_values = self.model.primary_key_value();
-            if pk_cols.len() == 1 && pk_values.first().is_none_or(Value::is_null) {
-                pk_values = vec![Value::BigInt(id)];
-            }
-            if pk_cols.is_empty()
-                || pk_values.len() != pk_cols.len()
-                || pk_values.iter().any(Value::is_null)
-            {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "RETURNING on MySQL re-reads the inserted row by primary key; this model has \
-                     no usable primary key"
-                        .to_string(),
-                ));
-            }
-            let conditions: Vec<String> = pk_cols
-                .iter()
-                .enumerate()
-                .map(|(i, col)| {
-                    format!(
-                        "{} = {}",
-                        dialect.quote_identifier(col),
-                        dialect.placeholder(i + 1)
-                    )
-                })
-                .collect();
-            let select = format!(
-                "SELECT * FROM {} WHERE {}",
-                dialect.quote_table(M::TABLE_NAME),
-                conditions.join(" AND ")
-            );
-            return conn.query_one(cx, &select, &pk_values).await;
         }
         let (sql, params) = self.build_with_dialect(dialect);
         conn.query_one(cx, &sql, &params).await
@@ -2644,10 +2750,12 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     /// Multiple statements use one transaction, with the same rollback and
     /// active-transaction requirements as [`Self::execute`]. Returned rows
     /// are published to the caller only after that transaction commits.
-    /// MySQL single-table inserts and DO NOTHING re-read successful rows in
-    /// input order. Joined DO UPDATE locks and writes each surviving child by
-    /// primary key. Joined DO NOTHING skips duplicate parent keys. Single-table
-    /// bulk DO UPDATE returns an error when the surviving row cannot be identified.
+    /// MySQL re-reads successful rows in input order inside the same transaction.
+    /// DO UPDATE locks the requested primary key or declared unique field and
+    /// preserves the surviving row's primary key; other unique collisions fail.
+    /// Its update columns must be writable non-key columns. Returned images
+    /// are captured before a later input can update that same row again.
+    /// Joined DO NOTHING skips duplicate parent keys.
     pub async fn execute_returning<C: Connection>(
         mut self,
         cx: &Cx,
@@ -3989,6 +4097,71 @@ mod tests {
 
         fn is_new(&self) -> bool {
             false
+        }
+    }
+
+    #[test]
+    fn mysql_upsert_returning_validates_keys_targets_and_writable_columns() {
+        let conflict = |target: &[&str], columns: &[&str]| OnConflict::DoUpdate {
+            target: target.iter().map(|s| (*s).to_owned()).collect(),
+            columns: columns.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        let hero = TestHero {
+            id: None,
+            name: "generated".into(),
+            age: 20,
+        };
+        assert!(MysqlReturningPlan::plan(&hero, Some(&conflict(&[], &["age"]))).is_ok());
+        for invalid in [
+            conflict(&["name"], &["age"]), // name is not declared UNIQUE
+            conflict(&["id", "id"], &["age"]),
+            conflict(&[], &["id"]),
+            conflict(&[], &["missing"]),
+        ] {
+            assert!(MysqlReturningPlan::plan(&hero, Some(&invalid)).is_err());
+        }
+        let zero = TestHero {
+            id: Some(0),
+            ..hero
+        };
+        assert!(MysqlReturningPlan::plan(&zero, Some(&conflict(&[], &["age"]))).is_err());
+
+        let stamped = TestStamped {
+            id: Some(7),
+            name: "updated".into(),
+            created_at: 999,
+        };
+        assert!(MysqlReturningPlan::plan(&stamped, Some(&conflict(&[], &["created_at"]))).is_err());
+        let MysqlReturningPlan::Upsert { row, columns } =
+            MysqlReturningPlan::plan(&stamped, Some(&conflict(&[], &[]))).unwrap()
+        else {
+            panic!("expected upsert plan")
+        };
+        assert_eq!(columns, ["name"]);
+        assert_eq!(
+            row,
+            [("id", Value::BigInt(7)), ("name", Value::from("updated"))]
+        );
+    }
+
+    #[test]
+    fn mysql_upsert_returning_keeps_explicit_null_and_default_distinct() {
+        let conflict = OnConflict::DoUpdate {
+            columns: vec!["note".into()],
+            target: vec!["id".into()],
+        };
+        for note in [Value::Null, Value::Default] {
+            let model = TestDefaulted {
+                id: 11,
+                note: note.clone(),
+            };
+            let MysqlReturningPlan::Upsert { row, columns } =
+                MysqlReturningPlan::plan(&model, Some(&conflict)).unwrap()
+            else {
+                panic!("expected upsert plan")
+            };
+            assert_eq!(columns, ["note"]);
+            assert_eq!(row, [("id", Value::BigInt(11)), ("note", note)]);
         }
     }
 
