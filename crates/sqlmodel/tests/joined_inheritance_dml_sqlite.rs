@@ -50,6 +50,134 @@ struct Note {
 }
 
 #[test]
+fn joined_inserts_reconcile_parent_and_child_identity_before_writing() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in SchemaBuilder::new()
+            .create_table::<Person>()
+            .create_table::<Student>()
+            .build()
+        {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        let student = |parent_id, child_id, name: &str| Student {
+            person: Person {
+                id: parent_id,
+                name: name.into(),
+            },
+            id: child_id,
+            grade: "A".into(),
+        };
+        let people = sqlmodel_core::quote_ident(Person::TABLE_NAME);
+        let students = sqlmodel_core::quote_ident(Student::TABLE_NAME);
+        let seed = format!("INSERT INTO {people} (id, name) VALUES (7, 'unrelated')");
+        unwrap_outcome(conn.execute(&cx, &seed, &[]).await);
+
+        // This used to create parent 8 and give the existing parent 7 a child.
+        let mismatched = student(Some(8), Some(7), "mismatched");
+        assert!(matches!(
+            insert!(&mismatched).execute(&cx, &conn).await,
+            Outcome::Err(_)
+        ));
+        assert!(matches!(
+            insert!(&mismatched).execute_returning(&cx, &conn).await,
+            Outcome::Err(_)
+        ));
+        let batch = [student(None, None, "first"), mismatched];
+        assert!(matches!(
+            sqlmodel_query::insert_many!(&batch)
+                .execute(&cx, &conn)
+                .await,
+            Outcome::Err(_)
+        ));
+        for (table, count) in [(&people, 1), (&students, 0)] {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            let rows = unwrap_outcome(conn.query(&cx, &sql, &[]).await);
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), count);
+        }
+
+        let from_child = student(None, Some(42), "from-child");
+        assert_eq!(
+            unwrap_outcome(insert!(&from_child).execute(&cx, &conn).await),
+            42
+        );
+        let from_parent = student(Some(41), None, "from-parent");
+        let row = unwrap_outcome(insert!(&from_parent).execute_returning(&cx, &conn).await)
+            .expect("insert returned joined row");
+        for table in [Person::TABLE_NAME, Student::TABLE_NAME] {
+            assert_eq!(row.get_named::<i64>(&format!("{table}__id")).unwrap(), 41);
+        }
+        let sql = format!(
+            "SELECT p.name, s.id FROM {people} p JOIN {students} s ON p.id = s.id ORDER BY s.id"
+        );
+        let rows = unwrap_outcome(conn.query(&cx, &sql, &[]).await);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].get_as::<String>(0).unwrap(), "from-child");
+        assert_eq!(rows[1].get_as::<i64>(1).unwrap(), 42);
+    });
+}
+
+#[test]
+fn joined_insert_returning_propagates_each_composite_key_component() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "editions", inheritance = "joined")]
+    struct Edition {
+        #[sqlmodel(primary_key)]
+        tenant: Option<String>,
+        #[sqlmodel(primary_key)]
+        revision: Option<i64>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "manuals", inherits = "Edition")]
+    struct Manual {
+        #[sqlmodel(parent)]
+        edition: Edition,
+        #[sqlmodel(primary_key)]
+        tenant: Option<String>,
+        #[sqlmodel(primary_key)]
+        revision: Option<i64>,
+    }
+
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE editions(tenant TEXT NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(tenant, revision))",
+            "CREATE TABLE manuals(tenant TEXT NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(tenant, revision),
+                FOREIGN KEY(tenant, revision) REFERENCES editions(tenant, revision))",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let manual = Manual {
+            edition: Edition {
+                tenant: Some("north".into()),
+                revision: None,
+            },
+            tenant: None,
+            revision: Some(23),
+        };
+        let row = unwrap_outcome(insert!(&manual).execute_returning(&cx, &conn).await).unwrap();
+        for prefix in ["editions", "manuals"] {
+            assert_eq!(
+                row.get_named::<String>(&format!("{prefix}__tenant"))
+                    .unwrap(),
+                "north"
+            );
+            assert_eq!(
+                row.get_named::<i64>(&format!("{prefix}__revision")).unwrap(),
+                23
+            );
+        }
+    });
+}
+
+#[test]
 fn instance_dml_cannot_target_unidentified_rows_or_an_absent_subtype() {
     let rt = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();

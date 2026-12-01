@@ -13,7 +13,6 @@ use asupersync::{Cx, Outcome};
 use sqlmodel_core::{
     Connection, FieldInfo, InheritanceStrategy, Model, Row, TransactionOps, Value,
 };
-use std::collections::HashSet;
 use std::future::Future;
 use std::marker::PhantomData;
 
@@ -1080,100 +1079,6 @@ fn append_on_conflict_clause(
     }
 }
 
-/// How the surviving parent key can be learned after a joined-table parent
-/// upsert with a generated (auto-increment) key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ParentUpsertIdSource {
-    /// The statement itself RETURNINGs the key (PostgreSQL, SQLite).
-    Returning,
-    /// MySQL: the `pk = LAST_INSERT_ID(pk)` clause makes a follow-up
-    /// `SELECT LAST_INSERT_ID()` report the surviving key.
-    LastInsertId,
-    /// The conflict action reports no key (`INSERT IGNORE` / DO NOTHING).
-    Unavailable,
-}
-
-/// Assemble the parent half of a joined-table upsert with a generated key:
-/// the plain `insert_sql` (key column omitted, `DEFAULT` applied) plus the
-/// dialect's conflict clause and, where supported, its key-return mechanism.
-fn assemble_parent_upsert(
-    dialect: Dialect,
-    table_q: &str,
-    insert_sql: &str,
-    pk_col: &str,
-    action: &OnConflict,
-) -> (String, ParentUpsertIdSource) {
-    tracing::debug!(
-        target: "sqlmodel_query::inheritance",
-        table = table_q,
-        op = "assemble_parent_upsert",
-        "assembled parent upsert statement"
-    );
-    let pk_q = dialect.quote_identifier(pk_col);
-    match dialect {
-        Dialect::Mysql => match action {
-            OnConflict::DoNothing => {
-                let mut sql = insert_sql.to_string();
-                rewrite_insert_as_ignore(&mut sql);
-                (sql, ParentUpsertIdSource::Unavailable)
-            }
-            OnConflict::DoUpdate { columns, .. } => {
-                let mut sql = insert_sql.to_string();
-                sql.push_str(" ON DUPLICATE KEY UPDATE ");
-                let mut parts = vec![format!("{pk_q} = LAST_INSERT_ID({pk_q})")];
-                parts.extend(columns.iter().map(|c| {
-                    let q = dialect.quote_identifier(c);
-                    format!("{q} = VALUES({q})")
-                }));
-                sql.push_str(&parts.join(", "));
-                (sql, ParentUpsertIdSource::LastInsertId)
-            }
-        },
-        Dialect::Postgres | Dialect::Sqlite => {
-            let mut sql = insert_sql.to_string();
-            match action {
-                OnConflict::DoNothing => {
-                    sql.push_str(" ON CONFLICT DO NOTHING");
-                    (sql, ParentUpsertIdSource::Unavailable)
-                }
-                OnConflict::DoUpdate { columns, target } => {
-                    sql.push_str(" ON CONFLICT (");
-                    let effective: Vec<String> = if target.is_empty() {
-                        vec![pk_col.to_string()]
-                    } else {
-                        target.clone()
-                    };
-                    sql.push_str(
-                        &effective
-                            .iter()
-                            .map(|c| dialect.quote_identifier(c))
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    );
-                    sql.push_str(") DO UPDATE SET ");
-                    let mut parts: Vec<String> = columns
-                        .iter()
-                        .map(|c| {
-                            let q = dialect.quote_identifier(c);
-                            format!("{q} = EXCLUDED.{q}")
-                        })
-                        .collect();
-                    if parts.is_empty() {
-                        // No parent columns to update: a no-op self assignment
-                        // keeps the statement an upsert so RETURNING still
-                        // reports the surviving key.
-                        parts.push(format!("{pk_q} = {table_q}.{pk_q}"));
-                    }
-                    sql.push_str(&parts.join(", "));
-                    sql.push_str(" RETURNING ");
-                    sql.push_str(&pk_q);
-                    (sql, ParentUpsertIdSource::Returning)
-                }
-            }
-        }
-    }
-}
-
 fn build_insert_sql_for_table_with_columns(
     dialect: Dialect,
     table: &str,
@@ -1782,118 +1687,160 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
         ));
     };
 
-    let pk_cols = M::PRIMARY_KEY;
-    if pk_cols.is_empty() {
+    let keys = M::PRIMARY_KEY;
+    let mut identity = model.primary_key_value();
+    if keys.is_empty() || keys.len() != identity.len() {
         return Outcome::Err(sqlmodel_core::Error::Custom(
-            "joined-table inheritance insert requires a primary key column".to_string(),
+            "joined insert requires complete primary key metadata".into(),
         ));
     }
-    let mut effective_pk_vals = model.primary_key_value();
-    let pk_col = pk_cols.first().copied();
-    let needs_generated_id = pk_col.is_some()
-        && effective_pk_vals.len() == 1
-        && parent_fields
+    if keys.iter().any(|key| {
+        !M::fields()
             .iter()
-            .find(|f| f.column_name == pk_col.unwrap_or("") && f.primary_key)
-            .is_some_and(|f| f.auto_increment)
-        && effective_pk_vals[0].is_null();
+            .any(|f| f.column_name == *key && !f.skip_insert)
+    }) {
+        return Outcome::Err(sqlmodel_core::Error::Custom(
+            "joined insert requires writable child key columns".into(),
+        ));
+    }
+    // A joined model stores the same identity in two structs. Reconcile
+    // input values before either INSERT, including partially supplied tuples.
+    let mut parent_row = parent_row;
+    for (&key, child_key) in keys.iter().zip(&mut identity) {
+        let parent_key = parent_row.iter_mut().find(|(name, _)| *name == key);
+        let child_missing = matches!(child_key, Value::Null | Value::Default);
+        match parent_key {
+            Some((_, value)) if matches!(value, Value::Null | Value::Default) => {
+                if !child_missing {
+                    *value = child_key.clone();
+                }
+            }
+            Some((_, value)) if child_missing => *child_key = value.clone(),
+            Some((_, value)) if value != child_key => {
+                // The two model fields can use different integer widths.
+                if value.as_i64().is_none() || value.as_i64() != child_key.as_i64() {
+                    return Outcome::Err(sqlmodel_core::Error::Custom(format!(
+                        "joined insert has conflicting parent and child values for key '{key}'"
+                    )));
+                }
+            }
+            None if !child_missing => parent_row.push((key, child_key.clone())),
+            _ => {}
+        }
+    }
 
-    let mut inserted_id: Option<i64> = None;
-    if dialect == Dialect::Postgres && needs_generated_id {
-        let Some(pk_col) = pk_col else {
-            return Outcome::Err(sqlmodel_core::Error::Custom(
-                "joined-table inheritance insert requires a primary key column".to_string(),
-            ));
-        };
-        let (sql, params, _cols) = build_insert_sql_for_table_with_columns(
-            dialect,
-            parent_table,
-            parent_fields,
-            &parent_row,
-            Some(pk_col),
-        );
-        tracing::debug!(
-            target: "sqlmodel_query::inheritance",
-            table = parent_table,
-            op = "insert",
-            pk_values = ?effective_pk_vals,
-            "joined DML statement"
-        );
-        match tx.query_one_dml(cx, &sql, &params).await {
-            Outcome::Ok(Some(row)) => match row.get_as::<i64>(0) {
-                Ok(v) => inserted_id = Some(v),
-                Err(e) => return Outcome::Err(e),
-            },
-            Outcome::Ok(None) => {
+    if dialect == Dialect::Mysql {
+        if identity
+            .iter()
+            .all(|v| !matches!(v, Value::Null | Value::Default))
+        {
+            // An explicit zero in an AUTO_INCREMENT column is SQL-mode dependent.
+            // Require an unambiguous key for the parent and child pair.
+            if keys.len() == 1
+                && identity[0].as_i64() == Some(0)
+                && parent_fields
+                    .iter()
+                    .any(|f| f.column_name == keys[0] && f.auto_increment)
+            {
                 return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "base insert returned no row".to_string(),
+                    "use NULL to generate a MySQL joined insert key, or supply a nonzero key"
+                        .into(),
                 ));
             }
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
+            match mysql_write_joined_by_key(
+                tx,
+                cx,
+                parent_table,
+                parent_fields,
+                keys,
+                &identity,
+                &parent_row,
+                &[],
+                true,
+            )
+            .await
+            {
+                Outcome::Ok(()) => {}
+                Outcome::Err(e) => return Outcome::Err(e),
+                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+                Outcome::Panicked(p) => return Outcome::Panicked(p),
+            }
+        } else {
+            // With no supplied auto key and the default PK target this helper
+            // performs a plain INSERT and verifies the generated parent identity.
+            match mysql_upsert_joined_parent(
+                tx,
+                cx,
+                parent_table,
+                parent_fields,
+                keys,
+                &parent_row,
+                &[],
+                &[],
+            )
+            .await
+            {
+                Outcome::Ok(key) => identity = key,
+                Outcome::Err(e) => return Outcome::Err(e),
+                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+                Outcome::Panicked(p) => return Outcome::Panicked(p),
+            }
         }
     } else {
-        let (sql, params, _cols) = build_insert_sql_for_table_with_columns(
+        let (mut sql, params, _) = build_insert_sql_for_table_with_columns(
             dialect,
             parent_table,
             parent_fields,
             &parent_row,
             None,
         );
-        tracing::debug!(
-            target: "sqlmodel_query::inheritance",
-            table = parent_table,
-            op = "insert",
-            pk_values = ?effective_pk_vals,
-            "joined DML statement"
-        );
-        match tx.execute_dml(cx, &sql, &params).await {
-            Outcome::Ok(_) => {}
+        sql.push_str(" RETURNING ");
+        sql.push_str(&quoted_list(dialect, keys));
+        match tx.query_one_dml(cx, &sql, &params).await {
+            Outcome::Ok(Some(row)) => {
+                for (i, value) in identity.iter_mut().enumerate() {
+                    let Some(key) = row.get(i).filter(|v| !v.is_null()) else {
+                        return Outcome::Err(sqlmodel_core::Error::Custom(
+                            "joined insert returned an incomplete parent key".into(),
+                        ));
+                    };
+                    *value = key.clone();
+                }
+            }
+            Outcome::Ok(None) => {
+                return Outcome::Err(sqlmodel_core::Error::Custom(
+                    "joined insert returned no parent key".into(),
+                ));
+            }
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         }
-
-        if needs_generated_id {
-            let id_sql = match dialect {
-                Dialect::Sqlite => "SELECT last_insert_rowid()",
-                Dialect::Mysql => "SELECT LAST_INSERT_ID()",
-                Dialect::Postgres => unreachable!(),
-            };
-            match tx.query_one_dml(cx, id_sql, &[]).await {
-                Outcome::Ok(Some(row)) => match row.get_as::<i64>(0) {
-                    Ok(v) => inserted_id = Some(v),
-                    Err(e) => return Outcome::Err(e),
-                },
-                Outcome::Ok(None) => {
-                    return Outcome::Err(sqlmodel_core::Error::Custom(
-                        "failed to fetch last insert id".to_string(),
-                    ));
-                }
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
-            }
-        }
     }
 
     let mut child_row = model.to_row();
-    if let (Some(pk_col), Some(id)) = (pk_col, inserted_id) {
-        if pk_cols.len() != 1 {
-            return Outcome::Err(sqlmodel_core::Error::Custom(
-                "joined-table inheritance auto-increment insert currently requires a single-column primary key"
-                    .to_string(),
-            ));
+    for (&key, value) in keys.iter().zip(&identity) {
+        if let Some((_, child_key)) = child_row.iter_mut().find(|(name, _)| *name == key) {
+            *child_key = value.clone();
+        } else {
+            child_row.push((key, value.clone()));
         }
-        for (name, value) in &mut child_row {
-            if *name == pk_col && value.is_null() {
-                *value = Value::BigInt(id);
-            }
-        }
-        if effective_pk_vals.len() == 1 && effective_pk_vals[0].is_null() {
-            effective_pk_vals[0] = Value::BigInt(id);
-        }
+    }
+
+    if dialect == Dialect::Mysql {
+        return mysql_write_joined_by_key(
+            tx,
+            cx,
+            M::TABLE_NAME,
+            M::fields(),
+            keys,
+            &identity,
+            &child_row,
+            &[],
+            true,
+        )
+        .await
+        .map(|()| (1, Some(identity)));
     }
 
     let (child_sql, child_params, _cols) = build_insert_sql_for_table_with_columns(
@@ -1907,11 +1854,14 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
         target: "sqlmodel_query::inheritance",
         table = M::TABLE_NAME,
         op = "insert",
-        pk_values = ?effective_pk_vals,
+        pk_values = ?identity,
         "joined DML statement"
     );
     match tx.execute_dml(cx, &child_sql, &child_params).await {
-        Outcome::Ok(count) => Outcome::Ok((count, Some(effective_pk_vals))),
+        Outcome::Ok(1) => Outcome::Ok((1, Some(identity))),
+        Outcome::Ok(_) => Outcome::Err(sqlmodel_core::Error::Custom(
+            "joined insert did not write one child".into(),
+        )),
         Outcome::Err(e) => Outcome::Err(e),
         Outcome::Cancelled(r) => Outcome::Cancelled(r),
         Outcome::Panicked(p) => Outcome::Panicked(p),
@@ -2119,526 +2069,37 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
     ) -> Outcome<i64, sqlmodel_core::Error> {
         if is_joined_inheritance_child::<M>() {
             let dialect = conn.dialect();
-            let on_conflict = self.on_conflict.clone();
             let (parent_table, parent_fields) = match joined_parent_meta::<M>() {
                 Ok(v) => v,
                 Err(e) => return Outcome::Err(e),
             };
-            if let Some(conflict) = &on_conflict {
-                let start = if dialect == Dialect::Mysql {
-                    conn.begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
-                        .await
-                } else {
-                    conn.begin(cx).await
-                };
-                let tx = match start {
-                    Outcome::Ok(tx) => tx,
-                    Outcome::Err(e) => return Outcome::Err(e),
-                    Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => return Outcome::Panicked(p),
-                };
-                let result = upsert_joined_model_in_tx(
-                    &tx,
-                    cx,
-                    dialect,
-                    self.model,
-                    parent_table,
-                    parent_fields,
-                    conflict,
-                )
-                .await
-                .map(|(_, key)| {
-                    extract_single_pk_i64(&key.unwrap_or_else(|| self.model.primary_key_value()))
-                        .unwrap_or(0)
-                });
-                return finish_dml_transaction(tx, cx, result).await;
-            }
-
-            let Some(parent_row) = self.model.joined_parent_row() else {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance child missing joined_parent_row() implementation"
-                        .to_string(),
-                ));
+            let start = if dialect == Dialect::Mysql {
+                conn.begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
+                    .await
+            } else {
+                conn.begin(cx).await
             };
-
-            let pk_vals = self.model.primary_key_value();
-            let pk_col = M::PRIMARY_KEY.first().copied();
-            let needs_generated_id = pk_col.is_some()
-                && pk_vals.len() == 1
-                && parent_fields
-                    .iter()
-                    .find(|f| f.column_name == pk_col.unwrap_or("") && f.primary_key)
-                    .is_some_and(|f| f.auto_increment)
-                && pk_vals[0].is_null();
-
-            let parent_allowed: HashSet<&'static str> =
-                parent_fields.iter().map(|f| f.column_name).collect();
-            let child_allowed: HashSet<&'static str> =
-                M::fields().iter().map(|f| f.column_name).collect();
-
-            // Conflict-target validation: a joined upsert resolves the parent
-            // row first, so the target must be a parent-table column (its
-            // primary key or a UNIQUE constraint on the parent). Child-table
-            // targets are rejected specifically - child uniqueness cannot be
-            // resolved before the parent id is known; the child half of the
-            // upsert is instead always keyed by the propagated primary key.
-            if let Some(OnConflict::DoUpdate { target, .. }) = &on_conflict {
-                for t in target {
-                    if parent_allowed.contains(t.as_str()) {
-                        continue;
-                    }
-                    if child_allowed.contains(t.as_str()) {
-                        return Outcome::Err(sqlmodel_core::Error::Custom(format!(
-                            "joined-table inheritance ON CONFLICT target '{t}' is a child-table column; child uniqueness cannot be resolved before the parent id is known - use a parent-table unique column as the target"
-                        )));
-                    }
-                    return Outcome::Err(sqlmodel_core::Error::Custom(format!(
-                        "unknown joined-table inheritance ON CONFLICT target column '{t}'"
-                    )));
-                }
-            }
-
-            // Composite primary keys must be complete for an upsert; the
-            // generated-key flow below covers the single-column auto-
-            // increment case.
-            if on_conflict.is_some() && !needs_generated_id && pk_vals.iter().any(|v| v.is_null()) {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance insert ON CONFLICT requires complete primary key values for composite primary keys"
-                        .to_string(),
-                ));
-            }
-
-            let child_pk_target: Vec<String> =
-                M::PRIMARY_KEY.iter().map(|c| (*c).to_string()).collect();
-            let (parent_on_conflict, child_on_conflict) = match &on_conflict {
-                None => (None, None),
-                Some(OnConflict::DoNothing) => {
-                    (Some(OnConflict::DoNothing), Some(OnConflict::DoNothing))
-                }
-                Some(OnConflict::DoUpdate { columns, target }) => {
-                    // Column list can include either parent or child columns; each table gets its own subset.
-                    for c in columns {
-                        if !parent_allowed.contains(c.as_str())
-                            && !child_allowed.contains(c.as_str())
-                        {
-                            return Outcome::Err(sqlmodel_core::Error::Custom(format!(
-                                "unknown joined-table inheritance ON CONFLICT update column '{c}'"
-                            )));
-                        }
-                    }
-
-                    let parent_cols: Vec<String> = columns
-                        .iter()
-                        .filter(|c| parent_allowed.contains(c.as_str()))
-                        .cloned()
-                        .collect();
-                    let child_cols: Vec<String> = columns
-                        .iter()
-                        .filter(|c| child_allowed.contains(c.as_str()))
-                        .cloned()
-                        .collect();
-
-                    (
-                        Some(OnConflict::DoUpdate {
-                            columns: parent_cols,
-                            target: target.clone(),
-                        }),
-                        Some(OnConflict::DoUpdate {
-                            columns: child_cols,
-                            // The child is upserted by its propagated primary
-                            // key, never by the parent's conflict target.
-                            target: child_pk_target.clone(),
-                        }),
-                    )
-                }
-            };
-
-            let tx_out = conn.begin(cx).await;
-            let tx = match tx_out {
-                Outcome::Ok(t) => t,
+            let tx = match start {
+                Outcome::Ok(tx) => tx,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-
-            // 1) Insert or upsert the parent row, learning the surviving key.
-            //
-            // Auto-increment upsert: the parent statement must report the key
-            // of the surviving row even when it already existed. The dialects
-            // do that differently (RETURNING on PostgreSQL/SQLite, the
-            // `pk = LAST_INSERT_ID(pk)` idiom on MySQL); when the conflict
-            // action reports no key (DO NOTHING on an existing row) the
-            // statement affected the parent only and the child half is
-            // skipped, matching DO NOTHING semantics.
-            let mut inserted_id: Option<i64> = None;
-            let mut conflict_skipped_child = false;
-            if needs_generated_id && on_conflict.is_some() {
-                let Some(pk_col) = pk_col else {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(sqlmodel_core::Error::Custom(
-                        "joined-table inheritance insert requires a primary key column".to_string(),
-                    ));
-                };
-                // The parent half only: parent columns and parent target.
-                let action = parent_on_conflict
-                    .as_ref()
-                    .expect("on_conflict is Some in this branch");
-                let (plain_sql, params, _cols) = build_insert_sql_for_table_with_columns(
-                    dialect,
-                    parent_table,
-                    parent_fields,
-                    &parent_row,
-                    None,
-                );
-                let (sql, source) = assemble_parent_upsert(
-                    dialect,
-                    &dialect.quote_table(parent_table),
-                    &plain_sql,
-                    pk_col,
-                    action,
-                );
-                tracing::debug!(
-                    target: "sqlmodel_query::inheritance",
-                    table = parent_table,
-                    op = "upsert",
-                    pk_values = ?pk_vals,
-                    "joined DML statement"
-                );
-                match source {
-                    ParentUpsertIdSource::Returning => {
-                        match tx.query_one(cx, &sql, &params).await {
-                            Outcome::Ok(Some(row)) => match row.get_as::<i64>(0) {
-                                Ok(v) => inserted_id = Some(v),
-                                Err(e) => {
-                                    tx_rollback_best_effort(tx, cx).await;
-                                    return Outcome::Err(e);
-                                }
-                            },
-                            // DO NOTHING hit an existing row: no key reported.
-                            Outcome::Ok(None) => conflict_skipped_child = true,
-                            Outcome::Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                            Outcome::Cancelled(r) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Cancelled(r);
-                            }
-                            Outcome::Panicked(p) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Panicked(p);
-                            }
-                        }
-                    }
-                    ParentUpsertIdSource::LastInsertId => {
-                        match tx.execute(cx, &sql, &params).await {
-                            Outcome::Ok(_) => {}
-                            Outcome::Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                            Outcome::Cancelled(r) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Cancelled(r);
-                            }
-                            Outcome::Panicked(p) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Panicked(p);
-                            }
-                        }
-                        match tx.query_one(cx, "SELECT LAST_INSERT_ID()", &[]).await {
-                            Outcome::Ok(Some(row)) => match row.get_as::<i64>(0) {
-                                Ok(v) => inserted_id = Some(v),
-                                Err(e) => {
-                                    tx_rollback_best_effort(tx, cx).await;
-                                    return Outcome::Err(e);
-                                }
-                            },
-                            Outcome::Ok(None) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(sqlmodel_core::Error::Custom(
-                                    "failed to read LAST_INSERT_ID() after joined-table upsert"
-                                        .to_string(),
-                                ));
-                            }
-                            Outcome::Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                            Outcome::Cancelled(r) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Cancelled(r);
-                            }
-                            Outcome::Panicked(p) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Panicked(p);
-                            }
-                        }
-                    }
-                    ParentUpsertIdSource::Unavailable => {
-                        // MySQL INSERT IGNORE does not update LAST_INSERT_ID
-                        // on a conflict, so the surviving key is unknowable;
-                        // refuse rather than risk patching the child row onto
-                        // the wrong parent.
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(sqlmodel_core::Error::Custom(
-                            "MySQL joined-table inheritance auto-increment upsert with ON CONFLICT DO NOTHING cannot report the surviving key; use DO UPDATE or explicit primary key values"
-                                .to_string(),
-                        ));
-                    }
-                }
-            } else if dialect == Dialect::Postgres {
-                let Some(pk_col) = pk_col else {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(sqlmodel_core::Error::Custom(
-                        "joined-table inheritance insert requires a primary key column".to_string(),
-                    ));
-                };
-
-                if needs_generated_id {
-                    let (sql, params, _cols) = build_insert_sql_for_table_with_columns(
-                        dialect,
-                        parent_table,
-                        parent_fields,
-                        &parent_row,
-                        Some(pk_col),
-                    );
-                    tracing::debug!(
-                        target: "sqlmodel_query::inheritance",
-                        table = parent_table,
-                        op = "insert",
-                        pk_values = ?pk_vals,
-                        "joined DML statement"
-                    );
-                    match tx.query_one(cx, &sql, &params).await {
-                        Outcome::Ok(Some(row)) => match row.get_as::<i64>(0) {
-                            Ok(v) => inserted_id = Some(v),
-                            Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                        },
-                        Outcome::Ok(None) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Err(sqlmodel_core::Error::Custom(
-                                "base insert returned no row".to_string(),
-                            ));
-                        }
-                        Outcome::Err(e) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Err(e);
-                        }
-                        Outcome::Cancelled(r) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Cancelled(r);
-                        }
-                        Outcome::Panicked(p) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Panicked(p);
-                        }
-                    }
-                } else {
-                    let (mut sql, params, cols) = build_insert_sql_for_table_with_columns(
-                        dialect,
-                        parent_table,
-                        parent_fields,
-                        &parent_row,
-                        None,
-                    );
-                    if let Some(oc) = &parent_on_conflict {
-                        append_on_conflict_clause(dialect, &mut sql, M::PRIMARY_KEY, &cols, oc);
-                    }
-                    tracing::debug!(
-                        target: "sqlmodel_query::inheritance",
-                        table = parent_table,
-                        op = if parent_on_conflict.is_some() { "upsert" } else { "insert" },
-                        pk_values = ?pk_vals,
-                        "joined DML statement"
-                    );
-                    match tx.execute(cx, &sql, &params).await {
-                        Outcome::Ok(affected) => {
-                            // DO NOTHING on an existing row affects nothing.
-                            if affected == 0 && matches!(on_conflict, Some(OnConflict::DoNothing)) {
-                                conflict_skipped_child = true;
-                            }
-                        }
-                        Outcome::Err(e) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Err(e);
-                        }
-                        Outcome::Cancelled(r) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Cancelled(r);
-                        }
-                        Outcome::Panicked(p) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Panicked(p);
-                        }
-                    }
-                }
-            } else {
-                let (mut sql, params, cols) = build_insert_sql_for_table_with_columns(
-                    dialect,
-                    parent_table,
-                    parent_fields,
-                    &parent_row,
-                    None,
-                );
-                if let Some(oc) = &parent_on_conflict {
-                    append_on_conflict_clause(dialect, &mut sql, M::PRIMARY_KEY, &cols, oc);
-                }
-                tracing::debug!(
-                    target: "sqlmodel_query::inheritance",
-                    table = parent_table,
-                    op = if parent_on_conflict.is_some() { "upsert" } else { "insert" },
-                    pk_values = ?pk_vals,
-                    "joined DML statement"
-                );
-                match tx.execute(cx, &sql, &params).await {
-                    Outcome::Ok(affected) => {
-                        // INSERT IGNORE on an existing row affects nothing.
-                        if affected == 0 && matches!(on_conflict, Some(OnConflict::DoNothing)) {
-                            conflict_skipped_child = true;
-                        }
-                    }
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-
-                if needs_generated_id {
-                    let id_sql = match dialect {
-                        Dialect::Sqlite => "SELECT last_insert_rowid()",
-                        Dialect::Mysql => "SELECT LAST_INSERT_ID()",
-                        Dialect::Postgres => unreachable!(),
-                    };
-                    match tx.query_one(cx, id_sql, &[]).await {
-                        Outcome::Ok(Some(row)) => match row.get_as::<i64>(0) {
-                            Ok(v) => inserted_id = Some(v),
-                            Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                        },
-                        Outcome::Ok(None) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Err(sqlmodel_core::Error::Custom(
-                                "failed to fetch last insert id".to_string(),
-                            ));
-                        }
-                        Outcome::Err(e) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Err(e);
-                        }
-                        Outcome::Cancelled(r) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Cancelled(r);
-                        }
-                        Outcome::Panicked(p) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Panicked(p);
-                        }
-                    }
-                }
-            }
-
-            // DO NOTHING hit an existing parent row: the statement affected
-            // the parent only, the child half is skipped, and the result is
-            // the model's own key (or 0 for a skipped generated key),
-            // matching the single-table ON CONFLICT contract.
-            if conflict_skipped_child {
-                match tx.commit(cx).await {
-                    Outcome::Ok(()) => {
-                        return Outcome::Ok(extract_single_pk_i64(&pk_vals).unwrap_or(0));
-                    }
-                    Outcome::Err(e) => return Outcome::Err(e),
-                    Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => return Outcome::Panicked(p),
-                }
-            }
-
-            // 2) Insert child row (child table), patching PK if it was generated by base insert.
-            let mut child_row = self.model.to_row();
-            if let (Some(pk_col), Some(id)) = (pk_col, inserted_id) {
-                if M::PRIMARY_KEY.len() != 1 {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(sqlmodel_core::Error::Custom(
-                        "joined-table inheritance auto-increment insert currently requires a single-column primary key"
-                            .to_string(),
-                    ));
-                }
-
-                for (name, value) in &mut child_row {
-                    if *name == pk_col && value.is_null() {
-                        *value = Value::BigInt(id);
-                    }
-                }
-            }
-
-            let (mut child_sql, child_params, child_cols) = build_insert_sql_for_table_with_columns(
+            let result = insert_joined_model_in_tx(
+                &tx,
+                cx,
                 dialect,
-                M::TABLE_NAME,
-                M::fields(),
-                &child_row,
-                None,
-            );
-            if let Some(oc) = &child_on_conflict {
-                append_on_conflict_clause(dialect, &mut child_sql, M::PRIMARY_KEY, &child_cols, oc);
-            }
-
-            let child_pk_vals = if let (Some(_), Some(id)) = (pk_col, inserted_id) {
-                let mut vals = pk_vals.clone();
-                if vals.len() == 1 && vals[0].is_null() {
-                    vals[0] = Value::BigInt(id);
-                }
-                vals
-            } else {
-                pk_vals.clone()
-            };
-            tracing::debug!(
-                target: "sqlmodel_query::inheritance",
-                table = M::TABLE_NAME,
-                op = if child_on_conflict.is_some() { "upsert" } else { "insert" },
-                pk_values = ?child_pk_vals,
-                "joined DML statement"
-            );
-
-            match tx.execute(cx, &child_sql, &child_params).await {
-                Outcome::Ok(_) => {}
-                Outcome::Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
-                }
-                Outcome::Cancelled(r) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Cancelled(r);
-                }
-                Outcome::Panicked(p) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Panicked(p);
-                }
-            }
-
-            match tx.commit(cx).await {
-                Outcome::Ok(()) => {}
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
-            }
-
-            let id = inserted_id
-                .or_else(|| extract_single_pk_i64(&pk_vals))
-                .unwrap_or(0);
-            return Outcome::Ok(id);
+                self.model,
+                parent_table,
+                parent_fields,
+                self.on_conflict.as_ref(),
+            )
+            .await
+            .map(|(_, key)| {
+                extract_single_pk_i64(&key.unwrap_or_else(|| self.model.primary_key_value()))
+                    .unwrap_or(0)
+            });
+            return finish_dml_transaction(tx, cx, result).await;
         }
 
         let dialect = conn.dialect();
@@ -2687,488 +2148,14 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
     ) -> Outcome<Option<Row>, sqlmodel_core::Error> {
         self.returning = true;
         if is_joined_inheritance_child::<M>() {
-            if self.on_conflict.is_some() {
-                return InsertManyBuilder {
-                    models: std::slice::from_ref(self.model),
-                    returning: true,
-                    on_conflict: self.on_conflict,
-                }
-                .execute_returning(cx, conn)
-                .await
-                .map(|mut rows| rows.pop());
+            return InsertManyBuilder {
+                models: std::slice::from_ref(self.model),
+                returning: true,
+                on_conflict: self.on_conflict,
             }
-            // ON CONFLICT is supported: the upsert flow below runs both
-            // halves in one transaction and then re-reads the surviving row
-            // in the joined `parent__*`/`child__*` shape, so RETURNING works
-            // uniformly for plain inserts, DO UPDATE, and DO NOTHING.
-
-            let dialect = conn.dialect();
-            let inh = M::inheritance();
-            let Some(parent_table) = inh.parent else {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance child missing parent table metadata".to_string(),
-                ));
-            };
-            let Some(parent_fields_fn) = inh.parent_fields_fn else {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance child missing parent_fields_fn metadata".to_string(),
-                ));
-            };
-            let parent_fields = parent_fields_fn();
-
-            let Some(parent_row) = self.model.joined_parent_row() else {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance child missing joined_parent_row() implementation"
-                        .to_string(),
-                ));
-            };
-
-            let pk_vals = self.model.primary_key_value();
-            let pk_col = M::PRIMARY_KEY.first().copied();
-            let needs_generated_id = pk_col.is_some()
-                && pk_vals.len() == 1
-                && parent_fields
-                    .iter()
-                    .find(|f| f.column_name == pk_col.unwrap_or("") && f.primary_key)
-                    .is_some_and(|f| f.auto_increment)
-                && pk_vals[0].is_null();
-
-            let parent_allowed: HashSet<&'static str> =
-                parent_fields.iter().map(|f| f.column_name).collect();
-            let child_allowed: HashSet<&'static str> =
-                M::fields().iter().map(|f| f.column_name).collect();
-
-            // Same conflict-target contract as `execute`: the parent is
-            // resolved first, so targets are parent-table columns.
-            if let Some(OnConflict::DoUpdate { target, .. }) = &self.on_conflict {
-                for t in target {
-                    if parent_allowed.contains(t.as_str()) {
-                        continue;
-                    }
-                    if child_allowed.contains(t.as_str()) {
-                        return Outcome::Err(sqlmodel_core::Error::Custom(format!(
-                            "joined-table inheritance ON CONFLICT target '{t}' is a child-table column; child uniqueness cannot be resolved before the parent id is known - use a parent-table unique column as the target"
-                        )));
-                    }
-                    return Outcome::Err(sqlmodel_core::Error::Custom(format!(
-                        "unknown joined-table inheritance ON CONFLICT target column '{t}'"
-                    )));
-                }
-            }
-            if self.on_conflict.is_some()
-                && !needs_generated_id
-                && pk_vals.iter().any(|v| v.is_null())
-            {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance insert ON CONFLICT requires complete primary key values for composite primary keys"
-                        .to_string(),
-                ));
-            }
-
-            let child_pk_target: Vec<String> =
-                M::PRIMARY_KEY.iter().map(|c| (*c).to_string()).collect();
-            let (parent_on_conflict, child_on_conflict) = match &self.on_conflict {
-                None => (None, None),
-                Some(OnConflict::DoNothing) => {
-                    (Some(OnConflict::DoNothing), Some(OnConflict::DoNothing))
-                }
-                Some(OnConflict::DoUpdate { columns, target }) => {
-                    for c in columns {
-                        if !parent_allowed.contains(c.as_str())
-                            && !child_allowed.contains(c.as_str())
-                        {
-                            return Outcome::Err(sqlmodel_core::Error::Custom(format!(
-                                "unknown joined-table inheritance ON CONFLICT update column '{c}'"
-                            )));
-                        }
-                    }
-                    let parent_cols: Vec<String> = columns
-                        .iter()
-                        .filter(|c| parent_allowed.contains(c.as_str()))
-                        .cloned()
-                        .collect();
-                    let child_cols: Vec<String> = columns
-                        .iter()
-                        .filter(|c| child_allowed.contains(c.as_str()))
-                        .cloned()
-                        .collect();
-                    (
-                        Some(OnConflict::DoUpdate {
-                            columns: parent_cols,
-                            target: target.clone(),
-                        }),
-                        Some(OnConflict::DoUpdate {
-                            columns: child_cols,
-                            target: child_pk_target.clone(),
-                        }),
-                    )
-                }
-            };
-
-            let tx_out = conn.begin(cx).await;
-            let tx = match tx_out {
-                Outcome::Ok(t) => t,
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
-            };
-
-            let mut inserted_id: Option<i64> = None;
-            let mut conflict_skipped_child = false;
-            if needs_generated_id && self.on_conflict.is_some() {
-                let Some(pk_col) = pk_col else {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(sqlmodel_core::Error::Custom(
-                        "joined-table inheritance insert requires a primary key column".to_string(),
-                    ));
-                };
-                // The parent half only: parent columns and parent target.
-                let action = parent_on_conflict
-                    .as_ref()
-                    .expect("on_conflict is Some in this branch");
-                let (plain_sql, params, _cols) = build_insert_sql_for_table_with_columns(
-                    dialect,
-                    parent_table,
-                    parent_fields,
-                    &parent_row,
-                    None,
-                );
-                let (sql, source) = assemble_parent_upsert(
-                    dialect,
-                    &dialect.quote_table(parent_table),
-                    &plain_sql,
-                    pk_col,
-                    action,
-                );
-                tracing::debug!(
-                    target: "sqlmodel_query::inheritance",
-                    table = parent_table,
-                    op = "upsert",
-                    pk_values = ?pk_vals,
-                    "joined DML statement"
-                );
-                match source {
-                    ParentUpsertIdSource::Returning => {
-                        match tx.query_one(cx, &sql, &params).await {
-                            Outcome::Ok(Some(row)) => match row.get_as::<i64>(0) {
-                                Ok(v) => inserted_id = Some(v),
-                                Err(e) => {
-                                    tx_rollback_best_effort(tx, cx).await;
-                                    return Outcome::Err(e);
-                                }
-                            },
-                            // DO NOTHING hit an existing row: no key reported.
-                            Outcome::Ok(None) => conflict_skipped_child = true,
-                            Outcome::Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                            Outcome::Cancelled(r) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Cancelled(r);
-                            }
-                            Outcome::Panicked(p) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Panicked(p);
-                            }
-                        }
-                    }
-                    ParentUpsertIdSource::LastInsertId => {
-                        match tx.execute(cx, &sql, &params).await {
-                            Outcome::Ok(_) => {}
-                            Outcome::Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                            Outcome::Cancelled(r) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Cancelled(r);
-                            }
-                            Outcome::Panicked(p) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Panicked(p);
-                            }
-                        }
-                        match tx.query_one(cx, "SELECT LAST_INSERT_ID()", &[]).await {
-                            Outcome::Ok(Some(row)) => match row.get_as::<i64>(0) {
-                                Ok(v) => inserted_id = Some(v),
-                                Err(e) => {
-                                    tx_rollback_best_effort(tx, cx).await;
-                                    return Outcome::Err(e);
-                                }
-                            },
-                            Outcome::Ok(None) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(sqlmodel_core::Error::Custom(
-                                    "failed to read LAST_INSERT_ID() after joined-table upsert"
-                                        .to_string(),
-                                ));
-                            }
-                            Outcome::Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                            Outcome::Cancelled(r) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Cancelled(r);
-                            }
-                            Outcome::Panicked(p) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Panicked(p);
-                            }
-                        }
-                    }
-                    ParentUpsertIdSource::Unavailable => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(sqlmodel_core::Error::Custom(
-                            "MySQL joined-table inheritance auto-increment upsert with ON CONFLICT DO NOTHING cannot report the surviving key; use DO UPDATE or explicit primary key values"
-                                .to_string(),
-                        ));
-                    }
-                }
-            } else if dialect == Dialect::Postgres {
-                let Some(pk_col) = pk_col else {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(sqlmodel_core::Error::Custom(
-                        "joined-table inheritance insert requires a primary key column".to_string(),
-                    ));
-                };
-
-                let (mut sql, params, cols) = build_insert_sql_for_table_with_columns(
-                    dialect,
-                    parent_table,
-                    parent_fields,
-                    &parent_row,
-                    None,
-                );
-                if let Some(oc) = &parent_on_conflict {
-                    append_on_conflict_clause(dialect, &mut sql, M::PRIMARY_KEY, &cols, oc);
-                }
-                sql.push_str(" RETURNING ");
-                sql.push_str(&dialect.quote_identifier(pk_col));
-                tracing::debug!(
-                    target: "sqlmodel_query::inheritance",
-                    table = parent_table,
-                    op = if parent_on_conflict.is_some() { "upsert" } else { "insert" },
-                    pk_values = ?pk_vals,
-                    "joined DML statement"
-                );
-                match tx.query_one(cx, &sql, &params).await {
-                    Outcome::Ok(Some(row)) => match row.get_as::<i64>(0) {
-                        Ok(v) => inserted_id = Some(v),
-                        Err(e) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Err(e);
-                        }
-                    },
-                    // DO NOTHING on an existing row reports no key.
-                    Outcome::Ok(None) => conflict_skipped_child = true,
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-            } else {
-                let (mut sql, params, cols) = build_insert_sql_for_table_with_columns(
-                    dialect,
-                    parent_table,
-                    parent_fields,
-                    &parent_row,
-                    None,
-                );
-                if let Some(oc) = &parent_on_conflict {
-                    append_on_conflict_clause(dialect, &mut sql, M::PRIMARY_KEY, &cols, oc);
-                }
-                tracing::debug!(
-                    target: "sqlmodel_query::inheritance",
-                    table = parent_table,
-                    op = if parent_on_conflict.is_some() { "upsert" } else { "insert" },
-                    pk_values = ?pk_vals,
-                    "joined DML statement"
-                );
-                match tx.execute(cx, &sql, &params).await {
-                    Outcome::Ok(affected) => {
-                        // DO NOTHING / INSERT IGNORE on an existing row
-                        // affects nothing.
-                        if affected == 0 && matches!(self.on_conflict, Some(OnConflict::DoNothing))
-                        {
-                            conflict_skipped_child = true;
-                        }
-                    }
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-
-                if needs_generated_id {
-                    let id_sql = match dialect {
-                        Dialect::Sqlite => "SELECT last_insert_rowid()",
-                        Dialect::Mysql => "SELECT LAST_INSERT_ID()",
-                        Dialect::Postgres => unreachable!(),
-                    };
-                    match tx.query_one(cx, id_sql, &[]).await {
-                        Outcome::Ok(Some(row)) => match row.get_as::<i64>(0) {
-                            Ok(v) => inserted_id = Some(v),
-                            Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                        },
-                        Outcome::Ok(None) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Err(sqlmodel_core::Error::Custom(
-                                "failed to fetch last insert id".to_string(),
-                            ));
-                        }
-                        Outcome::Err(e) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Err(e);
-                        }
-                        Outcome::Cancelled(r) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Cancelled(r);
-                        }
-                        Outcome::Panicked(p) => {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Panicked(p);
-                        }
-                    }
-                }
-            }
-
-            let mut child_row = self.model.to_row();
-            if let (Some(pk_col), Some(id)) = (pk_col, inserted_id) {
-                if M::PRIMARY_KEY.len() != 1 {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(sqlmodel_core::Error::Custom(
-                        "joined-table inheritance auto-increment insert currently requires a single-column primary key"
-                            .to_string(),
-                    ));
-                }
-
-                for (name, value) in &mut child_row {
-                    if *name == pk_col && value.is_null() {
-                        *value = Value::BigInt(id);
-                    }
-                }
-            }
-
-            // DO NOTHING hit an existing parent row: nothing was inserted,
-            // so there is no row to return (matching single-table RETURNING
-            // semantics where a skipped insert returns nothing).
-            if conflict_skipped_child {
-                match tx.commit(cx).await {
-                    Outcome::Ok(()) => return Outcome::Ok(None),
-                    Outcome::Err(e) => return Outcome::Err(e),
-                    Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => return Outcome::Panicked(p),
-                }
-            }
-
-            let (mut child_sql, child_params, child_cols) = build_insert_sql_for_table_with_columns(
-                dialect,
-                M::TABLE_NAME,
-                M::fields(),
-                &child_row,
-                None,
-            );
-            if let Some(oc) = &child_on_conflict {
-                append_on_conflict_clause(dialect, &mut child_sql, M::PRIMARY_KEY, &child_cols, oc);
-            }
-
-            let child_pk_vals = if let (Some(_), Some(id)) = (pk_col, inserted_id) {
-                let mut vals = pk_vals.clone();
-                if vals.len() == 1 && vals[0].is_null() {
-                    vals[0] = Value::BigInt(id);
-                }
-                vals
-            } else {
-                pk_vals.clone()
-            };
-            tracing::debug!(
-                target: "sqlmodel_query::inheritance",
-                table = M::TABLE_NAME,
-                op = if child_on_conflict.is_some() { "upsert" } else { "insert" },
-                pk_values = ?child_pk_vals,
-                "joined DML statement"
-            );
-
-            match tx.execute(cx, &child_sql, &child_params).await {
-                Outcome::Ok(_) => {}
-                Outcome::Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
-                }
-                Outcome::Cancelled(r) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Cancelled(r);
-                }
-                Outcome::Panicked(p) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Panicked(p);
-                }
-            }
-
-            // Re-read the surviving row in the joined `parent__*`/`child__*`
-            // shape so RETURNING is uniform across dialects (MySQL has no
-            // RETURNING) and matches the joined UPDATE returning shape.
-            let surviving_pk: Vec<Value> = match (pk_col, inserted_id) {
-                (_, Some(id)) => vec![Value::BigInt(id)],
-                (Some(_), None) => pk_vals,
-                (None, None) => pk_vals,
-            };
-            let (select_sql, select_params) = match build_joined_child_select_sql_by_pk_in::<M>(
-                dialect,
-                M::PRIMARY_KEY,
-                &[surviving_pk],
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
-                }
-            };
-            let row_out = match tx.query_one(cx, &select_sql, &select_params).await {
-                Outcome::Ok(row) => Outcome::Ok(row),
-                Outcome::Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
-                }
-                Outcome::Cancelled(r) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Cancelled(r);
-                }
-                Outcome::Panicked(p) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Panicked(p);
-                }
-            };
-
-            match tx.commit(cx).await {
-                Outcome::Ok(()) => {}
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
-            }
-
-            return row_out;
+            .execute_returning(cx, conn)
+            .await
+            .map(|mut rows| rows.pop());
         }
 
         let dialect = conn.dialect();
@@ -3516,7 +2503,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     ) -> Outcome<u64, sqlmodel_core::Error> {
         if is_joined_inheritance_child::<M>() {
             let dialect = conn.dialect();
-            let tx_out = if dialect == Dialect::Mysql && self.on_conflict.is_some() {
+            let tx_out = if dialect == Dialect::Mysql {
                 conn.begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
                     .await
             } else {
@@ -3598,7 +2585,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 ));
             }
 
-            let tx_out = if dialect == Dialect::Mysql && self.on_conflict.is_some() {
+            let tx_out = if dialect == Dialect::Mysql {
                 conn.begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
                     .await
             } else {
@@ -5687,113 +4674,5 @@ mod tests {
         // MySQL uses ? without numbers
         assert!(sql.contains('?'));
         assert!(!sql.contains("$1"));
-    }
-
-    // ---- Joined-table parent upsert assembly (bd-kzp1.4) ----
-
-    const UPSERT_INSERT: &str = "INSERT INTO \"people\" (\"name\") VALUES ($1)";
-
-    #[test]
-    fn test_parent_upsert_sqlite_do_update_returns_key() {
-        let action = OnConflict::DoUpdate {
-            columns: vec!["name".to_string()],
-            target: vec!["name".to_string()],
-        };
-        let (sql, source) =
-            assemble_parent_upsert(Dialect::Sqlite, "\"people\"", UPSERT_INSERT, "id", &action);
-        assert_eq!(source, ParentUpsertIdSource::Returning);
-        assert!(
-            sql.contains(
-                "ON CONFLICT (\"name\") DO UPDATE SET \"name\" = EXCLUDED.\"name\" RETURNING \"id\""
-            ),
-            "sqlite upsert must RETURNING the surviving key: {sql}"
-        );
-    }
-
-    #[test]
-    fn test_parent_upsert_sqlite_empty_columns_is_noop_with_returning() {
-        let action = OnConflict::DoUpdate {
-            columns: vec![],
-            target: vec![],
-        };
-        let (sql, source) =
-            assemble_parent_upsert(Dialect::Sqlite, "\"people\"", UPSERT_INSERT, "id", &action);
-        assert_eq!(source, ParentUpsertIdSource::Returning);
-        assert!(
-            sql.contains("DO UPDATE SET \"id\" = \"people\".\"id\" RETURNING \"id\""),
-            "empty update columns must degrade to a no-op assignment, not DO NOTHING: {sql}"
-        );
-    }
-
-    #[test]
-    fn test_parent_upsert_sqlite_do_nothing_reports_unavailable() {
-        let (sql, source) = assemble_parent_upsert(
-            Dialect::Sqlite,
-            "\"people\"",
-            UPSERT_INSERT,
-            "id",
-            &OnConflict::DoNothing,
-        );
-        assert_eq!(source, ParentUpsertIdSource::Unavailable);
-        assert!(sql.ends_with("ON CONFLICT DO NOTHING"));
-        assert!(!sql.contains("RETURNING"));
-    }
-
-    #[test]
-    fn test_parent_upsert_mysql_do_update_uses_last_insert_id_idiom() {
-        let action = OnConflict::DoUpdate {
-            columns: vec!["name".to_string()],
-            target: vec!["name".to_string()],
-        };
-        let (sql, source) = assemble_parent_upsert(
-            Dialect::Mysql,
-            "`people`",
-            "INSERT INTO `people` (`name`) VALUES (?)",
-            "id",
-            &action,
-        );
-        assert_eq!(source, ParentUpsertIdSource::LastInsertId);
-        assert!(
-            sql.contains(
-                "ON DUPLICATE KEY UPDATE `id` = LAST_INSERT_ID(`id`), `name` = VALUES(`name`)"
-            ),
-            "mysql upsert must use the LAST_INSERT_ID idiom to learn the surviving key: {sql}"
-        );
-        assert!(!sql.contains("RETURNING"), "MySQL has no RETURNING: {sql}");
-    }
-
-    #[test]
-    fn test_parent_upsert_mysql_do_nothing_is_insert_ignore() {
-        let (sql, source) = assemble_parent_upsert(
-            Dialect::Mysql,
-            "`people`",
-            "INSERT INTO `people` (`name`) VALUES (?)",
-            "id",
-            &OnConflict::DoNothing,
-        );
-        assert_eq!(source, ParentUpsertIdSource::Unavailable);
-        assert!(sql.starts_with("INSERT IGNORE"));
-    }
-
-    #[test]
-    fn test_parent_upsert_postgres_do_update_returns_key() {
-        let action = OnConflict::DoUpdate {
-            columns: vec![],
-            target: vec!["name".to_string()],
-        };
-        let (sql, source) = assemble_parent_upsert(
-            Dialect::Postgres,
-            "\"people\"",
-            UPSERT_INSERT,
-            "id",
-            &action,
-        );
-        assert_eq!(source, ParentUpsertIdSource::Returning);
-        assert!(
-            sql.contains(
-                "ON CONFLICT (\"name\") DO UPDATE SET \"id\" = \"people\".\"id\" RETURNING \"id\""
-            ),
-            "postgres upsert must RETURNING the surviving key: {sql}"
-        );
     }
 }
