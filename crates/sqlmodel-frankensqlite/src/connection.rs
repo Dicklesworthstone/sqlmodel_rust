@@ -204,90 +204,42 @@ fn enforce_profile_sql(profile: ConnectionProfile, sql: &str) -> Result<(), Erro
     Ok(())
 }
 
-fn enforce_scoped_transaction_sql(sql: &str) -> Result<(), Error> {
-    const CONTROL_KEYWORDS: [&str; 6] =
-        ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"];
+/// Check top-level statements before the worker can apply any part of a script.
+/// The engine parser understands quoted text, comments, and trigger programs.
+fn enforce_transaction_sql(sql: &str, allow_script: bool) -> Result<(), Error> {
+    let body = sql.trim().trim_end_matches(';');
+    let first = body.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+    // With no internal separator, a normal DML statement cannot close or
+    // replace the transaction. Leave syntax validation to the worker.
+    if !body.contains(';')
+        && ["SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "WITH"]
+            .iter()
+            .any(|keyword| first.eq_ignore_ascii_case(keyword))
+    {
+        return Ok(());
+    }
 
-    let bytes = sql.as_bytes();
-    let mut index = 0;
-    let mut first_token_seen = false;
-    let mut statement_ended = false;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\'' | b'"' | b'`' => {
-                let quote = bytes[index];
-                index += 1;
-                while index < bytes.len() {
-                    if bytes[index] == quote {
-                        index += 1;
-                        if index < bytes.len() && bytes[index] == quote {
-                            index += 1;
-                            continue;
-                        }
-                        break;
-                    }
-                    index += 1;
-                }
-            }
-            b'[' => {
-                index += 1;
-                while index < bytes.len() {
-                    if bytes[index] == b']' {
-                        index += 1;
-                        if index < bytes.len() && bytes[index] == b']' {
-                            index += 1;
-                            continue;
-                        }
-                        break;
-                    }
-                    index += 1;
-                }
-            }
-            b'-' if bytes.get(index + 1) == Some(&b'-') => {
-                index += 2;
-                while index < bytes.len() && !matches!(bytes[index], b'\n' | b'\r') {
-                    index += 1;
-                }
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index += 2;
-                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
-                {
-                    index += 1;
-                }
-                index = (index + 2).min(bytes.len());
-            }
-            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
-                let start = index;
-                index += 1;
-                while index < bytes.len()
-                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
-                {
-                    index += 1;
-                }
-                let token = &sql[start..index];
-                if statement_ended {
-                    return Err(Error::Custom(
-                        "exclusive transaction scope accepts exactly one SQL statement".to_string(),
-                    ));
-                }
-                if !first_token_seen
-                    && CONTROL_KEYWORDS
-                        .iter()
-                        .any(|keyword| token.eq_ignore_ascii_case(keyword))
-                {
-                    return Err(Error::Custom(format!(
-                        "exclusive transaction scope rejects transaction-control keyword `{token}`"
-                    )));
-                }
-                first_token_seen = true;
-            }
-            b';' if first_token_seen => {
-                statement_ended = true;
-                index += 1;
-            }
-            _ => index += 1,
+    let statements = fsqlite_parser::parse_statements_with_scratch(sql, &mut Default::default())
+        .map_err(|error| Error::Custom(format!("invalid scoped transaction SQL: {error}")))?;
+    if !allow_script && statements.len() > 1 {
+        return Err(Error::Custom(
+            "exclusive transaction scope accepts exactly one SQL statement".into(),
+        ));
+    }
+    if statements.iter().any(|statement| {
+        use fsqlite_ast::Statement;
+        match statement {
+            Statement::Begin(_) | Statement::Commit => true,
+            Statement::Rollback(rollback) => !allow_script || rollback.to_savepoint.is_none(),
+            // Typed handles start with BEGIN, so nested savepoints can never
+            // release their outer transaction. Exclusive callbacks own no savepoints.
+            Statement::Savepoint(_) | Statement::Release(_) => !allow_script,
+            _ => false,
         }
+    }) {
+        return Err(Error::Custom(
+            "scoped SQL rejects transaction-control keywords; use the transaction handle".into(),
+        ));
     }
     Ok(())
 }
@@ -541,6 +493,9 @@ impl FrankenConnection {
         params: &[Value],
         owner: Option<&Arc<()>>,
     ) -> Result<Vec<Row>, Error> {
+        if owner.is_some() {
+            enforce_transaction_sql(sql, true)?;
+        }
         enforce_profile_sql(self.profile, sql)?;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_access(owner)?;
@@ -572,6 +527,9 @@ impl FrankenConnection {
         params: &[Value],
         owner: Option<&Arc<()>>,
     ) -> Result<u64, Error> {
+        if owner.is_some() {
+            enforce_transaction_sql(sql, true)?;
+        }
         enforce_profile_sql(self.profile, sql)?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_access(owner)?;
@@ -930,7 +888,7 @@ impl FrankenExclusiveTransaction<'_> {
     /// Execute DDL or a parameter-free statement inside the transaction.
     pub fn execute_raw(&mut self, sql: &str) -> Result<(), Error> {
         self.inner.ensure_active()?;
-        enforce_scoped_transaction_sql(sql)?;
+        enforce_transaction_sql(sql, false)?;
         enforce_profile_sql(self.profile, sql)?;
         self.inner
             .conn
@@ -942,7 +900,7 @@ impl FrankenExclusiveTransaction<'_> {
     /// Execute a query inside the transaction and return converted SQLModel rows.
     pub fn query_sync(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, Error> {
         self.inner.ensure_active()?;
-        enforce_scoped_transaction_sql(sql)?;
+        enforce_transaction_sql(sql, false)?;
         enforce_profile_sql(self.profile, sql)?;
         let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
         let inner = &*self.inner;
@@ -963,7 +921,7 @@ impl FrankenExclusiveTransaction<'_> {
     /// Execute a parameterized statement inside the transaction.
     pub fn execute_sync(&mut self, sql: &str, params: &[Value]) -> Result<u64, Error> {
         self.inner.ensure_active()?;
-        enforce_scoped_transaction_sql(sql)?;
+        enforce_transaction_sql(sql, false)?;
         enforce_profile_sql(self.profile, sql)?;
         let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
         let inner = &*self.inner;
@@ -2135,6 +2093,42 @@ mod tests {
     }
 
     #[test]
+    fn typed_transactions_reject_embedded_boundaries_before_any_script_effect() {
+        let conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY); CREATE TABLE log (id INTEGER)")
+            .unwrap();
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        rt.block_on(async {
+            let tx = conn.begin(&cx).await.into_result().unwrap();
+            tx.execute(&cx, "CREATE TRIGGER audit AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.id); INSERT INTO log VALUES (-new.id); END", &[])
+                .await.into_result().unwrap();
+            tx.execute(&cx, "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)", &[])
+                .await.into_result().unwrap();
+            for sql in [
+                "INSERT INTO t VALUES (3); COMMIT; INSERT INTO t VALUES (4)",
+                "/* prefix */ ROLLBACK; BEGIN; INSERT INTO t VALUES (5)",
+                "SELECT ';END'; END TRANSACTION",
+            ] {
+                assert!(matches!(tx.execute(&cx, sql, &[]).await, Outcome::Err(_)));
+                assert!(matches!(tx.query(&cx, sql, &[]).await, Outcome::Err(_)));
+                assert!(matches!(tx.query_one(&cx, sql, &[]).await, Outcome::Err(_)));
+            }
+            assert_eq!(tx.query(&cx, "SELECT id FROM log", &[]).await.into_result().unwrap().len(), 4);
+            tx.savepoint(&cx, "s").await.into_result().unwrap();
+            tx.execute(&cx, "INSERT INTO t VALUES (6)", &[]).await.into_result().unwrap();
+            tx.rollback_to(&cx, "s").await.into_result().unwrap();
+            tx.release(&cx, "s").await.into_result().unwrap();
+            assert_eq!(tx.query(&cx, "SELECT id FROM t", &[]).await.into_result().unwrap().len(), 2);
+            drop(tx);
+        });
+        assert!(conn.query_sync("SELECT id FROM t", &[]).unwrap().is_empty());
+        assert!(conn.query_sync("SELECT id FROM log", &[]).unwrap().is_empty());
+        conn.execute_raw("BEGIN; INSERT INTO t VALUES (7); COMMIT").unwrap();
+        assert_eq!(conn.query_sync("SELECT id FROM t", &[]).unwrap().len(), 1);
+    }
+
+    #[test]
     fn exclusive_scope_cannot_autocommit_after_automatic_rollback() {
         let conn = FrankenConnection::open_memory().unwrap();
         conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY)")
@@ -2660,7 +2654,7 @@ mod tests {
                         || message.contains("exactly one SQL statement")
                 );
             }
-            enforce_scoped_transaction_sql("SELECT 'COMMIT', \"BEGIN\", `ROLLBACK`, [SAVEPOINT];")
+            enforce_transaction_sql("SELECT 'COMMIT', \"BEGIN\", `ROLLBACK`, [SAVEPOINT];", false)
                 .expect("quoted strings and identifiers are not transaction control");
             transaction.execute_sync("INSERT INTO t VALUES (1)", &[])?;
             Ok(())

@@ -21,6 +21,8 @@ serde_json.workspace = true
 # Keep the engine family aligned so diagnostics identify one qualified version.
 fsqlite = { version = "0.5.1", default-features = false, features = ["native", "async-api"] }
 fsqlite-core = { version = "0.5.1", default-features = false, features = ["native"] }
+fsqlite-ast = "0.5.1"
+fsqlite-parser = "0.5.1"
 fsqlite-types = { version = "0.5.1", default-features = false, features = ["native"] }
 fsqlite-error = { version = "0.5.1", default-features = false }
 

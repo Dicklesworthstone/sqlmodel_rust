@@ -2960,8 +2960,10 @@ version = "0.6.0"
 dependencies = [
  "asupersync 0.7.0",
  "fsqlite",
+ "fsqlite-ast",
  "fsqlite-core",
  "fsqlite-error",
+ "fsqlite-parser",
  "fsqlite-types",
  "serde",
  "serde_json",
