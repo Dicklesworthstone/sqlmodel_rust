@@ -105,6 +105,12 @@ pub enum SchemaOperation {
         table_info: Option<TableInfo>,
     },
 
+    /// Change the order of an existing composite key without first removing it.
+    ReorderPrimaryKey {
+        table_info: TableInfo,
+        columns: Vec<String>,
+    },
+
     // Foreign Keys
     /// This change to a named composite key requires an explicit migration.
     UnsupportedCompositeForeignKey { table: String, name: String },
@@ -166,6 +172,7 @@ impl SchemaOperation {
     fn table_info_before(&self) -> Option<&TableInfo> {
         match self {
             SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
+            | SchemaOperation::ReorderPrimaryKey { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. } => Some(table_info),
             SchemaOperation::DropColumn { table_info, .. }
             | SchemaOperation::AlterColumnType { table_info, .. }
@@ -285,6 +292,12 @@ impl SchemaOperation {
                     table: table.clone(),
                     from: to.clone(),
                     to: from.clone(),
+                })
+            }
+            SchemaOperation::ReorderPrimaryKey { table_info, .. } => {
+                Some(Self::ReorderPrimaryKey {
+                    columns: table_info.primary_key.clone(),
+                    table_info: self.table_info_after()?,
                 })
             }
             SchemaOperation::AddPrimaryKey { table, .. } => Some(SchemaOperation::DropPrimaryKey {
@@ -416,6 +429,7 @@ impl SchemaOperation {
     pub fn table(&self) -> Option<&str> {
         match self {
             SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
+            | SchemaOperation::ReorderPrimaryKey { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. } => Some(&table_info.name),
             SchemaOperation::CreateTable(t) => Some(&t.name),
             SchemaOperation::UnsupportedTableIdentity { name } => Some(name),
@@ -472,7 +486,8 @@ impl SchemaOperation {
             SchemaOperation::RenameColumn { .. } => 12,
             // The new expression may reference an added or renamed column.
             SchemaOperation::AlterSqliteGeneratedColumn { .. }
-            | SchemaOperation::AddPrimaryKey { .. } => 13,
+            | SchemaOperation::AddPrimaryKey { .. }
+            | SchemaOperation::ReorderPrimaryKey { .. } => 13,
             SchemaOperation::AddUnique { .. } => 14,
             SchemaOperation::CreateIndex { .. } => 15,
             SchemaOperation::AddForeignKey { .. }
@@ -617,6 +632,7 @@ impl SchemaDiff {
 
             match op {
                 SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
+                | SchemaOperation::ReorderPrimaryKey { table_info, .. }
                 | SchemaOperation::SetCompositeForeignKey { table_info, .. } => {
                     if let Some(snapshot) = before {
                         *table_info = snapshot;
@@ -846,6 +862,15 @@ impl SchemaDiffer {
                 from: from.clone(),
                 to: to.clone(),
             });
+            // The existing rename heuristic accepts the same key members.
+            // Apply any ordering change to the renamed table, preserving rows.
+            let wanted = &expected.tables[to].primary_key;
+            let before = &current.tables[from];
+            if &before.primary_key != wanted {
+                let mut renamed = before.clone();
+                renamed.name.clone_from(to);
+                diff_primary_key(&renamed, wanted, &mut diff);
+            }
         }
 
         // Find new tables (in expected but not current), created in
@@ -1054,6 +1079,9 @@ fn sqlite_apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
                     }
                 }
             }
+        }
+        SchemaOperation::ReorderPrimaryKey { columns, .. } => {
+            table.primary_key.clone_from(columns);
         }
         SchemaOperation::AddPrimaryKey { columns, .. } => {
             table.primary_key.clone_from(columns);
@@ -1319,7 +1347,14 @@ fn diff_primary_key(current_table: &TableInfo, expected_pk: &[String], diff: &mu
     let current_set: HashSet<&str> = current.iter().map(|s| s.as_str()).collect();
     let expected_set: HashSet<&str> = expected.iter().map(|s| s.as_str()).collect();
 
-    if current_set != expected_set {
+    if current != expected && current_set == expected_set {
+        // A standalone DROP can commit before ADD fails on MySQL. Native
+        // renderers replace the ordered key atomically; SQLite refuses it.
+        diff.add_op(SchemaOperation::ReorderPrimaryKey {
+            table_info: current_table.clone(),
+            columns: expected.to_vec(),
+        });
+    } else if current_set != expected_set {
         // If current has a PK, drop it first
         if !current.is_empty() {
             diff.add_op(SchemaOperation::DropPrimaryKey {
@@ -1337,6 +1372,15 @@ fn diff_primary_key(current_table: &TableInfo, expected_pk: &[String], diff: &mu
             });
         }
     }
+}
+
+/// A replacement must retain every distinct key column exactly once.
+pub(crate) fn valid_key_reorder(before: &[String], after: &[String]) -> bool {
+    let members: HashSet<_> = before.iter().collect();
+    before.len() > 1
+        && before.len() == after.len()
+        && members.len() == before.len()
+        && members == after.iter().collect()
 }
 
 /// Catalog rows belonging to a named composite key, in constraint ordinal order.
@@ -2042,6 +2086,121 @@ mod tests {
             sqlite_strict: false,
             sqlite_without_rowid: false,
             sqlite_inline_desc_pk: None,
+        }
+    }
+
+    #[test]
+    fn postgres_key_reorder_resolves_the_same_schema_as_introspection() {
+        for (name, schema_lookup) in [
+            (r#""tenant.one"."pairs.v2""#, r#""tenant.one"."pairs.v2""#),
+            ("pairs", "current_schema()"),
+        ] {
+            let mut table = make_table(
+                name,
+                vec![
+                    make_column("a", "INTEGER", false),
+                    make_column("b", "INTEGER", false),
+                ],
+            );
+            table.primary_key = vec!["a".into(), "b".into()];
+            let op = SchemaOperation::ReorderPrimaryKey {
+                table_info: table,
+                columns: vec!["b".into(), "a".into()],
+            };
+            let ddl = crate::ddl::generator_for_dialect(Dialect::Postgres);
+            for statements in [
+                ddl.generate(&op),
+                ddl.generate_rollback(std::slice::from_ref(&op)),
+            ] {
+                assert!(statements[0].contains(schema_lookup), "{statements:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rename_with_reordered_key_keeps_the_table_and_uses_its_new_name() {
+        let mut before = DatabaseSchema::new(Dialect::Postgres);
+        let mut table = make_table(
+            "old_pairs",
+            vec![
+                make_column("a", "INTEGER", false),
+                make_column("b", "INTEGER", false),
+            ],
+        );
+        table.primary_key = vec!["a".into(), "b".into()];
+        before.tables.insert(table.name.clone(), table.clone());
+        table.name = "new_pairs".into();
+        table.primary_key.reverse();
+        let mut after = DatabaseSchema::new(Dialect::Postgres);
+        after.tables.insert(table.name.clone(), table);
+        assert!(
+            matches!(schema_diff(&before, &after).operations.as_slice(), [
+            SchemaOperation::RenameTable { .. },
+            SchemaOperation::ReorderPrimaryKey { table_info, .. }
+        ] if table_info.name == "new_pairs")
+        );
+    }
+
+    #[test]
+    fn direct_native_key_reorders_reject_membership_changes() {
+        let mut table = make_table(
+            "pairs",
+            vec![
+                make_column("a", "INTEGER", false),
+                make_column("b", "INTEGER", false),
+            ],
+        );
+        table.primary_key = vec!["a".into(), "b".into()];
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let ddl = crate::ddl::generator_for_dialect(dialect);
+            for columns in [
+                vec!["a".into()],
+                vec!["b".into(), "b".into()],
+                vec!["b".into(), "c".into()],
+            ] {
+                let op = SchemaOperation::ReorderPrimaryKey {
+                    table_info: table.clone(),
+                    columns,
+                };
+                assert_eq!(
+                    ddl.generate_all(std::slice::from_ref(&op)),
+                    [crate::ddl::UNSUPPORTED_PK_REORDER]
+                );
+                assert_eq!(
+                    ddl.generate_rollback(&[op]),
+                    [crate::ddl::UNSUPPORTED_PK_REORDER]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite_and_mysql_refuse_the_whole_batch_for_an_order_change_in_either_direction() {
+        let mut table = make_table(
+            "pairs",
+            vec![
+                make_column("a", "INTEGER", false),
+                make_column("b", "INTEGER", false),
+            ],
+        );
+        table.primary_key = vec!["a".into(), "b".into()];
+        let ops = [
+            SchemaOperation::RenameTable {
+                from: "old".into(),
+                to: "new".into(),
+            },
+            SchemaOperation::ReorderPrimaryKey {
+                table_info: table,
+                columns: vec!["b".into(), "a".into()],
+            },
+        ];
+        for dialect in [Dialect::Sqlite, Dialect::Mysql] {
+            let ddl = crate::ddl::generator_for_dialect(dialect);
+            assert_eq!(ddl.generate_all(&ops), [crate::ddl::UNSUPPORTED_PK_REORDER]);
+            assert_eq!(
+                ddl.generate_rollback(&ops),
+                [crate::ddl::UNSUPPORTED_PK_REORDER]
+            );
         }
     }
 

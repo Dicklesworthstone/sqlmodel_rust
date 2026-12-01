@@ -25,6 +25,9 @@ pub(crate) const UNSUPPORTED_COMPOSITE_FK: &str =
 pub(crate) const UNSUPPORTED_TABLE_IDENTITY: &str =
     "SELECT __sqlmodel_unsupported_table_identity__()";
 
+pub(crate) const UNSUPPORTED_PK_REORDER: &str =
+    "SELECT __sqlmodel_unsupported_primary_key_reorder__()";
+
 use crate::diff::{SchemaOperation, named_composite_keys};
 use crate::introspect::{
     ColumnInfo, Dialect, ForeignKeyInfo, IndexInfo, TableInfo, UniqueConstraintInfo,
@@ -49,7 +52,7 @@ pub trait DdlGenerator {
             if let Some(refusal) = generated.iter().find(|sql| {
                 matches!(
                     sql.as_str(),
-                    UNSUPPORTED_COMPOSITE_FK | UNSUPPORTED_TABLE_IDENTITY
+                    UNSUPPORTED_COMPOSITE_FK | UNSUPPORTED_TABLE_IDENTITY | UNSUPPORTED_PK_REORDER
                 )
             }) {
                 return vec![refusal.clone()];

@@ -161,6 +161,16 @@ impl DdlGenerator for PostgresDdlGenerator {
             }
 
             // Primary Keys
+            SchemaOperation::ReorderPrimaryKey {
+                table_info,
+                columns,
+            } => {
+                vec![reorder_primary_key(
+                    &table_info.name,
+                    &table_info.primary_key,
+                    columns,
+                )]
+            }
             SchemaOperation::AddPrimaryKey { table, columns, .. } => {
                 let cols: Vec<String> = columns
                     .iter()
@@ -254,6 +264,90 @@ impl DdlGenerator for PostgresDdlGenerator {
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+/// PostgreSQL requires the actual constraint name, which can differ from the
+/// conventional table_pkey. Resolve it at execution so exported scripts and
+/// rollbacks also work for hand-named keys. RESTRICT protects dependent keys.
+fn reorder_primary_key(table: &str, before: &[String], columns: &[String]) -> String {
+    fn literal(text: &str) -> String {
+        let mut tag = String::from("$sqlmodel$");
+        while text.contains(&tag) {
+            tag.insert(tag.len() - 1, '_');
+        }
+        format!("{tag}{text}{tag}")
+    }
+
+    if !crate::diff::valid_key_reorder(before, columns) {
+        return super::UNSUPPORTED_PK_REORDER.to_owned();
+    }
+    let Some((schema, name)) = crate::introspect::native_table_parts(table, Dialect::Postgres)
+    else {
+        return super::UNSUPPORTED_TABLE_IDENTITY.to_owned();
+    };
+    // The introspector resolves unqualified tables in current_schema(). An
+    // unqualified regclass would consult pg_temp first and could target a
+    // different table from the one recorded in the migration.
+    let relation = if schema.is_some() {
+        literal(&quote_table_reference(table, Dialect::Postgres))
+    } else {
+        format!("format('%I.%I', current_schema(), {})", literal(&name))
+    };
+    let columns = columns
+        .iter()
+        .map(|column| quote_identifier(column, Dialect::Postgres))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let columns = literal(&columns);
+    let original = before
+        .iter()
+        .map(|name| literal(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let block = format!(
+        "DECLARE
+            parent regclass := {relation}::regclass;
+            pk record;
+        BEGIN
+            EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', parent);
+            SELECT c.conname AS name, c.condeferrable, c.condeferred,
+                   ARRAY(SELECT attr.attname::text
+                         FROM unnest(c.conkey) WITH ORDINALITY AS member(attnum, ordinal)
+                         JOIN pg_catalog.pg_attribute attr
+                           ON attr.attrelid = c.conrelid AND attr.attnum = member.attnum
+                         ORDER BY member.ordinal) AS key_columns,
+                   obj_description(c.oid, 'pg_constraint') AS comment,
+                   obj_description(c.conindid, 'pg_class') AS index_comment,
+                   i.indnatts <> i.indnkeyatts OR i.indisreplident OR i.indisclustered
+                       OR idx.reloptions IS NOT NULL OR idx.reltablespace <> 0
+                       OR idx.relkind <> 'i' OR am.amname <> 'btree' AS special_index
+            INTO STRICT pk
+            FROM pg_catalog.pg_constraint c
+            JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid
+            JOIN pg_catalog.pg_class idx ON idx.oid = c.conindid
+            JOIN pg_catalog.pg_am am ON am.oid = idx.relam
+            WHERE c.conrelid = parent AND c.contype = 'p';
+            IF pk.key_columns IS DISTINCT FROM ARRAY[{original}]::text[] THEN
+                RAISE EXCEPTION 'live primary key columns differ from the migration snapshot';
+            END IF;
+            IF pk.special_index THEN
+                RAISE EXCEPTION 'cannot automatically reorder a primary key with customized index properties';
+            END IF;
+            EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I, ADD CONSTRAINT %I PRIMARY KEY (%s)%s',
+                parent, pk.name, pk.name, {columns},
+                CASE WHEN pk.condeferred THEN ' DEFERRABLE INITIALLY DEFERRED'
+                     WHEN pk.condeferrable THEN ' DEFERRABLE INITIALLY IMMEDIATE' ELSE '' END);
+            IF pk.comment IS NOT NULL THEN
+                EXECUTE format('COMMENT ON CONSTRAINT %I ON %s IS %L', pk.name, parent, pk.comment);
+            END IF;
+            IF pk.index_comment IS NOT NULL THEN
+                EXECUTE format('COMMENT ON INDEX %s IS %L',
+                    (SELECT conindid::regclass FROM pg_catalog.pg_constraint
+                     WHERE conrelid = parent AND contype = 'p'), pk.index_comment);
+            END IF;
+        END;"
+    );
+    format!("DO {}", literal(&block))
+}
 
 #[cfg(test)]
 mod tests {

@@ -1725,6 +1725,60 @@ impl Scenario for NativeNamespaceMigrations {
             );
         }
         assert_eq!(original.tables[&names[0]].primary_key, vec!["id", "tenant"]);
+        // Both namespaces have a parent with the same key. Only the left
+        // parent is free of incoming dependencies and may change order.
+        let mut reordered = original.clone();
+        reordered
+            .tables
+            .get_mut(&names[0])
+            .unwrap()
+            .primary_key
+            .reverse();
+        let reordering = schema_diff(&original, &reordered);
+        assert!(matches!(
+            reordering.operations.as_slice(),
+            [SchemaOperation::ReorderPrimaryKey { .. }]
+        ));
+        let migration = Migration::from_operations(
+            &reordering.operations,
+            &*generator,
+            "reorder just the left parent",
+        );
+        let reorder_runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        if dialect == Dialect::Mysql {
+            assert!(matches!(
+                reorder_runner.migrate(cx, conn).await,
+                Outcome::Err(_)
+            ));
+            assert_eq!(count(cx, conn, &history, d).await, 0);
+            for name in &names[..2] {
+                let parent = expect_outcome(introspector.table_info(cx, conn, name).await, d);
+                assert_eq!(parent.primary_key, ["id", "tenant"]);
+            }
+        } else {
+            for phase in [true, false] {
+                if phase {
+                    expect_outcome(reorder_runner.migrate(cx, conn).await, d);
+                } else {
+                    expect_outcome(reorder_runner.rollback(cx, conn).await, d);
+                }
+                let left_parent =
+                    expect_outcome(introspector.table_info(cx, conn, &names[0]).await, d);
+                let right_parent =
+                    expect_outcome(introspector.table_info(cx, conn, &names[1]).await, d);
+                assert_eq!(
+                    left_parent.primary_key,
+                    if phase {
+                        ["tenant", "id"]
+                    } else {
+                        ["id", "tenant"]
+                    }
+                );
+                assert_eq!(right_parent.primary_key, ["id", "tenant"]);
+                assert_eq!(count(cx, conn, &lp, d).await, 1);
+                assert_eq!(count(cx, conn, &rp, d).await, 1);
+            }
+        }
         let mut expected = original.clone();
         for fk in &mut expected.tables.get_mut(&names[2]).unwrap().foreign_keys {
             fk.on_delete = Some("SET NULL".into());
@@ -2663,4 +2717,203 @@ impl Scenario for SharedScalarForeignKeys {
 #[test]
 fn shared_scalar_foreign_keys_migrate_and_rollback_independently() {
     run_on_every_driver(&Cx::for_testing(), &SharedScalarForeignKeys);
+}
+
+struct NativePrimaryKeyReorder;
+
+impl Scenario for NativePrimaryKeyReorder {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let parent = unique_table("pko");
+        let child = unique_table("pkc");
+        let history = unique_table("pkh");
+        let tables = [parent.as_str()];
+        let create = format!(
+            "CREATE TABLE {parent} (a INTEGER NOT NULL, b INTEGER NOT NULL, \
+             CONSTRAINT {parent}_custom PRIMARY KEY (a,b))"
+        );
+        expect_outcome(conn.execute(cx, &create, &[]).await, d);
+        let insert = format!("INSERT INTO {parent} VALUES (4,9),(5,5)");
+        expect_outcome(conn.execute(cx, &insert, &[]).await, d);
+
+        let original = introspect_ours(cx, conn, dialect, &tables, d).await;
+        assert_eq!(original.tables[&parent].primary_key, ["a", "b"]);
+        let mut wanted = original.clone();
+        wanted
+            .tables
+            .get_mut(&parent)
+            .unwrap()
+            .primary_key
+            .reverse();
+        let diff = schema_diff(&original, &wanted);
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [SchemaOperation::ReorderPrimaryKey { .. }]
+        ));
+        let ddl = generator_for_dialect(dialect);
+        let migration =
+            Migration::from_operations(&diff.operations, &*ddl, "reverse primary key order");
+        // A MySQL server may accept the ALTER while invalidating existing
+        // incoming foreign keys. Preflight the whole script in both directions.
+        if dialect == Dialect::Mysql {
+            let delete = format!("DELETE FROM {parent};\n");
+            let up = Migration::new("0001", "refuse up", delete.clone() + &migration.up, "");
+            let down = Migration::new("0002", "refuse down", "SELECT 1", delete + &migration.down);
+            let up = MigrationRunner::new(vec![up]).table_name(&history);
+            let down = MigrationRunner::new(vec![down]).table_name(&history);
+            assert!(matches!(up.migrate(cx, conn).await, Outcome::Err(_)));
+            assert_eq!(count(cx, conn, &history, d).await, 0);
+            expect_outcome(down.migrate(cx, conn).await, d);
+            assert!(matches!(down.rollback(cx, conn).await, Outcome::Err(_)));
+            assert_eq!(count(cx, conn, &history, d).await, 1);
+            assert_eq!(count(cx, conn, &parent, d).await, 2);
+            let live = introspect_ours(cx, conn, dialect, &tables, d).await;
+            assert_eq!(live.tables[&parent].primary_key, ["a", "b"]);
+        } else {
+            let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+            for sql in [
+                format!(
+                    "CREATE TABLE {child} (x INTEGER, y INTEGER, FOREIGN KEY (x,y) REFERENCES {parent}(a,b))"
+                ),
+                format!("INSERT INTO {child} VALUES (4,9)"),
+            ] {
+                expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+            }
+            assert!(matches!(runner.migrate(cx, conn).await, Outcome::Err(_)));
+            let live = introspect_ours(cx, conn, dialect, &tables, d).await;
+            assert_eq!(live.tables[&parent].primary_key, ["a", "b"]);
+            assert_eq!(count(cx, conn, &child, d).await, 1);
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {child}"), &[]).await,
+                d,
+            );
+            for forward in [true, false] {
+                if forward {
+                    expect_outcome(runner.migrate(cx, conn).await, d);
+                    // An exported copy of the original up script is stale now.
+                    let stale = ddl.generate_all(&diff.operations);
+                    assert!(matches!(
+                        conn.execute(cx, &stale[0], &[]).await,
+                        Outcome::Err(_)
+                    ));
+                } else {
+                    expect_outcome(runner.rollback(cx, conn).await, d);
+                }
+                let expected = if forward { &wanted } else { &original };
+                let live = introspect_ours(cx, conn, dialect, &tables, d).await;
+                assert_eq!(
+                    live.tables[&parent].primary_key,
+                    expected.tables[&parent].primary_key
+                );
+                assert!(schema_diff(&live, expected).is_empty(), "{d}");
+                assert_eq!(count(cx, conn, &parent, d).await, 2);
+                let duplicate = format!("INSERT INTO {parent} VALUES (4,9)");
+                assert!(matches!(
+                    conn.execute(cx, &duplicate, &[]).await,
+                    Outcome::Err(_)
+                ));
+            }
+        }
+        for table in [&history, &parent] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                d,
+            );
+        }
+    }
+}
+
+#[test]
+fn native_primary_key_order_migrates_on_postgres_and_refuses_on_mysql() {
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() != Dialect::Sqlite)
+        .collect();
+    run_on_drivers(&Cx::for_testing(), &drivers, &NativePrimaryKeyReorder);
+}
+
+struct RefusedSqlitePrimaryKeyReorder;
+
+impl Scenario for RefusedSqlitePrimaryKeyReorder {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let lookup = unique_table("pkl");
+        let parent = unique_table("pkp");
+        let child = unique_table("pkc");
+        let history = unique_table("pkh");
+        let declaration = format!(
+            "CREATE TABLE {parent} (a INTEGER, b INTEGER, label INTEGER, \
+             CONSTRAINT named_pk PRIMARY KEY(a,b) ON CONFLICT IGNORE, \
+             CONSTRAINT named_fk FOREIGN KEY(label) REFERENCES {lookup}(id) \
+             DEFERRABLE INITIALLY DEFERRED) WITHOUT ROWID"
+        );
+        for sql in [
+            "PRAGMA foreign_keys=ON".to_owned(),
+            format!("CREATE TABLE {lookup} (id INTEGER PRIMARY KEY)"),
+            declaration.clone(),
+            format!(
+                "CREATE TABLE {child} (x INTEGER,y INTEGER, FOREIGN KEY(x,y) REFERENCES {parent})"
+            ),
+            format!("INSERT INTO {lookup} VALUES(10),(20)"),
+            format!("INSERT INTO {parent} VALUES(1,2,10),(2,1,20)"),
+            format!("INSERT INTO {child} VALUES(1,2)"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let original = introspect_ours(cx, conn, Dialect::Sqlite, &[&parent], d).await;
+        let mut wanted = original.clone();
+        wanted
+            .tables
+            .get_mut(&parent)
+            .unwrap()
+            .primary_key
+            .reverse();
+        let diff = schema_diff(&original, &wanted);
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [SchemaOperation::ReorderPrimaryKey { .. }]
+        ));
+        let ddl = generator_for_dialect(Dialect::Sqlite);
+        let guarded =
+            Migration::from_operations(&diff.operations, &*ddl, "unsupported key reorder");
+        // Both directions must preflight the entire script before even a
+        // manually prepended write can affect a row.
+        let delete = format!("DELETE FROM {child};\n");
+        let up = Migration::new("0001", "refuse up", delete.clone() + &guarded.up, "");
+        let down = Migration::new("0002", "refuse down", "SELECT 1", delete + &guarded.down);
+        let up = MigrationRunner::new(vec![up]).table_name(&history);
+        let down = MigrationRunner::new(vec![down]).table_name(&history);
+        assert!(matches!(up.migrate(cx, conn).await, Outcome::Err(_)));
+        assert_eq!(count(cx, conn, &history, d).await, 0);
+        expect_outcome(down.migrate(cx, conn).await, d);
+        assert!(matches!(down.rollback(cx, conn).await, Outcome::Err(_)));
+        assert_eq!(count(cx, conn, &history, d).await, 1);
+        assert_eq!(count(cx, conn, &child, d).await, 1);
+        assert_eq!(count(cx, conn, &parent, d).await, 2);
+        let sql = format!("SELECT sql FROM sqlite_master WHERE name='{parent}'");
+        let live = expect_outcome(conn.query_one(cx, &sql, &[]).await, d).unwrap();
+        assert_eq!(live.get_as::<String>(0).unwrap(), declaration);
+        let target = format!("SELECT label FROM {child} JOIN {parent} ON x=a AND y=b");
+        let row = expect_outcome(conn.query_one(cx, &target, &[]).await, d).unwrap();
+        assert_eq!(row.get_as::<i64>(0).unwrap(), 10);
+        let duplicate = format!("INSERT INTO {parent} VALUES(1,2,20)");
+        expect_outcome(conn.execute(cx, &duplicate, &[]).await, d);
+        assert_eq!(count(cx, conn, &parent, d).await, 2);
+        for table in [&history, &child, &parent, &lookup] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                d,
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_key_reorder_refuses_before_changing_rows_or_constraint_declarations() {
+    run_on_drivers(
+        &Cx::for_testing(),
+        &[DriverUnderTest::CSqliteMemory],
+        &RefusedSqlitePrimaryKeyReorder,
+    );
 }

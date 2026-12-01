@@ -127,6 +127,12 @@ impl DdlGenerator for MysqlDdlGenerator {
             }
 
             // Primary Keys
+            // MariaDB can accept an index reorder while orphaning rows in a
+            // referencing table. A qualified name can also target a temporary
+            // table invisible to information_schema.
+            SchemaOperation::ReorderPrimaryKey { .. } => {
+                vec![super::UNSUPPORTED_PK_REORDER.to_owned()]
+            }
             SchemaOperation::AddPrimaryKey { table, columns, .. } => {
                 let cols: Vec<String> = columns
                     .iter()

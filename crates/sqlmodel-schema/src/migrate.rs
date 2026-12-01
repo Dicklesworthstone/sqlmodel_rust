@@ -8,7 +8,7 @@
 
 use crate::ddl::{
     DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN, UNSUPPORTED_COMPOSITE_FK,
-    UNSUPPORTED_TABLE_IDENTITY,
+    UNSUPPORTED_PK_REORDER, UNSUPPORTED_TABLE_IDENTITY,
 };
 use crate::diff::SchemaOperation;
 use asupersync::{Cx, Outcome};
@@ -1353,6 +1353,25 @@ impl MigrationRunner {
         {
             return Outcome::Err(Error::Custom(format!(
                 "migration `{id}` {direction} has ambiguous, duplicated or invalid table identities; supply the default namespace and unique table names"
+            )));
+        }
+        if statements
+            .iter()
+            .any(|s| without_leading_comments(s, dialect).trim() == UNSUPPORTED_PK_REORDER)
+        {
+            let reason = match dialect {
+                sqlmodel_core::Dialect::Sqlite => {
+                    "SQLite requires an explicit migration to preserve table declarations and referenced row identities"
+                }
+                sqlmodel_core::Dialect::Mysql => {
+                    "MySQL requires an explicit migration to preserve incoming foreign keys and resolve temporary table shadows"
+                }
+                sqlmodel_core::Dialect::Postgres => {
+                    "the original and requested keys must contain the same distinct columns"
+                }
+            };
+            return Outcome::Err(Error::Custom(format!(
+                "migration `{id}` {direction} cannot reorder the primary key: {reason}"
             )));
         }
         if statements

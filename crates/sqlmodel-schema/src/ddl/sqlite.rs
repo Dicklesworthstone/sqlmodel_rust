@@ -214,6 +214,11 @@ impl DdlGenerator for SqliteDdlGenerator {
             }
 
             // Primary Keys
+            // Rebuilding from TableInfo can discard declaration-only behavior.
+            // Reordering can also relink valid incoming implicit foreign keys.
+            SchemaOperation::ReorderPrimaryKey { .. } => {
+                vec![super::UNSUPPORTED_PK_REORDER.to_owned()]
+            }
             SchemaOperation::AddPrimaryKey {
                 table,
                 columns,
