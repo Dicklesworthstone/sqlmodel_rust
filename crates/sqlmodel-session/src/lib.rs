@@ -562,6 +562,16 @@ struct InsertTracking {
 type ModelRow = Vec<(&'static str, Value)>;
 type JoinedParentRow = (&'static str, &'static [sqlmodel_core::FieldInfo], ModelRow);
 
+/// A physical row affected by one pending write. Both rows of a joined model
+/// contribute foreign-key dependencies to the same operation.
+struct FlushTableRow<'a> {
+    object: usize,
+    table: &'static str,
+    fields: &'static [sqlmodel_core::FieldInfo],
+    columns: Cow<'a, [&'static str]>,
+    values: Cow<'a, [Value]>,
+}
+
 fn tracked_parent_row<M: Model + 'static>(tracked: &TrackedObject) -> Option<ModelRow> {
     tracked.object.downcast_ref::<M>()?.joined_parent_row()
 }
@@ -880,6 +890,50 @@ impl TrackedObject {
                             CollectionBatchKeys::equivalent(value, &other.pk_values[i])
                         })
                 })
+    }
+
+    fn flush_table_rows<'a>(
+        &'a self,
+        object: usize,
+        deleting: bool,
+        rows: &mut Vec<FlushTableRow<'a>>,
+    ) {
+        // DELETE acts on stored FKs and alternate keys, even if a tracked
+        // clone has since been edited. Joined snapshots store child values
+        // first, followed by the embedded parent's to_row() order.
+        let mut snapshot: Option<Vec<Value>> = if deleting {
+            self.original_state
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice(bytes).ok())
+        } else {
+            None
+        };
+        if self.inheritance.strategy.requires_join()
+            && let Some(table) = self.inheritance.parent
+            && let Some(fields) = self.inheritance.parent_fields_fn
+            && let Some(parent) = (self.parent_row)(self)
+        {
+            let (columns, mut values): (Vec<_>, Vec<_>) = parent.into_iter().unzip();
+            if let Some(before) = snapshot.as_mut()
+                && before.len() == self.column_names.len() + columns.len()
+            {
+                values = before.split_off(self.column_names.len());
+            }
+            rows.push(FlushTableRow {
+                object,
+                table,
+                fields: fields(),
+                columns: Cow::Owned(columns),
+                values: Cow::Owned(values),
+            });
+        }
+        rows.push(FlushTableRow {
+            object,
+            table: self.table_name,
+            fields: self.fields,
+            columns: Cow::Borrowed(&self.column_names),
+            values: snapshot.map_or_else(|| Cow::Borrowed(self.values.as_slice()), Cow::Owned),
+        });
     }
 
     fn serialized_values(&self) -> serde_json::Result<Vec<u8>> {
@@ -2717,7 +2771,6 @@ impl<C: Connection> Session<C> {
         state: ObjectState,
         children_first: bool,
     ) -> Vec<ObjectKey> {
-        use std::borrow::Cow;
         use std::collections::HashSet;
 
         let objects: Vec<_> = keys
@@ -2729,62 +2782,45 @@ impl<C: Connection> Session<C> {
                     .map(|tracked| (*key, tracked))
             })
             .collect();
-        // A modified clone may have a different FK from the stored row. A
-        // DELETE acts on the database snapshot, not the unflushed new value.
-        let rows: Vec<Cow<'_, [Value]>> = objects
+        if objects.len() < 2 {
+            return objects.into_iter().map(|(key, _)| key).collect();
+        }
+        let mut rows = Vec::with_capacity(objects.len());
+        for (object, (_, tracked)) in objects.iter().enumerate() {
+            tracked.flush_table_rows(object, children_first, &mut rows);
+        }
+        let referenced_columns: HashSet<_> = rows
             .iter()
-            .map(|(_, tracked)| {
-                if children_first
-                    && let Some(snapshot) = tracked
-                        .original_state
-                        .as_deref()
-                        .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(bytes).ok())
-                {
-                    return Cow::Owned(snapshot);
-                }
-                Cow::Borrowed(tracked.values.as_slice())
-            })
-            .collect();
-        let referenced_columns: HashSet<_> = objects
-            .iter()
-            .flat_map(|(_, tracked)| tracked.fields)
+            .flat_map(|row| row.fields)
             .filter_map(|field| field.foreign_key?.rsplit_once('.'))
             .collect();
-        // Index only referenced columns; large unrelated TEXT/BLOB values do
-        // not need cloning or hashing. Keep candidates to confirm hash matches.
-        let mut candidates: HashMap<(&str, &str, u64), Vec<(usize, usize)>> = HashMap::new();
-        for (index, (_, tracked)) in objects.iter().enumerate() {
-            for (column_index, (&column, value)) in tracked
-                .column_names
-                .iter()
-                .zip(rows[index].iter())
-                .enumerate()
-            {
-                if !referenced_columns.contains(&(tracked.table_name, column))
+        // Index references to the physical values, retaining the owner whose
+        // entire operation must be ordered. Confirm equality after hashing.
+        let mut candidates: HashMap<(&str, &str, u64), Vec<(usize, &Value)>> = HashMap::new();
+        for row in &rows {
+            for (&column, value) in row.columns.iter().zip(row.values.iter()) {
+                if !referenced_columns.contains(&(row.table, column))
                     || matches!(value, Value::Null | Value::Default)
                     || (!children_first
-                        && tracked.fields.iter().any(|field| {
+                        && row.fields.iter().any(|field| {
                             field.column_name == column && (field.skip_insert || field.computed)
                         }))
                 {
                     continue;
                 }
                 candidates
-                    .entry((
-                        tracked.table_name,
-                        column,
-                        hash_values(std::slice::from_ref(value)),
-                    ))
+                    .entry((row.table, column, hash_values(std::slice::from_ref(value))))
                     .or_default()
-                    .push((index, column_index));
+                    .push((row.object, value));
             }
         }
 
         let mut outgoing = vec![Vec::new(); objects.len()];
         let mut required = vec![Vec::new(); objects.len()];
         let mut cascading = vec![Vec::new(); objects.len()];
-        for (child, (_, tracked)) in objects.iter().enumerate() {
-            for field in tracked.fields {
+        for row in &rows {
+            let child = row.object;
+            for field in row.fields {
                 let Some((parent_table, parent_column)) = field
                     .foreign_key
                     .and_then(|foreign_key| foreign_key.rsplit_once('.'))
@@ -2794,14 +2830,14 @@ impl<C: Connection> Session<C> {
                 if !children_first && (field.skip_insert || field.computed) {
                     continue;
                 }
-                let Some(column_index) = tracked
-                    .column_names
+                let Some(column_index) = row
+                    .columns
                     .iter()
                     .position(|&column| column == field.column_name)
                 else {
                     continue;
                 };
-                let Some(value) = rows[child].get(column_index) else {
+                let Some(value) = row.values.get(column_index) else {
                     continue;
                 };
                 if matches!(value, Value::Null | Value::Default) {
@@ -2815,13 +2851,12 @@ impl<C: Connection> Session<C> {
                 let Some(parents) = candidates.get(&lookup) else {
                     continue;
                 };
-                for &(parent, parent_column_index) in parents {
+                for &(parent, parent_value) in parents {
                     // One row referring to itself is handled by a single
                     // INSERT or DELETE and needs no ordering edge.
                     if parent == child {
                         continue;
                     }
-                    let parent_value = &rows[parent][parent_column_index];
                     let same_value = match (value.as_i64(), parent_value.as_i64()) {
                         (Some(left), Some(right)) => left == right,
                         _ => value == parent_value,
