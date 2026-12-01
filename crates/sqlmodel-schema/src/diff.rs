@@ -29,7 +29,8 @@ fn unique_effective_name(table: &str, constraint: &UniqueConstraintInfo) -> Stri
 
 /// A single schema modification operation.
 #[derive(Debug, Clone)]
-pub enum SchemaOperation {    // Tables
+pub enum SchemaOperation {
+    // Tables
     /// Create a new table.
     CreateTable(TableInfo),
     /// Drop an existing table.
@@ -317,7 +318,11 @@ impl SchemaOperation {
                     table_info: self.table_info_after(),
                 })
             }
-            SchemaOperation::SetCompositeForeignKey { replaces, members, table_info } => {
+            SchemaOperation::SetCompositeForeignKey {
+                replaces,
+                members,
+                table_info,
+            } => {
                 let name = members.first()?.name.clone()?;
                 let after = self.table_info_after()?;
                 match replaces {
@@ -329,7 +334,10 @@ impl SchemaOperation {
                     Some(previous) => Some(Self::SetCompositeForeignKey {
                         replaces: Some(name),
                         members: named_composite_keys(&table_info.foreign_keys)
-                            .get(previous.as_str())?.iter().map(|fk| (**fk).clone()).collect(),
+                            .get(previous.as_str())?
+                            .iter()
+                            .map(|fk| (**fk).clone())
+                            .collect(),
                         table_info: after,
                     }),
                 }
@@ -367,9 +375,7 @@ impl SchemaOperation {
     pub fn table(&self) -> Option<&str> {
         match self {
             SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
-            | SchemaOperation::SetCompositeForeignKey { table_info, .. } => {
-                Some(&table_info.name)
-            }
+            | SchemaOperation::SetCompositeForeignKey { table_info, .. } => Some(&table_info.name),
             SchemaOperation::CreateTable(t) => Some(&t.name),
             SchemaOperation::DropTable(name) => Some(name),
             SchemaOperation::RenameTable { from, .. } => Some(from),
@@ -426,7 +432,8 @@ impl SchemaOperation {
             | SchemaOperation::AddPrimaryKey { .. } => 13,
             SchemaOperation::AddUnique { .. } => 14,
             SchemaOperation::CreateIndex { .. } => 15,
-            SchemaOperation::AddForeignKey { .. } | SchemaOperation::SetCompositeForeignKey { .. } => 16,
+            SchemaOperation::AddForeignKey { .. }
+            | SchemaOperation::SetCompositeForeignKey { .. } => 16,
             SchemaOperation::DropTable(_) => 17,
         }
     }
@@ -792,9 +799,13 @@ impl SchemaDiffer {
 
 fn sqlite_apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
     match op {
-        SchemaOperation::SetCompositeForeignKey { replaces, members, .. } => {
+        SchemaOperation::SetCompositeForeignKey {
+            replaces, members, ..
+        } => {
             if let Some(name) = replaces {
-                table.foreign_keys.retain(|fk| fk.name.as_ref() != Some(name));
+                table
+                    .foreign_keys
+                    .retain(|fk| fk.name.as_ref() != Some(name));
             }
             table.foreign_keys.extend_from_slice(members);
         }
@@ -1204,12 +1215,23 @@ fn diff_foreign_keys(
         // pair a changed SQLite group when its local column tuple is unique
         // on both sides; otherwise drop/add the unmatched complete groups.
         let same_sources = |other: &[&ForeignKeyInfo]| {
-            members.iter().map(|fk| &fk.column).eq(other.iter().map(|fk| &fk.column))
+            members
+                .iter()
+                .map(|fk| &fk.column)
+                .eq(other.iter().map(|fk| &fk.column))
         };
         let replacement = if dialect == Dialect::Sqlite {
-            let mut candidates = wanted_groups.iter().filter(|(_, group)| same_sources(group));
-            candidates.next().filter(|_| candidates.next().is_none()
-                && existing_groups.values().filter(|group| same_sources(group)).count() == 1)
+            let mut candidates = wanted_groups
+                .iter()
+                .filter(|(_, group)| same_sources(group));
+            candidates.next().filter(|_| {
+                candidates.next().is_none()
+                    && existing_groups
+                        .values()
+                        .filter(|group| same_sources(group))
+                        .count()
+                        == 1
+            })
         } else {
             wanted_groups.get_key_value(name)
         };
@@ -1227,10 +1249,13 @@ fn diff_foreign_keys(
             });
             continue;
         }
-        if expected.iter().filter(|fk| !fk.name.as_deref().is_some_and(|n| wanted_groups.contains_key(n))).any(|fk| {
-            (dialect != Dialect::Sqlite && fk.name.as_deref() == Some(name))
-                || members.iter().any(|member| member.column == fk.column)
-        }) {
+        // Retaining one member under the old group name is incomplete
+        // metadata. A separately named scalar constraint can legitimately
+        // replace or coexist with a removed composite relationship.
+        if expected
+            .iter()
+            .any(|fk| fk.name.as_deref() == Some(name) && !wanted_groups.contains_key(name))
+        {
             diff.add_op(SchemaOperation::UnsupportedCompositeForeignKey {
                 table: table.to_owned(),
                 name: name.to_owned(),
@@ -1243,6 +1268,11 @@ fn diff_foreign_keys(
             table_info: Some(current_table.clone()),
         });
     }
+    let mut reserved_names: HashSet<_> = current
+        .iter()
+        .chain(expected)
+        .map(|fk| fk_effective_name(table, fk))
+        .collect();
     for (name, wanted) in &wanted_groups {
         if matched_groups.contains(*name) {
             continue;
@@ -1250,13 +1280,13 @@ fn diff_foreign_keys(
         let mut members: Vec<_> = wanted.iter().map(|fk| (**fk).clone()).collect();
         // Two SQLite snapshots can assign the same PRAGMA id to unrelated
         // keys. Pick a group name absent from both before copying its members.
-        if dialect == Dialect::Sqlite && existing_groups.contains_key(name) {
-            let mut unique = format!("{name}_new");
-            while current
+        if dialect == Dialect::Sqlite
+            && current
                 .iter()
-                .chain(expected)
-                .any(|fk| fk.name.as_ref() == Some(&unique))
-            {
+                .any(|fk| fk_effective_name(table, fk) == *name)
+        {
+            let mut unique = format!("{name}_new");
+            while !reserved_names.insert(unique.clone()) {
                 unique.push('_');
             }
             for member in &mut members {
@@ -1880,17 +1910,39 @@ mod tests {
             installed.tables.insert("children".into(), children.clone());
             let added = schema_diff(&expected, &installed);
             let add = ddl.generate_all(&added.operations).join(" ");
-            assert!(add.contains(&format!("FOREIGN KEY ({}, {})", quote("y"), quote("x"))), "{add}");
+            assert!(
+                add.contains(&format!("FOREIGN KEY ({}, {})", quote("y"), quote("x"))),
+                "{add}"
+            );
             assert_eq!(add.matches("FOREIGN KEY (").count(), 1, "{add}");
-            assert!(ddl.generate_rollback(&diff.operations).join(" ").contains(&format!(
-                "REFERENCES {}({}, {})", quote("parents"), quote("k1"), quote("k2")
-            )));
+            assert!(
+                ddl.generate_rollback(&diff.operations)
+                    .join(" ")
+                    .contains(&format!(
+                        "REFERENCES {}({}, {})",
+                        quote("parents"),
+                        quote("k1"),
+                        quote("k2")
+                    ))
+            );
             expected.tables.insert("children".into(), changed.clone());
             let replaced = schema_diff(&current, &expected);
-            assert!(matches!(replaced.operations.as_slice(), [SchemaOperation::SetCompositeForeignKey { replaces: Some(previous), .. }] if previous == "pair_fk"));
-            for (sql, target) in [(ddl.generate_all(&replaced.operations), "other"), (ddl.generate_rollback(&replaced.operations), "k2")] {
-                if dialect != Dialect::Sqlite { assert_eq!(sql.len(), 1); }
-                assert!(sql.join(" ").contains(&format!("REFERENCES {}({}, {}) ON DELETE CASCADE", quote("parents"), quote("k1"), quote(target))));
+            assert!(
+                matches!(replaced.operations.as_slice(), [SchemaOperation::SetCompositeForeignKey { replaces: Some(previous), .. }] if previous == "pair_fk")
+            );
+            for (sql, target) in [
+                (ddl.generate_all(&replaced.operations), "other"),
+                (ddl.generate_rollback(&replaced.operations), "k2"),
+            ] {
+                if dialect != Dialect::Sqlite {
+                    assert_eq!(sql.len(), 1);
+                }
+                assert!(sql.join(" ").contains(&format!(
+                    "REFERENCES {}({}, {}) ON DELETE CASCADE",
+                    quote("parents"),
+                    quote("k1"),
+                    quote(target)
+                )));
             }
             let mut partial = children.clone();
             partial.foreign_keys.pop();
@@ -1942,6 +1994,345 @@ mod tests {
                 .map(|fk| fk.column.as_str())
                 .collect::<Vec<_>>(),
             ["order_id", "line_no"]
+        );
+    }
+
+    #[test]
+    fn composite_additions_preserve_overlapping_constraints_and_inverse_snapshots() {
+        use crate::ddl::{UNSUPPORTED_COMPOSITE_FK, generator_for_dialect};
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+            let mut table = make_table(
+                "lines",
+                ["tenant", "first", "second"]
+                    .map(|column| make_column(column, "INTEGER", false))
+                    .to_vec(),
+            );
+            table.foreign_keys.push(ForeignKeyInfo {
+                name: Some("tenant_fk".into()),
+                column: "tenant".into(),
+                foreign_table: "tenants".into(),
+                foreign_column: "id".into(),
+                on_delete: None,
+                on_update: None,
+            });
+            let mut current = DatabaseSchema::new(dialect);
+            current.tables.insert(table.name.clone(), table.clone());
+            let mut expected = current.clone();
+            for (name, source) in [("first_fk", "first"), ("second_fk", "second")] {
+                for (column, target) in [(source, "id"), ("tenant", "tenant")] {
+                    expected
+                        .tables
+                        .get_mut("lines")
+                        .unwrap()
+                        .foreign_keys
+                        .push(ForeignKeyInfo {
+                            name: Some(name.into()),
+                            column: column.into(),
+                            foreign_table: "targets".into(),
+                            foreign_column: target.into(),
+                            on_delete: Some("CASCADE".into()),
+                            on_update: Some("CASCADE".into()),
+                        });
+                }
+            }
+            let diff = schema_diff(&current, &expected);
+            assert_eq!(diff.operations.len(), 2, "{:#?}", diff.operations);
+            assert!(diff.operations.iter().all(|op| matches!(op, SchemaOperation::SetCompositeForeignKey { replaces: None, members, .. } if members.len() == 2)));
+            let ddl = generator_for_dialect(dialect);
+            assert!(
+                !ddl.generate_all(&diff.operations)
+                    .iter()
+                    .any(|sql| sql == UNSUPPORTED_COMPOSITE_FK)
+            );
+            if dialect == Dialect::Sqlite {
+                let after = diff.operations[1].table_info_after().unwrap();
+                assert_eq!(after.foreign_keys.len(), 5);
+                assert_eq!(named_composite_keys(&after.foreign_keys).len(), 2);
+                assert_eq!(
+                    ddl.generate(&diff.operations[1])
+                        .join(" ")
+                        .matches("FOREIGN KEY")
+                        .count(),
+                    3
+                );
+                let restored = diff.operations[0]
+                    .inverse()
+                    .unwrap()
+                    .table_info_after()
+                    .unwrap();
+                assert_eq!(restored.foreign_keys.len(), 1);
+                assert_eq!(restored.foreign_keys[0].name.as_deref(), Some("tenant_fk"));
+            }
+            assert!(
+                !ddl.generate_rollback(&diff.operations)
+                    .iter()
+                    .any(|sql| sql.starts_with("SELECT __sqlmodel_"))
+            );
+            let reverse = schema_diff(&expected, &current);
+            assert_eq!(
+                reverse.operations.len(),
+                2,
+                "removing composite keys must retain the overlapping scalar: {:#?}",
+                reverse.operations
+            );
+            assert!(
+                reverse
+                    .operations
+                    .iter()
+                    .all(|op| matches!(op, SchemaOperation::DropForeignKey { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn distinct_scalar_and_composite_constraints_can_replace_each_other() {
+        use crate::ddl::{UNSUPPORTED_COMPOSITE_FK, generator_for_dialect};
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+            let mut table = make_table(
+                "children",
+                ["parent", "tenant"]
+                    .map(|column| make_column(column, "INTEGER", false))
+                    .to_vec(),
+            );
+            table.foreign_keys.push(ForeignKeyInfo {
+                name: Some("parent_scalar_fk".into()),
+                column: "parent".into(),
+                foreign_table: "parents".into(),
+                foreign_column: "id".into(),
+                on_delete: None,
+                on_update: None,
+            });
+            let mut scalar = DatabaseSchema::new(dialect);
+            scalar.tables.insert(table.name.clone(), table);
+            let mut composite = scalar.clone();
+            let keys = &mut composite.tables.get_mut("children").unwrap().foreign_keys;
+            keys[0].name = Some("parent_tuple_fk".into());
+            keys.push(ForeignKeyInfo {
+                name: Some("parent_tuple_fk".into()),
+                column: "tenant".into(),
+                foreign_table: "parents".into(),
+                foreign_column: "tenant".into(),
+                on_delete: None,
+                on_update: None,
+            });
+            let ddl = generator_for_dialect(dialect);
+            for (before, after) in [(&scalar, &composite), (&composite, &scalar)] {
+                let diff = schema_diff(before, after);
+                assert_eq!(diff.operations.len(), 2, "{:#?}", diff.operations);
+                assert!(matches!(
+                    diff.operations[0],
+                    SchemaOperation::DropForeignKey { .. }
+                ));
+                assert!(
+                    !ddl.generate_all(&diff.operations)
+                        .iter()
+                        .any(|sql| sql == UNSUPPORTED_COMPOSITE_FK)
+                );
+                let down = ddl.generate_rollback(&diff.operations).join(" ");
+                assert!(!down.contains("SELECT __sqlmodel_"), "{down}");
+                if dialect == Dialect::Sqlite {
+                    let final_table = diff.operations[1].table_info_after().unwrap();
+                    assert_eq!(
+                        final_table.foreign_keys.len(),
+                        after.tables["children"].foreign_keys.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite_composite_snapshot_names_never_merge_independent_constraints() {
+        use crate::ddl::{DdlGenerator, SqliteDdlGenerator};
+        let mut table = make_table(
+            "children",
+            ["a", "b", "c", "tenant"]
+                .map(|column| make_column(column, "INTEGER", false))
+                .to_vec(),
+        );
+        for (column, target) in [("a", "id"), ("tenant", "tenant")] {
+            table.foreign_keys.push(ForeignKeyInfo {
+                name: Some("sqlmodel_sqlite_fk_0".into()),
+                column: column.into(),
+                foreign_table: "targets".into(),
+                foreign_column: target.into(),
+                on_delete: None,
+                on_update: None,
+            });
+        }
+        table.foreign_keys.push(ForeignKeyInfo {
+            name: None,
+            column: "tenant".into(),
+            foreign_table: "tenants".into(),
+            foreign_column: "id".into(),
+            on_delete: None,
+            on_update: None,
+        });
+        let mut current = DatabaseSchema::new(Dialect::Sqlite);
+        current.tables.insert(table.name.clone(), table);
+        let mut expected = current.clone();
+        let wanted = expected.tables.get_mut("children").unwrap();
+        for fk in &mut wanted.foreign_keys[..2] {
+            fk.name = Some("declared_first".into());
+        }
+        for (name, source) in [("sqlmodel_sqlite_fk_0", "b"), ("fk_children_tenant", "c")] {
+            for (column, target) in [(source, "id"), ("tenant", "tenant")] {
+                wanted.foreign_keys.push(ForeignKeyInfo {
+                    name: Some(name.into()),
+                    column: column.into(),
+                    foreign_table: "targets".into(),
+                    foreign_column: target.into(),
+                    on_delete: None,
+                    on_update: None,
+                });
+            }
+        }
+        let diff = schema_diff(&current, &expected);
+        assert_eq!(diff.operations.len(), 2, "{:#?}", diff.operations);
+        let after = diff.operations[1].table_info_after().unwrap();
+        assert_eq!(named_composite_keys(&after.foreign_keys).len(), 3);
+        assert_eq!(after.foreign_keys.len(), 7);
+        let mut actual = current.clone();
+        actual.tables.insert("children".into(), after.clone());
+        assert!(schema_diff(&actual, &expected).is_empty());
+        let sql = SqliteDdlGenerator.generate(&diff.operations[1]).join(" ");
+        assert_eq!(sql.matches("FOREIGN KEY").count(), 4, "{sql}");
+        let scalar = SchemaOperation::AddForeignKey {
+            table: after.name.clone(),
+            fk: ForeignKeyInfo {
+                name: Some("independent_tenant_fk".into()),
+                column: "tenant".into(),
+                foreign_table: "tenants".into(),
+                foreign_column: "id".into(),
+                on_delete: None,
+                on_update: None,
+            },
+            table_info: Some(after),
+        };
+        let sql = SqliteDdlGenerator.generate(&scalar).join(" ");
+        assert_eq!(sql.matches("FOREIGN KEY").count(), 5, "{sql}");
+    }
+
+    #[test]
+    fn malformed_composite_constraints_fail_before_any_forward_or_rollback_ddl() {
+        use crate::ddl::{UNSUPPORTED_COMPOSITE_FK, generator_for_dialect};
+        let members: Vec<_> = ["b", "a"]
+            .map(|column| ForeignKeyInfo {
+                name: Some("pair\"`fk".into()),
+                column: column.into(),
+                foreign_table: "target\"`table".into(),
+                foreign_column: column.into(),
+                on_delete: Some("CASCADE".into()),
+                on_update: None,
+            })
+            .to_vec();
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+            let table = make_table(
+                "children",
+                ["a", "b"]
+                    .map(|column| make_column(column, "INTEGER", true))
+                    .to_vec(),
+            );
+            let ddl = generator_for_dialect(dialect);
+            for case in 0..6 {
+                let mut invalid = members.clone();
+                match case {
+                    0 => invalid.clear(),
+                    1 => {
+                        invalid.pop();
+                    }
+                    2 => invalid[1].name = Some("another_fk".into()),
+                    3 => invalid[1].foreign_table = "other_targets".into(),
+                    4 => invalid[1].on_delete = Some("SET NULL".into()),
+                    _ => invalid[1].foreign_column = ForeignKeyInfo::IMPLICIT_PRIMARY_KEY.into(),
+                }
+                let operation = SchemaOperation::SetCompositeForeignKey {
+                    replaces: None,
+                    members: invalid.clone(),
+                    table_info: table.clone(),
+                };
+                assert_eq!(
+                    ddl.generate_all(&[
+                        SchemaOperation::DropTable("must_survive".into()),
+                        operation
+                    ]),
+                    [UNSUPPORTED_COMPOSITE_FK]
+                );
+                if case >= 3 {
+                    let mut before = table.clone();
+                    before.foreign_keys = invalid;
+                    let drop = SchemaOperation::DropForeignKey {
+                        table: before.name.clone(),
+                        name: "pair\"`fk".into(),
+                        table_info: Some(before),
+                    };
+                    assert_eq!(
+                        ddl.generate_rollback(&[drop, SchemaOperation::CreateTable(table.clone())]),
+                        [UNSUPPORTED_COMPOSITE_FK]
+                    );
+                }
+            }
+            let operation = SchemaOperation::SetCompositeForeignKey {
+                replaces: None,
+                members: members.clone(),
+                table_info: table,
+            };
+            let generated = ddl.generate(&operation).join(" ");
+            let q = |name: &str| dialect.quote_identifier(name);
+            assert!(
+                generated.contains(&format!(
+                    "CONSTRAINT {} FOREIGN KEY ({}, {}) REFERENCES {}({}, {}) ON DELETE CASCADE",
+                    q("pair\"`fk"),
+                    q("b"),
+                    q("a"),
+                    q("target\"`table"),
+                    q("b"),
+                    q("a")
+                )),
+                "{generated}"
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_composite_implicit_primary_key_targets_survive_add_and_rollback() {
+        use crate::ddl::{DdlGenerator, SqliteDdlGenerator};
+        let table = make_table(
+            "children",
+            ["b", "a"]
+                .map(|column| make_column(column, "INTEGER", false))
+                .to_vec(),
+        );
+        let members = ["b", "a"]
+            .map(|column| ForeignKeyInfo {
+                name: Some("implicit_fk".into()),
+                column: column.into(),
+                foreign_table: "parents".into(),
+                foreign_column: ForeignKeyInfo::IMPLICIT_PRIMARY_KEY.into(),
+                on_delete: None,
+                on_update: Some("CASCADE".into()),
+            })
+            .to_vec();
+        let operation = SchemaOperation::SetCompositeForeignKey {
+            replaces: None,
+            members,
+            table_info: table,
+        };
+        let sql = SqliteDdlGenerator.generate(&operation).join(" ");
+        assert!(
+            sql.contains("FOREIGN KEY (\"b\", \"a\") REFERENCES \"parents\" ON UPDATE CASCADE"),
+            "{sql}"
+        );
+        assert!(!sql.contains(ForeignKeyInfo::IMPLICIT_PRIMARY_KEY));
+        let drop = operation.inverse().unwrap();
+        let restore = drop.inverse().unwrap();
+        assert!(
+            restore
+                .table_info_after()
+                .unwrap()
+                .foreign_keys
+                .iter()
+                .all(ForeignKeyInfo::references_implicit_primary_key)
         );
     }
 

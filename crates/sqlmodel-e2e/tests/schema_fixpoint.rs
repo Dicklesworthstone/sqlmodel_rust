@@ -1231,8 +1231,15 @@ impl Scenario for GeneratedColumnRebuild {
         let introspector = Introspector::new(Dialect::Sqlite);
         let before = expect_outcome(introspector.table_info(cx, conn, &table).await, d);
         let mut expected = before.clone();
-        expected.columns.retain(|column| column.sqlite_generated.is_none());
-        expected.columns.iter_mut().find(|column| column.name == "v").unwrap().nullable = true;
+        expected
+            .columns
+            .retain(|column| column.sqlite_generated.is_none());
+        expected
+            .columns
+            .iter_mut()
+            .find(|column| column.name == "v")
+            .unwrap()
+            .nullable = true;
         let mut current_schema = DatabaseSchema::new(Dialect::Sqlite);
         current_schema.tables.insert(table.clone(), before);
         let mut expected_schema = DatabaseSchema::new(Dialect::Sqlite);
@@ -1240,7 +1247,8 @@ impl Scenario for GeneratedColumnRebuild {
         let diff = schema_diff(&current_schema, &expected_schema);
         assert_eq!(diff.operations.len(), 1, "{d}: {:?}", diff.operations);
         let ddl = generator_for_dialect(Dialect::Sqlite);
-        let migration = Migration::from_operations(&diff.operations, &*ddl, "keep generated columns");
+        let migration =
+            Migration::from_operations(&diff.operations, &*ddl, "keep generated columns");
         let runner = MigrationRunner::new(vec![migration]).table_name(&history);
         let mut qty = 3i64;
         for apply in [true, false] {
@@ -1250,16 +1258,43 @@ impl Scenario for GeneratedColumnRebuild {
                 expect_outcome(runner.rollback(cx, conn).await, d);
             }
             let info = expect_outcome(introspector.table_info(cx, conn, &table).await, d);
-            assert_eq!(info.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["qty", "rowid", "v", "doubled"]);
-            assert_eq!(info.column("rowid").unwrap().sqlite_generated, Some(format!("GENERATED ALWAYS AS ({expression}) STORED")));
-            assert_eq!(info.column("doubled").unwrap().sqlite_generated.as_deref(), Some("GENERATED ALWAYS AS (qty * 2) VIRTUAL"));
+            assert_eq!(
+                info.columns
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["qty", "rowid", "v", "doubled"]
+            );
+            assert_eq!(
+                info.column("rowid").unwrap().sqlite_generated,
+                Some(format!("GENERATED ALWAYS AS ({expression}) STORED"))
+            );
+            assert_eq!(
+                info.column("doubled").unwrap().sqlite_generated.as_deref(),
+                Some("GENERATED ALWAYS AS (qty * 2) VIRTUAL")
+            );
             assert_eq!(info.column("v").unwrap().nullable, apply);
             qty += 1;
-            expect_outcome(conn.execute(cx, &format!("UPDATE {table} SET qty = qty + 1"), &[]).await, d);
-            let rows = expect_outcome(conn.query(cx, &format!("SELECT _rowid_, rowid, doubled FROM {table} INDEXED BY {index}"), &[]).await, d);
+            expect_outcome(
+                conn.execute(cx, &format!("UPDATE {table} SET qty = qty + 1"), &[])
+                    .await,
+                d,
+            );
+            let rows = expect_outcome(
+                conn.query(
+                    cx,
+                    &format!("SELECT _rowid_, rowid, doubled FROM {table} INDEXED BY {index}"),
+                    &[],
+                )
+                .await,
+                d,
+            );
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 52);
-            assert_eq!(rows[0].get_as::<String>(1).unwrap(), format!("),{}", qty + 1));
+            assert_eq!(
+                rows[0].get_as::<String>(1).unwrap(),
+                format!("),{}", qty + 1)
+            );
             assert_eq!(rows[0].get_as::<i64>(2).unwrap(), qty * 2);
         }
     }
@@ -1267,7 +1302,11 @@ impl Scenario for GeneratedColumnRebuild {
 
 #[test]
 fn sqlite_rebuild_recomputes_generated_columns_and_retains_their_ordinal() {
-    run_on_drivers(&Cx::for_testing(), &[DriverUnderTest::CSqliteMemory], &GeneratedColumnRebuild);
+    run_on_drivers(
+        &Cx::for_testing(),
+        &[DriverUnderTest::CSqliteMemory],
+        &GeneratedColumnRebuild,
+    );
 }
 
 struct PartialExpressionIndex;
@@ -1515,6 +1554,364 @@ impl Scenario for OrderedCompositePrimaryKey {
 fn composite_primary_key_order_survives_introspection_and_migration() {
     let cx = Cx::for_testing();
     let ran = run_on_every_driver(&cx, &OrderedCompositePrimaryKey);
+    assert!(ran.len() >= 3, "{ran:?}");
+}
+
+/// Composite constraints must be added and changed as correlated tuples,
+/// including when independent relationships share a tenant column.
+struct CompositeForeignKeyMigrations;
+
+impl Scenario for CompositeForeignKeyMigrations {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        use sqlmodel_schema::introspect::ForeignKeyInfo;
+
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let parent = unique_table("e2e_cfk_parent");
+        let backup = unique_table("e2e_cfk_backup");
+        let child = unique_table("e2e_cfk_child");
+        let history = unique_table("e2e_cfk_history");
+        let parent_q = dialect.quote_identifier(&parent);
+        let backup_q = dialect.quote_identifier(&backup);
+        let child_q = dialect.quote_identifier(&child);
+        let names = [parent.as_str(), backup.as_str(), child.as_str()];
+        if dialect == Dialect::Sqlite {
+            expect_outcome(conn.execute(cx, "PRAGMA foreign_keys=ON", &[]).await, d);
+        }
+        for sql in [
+            format!(
+                "CREATE TABLE {parent_q} (tenant INTEGER NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (id, tenant))"
+            ),
+            format!(
+                "CREATE TABLE {backup_q} (tenant INTEGER NOT NULL, id INTEGER NOT NULL UNIQUE, PRIMARY KEY (id, tenant))"
+            ),
+            format!(
+                "CREATE TABLE {child_q} (id INTEGER PRIMARY KEY, tenant INTEGER, parent_id INTEGER, backup_id INTEGER, CONSTRAINT {child}_scalar_fk FOREIGN KEY (backup_id) REFERENCES {backup_q}(id))"
+            ),
+            format!("CREATE INDEX {child}_backup_idx ON {child_q}(backup_id, tenant)"),
+            format!("INSERT INTO {parent_q} VALUES (1,10), (2,20)"),
+            format!("INSERT INTO {backup_q} VALUES (1,100), (2,200)"),
+            format!("INSERT INTO {child_q} VALUES (1,1,10,100)"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, &format!("{d}: {sql}"));
+        }
+        let original = introspect_ours(cx, conn, dialect, &names, d).await;
+        let mut expected = original.clone();
+        let wanted = expected.tables.get_mut(&child).unwrap();
+        for (suffix, column, target) in [
+            ("p_fk", "parent_id", &parent),
+            ("b_fk", "backup_id", &backup),
+        ] {
+            let constraint = format!("{child}_{suffix}");
+            for (source, remote) in [(column, "id"), ("tenant", "tenant")] {
+                wanted.foreign_keys.push(ForeignKeyInfo {
+                    name: Some(constraint.clone()),
+                    column: source.into(),
+                    foreign_table: target.clone(),
+                    foreign_column: remote.into(),
+                    on_delete: Some("CASCADE".into()),
+                    on_update: Some("CASCADE".into()),
+                });
+            }
+        }
+        let diff = schema_diff(&original, &expected);
+        assert_eq!(diff.operations.len(), 2, "{d}: {:#?}", diff.operations);
+        assert!(diff.operations.iter().all(|op| matches!(op, SchemaOperation::SetCompositeForeignKey { replaces: None, members, .. } if members.len() == 2)), "{d}");
+        let ddl = generator_for_dialect(dialect);
+        let mut addition = Migration::from_operations(
+            &diff.operations,
+            &*ddl,
+            "add correlated tuple relationships",
+        );
+        addition.id = "0001_composite_fk".into();
+        let add_runner = MigrationRunner::new(vec![addition.clone()]).table_name(&history);
+        expect_outcome(
+            add_runner.migrate(cx, conn).await,
+            &format!("{d}: add tuple constraints"),
+        );
+        let live = introspect_ours(cx, conn, dialect, &names, d).await;
+        assert!(
+            schema_diff(&live, &expected).is_empty(),
+            "{d}: tuple constraint fixpoint"
+        );
+        for values in ["(2,2,10,200)", "(2,2,20,100)"] {
+            assert!(
+                matches!(
+                    conn.execute(cx, &format!("INSERT INTO {child_q} VALUES {values}"), &[])
+                        .await,
+                    Outcome::Err(_)
+                ),
+                "{d}: crossed tuple {values} must be rejected"
+            );
+        }
+        assert_eq!(
+            count(cx, conn, &child_q, d).await,
+            1,
+            "{d}: no partial rows"
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("UPDATE {parent_q} SET id=11 WHERE id=10 AND tenant=1"),
+                &[],
+            )
+            .await,
+            &format!("{d}: cascade composite key update"),
+        );
+        let row = expect_outcome(
+            conn.query(
+                cx,
+                &format!("SELECT parent_id FROM {child_q} WHERE id=1"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        assert_eq!(row[0].get_as::<i64>(0).unwrap(), 11, "{d}");
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("UPDATE {parent_q} SET id=10 WHERE id=11 AND tenant=1"),
+                &[],
+            )
+            .await,
+            d,
+        );
+
+        let mut changed = live.clone();
+        for fk in &mut changed.tables.get_mut(&child).unwrap().foreign_keys {
+            if fk.foreign_table == parent {
+                fk.on_delete = Some("SET NULL".into());
+            }
+        }
+        let diff = schema_diff(&live, &changed);
+        assert!(
+            matches!(
+                diff.operations.as_slice(),
+                [SchemaOperation::SetCompositeForeignKey {
+                    replaces: Some(_),
+                    ..
+                }]
+            ),
+            "{d}: {:#?}",
+            diff.operations
+        );
+        let mut change =
+            Migration::from_operations(&diff.operations, &*ddl, "change composite delete action");
+        change.id = "0002_composite_action".into();
+        let change_runner =
+            MigrationRunner::new(vec![addition.clone(), change]).table_name(&history);
+        expect_outcome(
+            change_runner.migrate(cx, conn).await,
+            &format!("{d}: replace complete constraint"),
+        );
+        let changed_live = introspect_ours(cx, conn, dialect, &names, d).await;
+        assert!(
+            schema_diff(&changed_live, &changed).is_empty(),
+            "{d}: changed tuple fixpoint"
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {child_q} VALUES (2,2,20,200)"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("DELETE FROM {parent_q} WHERE id=20 AND tenant=2"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        let rows = expect_outcome(
+            conn.query(
+                cx,
+                &format!("SELECT tenant,parent_id,backup_id FROM {child_q} WHERE id=2"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        assert_eq!(rows.len(), 1, "{d}: SET NULL retains the child");
+        assert_eq!(rows[0].get_as::<Option<i64>>(0).unwrap(), None, "{d}");
+        assert_eq!(rows[0].get_as::<Option<i64>>(1).unwrap(), None, "{d}");
+        assert_eq!(
+            rows[0].get_as::<i64>(2).unwrap(),
+            200,
+            "{d}: independent relationship remains intact"
+        );
+        expect_outcome(
+            conn.execute(cx, &format!("DELETE FROM {child_q} WHERE id=2"), &[])
+                .await,
+            d,
+        );
+        expect_outcome(
+            conn.execute(cx, &format!("INSERT INTO {parent_q} VALUES (2,20)"), &[])
+                .await,
+            d,
+        );
+        expect_outcome(
+            change_runner.rollback(cx, conn).await,
+            &format!("{d}: restore original tuple actions"),
+        );
+        let restored = introspect_ours(cx, conn, dialect, &names, d).await;
+        assert!(
+            schema_diff(&restored, &live).is_empty(),
+            "{d}: action rollback fixpoint"
+        );
+
+        let mut without = restored.clone();
+        without
+            .tables
+            .get_mut(&child)
+            .unwrap()
+            .foreign_keys
+            .clone_from(&original.tables[&child].foreign_keys);
+        let diff = schema_diff(&restored, &without);
+        assert_eq!(diff.operations.len(), 2, "{d}: {:#?}", diff.operations);
+        assert!(
+            diff.operations
+                .iter()
+                .all(|op| matches!(op, SchemaOperation::DropForeignKey { .. })),
+            "{d}"
+        );
+        let mut removal = Migration::from_operations(
+            &diff.operations,
+            &*ddl,
+            "drop complete tuple constraints reversibly",
+        );
+        removal.id = "0003_drop_composite_fk".into();
+        let remove_runner =
+            MigrationRunner::new(vec![addition.clone(), removal]).table_name(&history);
+        expect_outcome(
+            remove_runner.migrate(cx, conn).await,
+            &format!("{d}: drop tuple constraints"),
+        );
+        assert!(
+            matches!(
+                conn.execute(
+                    cx,
+                    &format!("INSERT INTO {child_q} VALUES (2,2,20,999)"),
+                    &[]
+                )
+                .await,
+                Outcome::Err(_)
+            ),
+            "{d}: independent scalar constraint survives tuple removal"
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {child_q} VALUES (2,2,10,200)"),
+                &[],
+            )
+            .await,
+            &format!("{d}: dropped constraint no longer rejects tuple"),
+        );
+        expect_outcome(
+            conn.execute(cx, &format!("DELETE FROM {child_q} WHERE id=2"), &[])
+                .await,
+            d,
+        );
+        expect_outcome(
+            remove_runner.rollback(cx, conn).await,
+            &format!("{d}: recreate both full tuples on rollback"),
+        );
+        let recreated = introspect_ours(cx, conn, dialect, &names, d).await;
+        assert!(
+            schema_diff(&recreated, &restored).is_empty(),
+            "{d}: complete constraint rollback fixpoint"
+        );
+        for values in ["(2,2,10,200)", "(2,2,20,100)"] {
+            assert!(
+                matches!(
+                    conn.execute(cx, &format!("INSERT INTO {child_q} VALUES {values}"), &[])
+                        .await,
+                    Outcome::Err(_)
+                ),
+                "{d}: rollback retains tuple correlation"
+            );
+        }
+        expect_outcome(
+            add_runner.rollback(cx, conn).await,
+            &format!("{d}: undo original additions"),
+        );
+        let empty = introspect_ours(cx, conn, dialect, &names, d).await;
+        assert_eq!(
+            empty.tables[&child].foreign_keys.len(),
+            1,
+            "{d}: independent scalar remains"
+        );
+        assert_eq!(
+            count(cx, conn, &child_q, d).await,
+            1,
+            "{d}: retained data through every rebuild"
+        );
+
+        if dialect == Dialect::Sqlite {
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("INSERT INTO {child_q} VALUES (2,2,10,200)"),
+                    &[],
+                )
+                .await,
+                d,
+            );
+            assert!(
+                matches!(add_runner.migrate(cx, conn).await, Outcome::Err(_)),
+                "{d}: reject existing orphan tuple"
+            );
+            let failed = introspect_ours(cx, conn, dialect, &names, d).await;
+            assert_eq!(
+                failed.tables[&child].foreign_keys.len(),
+                1,
+                "{d}: failed addition rolls back every group and retains scalar"
+            );
+            assert_eq!(
+                count(cx, conn, &child_q, d).await,
+                2,
+                "{d}: failed copy preserves original rows"
+            );
+            assert_eq!(
+                count(cx, conn, &dialect.quote_identifier(&history), d).await,
+                0,
+                "{d}: failed constraint addition does not advance history"
+            );
+            expect_outcome(
+                conn.execute(cx, &format!("DELETE FROM {child_q} WHERE id=2"), &[])
+                    .await,
+                d,
+            );
+            expect_outcome(
+                add_runner.migrate(cx, conn).await,
+                &format!("{d}: retry after correcting orphan"),
+            );
+            expect_outcome(add_runner.rollback(cx, conn).await, d);
+        }
+        for name in [&child, &parent, &backup, &history] {
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("DROP TABLE {}", dialect.quote_identifier(name)),
+                    &[],
+                )
+                .await,
+                &format!("{d}: cleanup {name}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn composite_foreign_key_migrations_preserve_tuple_semantics_and_rollback() {
+    let cx = Cx::for_testing();
+    let ran = run_on_every_driver(&cx, &CompositeForeignKeyMigrations);
     assert!(ran.len() >= 3, "{ran:?}");
 }
 

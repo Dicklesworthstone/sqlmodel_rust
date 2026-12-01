@@ -57,14 +57,14 @@ pub trait DdlGenerator {
     /// If an operation lacks an inverse, emit a single refusal instead of a
     /// partial down script that would leave the schema ahead of its history.
     fn generate_rollback(&self, ops: &[SchemaOperation]) -> Vec<String> {
-        let mut statements = Vec::new();
+        let mut inverses = Vec::new();
         for op in ops.iter().rev() {
             let Some(inverse) = op.inverse() else {
                 return vec![IRREVERSIBLE_DOWN.to_owned()];
             };
-            statements.extend(self.generate(&inverse));
+            inverses.push(inverse);
         }
-        statements
+        self.generate_all(&inverses)
     }
 }
 
@@ -136,7 +136,9 @@ fn format_column_def(col: &ColumnInfo, dialect: Dialect) -> String {
         parts.push(format!("DEFAULT {}", default));
     }
 
-    if dialect == Dialect::Sqlite && let Some(generated) = &col.sqlite_generated {
+    if dialect == Dialect::Sqlite
+        && let Some(generated) = &col.sqlite_generated
+    {
         parts.push(generated.clone());
     }
 

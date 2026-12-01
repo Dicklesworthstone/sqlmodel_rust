@@ -22,9 +22,16 @@ impl DdlGenerator for PostgresDdlGenerator {
         tracing::debug!(dialect = "postgres", op = ?op, "Generating DDL");
 
         let statements = match op {
-            SchemaOperation::SetCompositeForeignKey { replaces, members, table_info } => {
-                super::alter_composite_fk(&table_info.name, replaces.as_deref(), members, Dialect::Postgres)
-            }
+            SchemaOperation::SetCompositeForeignKey {
+                replaces,
+                members,
+                table_info,
+            } => super::alter_composite_fk(
+                &table_info.name,
+                replaces.as_deref(),
+                members,
+                Dialect::Postgres,
+            ),
             SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
                 vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
             }

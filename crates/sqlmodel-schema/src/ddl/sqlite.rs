@@ -22,16 +22,37 @@ impl DdlGenerator for SqliteDdlGenerator {
         tracing::debug!(dialect = "sqlite", op = ?op, "Generating DDL");
 
         let statements = match op {
-            SchemaOperation::SetCompositeForeignKey { replaces, members, table_info } => {
+            SchemaOperation::SetCompositeForeignKey {
+                replaces,
+                members,
+                table_info,
+            } => {
                 let parts: Vec<_> = members.iter().collect();
                 if super::composite_fk_clause(&parts, Dialect::Sqlite).is_none()
-                    || replaces.as_ref().is_some_and(|name| !crate::diff::named_composite_keys(&table_info.foreign_keys).contains_key(name.as_str()))
-                    || table_info.foreign_keys.iter().any(|fk| fk.name == members[0].name && fk.name != *replaces)
+                    || replaces.as_ref().is_some_and(|name| {
+                        !crate::diff::named_composite_keys(&table_info.foreign_keys)
+                            .contains_key(name.as_str())
+                    })
                 {
                     return vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()];
                 }
-                let updated = op.table_info_after().expect("composite key carries a snapshot");
-                let replacement = format!("__sqlmodel_new_{}_composite_fk", sanitize_temp_ident(&updated.name));
+                let name = members[0]
+                    .name
+                    .as_deref()
+                    .expect("validated composite constraint");
+                if table_info.foreign_keys.iter().any(|fk| {
+                    let existing = sqlite_fk_effective_name(&table_info.name, fk);
+                    existing == name && replaces.as_deref() != Some(existing.as_str())
+                }) {
+                    return vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()];
+                }
+                let updated = op
+                    .table_info_after()
+                    .expect("composite key carries a snapshot");
+                let replacement = format!(
+                    "__sqlmodel_new_{}_composite_fk",
+                    sanitize_temp_ident(&updated.name)
+                );
                 sqlite_recreate_with_cast(table_info, &updated, &replacement, None)
             }
             SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
@@ -487,7 +508,10 @@ fn sqlite_hidden_rowid(table: &TableInfo) -> Option<&'static str> {
 // Generated columns retain their position in CREATE TABLE but SQLite
 // computes them itself. Supplying even a NULL value on INSERT is invalid.
 fn writable_columns(table: &TableInfo) -> impl Iterator<Item = &crate::introspect::ColumnInfo> {
-    table.columns.iter().filter(|column| column.sqlite_generated.is_none())
+    table
+        .columns
+        .iter()
+        .filter(|column| column.sqlite_generated.is_none())
 }
 
 fn sqlite_fk_effective_name(table: &str, fk: &ForeignKeyInfo) -> String {
@@ -551,12 +575,16 @@ fn sqlite_add_foreign_key_recreate(table: &TableInfo, fk: &ForeignKeyInfo) -> Ve
         sanitize_temp_ident(&fk.column)
     );
 
-    if touches_composite_key(table, &fk.column, fk.name.as_deref()) {
+    let name = sqlite_fk_effective_name(table_name, fk);
+    if crate::diff::named_composite_keys(&table.foreign_keys).contains_key(name.as_str()) {
         return vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()];
     }
     let mut new_table = table.clone();
-    // This scalar replacement cannot remove a member of a composite key.
-    new_table.foreign_keys.retain(|x| x.column != fk.column);
+    // A column can participate in independent scalar and composite keys.
+    // Replace only this constraint, never every key using the same column.
+    new_table
+        .foreign_keys
+        .retain(|existing| sqlite_fk_effective_name(table_name, existing) != name);
     new_table.foreign_keys.push(fk.clone());
 
     let cols: Vec<String> = writable_columns(&new_table)
