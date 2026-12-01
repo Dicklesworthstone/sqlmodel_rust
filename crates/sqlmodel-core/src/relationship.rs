@@ -614,67 +614,182 @@ pub trait LazyLoader<M: Model> {
     /// single-column key an array remains that column's scalar value.
     fn get(&mut self, cx: &Cx, pk: Value)
     -> impl Future<Output = Outcome<Option<M>, Error>> + Send;
+
+    /// Load by validated related-column values. A primary-key-only loader can
+    /// keep implementing `get`; alternate keys require this method as well.
+    fn get_by_lookup(
+        &mut self,
+        cx: &Cx,
+        lookup: RelationshipLookup<M>,
+    ) -> impl Future<Output = Outcome<Option<M>, Error>> + Send {
+        // Construct the delegated future before entering the async block so
+        // this default does not add a `Self: Send` requirement to the trait.
+        let future = lookup
+            .is_primary_key()
+            .then(|| self.get(cx, lookup.into_value()));
+        async move {
+            match future {
+                Some(future) => future.await,
+                None => Outcome::Err(Error::Custom(format!(
+                    "this lazy loader does not support alternate-key relationships to `{}`",
+                    M::TABLE_NAME
+                ))),
+            }
+        }
+    }
 }
 
-/// Resolve a stored foreign key into the related model's declared primary key
-/// order. Alternate unique-key relationships can be eager-loaded, but must not
-/// accidentally query a different row through a primary-key-only lazy loader.
+/// A complete, validated to-one relationship lookup.
+///
+/// Primary keys are normalized to the model's declared key order. Alternate
+/// keys retain their explicit column/value order and must be resolved by the
+/// database before the result is enrolled under its actual primary key.
+/// A loader must reject multiple matching identities rather than choosing one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelationshipLookup<M: Model> {
+    columns: &'static [&'static str],
+    values: Vec<Value>,
+    primary_key: bool,
+    model: std::marker::PhantomData<fn() -> M>,
+}
+
+impl<M: Model> RelationshipLookup<M> {
+    /// Validate a stored scalar or composite foreign key. A NULL component
+    /// denotes an absent relationship; DEFAULT is never a lookup value.
+    #[allow(clippy::result_large_err)]
+    pub fn new(
+        fk: Option<&Value>,
+        columns: Option<&'static [&'static str]>,
+    ) -> crate::Result<Option<Self>> {
+        let Some(fk) = fk else {
+            return Ok(None);
+        };
+        let columns = columns.unwrap_or(M::PRIMARY_KEY);
+        let invalid = |detail: &str| {
+            Error::Custom(format!(
+                "cannot lazily load relationship to `{}` through columns {columns:?}: {detail}",
+                M::TABLE_NAME
+            ))
+        };
+        if columns.is_empty() || M::PRIMARY_KEY.is_empty() {
+            return Err(invalid(
+                "lookup columns and the target primary key must be nonempty",
+            ));
+        }
+        for (index, column) in columns.iter().enumerate() {
+            if column.is_empty() || columns[..index].contains(column) {
+                return Err(invalid("lookup columns must be nonempty and distinct"));
+            }
+        }
+        let primary_key = columns.len() == M::PRIMARY_KEY.len()
+            && M::PRIMARY_KEY.iter().all(|key| columns.contains(key));
+        if !primary_key {
+            let inheritance = M::inheritance();
+            let parent_fields = if inheritance.strategy.requires_join() {
+                inheritance
+                    .parent_fields_fn
+                    .map_or(&[][..], |fields| fields())
+            } else {
+                &[]
+            };
+            for column in columns {
+                if !M::PRIMARY_KEY.contains(column)
+                    && !M::fields()
+                        .iter()
+                        .chain(parent_fields)
+                        .any(|field| field.column_name == *column)
+                {
+                    return Err(invalid(&format!("unknown mapped lookup column `{column}`")));
+                }
+            }
+        }
+        let values = if columns.len() == 1 {
+            // An array can itself be the value of one SQL column.
+            std::slice::from_ref(fk)
+        } else if let Value::Array(values) = fk {
+            if values.len() != columns.len() {
+                return Err(invalid("foreign-key tuple has the wrong number of values"));
+            }
+            values.as_slice()
+        } else {
+            return Err(invalid(
+                "a composite foreign key requires a Value::Array tuple",
+            ));
+        };
+        if values.iter().any(|value| matches!(value, Value::Default)) {
+            return Err(invalid("DEFAULT is not a concrete foreign-key value"));
+        }
+        if values.iter().any(Value::is_null) {
+            return Ok(None);
+        }
+        let values = if primary_key {
+            M::PRIMARY_KEY
+                .iter()
+                .map(|key| {
+                    let index = columns
+                        .iter()
+                        .position(|column| column == key)
+                        .expect("validated key");
+                    values[index].clone()
+                })
+                .collect()
+        } else {
+            values.to_vec()
+        };
+        Ok(Some(Self {
+            columns: if primary_key { M::PRIMARY_KEY } else { columns },
+            values,
+            primary_key,
+            model: std::marker::PhantomData,
+        }))
+    }
+
+    /// Related SQL columns in the same order as [`Self::values`].
+    #[must_use]
+    pub fn columns(&self) -> &'static [&'static str] {
+        self.columns
+    }
+
+    /// Concrete scalar values, including one array value for an array column.
+    #[must_use]
+    pub fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// Whether this lookup is the complete primary key in declaration order.
+    #[must_use]
+    pub fn is_primary_key(&self) -> bool {
+        self.primary_key
+    }
+
+    /// Pack a multi-column tuple while retaining a single column's value.
+    #[must_use]
+    pub fn into_value(mut self) -> Value {
+        if self.values.len() == 1 {
+            self.values.pop().expect("validated nonempty lookup")
+        } else {
+            Value::Array(self.values)
+        }
+    }
+}
+
+/// Resolve only primary-key mappings for callers that explicitly require one.
 #[allow(clippy::result_large_err)]
 fn relationship_primary_key<M: Model>(
     fk: Option<&Value>,
-    columns: Option<&[&str]>,
+    columns: Option<&'static [&'static str]>,
 ) -> crate::Result<Option<Value>> {
-    let Some(fk) = fk else {
+    let Some(lookup) = RelationshipLookup::<M>::new(fk, columns)? else {
         return Ok(None);
     };
-    let columns = columns.unwrap_or(M::PRIMARY_KEY);
-    let invalid = |detail: &str| {
-        Error::Custom(format!(
-            "cannot lazily load relationship to `{}` through columns {columns:?}: {detail}; \
-             supported primary-key columns are {:?}",
+    if !lookup.is_primary_key() {
+        return Err(Error::Custom(format!(
+            "alternate-key relationship to `{}` through {:?} requires a column-aware lookup, not a primary-key lookup",
             M::TABLE_NAME,
-            M::PRIMARY_KEY
-        ))
-    };
-    if columns.is_empty() || columns.len() != M::PRIMARY_KEY.len() {
-        return Err(invalid(
-            "lookup columns must match the complete primary key",
-        ));
+            lookup.columns()
+        )));
     }
-    let indexes: Vec<usize> = M::PRIMARY_KEY
-        .iter()
-        .map(|key| {
-            columns
-                .iter()
-                .position(|column| column == key)
-                .ok_or_else(|| invalid("alternate-key lazy loading is not supported"))
-        })
-        .collect::<crate::Result<_>>()?;
-    let values = if columns.len() == 1 {
-        // An array can itself be the value of a single SQL primary-key column.
-        std::slice::from_ref(fk)
-    } else if let Value::Array(values) = fk {
-        if values.len() != columns.len() {
-            return Err(invalid("foreign-key tuple has the wrong number of values"));
-        }
-        values.as_slice()
-    } else {
-        return Err(invalid(
-            "a composite foreign key requires a Value::Array tuple",
-        ));
-    };
-    if values.iter().any(|value| matches!(value, Value::Default)) {
-        return Err(invalid("DEFAULT is not a concrete foreign-key value"));
-    }
-    if values.iter().any(Value::is_null) {
-        return Ok(None);
-    }
-    let mut ordered: Vec<Value> = indexes.iter().map(|&index| values[index].clone()).collect();
-    if ordered.len() == 1 {
-        Ok(ordered.pop())
-    } else {
-        Ok(Some(Value::Array(ordered)))
-    }
+    Ok(Some(lookup.into_value()))
 }
 
 /// A related single object (many-to-one or one-to-one).
@@ -715,8 +830,8 @@ impl<T: Model> Related<T> {
 
     /// Store a foreign key in the order of explicit related lookup columns.
     ///
-    /// The tuple remains available through [`Self::fk`]; primary-key loaders
-    /// use [`Self::lookup_primary_key`] to validate and reorder it.
+    /// The tuple remains available through [`Self::fk`]; [`Self::lookup`]
+    /// validates it without mistaking alternate keys for primary keys.
     #[must_use]
     pub fn from_fk_columns(fk: impl Into<Value>, columns: &'static [&'static str]) -> Self {
         Self {
@@ -774,6 +889,12 @@ impl<T: Model> Related<T> {
     #[allow(clippy::result_large_err)]
     pub fn lookup_primary_key(&self) -> crate::Result<Option<Value>> {
         relationship_primary_key::<T>(self.fk(), self.fk_columns)
+    }
+
+    /// Validate a complete primary- or alternate-key lookup.
+    #[allow(clippy::result_large_err)]
+    pub fn lookup(&self) -> crate::Result<Option<RelationshipLookup<T>>> {
+        RelationshipLookup::<T>::new(self.fk(), self.fk_columns)
     }
 
     /// Set the loaded object (internal use by query system).
@@ -1306,9 +1427,9 @@ impl<T: Model> Lazy<T> {
 
     /// Store a foreign key in explicit related-column order.
     ///
-    /// Primary-key permutations are reordered by [`Self::lookup_primary_key`].
-    /// Alternate-key mappings can hold an eagerly loaded value, but attempting
-    /// to load them lazily returns an error before calling the loader.
+    /// Primary-key permutations are reordered by [`Self::lookup`]. Alternate
+    /// keys are dispatched to [`LazyLoader::get_by_lookup`], which Session
+    /// resolves using the declared related columns.
     #[must_use]
     pub fn from_fk_columns(fk: impl Into<Value>, columns: &'static [&'static str]) -> Self {
         Self {
@@ -1345,8 +1466,8 @@ impl<T: Model> Lazy<T> {
             return Outcome::Ok(self.get());
         }
 
-        let fk = match self.lookup_primary_key() {
-            Ok(Some(fk)) => fk,
+        let lookup = match self.lookup() {
+            Ok(Some(lookup)) => lookup,
             Ok(None) => {
                 let _ = self.set_loaded(None);
                 return Outcome::Ok(None);
@@ -1354,7 +1475,7 @@ impl<T: Model> Lazy<T> {
             Err(error) => return Outcome::Err(error),
         };
 
-        match loader.get(cx, fk).await {
+        match loader.get_by_lookup(cx, lookup).await {
             Outcome::Ok(obj) => {
                 let _ = self.set_loaded(obj);
                 Outcome::Ok(self.get())
@@ -1402,6 +1523,12 @@ impl<T: Model> Lazy<T> {
     #[allow(clippy::result_large_err)]
     pub fn lookup_primary_key(&self) -> crate::Result<Option<Value>> {
         relationship_primary_key::<T>(self.fk(), self.fk_columns)
+    }
+
+    /// Validate a complete primary- or alternate-key lookup.
+    #[allow(clippy::result_large_err)]
+    pub fn lookup(&self) -> crate::Result<Option<RelationshipLookup<T>>> {
+        RelationshipLookup::<T>::new(self.fk(), self.fk_columns)
     }
 
     /// Set the loaded object (internal use by Session::load_many).
@@ -1589,7 +1716,10 @@ mod tests {
         const PRIMARY_KEY: &'static [&'static str] = &["id"];
 
         fn fields() -> &'static [FieldInfo] {
-            &[]
+            &[
+                FieldInfo::new("id", "id", crate::SqlType::BigInt).primary_key(true),
+                FieldInfo::new("name", "name", crate::SqlType::Text).unique(true),
+            ]
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {
@@ -1623,7 +1753,11 @@ mod tests {
         const PRIMARY_KEY: &'static [&'static str] = &["tenant", "number"];
 
         fn fields() -> &'static [FieldInfo] {
-            &[]
+            &[
+                FieldInfo::new("tenant", "tenant", crate::SqlType::BigInt).primary_key(true),
+                FieldInfo::new("number", "number", crate::SqlType::BigInt).primary_key(true),
+                FieldInfo::new("external_id", "external_id", crate::SqlType::Text),
+            ]
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {
@@ -1686,15 +1820,12 @@ mod tests {
             &["tenant", "external_id"],
         );
         let error = alternate.lookup_primary_key().unwrap_err().to_string();
-        assert!(
-            error.contains("alternate-key lazy loading is not supported"),
-            "{error}"
-        );
+        assert!(error.contains("requires a column-aware lookup"), "{error}");
         assert!(error.contains("external_id"), "{error}");
     }
 
     #[test]
-    fn lazy_alternate_key_remains_eager_readable_but_reset_refuses_a_wrong_primary_key_lookup() {
+    fn primary_key_only_loaders_refuse_alternate_keys_without_corrupting_caches() {
         #[derive(Default)]
         struct Loader {
             calls: usize,
@@ -1728,15 +1859,101 @@ mod tests {
             let Outcome::Err(error) = lazy.load(&cx, &mut loader).await else {
                 panic!("an alternate lookup must not silently query the primary key");
             };
-            assert!(
-                error
-                    .to_string()
-                    .contains("alternate-key lazy loading is not supported")
-            );
+            assert!(error.to_string().contains("does not support alternate-key"));
             assert_eq!(loader.calls, 0);
             assert!(!lazy.is_loaded());
             assert_eq!(lazy.fk(), Some(&Value::from("Avengers")));
             assert_eq!(lazy.fk_columns(), Some(&["name"][..]));
+        });
+    }
+
+    #[test]
+    fn relationship_lookup_validates_alternate_columns_and_preserves_tuple_order() {
+        let scalar = Lazy::<Team>::from_fk_columns("engineering", &["name"])
+            .lookup()
+            .unwrap()
+            .unwrap();
+        assert!(!scalar.is_primary_key());
+        assert_eq!(scalar.columns(), &["name"]);
+        assert_eq!(scalar.values(), &[Value::from("engineering")]);
+        let tuple = Value::Array(vec![Value::from("ext-7"), Value::Int(2)]);
+        let composite =
+            Related::<CompositeTarget>::from_fk_columns(tuple.clone(), &["external_id", "tenant"])
+                .lookup()
+                .unwrap()
+                .unwrap();
+        assert!(!composite.is_primary_key());
+        assert_eq!(composite.columns(), &["external_id", "tenant"]);
+        assert_eq!(composite.into_value(), tuple);
+        for columns in [&["missing"][..], &["name", "name"], &[], &[""]] {
+            assert!(
+                Lazy::<Team>::from_fk_columns("engineering", columns)
+                    .lookup()
+                    .is_err()
+            );
+        }
+        assert!(
+            Lazy::<Team>::from_fk_columns(Value::Default, &["name"])
+                .lookup()
+                .is_err()
+        );
+        assert!(
+            Lazy::<CompositeTarget>::from_fk_columns(
+                Value::Array(vec![Value::Null, Value::Int(2)]),
+                &["external_id", "tenant"],
+            )
+            .lookup()
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn lazy_dispatches_alternate_columns_and_retries_after_loader_failure() {
+        #[derive(Default)]
+        struct Loader {
+            calls: usize,
+        }
+        impl LazyLoader<Team> for Loader {
+            async fn get(&mut self, _cx: &Cx, _pk: Value) -> Outcome<Option<Team>, Error> {
+                panic!("an alternate key must not be sent to the primary-key loader")
+            }
+
+            async fn get_by_lookup(
+                &mut self,
+                _cx: &Cx,
+                lookup: RelationshipLookup<Team>,
+            ) -> Outcome<Option<Team>, Error> {
+                assert_eq!(lookup.columns(), &["name"]);
+                assert_eq!(lookup.values(), &[Value::from("engineering")]);
+                self.calls += 1;
+                if self.calls == 1 {
+                    Outcome::Err(Error::Custom("temporary failure".into()))
+                } else {
+                    Outcome::Ok(Some(Team {
+                        id: Some(23),
+                        name: "engineering".into(),
+                    }))
+                }
+            }
+        }
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let mut loader = Loader::default();
+        let mut lazy = Lazy::<Team>::from_fk_columns("engineering", &["name"]);
+        rt.block_on(async {
+            assert!(matches!(lazy.load(&cx, &mut loader).await, Outcome::Err(_)));
+            assert!(!lazy.is_loaded());
+            assert!(matches!(
+                lazy.load(&cx, &mut loader).await,
+                Outcome::Ok(Some(Team { id: Some(23), .. }))
+            ));
+            assert_eq!(lazy.fk_columns(), Some(&["name"][..]));
+            assert!(matches!(
+                lazy.load(&cx, &mut loader).await,
+                Outcome::Ok(Some(_))
+            ));
+            assert_eq!(loader.calls, 2);
         });
     }
 

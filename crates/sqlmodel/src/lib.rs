@@ -130,6 +130,7 @@ pub use sqlmodel_core::{
     RelatedMany,
     RelationshipInfo,
     RelationshipKind,
+    RelationshipLookup,
     Result,
     Row,
     SqlEnum,

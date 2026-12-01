@@ -55,13 +55,14 @@ pub use unit_of_work::{PendingCounts, UnitOfWork, UowError};
 
 use asupersync::{CancelReason, Cx, Outcome};
 use serde::{Deserialize, Serialize};
+use sqlmodel_core::relationship::RelationshipLookup;
 use sqlmodel_core::{
     Connection, Error, Lazy, LazyLoader, Model, RetryDecision, RetryPolicy, TransactionErrorKind,
     TransactionMode, Value,
 };
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 /// Budget/cancellation gate used at statement boundaries of multi-statement
@@ -589,7 +590,9 @@ impl FlushReference {
         table: &str,
         columns: &[&str],
     ) -> Option<Value> {
-        let row = rows.iter().find(|row| row.object == object && row.table == table)?;
+        let row = rows
+            .iter()
+            .find(|row| row.object == object && row.table == table)?;
         let mut values = Vec::with_capacity(columns.len());
         for column in columns {
             // A relationship declared on a joined child may use its parent's
@@ -610,7 +613,9 @@ impl FlushReference {
 
 impl FlushTableRow<'_> {
     fn value(&self, column: &str) -> Option<&Value> {
-        self.columns.iter().position(|name| *name == column)
+        self.columns
+            .iter()
+            .position(|name| *name == column)
             .and_then(|index| self.values.get(index))
     }
 }
@@ -866,6 +871,266 @@ impl InheritedRelationshipSource {
     }
 }
 
+/// Associate database matches with their requested tuples, retaining native
+/// column collation and parameter type inference. Only integer request indices
+/// enter the derived table; every bound key is compared directly to its target
+/// column instead of acquiring a new type/collation in a UNION of parameters.
+#[allow(clippy::result_large_err)]
+fn build_alternate_batch_select(
+    dialect: sqlmodel_core::Dialect,
+    table_name: &str,
+    columns: &[&str],
+    keys: &[Value],
+    inherited: Option<&InheritedRelationshipSource>,
+    first_index: usize,
+    result_alias: &str,
+) -> Result<(String, Vec<Value>), Error> {
+    let related = dialect.quote_identifier("__sqlmodel_related");
+    let requests = dialect.quote_identifier("__sqlmodel_requests");
+    let slot = dialect.quote_identifier("lookup_index");
+    let (from, projection, columns, mut params) = if let Some(source) = inherited {
+        (
+            source.from.clone(),
+            source.projection.join(", "),
+            columns
+                .iter()
+                .map(|column| source.column(column))
+                .collect::<Result<Vec<_>, _>>()?,
+            source.params.clone(),
+        )
+    } else {
+        (
+            format!("{} AS {related}", dialect.quote_table(table_name)),
+            format!("{related}.*"),
+            columns
+                .iter()
+                .map(|column| format!("{related}.{}", dialect.quote_identifier(column)))
+                .collect(),
+            Vec::new(),
+        )
+    };
+    if keys.is_empty() || keys.len() > 500 {
+        return Err(Error::Custom(
+            "alternate relationship lookup requires between 1 and 500 request tuples".into(),
+        ));
+    }
+    let mut indexes = Vec::with_capacity(keys.len());
+    let mut predicates = Vec::with_capacity(keys.len());
+    for (index, key) in keys.iter().enumerate() {
+        let index = first_index + index;
+        indexes.push(format!("SELECT {index} AS {slot}"));
+        let (predicate, bindings) = relationship_batch_predicate(
+            dialect,
+            table_name,
+            &columns,
+            std::slice::from_ref(key),
+            params.len(),
+        )?;
+        predicates.push(format!("({requests}.{slot} = {index} AND {predicate})"));
+        params.extend(bindings);
+    }
+    Ok((
+        format!(
+            "SELECT {projection}, {requests}.{slot} AS {} FROM {from} JOIN ({}) AS {requests} ON {}",
+            dialect.quote_identifier(result_alias),
+            indexes.join(" UNION ALL "),
+            predicates.join(" OR "),
+        ),
+        params,
+    ))
+}
+
+/// Extract a pending model's current lookup tuple, including joined parent
+/// fields. Unset/default values cannot identify an unflushed related object.
+#[allow(clippy::result_large_err)]
+fn model_relationship_value<M: Model>(model: &M, columns: &[&str]) -> Result<Option<Value>, Error> {
+    let row = model.to_row();
+    let parent = model.joined_parent_row().unwrap_or_default();
+    let mut values = Vec::with_capacity(columns.len());
+    for column in columns {
+        let value = row
+            .iter()
+            .chain(&parent)
+            .find(|(name, _)| name == column)
+            .map(|(_, value)| value)
+            .ok_or_else(|| {
+                Error::Custom(format!(
+                    "relationship target {} omitted mapped lookup column {column}",
+                    M::TABLE_NAME
+                ))
+            })?;
+        if matches!(value, Value::Null | Value::Default) {
+            return Ok(None);
+        }
+        values.push(value.clone());
+    }
+    Ok(Some(if values.len() == 1 {
+        values.pop().expect("one lookup value")
+    } else {
+        Value::Array(values)
+    }))
+}
+
+/// Only declared integer columns with integer parameters have the same exact
+/// identity representation before and after a database comparison. Text,
+/// arrays, decimals, missing metadata and explicit SQL overrides need indexed
+/// database matches even when the relationship references the primary key.
+fn relationship_lookup_has_exact_integer_identity<M: Model>(
+    lookup: &RelationshipLookup<M>,
+) -> bool {
+    use sqlmodel_core::SqlType;
+
+    let parent = M::inheritance()
+        .parent_fields_fn
+        .map_or(&[][..], |fields| fields());
+    lookup.is_primary_key()
+        && lookup
+            .columns()
+            .iter()
+            .zip(lookup.values())
+            .all(|(column, value)| {
+                matches!(
+                    value,
+                    Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
+                ) && M::fields()
+                    .iter()
+                    .chain(parent)
+                    .find(|field| field.column_name == *column)
+                    .is_some_and(|field| {
+                        field.sql_type_override.is_none()
+                            && matches!(
+                                field.sql_type,
+                                SqlType::TinyInt
+                                    | SqlType::SmallInt
+                                    | SqlType::Integer
+                                    | SqlType::BigInt
+                            )
+                    })
+            })
+}
+
+/// SQL comparisons against text can change meaning when one parameter is
+/// numeric (notably in MySQL). A stored row is an equality witness only for
+/// compatible parameter domains; integer widths share one exact domain.
+fn relationship_keys_share_parameter_domains(left: &Value, right: &Value) -> bool {
+    let integer = |value: &Value| {
+        matches!(
+            value,
+            Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
+        )
+    };
+    match (left, right) {
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| relationship_keys_share_parameter_domains(left, right))
+        }
+        (left, right) if integer(left) && integer(right) => true,
+        (left, right) => std::mem::discriminant(left) == std::mem::discriminant(right),
+    }
+}
+
+/// A differing integer/UUID component proves two complete tuples cannot alias.
+/// Other SQL domains may coerce, round, pad or collate unequal Rust values, so
+/// only the database can establish their equality when no exact match exists.
+fn relationship_keys_provably_distinct<M: Model>(
+    columns: &[&str],
+    left: &Value,
+    right: &Value,
+) -> bool {
+    use sqlmodel_core::SqlType;
+
+    let (left, right) = if columns.len() == 1 {
+        (std::slice::from_ref(left), std::slice::from_ref(right))
+    } else if let (Value::Array(left), Value::Array(right)) = (left, right) {
+        (left.as_slice(), right.as_slice())
+    } else {
+        return false;
+    };
+    let parent = M::inheritance()
+        .parent_fields_fn
+        .map_or(&[][..], |fields| fields());
+    columns
+        .iter()
+        .zip(left.iter().zip(right))
+        .any(|(column, (left, right))| {
+            let Some(field) = M::fields()
+                .iter()
+                .chain(parent)
+                .find(|field| field.column_name == *column)
+            else {
+                return false;
+            };
+            if field.sql_type_override.is_some() {
+                return false;
+            }
+            match (&field.sql_type, left, right) {
+                (
+                    SqlType::TinyInt | SqlType::SmallInt | SqlType::Integer | SqlType::BigInt,
+                    left,
+                    right,
+                ) => left
+                    .as_i64()
+                    .zip(right.as_i64())
+                    .is_some_and(|(left, right)| left != right),
+                (SqlType::Boolean, Value::Bool(left), Value::Bool(right)) => left != right,
+                (SqlType::Uuid, Value::Uuid(left), Value::Uuid(right)) => left != right,
+                _ => false,
+            }
+        })
+}
+
+#[allow(clippy::result_large_err)]
+fn record_relationship_match(
+    matches: &mut [Option<ObjectKey>],
+    index: usize,
+    key: ObjectKey,
+    table: &str,
+    columns: &[&str],
+) -> Result<(), Error> {
+    if let Some(previous) = matches[index]
+        && previous != key
+    {
+        return Err(Error::Custom(format!(
+            "ambiguous to-one relationship to {table} through {columns:?}: multiple identities match the same lookup"
+        )));
+    }
+    matches[index] = Some(key);
+    Ok(())
+}
+
+#[allow(clippy::result_large_err)]
+fn relationship_batch_capacity(
+    dialect: sqlmodel_core::Dialect,
+    width: usize,
+    reserved_bindings: usize,
+    max_batch_keys: usize,
+) -> Result<usize, Error> {
+    let bindings = match dialect {
+        sqlmodel_core::Dialect::Sqlite => 32_766,
+        _ => usize::from(u16::MAX),
+    };
+    let capacity = bindings
+        .checked_sub(reserved_bindings)
+        .and_then(|available| available.checked_div(width))
+        .map(|capacity| {
+            let capacity = if width == 1 {
+                capacity
+            } else {
+                capacity.min(500)
+            };
+            capacity.min(max_batch_keys)
+        })
+        .filter(|capacity| *capacity > 0);
+    capacity.ok_or_else(|| {
+        Error::Custom(
+            "relationship lookup needs a complete key within the statement bind limit".into(),
+        )
+    })
+}
+
 #[allow(clippy::result_large_err)]
 fn relationship_batch_predicate(
     dialect: sqlmodel_core::Dialect,
@@ -1004,6 +1269,26 @@ impl CollectionBatchKeys {
         if let Some(index) = self.lookup(&key) {
             return index;
         }
+        self.push(key)
+    }
+
+    /// Indexed relationship requests must retain distinct parameter domains.
+    /// SQLite result normalization remains useful for collection matching, but
+    /// merging BOOL/INT or FLOAT/DOUBLE here would replace a caller's binding
+    /// before the database or pending-key domain guard could validate it.
+    fn insert_relationship_lookup(&mut self, key: Value) -> usize {
+        if let Some(index) = self.by_hash.get(&Self::hash(&key)).and_then(|indices| {
+            indices.iter().copied().find(|&index| {
+                relationship_keys_share_parameter_domains(&key, &self.values[index])
+                    && Self::equivalent(&key, &self.values[index])
+            })
+        }) {
+            return index;
+        }
+        self.push(key)
+    }
+
+    fn push(&mut self, key: Value) -> usize {
         let index = self.values.len();
         self.by_hash
             .entry(Self::hash(&key))
@@ -1989,20 +2274,55 @@ impl<C: Connection> Session<C> {
             return Outcome::Ok(None);
         }
 
-        // A locking read must visit the database to acquire the lock. Once
-        // acquired, retain any local edits that are still waiting to flush.
-        if !refresh
-            && self.pending_dirty.contains(&key)
-            && let Some(tracked) = self.identity_map.get(&key)
-        {
-            return Outcome::Ok(tracked.object.downcast_ref::<M>().cloned());
-        }
-
         // Convert row to model
         let obj = match M::from_row(&rows[0]) {
             Ok(obj) => obj,
             Err(e) => return Outcome::Err(e),
         };
+
+        // Native equality can resolve a differently spelled text key (or a
+        // different driver representation) to the same stored identity. Only
+        // the returned primary key owns a Session entry. Recheck its state:
+        // an alias must not overwrite pending edits or resurrect a deletion.
+        let obj_pk_values = obj.primary_key_value();
+        let key = match ObjectKey::try_from_pk::<M>(&obj_pk_values) {
+            Ok(key) => key,
+            Err(error) => return Outcome::Err(error),
+        };
+        if let Some(tracked) = self.identity_map.get(&key) {
+            if tracked.state == ObjectState::Deleted {
+                return if refresh {
+                    Outcome::Err(Error::Custom(
+                        "cannot refresh an object pending deletion; rollback or re-add it first"
+                            .to_string(),
+                    ))
+                } else {
+                    Outcome::Ok(None)
+                };
+            }
+            if refresh && tracked.state == ObjectState::New {
+                return Outcome::Err(Error::Custom(
+                    "flush a pending INSERT before refreshing its row".to_string(),
+                ));
+            }
+            if tracked.state == ObjectState::New
+                && options.with_for_update
+                && !self.config.auto_flush
+            {
+                return Outcome::Err(Error::Custom(
+                    "flush a pending INSERT before locking its row".to_string(),
+                ));
+            }
+            if !refresh
+                && (tracked.state == ObjectState::New
+                    || self.pending_dirty.contains(&key)
+                    || (!options.with_for_update
+                        && !tracked.shared_row_stale
+                        && tracked.state == ObjectState::Persistent))
+            {
+                return Outcome::Ok(tracked.object.downcast_ref::<M>().cloned());
+            }
+        }
 
         // Extract column data from the model while we have the concrete type
         let row_data = obj.to_row();
@@ -2014,7 +2334,6 @@ impl<C: Connection> Session<C> {
 
         // Extract primary key info
         let pk_cols: Vec<&'static str> = M::PRIMARY_KEY.to_vec();
-        let obj_pk_values = obj.primary_key_value();
 
         let tracked = TrackedObject {
             object: Box::new(obj.clone()),
@@ -2042,6 +2361,11 @@ impl<C: Connection> Session<C> {
         self.remember_rollback_snapshot(&key);
         self.identity_map.insert(key, tracked);
         self.rollback_expired_snapshots.remove(&key);
+        if refresh {
+            // refresh() may have received an alias spelling too; retire the
+            // actual object's pending edit only after its reload succeeds.
+            self.pending_dirty.retain(|pending| pending != &key);
+        }
 
         Outcome::Ok(Some(obj))
     }
@@ -2688,7 +3012,9 @@ impl<C: Connection> Session<C> {
                 }
                 // Compare the last acknowledged FK. Pre-delete reference saves
                 // have already advanced this snapshot for children that moved.
-                let snapshot = snapshots.get(key).map(Vec::as_slice)
+                let snapshot = snapshots
+                    .get(key)
+                    .map(Vec::as_slice)
                     .or(child.original_state.as_deref())
                     .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(bytes).ok());
                 let row = snapshot.as_deref().unwrap_or(&child.values);
@@ -2765,26 +3091,18 @@ impl<C: Connection> Session<C> {
         cx: &Cx,
         width: usize,
         reserved_bindings: usize,
+        max_batch_keys: usize,
         keys: &[Value],
         build: impl Fn(&[Value]) -> Result<(String, Vec<Value>), Error>,
     ) -> Outcome<Vec<sqlmodel_core::Row>, Error> {
-        let bindings = match self.connection.dialect() {
-            sqlmodel_core::Dialect::Sqlite => 32_766,
-            _ => usize::from(u16::MAX),
-        };
-        let Some(per_batch) = bindings
-            .checked_sub(reserved_bindings)
-            .and_then(|available| available.checked_div(width))
-            .filter(|count| *count > 0)
-        else {
-            return Outcome::Err(Error::Custom(
-                "relationship lookup needs a complete key within the statement bind limit".into(),
-            ));
-        };
-        let per_batch = if width == 1 {
-            per_batch
-        } else {
-            per_batch.min(500)
+        let per_batch = match relationship_batch_capacity(
+            self.connection.dialect(),
+            width,
+            reserved_bindings,
+            max_batch_keys,
+        ) {
+            Ok(capacity) => capacity,
+            Err(error) => return Outcome::Err(error),
         };
         let mut rows = Vec::new();
         for (index, chunk) in keys.chunks(per_batch).enumerate() {
@@ -2838,12 +3156,19 @@ impl<C: Connection> Session<C> {
         let keys: Vec<_> = self
             .pending_delete
             .iter()
-            .chain(self.pending_dirty.iter().filter(|_| !self.pending_delete.is_empty()))
+            .chain(
+                self.pending_dirty
+                    .iter()
+                    .filter(|_| !self.pending_delete.is_empty()),
+            )
             .filter(|key| self.rollback_expired_snapshots.contains(key))
             .filter(|key| {
-                self.identity_map.get(key).is_some_and(|tracked| matches!(
-                    tracked.state, ObjectState::Deleted | ObjectState::Persistent | ObjectState::Expired
-                ))
+                self.identity_map.get(key).is_some_and(|tracked| {
+                    matches!(
+                        tracked.state,
+                        ObjectState::Deleted | ObjectState::Persistent | ObjectState::Expired
+                    )
+                })
             })
             .copied()
             .collect();
@@ -3118,7 +3443,9 @@ impl<C: Connection> Session<C> {
             return Ok(PreDeleteSaves::default());
         }
         let mut seen = HashSet::new();
-        let objects: Vec<_> = self.pending_dirty.iter()
+        let objects: Vec<_> = self
+            .pending_dirty
+            .iter()
             .chain(&self.pending_new)
             .chain(&self.pending_delete)
             .filter(|key| seen.insert(**key))
@@ -3129,59 +3456,76 @@ impl<C: Connection> Session<C> {
         let mut current = Vec::new();
         let mut references = HashSet::new();
         for (index, (key, tracked)) in objects.iter().enumerate() {
-            let snapshot = locked_snapshots.get(key)
+            let snapshot = locked_snapshots
+                .get(key)
                 .map(Vec::as_slice)
                 .or(tracked.original_state.as_deref());
             tracked.flush_table_rows(index, snapshot, &mut before);
             tracked.flush_table_rows(index, tracked.original_state.as_deref(), &mut original);
             tracked.flush_table_rows(index, None, &mut current);
             for relationship in tracked.relationships {
-                let (child_table, child_columns, parent_table, parent_columns) = match relationship.kind {
-                    sqlmodel_core::RelationshipKind::OneToMany | sqlmodel_core::RelationshipKind::OneToOne
-                        if !relationship.remote_key_cols().is_empty() => (
-                        relationship.related_table,
-                        relationship.remote_key_cols().to_vec(),
-                        tracked.table_name,
-                        if relationship.local_key_cols().is_empty() {
-                            tracked.pk_columns.clone()
-                        } else {
-                            relationship.local_key_cols().to_vec()
-                        },
-                    ),
-                    sqlmodel_core::RelationshipKind::ManyToOne => (
-                        tracked.table_name,
-                        relationship.local_key_cols().to_vec(),
-                        relationship.related_table,
-                        if relationship.remote_key_cols().is_empty() {
-                            let declared = (relationship.related_primary_key_fn)();
-                            if declared.is_empty() {
-                                (relationship.related_fields_fn)().iter()
-                                    .filter(|field| field.primary_key)
-                                    .map(|field| field.column_name).collect()
+                let (child_table, child_columns, parent_table, parent_columns) =
+                    match relationship.kind {
+                        sqlmodel_core::RelationshipKind::OneToMany
+                        | sqlmodel_core::RelationshipKind::OneToOne
+                            if !relationship.remote_key_cols().is_empty() =>
+                        {
+                            (
+                                relationship.related_table,
+                                relationship.remote_key_cols().to_vec(),
+                                tracked.table_name,
+                                if relationship.local_key_cols().is_empty() {
+                                    tracked.pk_columns.clone()
+                                } else {
+                                    relationship.local_key_cols().to_vec()
+                                },
+                            )
+                        }
+                        sqlmodel_core::RelationshipKind::ManyToOne => (
+                            tracked.table_name,
+                            relationship.local_key_cols().to_vec(),
+                            relationship.related_table,
+                            if relationship.remote_key_cols().is_empty() {
+                                let declared = (relationship.related_primary_key_fn)();
+                                if declared.is_empty() {
+                                    (relationship.related_fields_fn)()
+                                        .iter()
+                                        .filter(|field| field.primary_key)
+                                        .map(|field| field.column_name)
+                                        .collect()
+                                } else {
+                                    declared.to_vec()
+                                }
                             } else {
-                                declared.to_vec()
-                            }
-                        } else {
-                            relationship.remote_key_cols().to_vec()
-                        },
-                    ),
-                    _ => continue,
-                };
+                                relationship.remote_key_cols().to_vec()
+                            },
+                        ),
+                        _ => continue,
+                    };
                 if !child_columns.is_empty() && child_columns.len() == parent_columns.len() {
                     references.insert(FlushReference {
-                        child_table, child_columns, parent_table, parent_columns,
+                        child_table,
+                        child_columns,
+                        parent_table,
+                        parent_columns,
                     });
                 }
             }
         }
         for row in &mut current {
             let tracked = objects[row.object].1;
-            let prior = before.iter().find(|prior| prior.object == row.object && prior.table == row.table);
+            let prior = before
+                .iter()
+                .find(|prior| prior.object == row.object && prior.table == row.table);
             // A shared-table writer can change columns the caller never edited.
             // Project the actual result of changed-column UPDATEs onto the
             // freshly locked row before reasoning about its FK dependencies.
-            if tracked.state != ObjectState::Deleted && locked_snapshots.contains_key(&objects[row.object].0) {
-                let baseline = original.iter().find(|previous| previous.object == row.object && previous.table == row.table);
+            if tracked.state != ObjectState::Deleted
+                && locked_snapshots.contains_key(&objects[row.object].0)
+            {
+                let baseline = original
+                    .iter()
+                    .find(|previous| previous.object == row.object && previous.table == row.table);
                 for (index, column) in row.columns.iter().enumerate() {
                     if row.values.get(index) == baseline.and_then(|previous| previous.value(column))
                         && let Some(stored) = prior.and_then(|previous| previous.value(column))
@@ -3191,7 +3535,9 @@ impl<C: Connection> Session<C> {
                 }
             }
             for field in row.fields {
-                if let Some((table, column)) = field.foreign_key.and_then(|key| key.rsplit_once('.')) {
+                if let Some((table, column)) =
+                    field.foreign_key.and_then(|key| key.rsplit_once('.'))
+                {
                     references.insert(FlushReference {
                         child_table: row.table,
                         child_columns: vec![field.column_name],
@@ -3199,14 +3545,19 @@ impl<C: Connection> Session<C> {
                         parent_columns: vec![column],
                     });
                 }
-                let Some(index) = row.columns.iter().position(|column| *column == field.column_name) else {
+                let Some(index) = row
+                    .columns
+                    .iter()
+                    .position(|column| *column == field.column_name)
+                else {
                     continue;
                 };
                 // Plan the values SQL can actually write. Skipped columns
                 // cannot establish a new dependency or rescue a deleted child.
                 if tracked.state == ObjectState::New && (field.skip_insert || field.computed) {
                     row.values.to_mut()[index] = Value::Default;
-                } else if tracked.state != ObjectState::New && field.skip_update
+                } else if tracked.state != ObjectState::New
+                    && field.skip_update
                     && let Some(value) = prior.and_then(|prior| prior.value(field.column_name))
                 {
                     row.values.to_mut()[index] = value.clone();
@@ -3214,16 +3565,23 @@ impl<C: Connection> Session<C> {
             }
         }
         references.extend(cascade_targets.keys().cloned());
-        let removed: HashSet<_> = objects.iter().enumerate().filter_map(|(index, (_, tracked))| {
-            let deleted_through_another_view = objects.iter().enumerate().any(|(other, (_, candidate))| {
-                candidate.state == ObjectState::Deleted
-                    && candidate.same_primary_key(tracked)
-                    && current.iter().filter(|row| row.object == index).any(|row| {
-                        current.iter().any(|other_row| other_row.object == other && other_row.table == row.table)
-                    })
-            });
-            deleted_through_another_view.then_some(index)
-        }).collect();
+        let removed: HashSet<_> = objects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, tracked))| {
+                let deleted_through_another_view =
+                    objects.iter().enumerate().any(|(other, (_, candidate))| {
+                        candidate.state == ObjectState::Deleted
+                            && candidate.same_primary_key(tracked)
+                            && current.iter().filter(|row| row.object == index).any(|row| {
+                                current.iter().any(|other_row| {
+                                    other_row.object == other && other_row.table == row.table
+                                })
+                            })
+                    });
+                deleted_through_another_view.then_some(index)
+            })
+            .collect();
         let mut updates = HashSet::new();
         let mut still_referenced = HashSet::new();
         let mut prerequisites = vec![HashSet::new(); objects.len()];
@@ -3236,33 +3594,62 @@ impl<C: Connection> Session<C> {
             }
             let mut inserts: HashMap<u64, Vec<(usize, Value)>> = HashMap::new();
             for (index, (_, tracked)) in objects.iter().enumerate() {
-                let rows = if tracked.state == ObjectState::Deleted { &before } else { &current };
+                let rows = if tracked.state == ObjectState::Deleted {
+                    &before
+                } else {
+                    &current
+                };
                 let Some(tuple) = FlushReference::tuple(
-                    rows, index, reference.parent_table, &reference.parent_columns,
-                ) else { continue };
+                    rows,
+                    index,
+                    reference.parent_table,
+                    &reference.parent_columns,
+                ) else {
+                    continue;
+                };
                 if tracked.state == ObjectState::Deleted {
                     deleted.insert(tuple);
                 } else if tracked.state == ObjectState::New {
-                    inserts.entry(CollectionBatchKeys::hash(&tuple)).or_default().push((index, tuple));
+                    inserts
+                        .entry(CollectionBatchKeys::hash(&tuple))
+                        .or_default()
+                        .push((index, tuple));
                 }
             }
             for (index, (key, tracked)) in objects.iter().enumerate() {
-                if !matches!(tracked.state, ObjectState::New | ObjectState::Persistent | ObjectState::Expired) {
+                if !matches!(
+                    tracked.state,
+                    ObjectState::New | ObjectState::Persistent | ObjectState::Expired
+                ) {
                     continue;
                 }
                 let next = FlushReference::tuple(
-                    &current, index, reference.child_table, &reference.child_columns,
+                    &current,
+                    index,
+                    reference.child_table,
+                    &reference.child_columns,
                 );
-                if next.as_ref().is_some_and(|tuple| deleted.lookup(tuple).is_some()) {
+                if next
+                    .as_ref()
+                    .is_some_and(|tuple| deleted.lookup(tuple).is_some())
+                {
                     still_referenced.insert(index);
                 }
-                if self.pending_dirty.contains(key) && !removed.contains(&index)
+                if self.pending_dirty.contains(key)
+                    && !removed.contains(&index)
                     && let Some(previous) = FlushReference::tuple(
-                        &before, index, reference.child_table, &reference.child_columns,
+                        &before,
+                        index,
+                        reference.child_table,
+                        &reference.child_columns,
                     )
                     && deleted.lookup(&previous).is_some()
-                    && !next.as_ref().is_some_and(|next| CollectionBatchKeys::equivalent(&previous, next))
-                    && !next.as_ref().is_some_and(|next| deleted.lookup(next).is_some())
+                    && !next
+                        .as_ref()
+                        .is_some_and(|next| CollectionBatchKeys::equivalent(&previous, next))
+                    && !next
+                        .as_ref()
+                        .is_some_and(|next| deleted.lookup(next).is_some())
                 {
                     updates.insert(index);
                 }
@@ -3287,8 +3674,14 @@ impl<C: Connection> Session<C> {
                 }
             }
         }
-        let mut insert_indices: Vec<_> = (0..objects.len()).filter(|index| needed.contains(index)).collect();
-        let positions: HashMap<_, _> = insert_indices.iter().enumerate().map(|(position, index)| (*index, position)).collect();
+        let mut insert_indices: Vec<_> = (0..objects.len())
+            .filter(|index| needed.contains(index))
+            .collect();
+        let positions: HashMap<_, _> = insert_indices
+            .iter()
+            .enumerate()
+            .map(|(position, index)| (*index, position))
+            .collect();
         let mut outgoing = vec![Vec::new(); insert_indices.len()];
         for child in &insert_indices {
             for parent in &prerequisites[*child] {
@@ -3297,30 +3690,58 @@ impl<C: Connection> Session<C> {
                 }
             }
         }
-        let tables: Vec<_> = insert_indices.iter().map(|index| objects[*index].1.table_name).collect();
+        let tables: Vec<_> = insert_indices
+            .iter()
+            .map(|index| objects[*index].1.table_name)
+            .collect();
         if let Ok(ranks) = flush::dependency_ranks(&tables, &outgoing) {
             insert_indices.sort_by_key(|index| ranks[positions[index]]);
         }
-        let insert_keys = insert_indices.into_iter().map(|index| objects[index].0).collect();
-        let update_keys = objects.iter().enumerate()
+        let insert_keys = insert_indices
+            .into_iter()
+            .map(|index| objects[index].0)
+            .collect();
+        let update_keys = objects
+            .iter()
+            .enumerate()
             .filter(|(index, _)| updates.contains(index))
-            .map(|(_, (key, _))| *key).collect();
+            .map(|(_, (key, _))| *key)
+            .collect();
         let mut snapshots = HashMap::new();
         for index in updates {
             let (key, tracked) = objects[index];
-            let Some(row) = current.iter().find(|row| row.object == index && row.table == tracked.table_name) else {
+            let Some(row) = current
+                .iter()
+                .find(|row| row.object == index && row.table == tracked.table_name)
+            else {
                 continue;
             };
-            let parent = tracked.inheritance.parent
+            let parent = tracked
+                .inheritance
+                .parent
                 .filter(|_| tracked.inheritance.strategy.requires_join())
-                .and_then(|table| current.iter().find(|row| row.object == index && row.table == table))
-                .map(|row| row.columns.iter().copied().zip(row.values.iter().cloned()).collect::<Vec<_>>());
+                .and_then(|table| {
+                    current
+                        .iter()
+                        .find(|row| row.object == index && row.table == table)
+                })
+                .map(|row| {
+                    row.columns
+                        .iter()
+                        .copied()
+                        .zip(row.values.iter().cloned())
+                        .collect::<Vec<_>>()
+                });
             let snapshot = snapshot_values(&row.values, parent.as_deref()).map_err(|error| {
                 Error::Custom(format!("cannot snapshot a reference save: {error}"))
             })?;
             snapshots.insert(key, snapshot);
         }
-        Ok(PreDeleteSaves { inserts: insert_keys, updates: update_keys, snapshots })
+        Ok(PreDeleteSaves {
+            inserts: insert_keys,
+            updates: update_keys,
+            snapshots,
+        })
     }
 
     async fn flush_inserts(&mut self, cx: &Cx, inserts: &[ObjectKey]) -> Outcome<(), Error> {
@@ -3791,13 +4212,19 @@ impl<C: Connection> Session<C> {
         // row while the transaction owns its lock before choosing early saves.
         if !self.pending_delete.is_empty() {
             for key in &self.pending_dirty {
-                let Some(tracked) = self.identity_map.get(key).filter(|row| row.shared_row_stale) else {
+                let Some(tracked) = self
+                    .identity_map
+                    .get(key)
+                    .filter(|row| row.shared_row_stale)
+                else {
                     continue;
                 };
                 if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                     return outcome;
                 }
-                if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
+                if let Some(error) =
+                    arm_flush_write(self.in_transaction, &mut self.rollback_required)
+                {
                     return Outcome::Err(error);
                 }
                 let (mut sql, params) = (tracked.snapshot_query)(dialect, &tracked.pk_values);
@@ -3812,7 +4239,9 @@ impl<C: Connection> Session<C> {
                 };
                 if let Some(row) = rows.first() {
                     match (tracked.snapshot_row)(row) {
-                        Ok(snapshot) => { locked_snapshots.insert(*key, snapshot); }
+                        Ok(snapshot) => {
+                            locked_snapshots.insert(*key, snapshot);
+                        }
                         Err(error) => return Outcome::Err(error),
                     }
                 }
@@ -3925,12 +4354,15 @@ impl<C: Connection> Session<C> {
                         } else {
                             rel.local_key_cols().to_vec()
                         };
-                        cascade_targets.entry(FlushReference {
-                            child_table: rel.related_table,
-                            child_columns: target_columns.to_vec(),
-                            parent_table: tracked.table_name,
-                            parent_columns,
-                        }).or_default().insert(Value::Array(source.clone()));
+                        cascade_targets
+                            .entry(FlushReference {
+                                child_table: rel.related_table,
+                                child_columns: target_columns.to_vec(),
+                                parent_table: tracked.table_name,
+                                parent_columns,
+                            })
+                            .or_default()
+                            .insert(Value::Array(source.clone()));
                         // With passive_deletes, the DB will delete children when the parent is deleted.
                         // Orphan tracking for Passive is handled after the parent delete succeeds.
                         if matches!(rel.passive_deletes, sqlmodel_core::PassiveDeletes::Passive) {
@@ -4781,10 +5213,10 @@ impl<C: Connection> Session<C> {
             return Outcome::Ok(lazy.get().is_some());
         }
 
-        // Validate declared remote columns before issuing SQL. Composite FK
-        // components may need reordering to the related model's PK order.
-        let fk = match lazy.lookup_primary_key() {
-            Ok(Some(fk)) => fk,
+        // Keep the declared related columns with their values; an alternate
+        // key is never an identity-map key until its database row is resolved.
+        let lookup = match lazy.lookup() {
+            Ok(Some(lookup)) => lookup,
             Ok(None) => {
                 let _ = lazy.set_loaded(None);
                 return Outcome::Ok(false);
@@ -4792,7 +5224,7 @@ impl<C: Connection> Session<C> {
             Err(error) => return Outcome::Err(error),
         };
 
-        let obj = match <Self as LazyLoader<T>>::get(self, cx, fk).await {
+        let obj = match <Self as LazyLoader<T>>::get_by_lookup(self, cx, lookup).await {
             Outcome::Ok(obj) => obj,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -4818,8 +5250,9 @@ impl<C: Connection> Session<C> {
     /// are updated. A malformed row returns its error and preserves existing state.
     /// Large loads use several SELECTs. Their database visibility follows the
     /// current transaction's isolation level.
-    /// Composite foreign keys match complete tuples in the related model's
-    /// primary-key order; a partial NULL tuple is an empty relationship.
+    /// Composite foreign keys match complete tuples; a partial NULL tuple is
+    /// an empty relationship. Alternate-key mappings use the declared related
+    /// columns and reject ambiguous matches before publishing any result.
     ///
     /// # Example
     ///
@@ -4852,34 +5285,61 @@ impl<C: Connection> Session<C> {
     {
         // A batch load is one load however many objects it covers.
         self.record_lazy_load(P::TABLE_NAME, T::TABLE_NAME);
-        // Collect all FK values that need loading
-        let mut fk_values = CollectionBatchKeys::default();
-        let mut load_keys: Vec<(usize, Option<ObjectKey>)> = Vec::new();
-
-        for (idx, obj) in objects.iter().enumerate() {
-            let lazy = accessor(obj);
-            if !lazy.is_loaded() {
-                let key = match lazy.lookup_primary_key() {
-                    Ok(key) => key,
-                    Err(error) => return Outcome::Err(error),
-                };
-                let object_key = if let Some(key) = &key {
-                    let values = match key {
-                        Value::Array(values) if T::PRIMARY_KEY.len() > 1 => values.as_slice(),
-                        key => std::slice::from_ref(key),
-                    };
-                    match ObjectKey::try_from_pk::<T>(values) {
-                        Ok(key) => Some(key),
-                        Err(error) => return Outcome::Err(error),
-                    }
+        let mut requests = Vec::new();
+        let mut positions = Vec::new();
+        let mut needs_database_matches = false;
+        for (index, object) in objects.iter().enumerate() {
+            let lazy = accessor(object);
+            if lazy.is_loaded() {
+                continue;
+            }
+            let lookup = match lazy.lookup() {
+                Ok(lookup) => lookup,
+                Err(error) => return Outcome::Err(error),
+            };
+            positions.push((index, lookup.is_some()));
+            if let Some(lookup) = lookup {
+                needs_database_matches |= !relationship_lookup_has_exact_integer_identity(&lookup);
+                requests.push(lookup);
+            }
+        }
+        if needs_database_matches {
+            let results = match self.load_relationship_lookups::<T>(cx, &requests).await {
+                Outcome::Ok(results) => results,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+            let mut results = results.into_iter();
+            let mut loaded_count = 0;
+            for (index, has_lookup) in positions {
+                let result = if has_lookup {
+                    results.next().expect("one result per validated lookup")
                 } else {
                     None
                 };
-                if let Some(fk) = key {
-                    fk_values.insert(fk);
-                }
-                load_keys.push((idx, object_key));
+                loaded_count += usize::from(result.is_some());
+                let _ = accessor(&objects[index]).set_loaded(result);
             }
+            return Outcome::Ok(loaded_count);
+        }
+        // Collect all FK values that need loading
+        let mut fk_values = CollectionBatchKeys::default();
+        let mut load_keys: Vec<(usize, Option<ObjectKey>)> = Vec::new();
+        let mut requests = requests.into_iter();
+        for (index, has_lookup) in positions {
+            let object_key = if has_lookup {
+                let lookup = requests.next().expect("one value per validated lookup");
+                let key = match ObjectKey::try_from_pk::<T>(lookup.values()) {
+                    Ok(key) => key,
+                    Err(error) => return Outcome::Err(error),
+                };
+                fk_values.insert(lookup.into_value());
+                Some(key)
+            } else {
+                None
+            };
+            load_keys.push((index, object_key));
         }
 
         let fk_count = fk_values.values.len();
@@ -4910,6 +5370,7 @@ impl<C: Connection> Session<C> {
                 cx,
                 T::PRIMARY_KEY.len(),
                 reserved,
+                usize::MAX,
                 &fk_values.values,
                 |keys| match &inherited {
                     Some(source) => {
@@ -5024,6 +5485,343 @@ impl<C: Connection> Session<C> {
         tracing::debug!(loaded_count = loaded_count, "Batch load complete");
 
         Outcome::Ok(loaded_count)
+    }
+
+    /// Resolve all requested column tuples before publishing any Session
+    /// identity. A returned request index preserves database equality semantics
+    /// (including case-insensitive collations) without a Rust-side key guess.
+    async fn load_relationship_lookups<T>(
+        &mut self,
+        cx: &Cx,
+        lookups: &[RelationshipLookup<T>],
+    ) -> Outcome<Vec<Option<T>>, Error>
+    where
+        T: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
+    {
+        struct Group {
+            columns: &'static [&'static str],
+            keys: CollectionBatchKeys,
+            requested_count: usize,
+            statement_capacity: usize,
+        }
+        let mut groups: Vec<Group> = Vec::new();
+        let mut requests = Vec::with_capacity(lookups.len());
+        for lookup in lookups {
+            let group = groups
+                .iter()
+                .position(|group| group.columns == lookup.columns())
+                .unwrap_or_else(|| {
+                    groups.push(Group {
+                        columns: lookup.columns(),
+                        keys: CollectionBatchKeys::default(),
+                        requested_count: 0,
+                        statement_capacity: 0,
+                    });
+                    groups.len() - 1
+                });
+            let key = groups[group]
+                .keys
+                .insert_relationship_lookup(lookup.clone().into_value());
+            requests.push((group, key));
+        }
+        if groups.is_empty() {
+            return Outcome::Ok(Vec::new());
+        }
+        for group in &mut groups {
+            group.requested_count = group.keys.values.len();
+        }
+
+        let dialect = self.connection.dialect();
+        let inherited = match InheritedRelationshipSource::for_model::<T>(dialect) {
+            Ok(source) => source,
+            Err(error) => return Outcome::Err(error),
+        };
+        let reserved = inherited.as_ref().map_or(0, |source| source.params.len());
+        let mut result_alias = collection_parent_alias::<T>("__sqlmodel_lookup_index".into());
+        while inherited.as_ref().is_some_and(|source| {
+            let expression = format!(
+                "{}.{}",
+                dialect.quote_identifier("__sqlmodel_related"),
+                dialect.quote_identifier(&result_alias)
+            );
+            source
+                .projection
+                .iter()
+                .any(|column| column.eq_ignore_ascii_case(&expression))
+        }) {
+            result_alias.push('_');
+        }
+
+        // Validate every source/mapping before an optional autoflush can write.
+        // Capture pending identities afterwards: a generated-ID flush replaces
+        // transient ObjectKeys and must never leave stale local aliases here.
+        for group in &mut groups {
+            group.statement_capacity =
+                match relationship_batch_capacity(dialect, group.columns.len(), reserved, 500) {
+                    Ok(capacity) => capacity,
+                    Err(error) => return Outcome::Err(error),
+                };
+            if let Err(error) = build_alternate_batch_select(
+                dialect,
+                T::TABLE_NAME,
+                group.columns,
+                &group.keys.values[..1],
+                inherited.as_ref(),
+                0,
+                &result_alias,
+            ) {
+                return Outcome::Err(error);
+            }
+        }
+        match self.flush_before_query(cx).await {
+            Outcome::Ok(()) => {}
+            failure => return failure.map(|()| Vec::new()),
+        }
+        let mut pending = HashMap::new();
+        for (key, tracked) in &self.identity_map {
+            if tracked.state == ObjectState::Deleted
+                || !(tracked.state == ObjectState::New || self.pending_dirty.contains(key))
+            {
+                continue;
+            }
+            let Some(local) = tracked.object.downcast_ref::<T>() else {
+                continue;
+            };
+            let mut probes = Vec::with_capacity(groups.len());
+            for group in &mut groups {
+                let value = match model_relationship_value(local, group.columns) {
+                    Ok(value) => value,
+                    Err(error) => return Outcome::Err(error),
+                };
+                probes.push(value.map(|value| group.keys.insert_relationship_lookup(value)));
+            }
+            pending.insert(*key, (local.clone(), probes));
+        }
+
+        // A request and local probe can use a native equality witness only in
+        // the same SQL statement and parameter domain. Across READ COMMITTED
+        // statements one PK can name different row versions, while MySQL
+        // changes text/numeric comparison rules with the parameter's type.
+        for (_, probes) in pending.values() {
+            for (group_index, group) in groups.iter().enumerate() {
+                let Some(probe) = probes[group_index] else {
+                    continue;
+                };
+                for index in 0..group.requested_count {
+                    if probe == index
+                        || relationship_keys_provably_distinct::<T>(
+                            group.columns,
+                            &group.keys.values[index],
+                            &group.keys.values[probe],
+                        )
+                    {
+                        continue;
+                    }
+                    let reason = if !relationship_keys_share_parameter_domains(
+                        &group.keys.values[index],
+                        &group.keys.values[probe],
+                    ) {
+                        Some("mixed parameter domains")
+                    } else if index / group.statement_capacity != probe / group.statement_capacity {
+                        Some("separate database statements")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        return Outcome::Err(Error::Custom(format!(
+                            "cannot compare unflushed relationship keys for {} through {:?} across {reason}; flush pending changes before loading this relationship",
+                            T::TABLE_NAME,
+                            group.columns,
+                        )));
+                    }
+                }
+            }
+        }
+
+        let mut batches = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let rows = match self
+                .query_relationship_batches(
+                    cx,
+                    group.columns.len(),
+                    reserved,
+                    500,
+                    &group.keys.values,
+                    |keys| {
+                        // Use the borrowed chunk position, not value equality:
+                        // SQL may accept non-reflexive Rust values such as NaN.
+                        let first = group
+                            .keys
+                            .values
+                            .iter()
+                            .position(|key| std::ptr::eq(key, &keys[0]))
+                            .expect("batch borrows requested keys");
+                        build_alternate_batch_select(
+                            dialect,
+                            T::TABLE_NAME,
+                            group.columns,
+                            keys,
+                            inherited.as_ref(),
+                            first,
+                            &result_alias,
+                        )
+                    },
+                )
+                .await
+            {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+            batches.push(rows);
+        }
+
+        // Probe tuples use the same typed comparisons as owner tuples. A stored
+        // PK shared by two result sets witnesses native SQL equality, including
+        // collations. Probe-only rows are never enrolled in the Session.
+        let mut database_matches: Vec<Vec<HashSet<ObjectKey>>> = groups
+            .iter()
+            .map(|group| vec![HashSet::new(); group.keys.values.len()])
+            .collect();
+        let mut hydrated = Vec::new();
+        for (group_index, (group, rows)) in groups.iter().zip(&batches).enumerate() {
+            for row in rows {
+                let index = match row.get_named::<i64>(&result_alias) {
+                    Ok(index) => match usize::try_from(index) {
+                        Ok(index) if index < group.keys.values.len() => index,
+                        _ => {
+                            return Outcome::Err(Error::Custom(
+                                "relationship query returned an invalid request index".into(),
+                            ));
+                        }
+                    },
+                    Err(error) => return Outcome::Err(error),
+                };
+                let model = match T::from_row(row) {
+                    Ok(model) => model,
+                    Err(error) => return Outcome::Err(error),
+                };
+                let pk_values = model.primary_key_value();
+                let key = match ObjectKey::try_from_pk::<T>(&pk_values) {
+                    Ok(key) => key,
+                    Err(error) => return Outcome::Err(error),
+                };
+                database_matches[group_index][index].insert(key);
+                if index < group.requested_count {
+                    hydrated.push((group_index, index, key, model, pk_values));
+                }
+            }
+        }
+
+        let mut matches: Vec<Vec<Option<ObjectKey>>> = groups
+            .iter()
+            .map(|group| vec![None; group.requested_count])
+            .collect();
+        // The final bool marks a clean database row eligible for enrollment.
+        // Pending objects keep their existing state, insertion token and journal.
+        let mut staged: HashMap<ObjectKey, (T, Vec<Value>, bool)> = HashMap::new();
+        for (group_index, index, key, model, pk_values) in hydrated {
+            if self
+                .identity_map
+                .get(&key)
+                .is_some_and(|tracked| tracked.state == ObjectState::Deleted)
+            {
+                continue;
+            }
+            let (candidate, refresh) = if let Some((local, probes)) = pending.get(&key) {
+                // A key move leaves the old membership, except when the new
+                // spelling still matches this stored row under its collation.
+                let Some(probe) = probes[group_index] else {
+                    continue;
+                };
+                let group = &groups[group_index];
+                if (probe != index
+                    && relationship_keys_provably_distinct::<T>(
+                        group.columns,
+                        &group.keys.values[index],
+                        &group.keys.values[probe],
+                    ))
+                    || !database_matches[group_index][probe].contains(&key)
+                {
+                    continue;
+                }
+                (local.clone(), false)
+            } else {
+                (model, true)
+            };
+            if let Err(error) = record_relationship_match(
+                &mut matches[group_index],
+                index,
+                key,
+                T::TABLE_NAME,
+                groups[group_index].columns,
+            ) {
+                return Outcome::Err(error);
+            }
+            staged.insert(key, (candidate, pk_values, refresh));
+        }
+
+        // Include unflushed INSERTs/key moves and detect collisions against
+        // survivors before publishing any validated database prefix or cache.
+        for (key, (local, probes)) in &pending {
+            for (group_index, group) in groups.iter().enumerate() {
+                let Some(probe) = probes[group_index] else {
+                    continue;
+                };
+                let probe_matches = &database_matches[group_index][probe];
+                for index in 0..group.requested_count {
+                    if probe != index
+                        && relationship_keys_provably_distinct::<T>(
+                            group.columns,
+                            &group.keys.values[index],
+                            &group.keys.values[probe],
+                        )
+                    {
+                        continue;
+                    }
+                    let requested_matches = &database_matches[group_index][index];
+                    if probe != index && requested_matches.is_disjoint(probe_matches) {
+                        if !requested_matches.is_empty() || !probe_matches.is_empty() {
+                            continue;
+                        }
+                        // No stored equality-class representative exists, so
+                        // guessing Rust string/decimal equality could omit a
+                        // pending row or hide a native-collation collision.
+                        return Outcome::Err(Error::Custom(format!(
+                            "cannot resolve unflushed relationship keys for {} through {:?} without database equality evidence; flush pending changes before loading this relationship",
+                            T::TABLE_NAME,
+                            group.columns,
+                        )));
+                    }
+                    if let Err(error) = record_relationship_match(
+                        &mut matches[group_index],
+                        index,
+                        *key,
+                        T::TABLE_NAME,
+                        group.columns,
+                    ) {
+                        return Outcome::Err(error);
+                    }
+                    staged.insert(*key, (local.clone(), local.primary_key_value(), false));
+                }
+            }
+        }
+
+        let results = requests
+            .into_iter()
+            .map(|(group, index)| {
+                matches[group][index]
+                    .and_then(|key| staged.get(&key))
+                    .map(|(model, _, _)| model.clone())
+            })
+            .collect();
+        for (key, (model, pk_values, refresh)) in staged {
+            if refresh {
+                self.track_collection_child(&model, key, pk_values);
+            }
+        }
+        Outcome::Ok(results)
     }
 
     /// Publish a fully validated database child without losing its insertion
@@ -5257,6 +6055,7 @@ impl<C: Connection> Session<C> {
                     cx,
                     link_columns.len(),
                     source_params.len(),
+                    usize::MAX,
                     &keys.values,
                     |chunk| {
                         let (predicate, bindings) = relationship_batch_predicate(
@@ -5501,8 +6300,13 @@ impl<C: Connection> Session<C> {
         };
         let reserved = inherited.as_ref().map_or(0, |source| source.params.len());
         let rows = match self
-            .query_relationship_batches(cx, columns.len(), reserved, &keys.values, |chunk| {
-                match &inherited {
+            .query_relationship_batches(
+                cx,
+                columns.len(),
+                reserved,
+                usize::MAX,
+                &keys.values,
+                |chunk| match &inherited {
                     Some(source) => {
                         source.batch_select(dialect, Child::TABLE_NAME, &columns, chunk, &aliases)
                     }
@@ -5513,8 +6317,8 @@ impl<C: Connection> Session<C> {
                         chunk,
                         &aliases,
                     ),
-                }
-            })
+                },
+            )
             .await
         {
             Outcome::Ok(rows) => rows,
@@ -6500,6 +7304,19 @@ where
             value => Session::get(self, cx, value).await,
         }
     }
+
+    async fn get_by_lookup(
+        &mut self,
+        cx: &Cx,
+        lookup: RelationshipLookup<M>,
+    ) -> Outcome<Option<M>, Error> {
+        if lookup.is_primary_key() {
+            return <Self as LazyLoader<M>>::get(self, cx, lookup.into_value()).await;
+        }
+        self.load_relationship_lookups::<M>(cx, &[lookup])
+            .await
+            .map(|mut results| results.pop().flatten())
+    }
 }
 
 /// Debug information about session state.
@@ -6598,7 +7415,12 @@ mod tests {
         const PRIMARY_KEY: &'static [&'static str] = &["id"];
 
         fn fields() -> &'static [sqlmodel_core::FieldInfo] {
-            &[]
+            &[
+                sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
+                    .primary_key(true),
+                sqlmodel_core::FieldInfo::new("name", "name", sqlmodel_core::SqlType::Text)
+                    .unique(true),
+            ]
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {
@@ -7216,6 +8038,206 @@ mod tests {
         assert_eq!(session.pending_new_count(), 3);
     }
 
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct CollatedIdentity {
+        id: String,
+        name: String,
+    }
+
+    impl Model for CollatedIdentity {
+        const TABLE_NAME: &'static str = "collated_identities";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            static FIELDS: &[sqlmodel_core::FieldInfo] = &[
+                sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::Text)
+                    .primary_key(true),
+                sqlmodel_core::FieldInfo::new("name", "name", sqlmodel_core::SqlType::Text),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("id", self.id.clone().into()),
+                ("name", self.name.clone().into()),
+            ]
+        }
+
+        fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self {
+                id: row.get_named("id")?,
+                name: row.get_named("name")?,
+            })
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![self.id.clone().into()]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    fn collated_identity_row(name: &str) -> Row {
+        Row::new(
+            vec!["id".into(), "name".into()],
+            vec!["Alpha".into(), name.into()],
+        )
+    }
+
+    #[test]
+    fn primary_key_aliases_share_actual_identity_and_preserve_pending_state() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        rt.block_on(async {
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![collated_identity_row("stored")]));
+            let mut model = unwrap_outcome(session.get::<CollatedIdentity>(&cx, "ALPHA").await).unwrap();
+            assert_eq!(model.id, "Alpha");
+            assert!(session.contains(&model));
+            assert_eq!(session.tracked_count(), 1);
+            assert!(!session.identity_map.contains_key(&ObjectKey::from_pk::<CollatedIdentity>(&["ALPHA".into()])));
+
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![collated_identity_row("external change")]));
+            assert_eq!(unwrap_outcome(session.get::<CollatedIdentity>(&cx, "alpha").await), Some(model.clone()));
+            assert_eq!(unwrap_outcome(session.get::<CollatedIdentity>(&cx, "Alpha").await), Some(model.clone()));
+            assert_eq!(state.lock().unwrap().query_calls, 2, "stored-key cache is reused");
+
+            model.name = "pending edit".into();
+            session.mark_dirty(&model);
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![collated_identity_row("stored")]));
+            assert_eq!(unwrap_outcome(session.get_with_options::<CollatedIdentity>(
+                &cx, &["aLpHa".into()], &GetOptions::new().with_for_update(true),
+            ).await), Some(model.clone()));
+            assert!(session.in_transaction());
+            assert_eq!(session.pending_dirty_count(), 1);
+            assert_eq!(session.tracked_count(), 1);
+            assert!(state.lock().unwrap().last_sql.as_ref().unwrap().ends_with("FOR UPDATE"));
+
+            session.delete(&model);
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![collated_identity_row("stored")]));
+            assert!(unwrap_outcome(session.get::<CollatedIdentity>(&cx, "ALPHA").await).is_none());
+            let alias = CollatedIdentity { id: "ALPHA".into(), name: String::new() };
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![collated_identity_row("stored")]));
+            assert!(matches!(session.refresh(&cx, &alias).await, Outcome::Err(Error::Custom(message)) if message.contains("pending deletion")));
+            assert_eq!(session.pending_delete_count(), 1);
+            assert_eq!(session.tracked_count(), 1);
+        });
+    }
+
+    #[test]
+    fn primary_key_alias_refresh_uses_actual_journal_and_clears_only_successful_edits() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        rt.block_on(async {
+            state.lock().unwrap().query_outcome =
+                Some(Outcome::Ok(vec![collated_identity_row("before")]));
+            let before =
+                unwrap_outcome(session.get::<CollatedIdentity>(&cx, "Alpha").await).unwrap();
+            unwrap_outcome(session.begin(&cx).await);
+            session.expire(&before, None);
+            state.lock().unwrap().query_outcome =
+                Some(Outcome::Ok(vec![collated_identity_row("expired reload")]));
+            let mut model =
+                unwrap_outcome(session.get::<CollatedIdentity>(&cx, "ALPHA").await).unwrap();
+            assert_eq!(model.name, "expired reload");
+            assert!(!session.is_expired(&model));
+            assert_eq!(session.rollback_snapshots.len(), 1);
+            model.name = "pending".into();
+            session.mark_dirty(&model);
+            let alias = CollatedIdentity {
+                id: "alpha".into(),
+                name: String::new(),
+            };
+
+            for outcome in [
+                Outcome::Err(Error::Custom("query failed".into())),
+                Outcome::Cancelled(CancelReason::user("cancelled alias refresh")),
+                Outcome::Panicked(asupersync::types::PanicPayload::new("alias query panicked")),
+                Outcome::Ok(vec![Row::new(
+                    vec!["id".into(), "name".into()],
+                    vec![Value::Null, "invalid".into()],
+                )]),
+            ] {
+                state.lock().unwrap().query_outcome = Some(outcome);
+                assert!(!session.refresh(&cx, &alias).await.is_ok());
+                assert_eq!(
+                    session.tracked::<CollatedIdentity>(&ObjectKey::from_model(&model)),
+                    Some(model.clone())
+                );
+                assert_eq!(session.pending_dirty_count(), 1);
+                assert_eq!(session.tracked_count(), 1);
+            }
+            state.lock().unwrap().stall_query = true;
+            {
+                let mut refresh = Box::pin(session.refresh(&cx, &alias));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(refresh.as_mut().poll(&mut context).is_pending());
+            }
+            state.lock().unwrap().stall_query = false;
+            assert_eq!(session.pending_dirty_count(), 1);
+            assert_eq!(
+                session.tracked::<CollatedIdentity>(&ObjectKey::from_model(&model)),
+                Some(model)
+            );
+
+            state.lock().unwrap().query_outcome =
+                Some(Outcome::Ok(vec![collated_identity_row("explicit refresh")]));
+            let refreshed = unwrap_outcome(session.refresh(&cx, &alias).await).unwrap();
+            assert_eq!(refreshed.id, "Alpha");
+            assert_eq!(refreshed.name, "explicit refresh");
+            assert_eq!(session.pending_dirty_count(), 0);
+            assert_eq!(session.tracked_count(), 1);
+            assert_eq!(session.rollback_snapshots.len(), 1);
+            unwrap_outcome(session.rollback(&cx).await);
+            session.add(&before);
+            assert_eq!(
+                session.pending_dirty_count(),
+                0,
+                "rollback retained the original stored-key snapshot"
+            );
+            session.add(&refreshed);
+            assert_eq!(session.pending_dirty_count(), 1);
+        });
+    }
+
+    #[test]
+    fn primary_key_aliases_preserve_new_objects_and_reject_incomplete_returned_keys() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        rt.block_on(async {
+            let new = CollatedIdentity { id: "Alpha".into(), name: "unflushed".into() };
+            let token = session.add(&new);
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![collated_identity_row("stored")]));
+            assert_eq!(unwrap_outcome(session.get::<CollatedIdentity>(&cx, "ALPHA").await), Some(new.clone()));
+            assert_eq!(session.tracked::<CollatedIdentity>(&token), Some(new.clone()));
+            assert_eq!(session.pending_new_count(), 1);
+
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![collated_identity_row("stored")]));
+            assert!(matches!(session.get_with_options::<CollatedIdentity>(
+                &cx, &["ALPHA".into()], &GetOptions::new().with_for_update(true),
+            ).await, Outcome::Err(Error::Custom(message)) if message.contains("pending INSERT")));
+            let alias = CollatedIdentity { id: "ALPHA".into(), name: String::new() };
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![collated_identity_row("stored")]));
+            assert!(matches!(session.refresh(&cx, &alias).await, Outcome::Err(Error::Custom(message)) if message.contains("pending INSERT")));
+            assert_eq!(session.tracked::<CollatedIdentity>(&token), Some(new));
+            assert_eq!(session.pending_new_count(), 1);
+
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+                vec!["id".into(), "name".into()], vec![Value::Null, "missing key".into()],
+            )]));
+            assert!(matches!(session.get::<Team>(&cx, 1_i64).await, Outcome::Err(Error::Custom(message)) if message.contains("complete primary key")));
+            assert_eq!(session.tracked_count(), 1, "a malformed returned identity is never enrolled");
+        });
+    }
+
     #[test]
     fn locking_reads_preserve_edits_and_invalid_keys_never_query() {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
@@ -7793,8 +8815,14 @@ mod tests {
         for checkpoint in 1..=4 {
             let state = Arc::new(Mutex::new(MockState::default()));
             let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
-            let parent = DependencyRow::<3> { id: 1, parent_id: None };
-            let mut child = DependencyRow::<3> { id: 2, parent_id: Some(1) };
+            let parent = DependencyRow::<3> {
+                id: 1,
+                parent_id: None,
+            };
+            let mut child = DependencyRow::<3> {
+                id: 2,
+                parent_id: Some(1),
+            };
             let parent_key = session.add(&parent);
             let child_key = session.add(&child);
             runtime.block_on(async {
@@ -7804,8 +8832,14 @@ mod tests {
             child.parent_id = Some(3);
             session.mark_dirty(&child);
             session.delete(&parent);
-            let destination = session.add(&DependencyRow::<3> { id: 3, parent_id: Some(4) });
-            let ancestor = session.add(&DependencyRow::<3> { id: 4, parent_id: None });
+            let destination = session.add(&DependencyRow::<3> {
+                id: 3,
+                parent_id: Some(4),
+            });
+            let ancestor = session.add(&DependencyRow::<3> {
+                id: 4,
+                parent_id: None,
+            });
             {
                 let mut recorded = state.lock().unwrap();
                 recorded.execute_calls = 0;
@@ -7816,8 +8850,14 @@ mod tests {
             assert!(session.rollback_required);
             let statements = state.lock().unwrap().executed.clone();
             assert_eq!(statements.len(), checkpoint);
-            let operations: Vec<_> = statements.iter().map(|(sql, _)| sql.split_whitespace().next().unwrap()).collect();
-            assert_eq!(operations, ["INSERT", "INSERT", "UPDATE", "DELETE"][..checkpoint]);
+            let operations: Vec<_> = statements
+                .iter()
+                .map(|(sql, _)| sql.split_whitespace().next().unwrap())
+                .collect();
+            assert_eq!(
+                operations,
+                ["INSERT", "INSERT", "UPDATE", "DELETE"][..checkpoint]
+            );
             assert_eq!(statements[0].1[0], Value::BigInt(4));
             if checkpoint > 1 {
                 assert_eq!(statements[1].1[0], Value::BigInt(3));
@@ -8898,7 +9938,13 @@ mod tests {
         const TABLE_NAME: &'static str = "batch_targets";
         const PRIMARY_KEY: &'static [&'static str] = &["tenant", "id"];
         fn fields() -> &'static [sqlmodel_core::FieldInfo] {
-            &[]
+            &[
+                sqlmodel_core::FieldInfo::new("tenant", "tenant", sqlmodel_core::SqlType::BigInt)
+                    .primary_key(true),
+                sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
+                    .primary_key(true),
+                sqlmodel_core::FieldInfo::new("name", "name", sqlmodel_core::SqlType::Text),
+            ]
         }
         fn to_row(&self) -> Vec<(&'static str, Value)> {
             vec![
@@ -9389,45 +10435,891 @@ mod tests {
     }
 
     #[test]
-    fn lazy_loaders_reject_alternate_keys_before_sql_but_preserve_eager_caches() {
+    fn lazy_loaders_resolve_alternate_keys_using_database_matches_and_actual_identities() {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
         for loader in ["session", "lazy"] {
+            for dialect in [
+                sqlmodel_core::Dialect::Sqlite,
+                sqlmodel_core::Dialect::Postgres,
+                sqlmodel_core::Dialect::Mysql,
+            ] {
+                let state = Arc::new(Mutex::new(MockState::default()));
+                let mut session = Session::new(MockConnection {
+                    state: Arc::clone(&state),
+                    dialect,
+                });
+                let mut lazy = Lazy::<Team>::from_fk_columns("AVENGERS", &["name"]);
+                // A database collation can match a differently spelled value.
+                // The returned request index, not Rust string equality, owns it.
+                state.lock().unwrap().query_outcome =
+                    Some(Outcome::Ok(vec![alternate_team_row(23, "Avengers", 0)]));
+                rt.block_on(async {
+                    if loader == "session" {
+                        assert!(unwrap_outcome(session.load_lazy(&lazy, &cx).await));
+                    } else {
+                        assert!(unwrap_outcome(lazy.load(&cx, &mut session).await).is_some());
+                    }
+                    let target = lazy.get().unwrap();
+                    assert_eq!(target.id, Some(23));
+                    assert_eq!(target.name, "Avengers");
+                    assert_eq!(session.tracked_count(), 1);
+                    assert_eq!(
+                        unwrap_outcome(session.get::<Team>(&cx, 23_i64).await).as_ref(),
+                        Some(target)
+                    );
+                    assert!(unwrap_outcome(session.load_lazy(&lazy, &cx).await));
+                });
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.query_calls, 1, "{loader}: {dialect:?}");
+                assert_eq!(guard.queried[0].1, [Value::from("AVENGERS")]);
+                assert!(guard.queried[0].0.contains(&format!(
+                    "{}.{} IN ({})",
+                    dialect.quote_identifier("__sqlmodel_related"),
+                    dialect.quote_identifier("name"),
+                    dialect.placeholder(1),
+                )));
+            }
+        }
+    }
+
+    fn alternate_team_row(id: i64, name: &str, index: i64) -> Row {
+        Row::new(
+            vec!["id".into(), "name".into(), "__sqlmodel_lookup_index".into()],
+            vec![Value::BigInt(id), Value::from(name), Value::BigInt(index)],
+        )
+    }
+
+    fn alternate_composite_row(tenant: i64, id: i64, name: &str, index: i64) -> Row {
+        Row::new(
+            vec![
+                "tenant".into(),
+                "id".into(),
+                "name".into(),
+                "__sqlmodel_lookup_index".into(),
+            ],
+            vec![
+                Value::BigInt(tenant),
+                Value::BigInt(id),
+                Value::from(name),
+                Value::BigInt(index),
+            ],
+        )
+    }
+
+    #[test]
+    fn primary_key_batches_preserve_native_aliases_and_pending_identity_state() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for case in ["persistent", "expired", "dirty", "deleted", "new"] {
             let state = Arc::new(Mutex::new(MockState::default()));
             let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
-            // The numeric FK could otherwise return Team(id=1), even though
-            // this relationship explicitly targets the non-PK name column.
-            let mut lazy = Lazy::<Team>::from_fk_columns(1_i64, &["name"]);
             rt.block_on(async {
-                if loader == "session" {
-                    assert!(matches!(
-                        session.load_lazy(&lazy, &cx).await,
-                        Outcome::Err(Error::Custom(message)) if message.contains("alternate-key")
-                    ));
-                } else {
-                    assert!(matches!(
-                        lazy.load(&cx, &mut session).await,
-                        Outcome::Err(Error::Custom(message)) if message.contains("alternate-key")
-                    ));
-                }
-                assert!(!lazy.is_loaded());
-                assert_eq!(session.tracked_count(), 0);
-                let eager = Team {
-                    id: Some(23),
-                    name: "1".into(),
+                let mut local = CollatedIdentity {
+                    id: "Alpha".into(),
+                    name: "baseline".into(),
                 };
-                lazy.set_loaded(Some(eager.clone())).expect("eager value");
-                if loader == "session" {
-                    assert!(unwrap_outcome(session.load_lazy(&lazy, &cx).await));
-                    assert_eq!(lazy.get(), Some(&eager));
+                if case == "new" {
+                    local.name = "local".into();
+                    session.add(&local);
                 } else {
-                    assert_eq!(
-                        unwrap_outcome(lazy.load(&cx, &mut session).await),
-                        Some(&eager)
-                    );
+                    state.lock().unwrap().query_outcome =
+                        Some(Outcome::Ok(vec![collated_identity_row("baseline")]));
+                    local = unwrap_outcome(session.get::<CollatedIdentity>(&cx, "Alpha").await)
+                        .unwrap();
+                    match case {
+                        "dirty" => {
+                            local.name = "local".into();
+                            session.mark_dirty(&local);
+                        }
+                        "deleted" => session.delete(&local),
+                        "expired" => session.expire(&local, None),
+                        _ => {}
+                    }
                 }
+                let owners: Vec<_> = ["ALPHA", "alpha", "ALPHA", "missing"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, key)| LazyBatchOwner {
+                        id: index as i64,
+                        target: Lazy::<CollatedIdentity>::from_fk(key),
+                    })
+                    .collect();
+                let tagged = |index| {
+                    Row::new(
+                        vec!["id".into(), "name".into(), "__sqlmodel_lookup_index".into()],
+                        vec![
+                            Value::from("Alpha"),
+                            Value::from("database"),
+                            Value::BigInt(index),
+                        ],
+                    )
+                };
+                let mut rows = vec![tagged(0), tagged(1)];
+                if matches!(case, "dirty" | "new") {
+                    rows.push(tagged(3)); // The local spelling is a probe tuple.
+                }
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(rows));
+                let loaded =
+                    unwrap_outcome(session.load_many(&cx, &owners, |owner| &owner.target).await);
+                assert_eq!(loaded, if case == "deleted" { 0 } else { 3 }, "{case}");
+                assert!(owners.iter().all(|owner| owner.target.is_loaded()));
+                for owner in &owners[..3] {
+                    if case == "deleted" {
+                        assert!(owner.target.get().is_none());
+                    } else {
+                        let found = owner.target.get().unwrap();
+                        assert_eq!(found.id, "Alpha");
+                        assert_eq!(
+                            found.name,
+                            if matches!(case, "dirty" | "new") {
+                                "local"
+                            } else {
+                                "database"
+                            }
+                        );
+                        assert!(session.contains(found));
+                    }
+                }
+                assert!(owners[3].target.get().is_none());
+                assert_eq!(
+                    session.tracked_count(),
+                    1,
+                    "{case}: aliases share the stored PK"
+                );
+                assert_eq!(session.pending_dirty_count(), usize::from(case == "dirty"));
+                assert_eq!(session.pending_new_count(), usize::from(case == "new"));
+                assert_eq!(
+                    session.pending_delete_count(),
+                    usize::from(case == "deleted")
+                );
             });
-            assert_eq!(state.lock().unwrap().query_calls, 0, "{loader}");
+        }
+    }
+
+    #[test]
+    fn primary_key_batch_sql_overrides_require_database_identity_matching() {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        struct RoundedKey {
+            id: i64,
+        }
+
+        impl Model for RoundedKey {
+            const TABLE_NAME: &'static str = "rounded_keys";
+            const PRIMARY_KEY: &'static [&'static str] = &["id"];
+            fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+                &[
+                    sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
+                        .primary_key(true)
+                        .sql_type_override("NUMERIC(2, -1)"),
+                ]
+            }
+            fn to_row(&self) -> Vec<(&'static str, Value)> {
+                vec![("id", self.id.into())]
+            }
+            fn from_row(row: &Row) -> Result<Self, Error> {
+                Ok(Self {
+                    id: row.get_named("id")?,
+                })
+            }
+            fn primary_key_value(&self) -> Vec<Value> {
+                vec![self.id.into()]
+            }
+            fn is_new(&self) -> bool {
+                false
+            }
+        }
+
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let owners = [LazyBatchOwner {
+            id: 1,
+            target: Lazy::<RoundedKey>::from_fk(10_i64),
+        }];
+        state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+            vec!["id".into(), "__sqlmodel_lookup_index".into()],
+            vec![10_i64.into(), 0_i64.into()],
+        )]));
+        assert_eq!(
+            unwrap_outcome(rt.block_on(session.load_many(&cx, &owners, |owner| &owner.target))),
+            1
+        );
+        assert_eq!(owners[0].target.get().unwrap().id, 10);
+        let guard = state.lock().unwrap();
+        assert!(
+            guard.queried[0].0.contains("__sqlmodel_requests"),
+            "SQL override must not use Rust integer hashing"
+        );
+        assert_eq!(guard.queried[0].1, [Value::BigInt(10)]);
+    }
+
+    #[test]
+    fn indexed_relationship_dedup_keeps_native_parameter_domains_and_pending_guards() {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        struct BooleanKey {
+            id: bool,
+        }
+        impl Model for BooleanKey {
+            const TABLE_NAME: &'static str = "boolean_keys";
+            const PRIMARY_KEY: &'static [&'static str] = &["id"];
+            fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+                &[
+                    sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::Boolean)
+                        .primary_key(true),
+                ]
+            }
+            fn to_row(&self) -> Vec<(&'static str, Value)> {
+                vec![("id", Value::Bool(self.id))]
+            }
+            fn from_row(row: &Row) -> Result<Self, Error> {
+                Ok(Self {
+                    id: row.get_named("id")?,
+                })
+            }
+            fn primary_key_value(&self) -> Vec<Value> {
+                vec![Value::Bool(self.id)]
+            }
+            fn is_new(&self) -> bool {
+                false
+            }
+        }
+
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for values in [
+            [Value::Bool(true), Value::BigInt(1)],
+            [Value::Float(1.0), Value::Double(1.0)],
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let owners: Vec<_> = values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| LazyBatchOwner {
+                    id: index as i64,
+                    target: Lazy::<BooleanKey>::from_fk(value.clone()),
+                })
+                .collect();
+            // An incompatible binding must reach the driver unchanged, where
+            // its comparison can fail instead of borrowing another key's hit.
+            state.lock().unwrap().query_outcome = Some(Outcome::Err(Error::Custom(
+                "native comparison failure".into(),
+            )));
+            assert!(
+                matches!(rt.block_on(session.load_many(&cx, &owners, |owner| &owner.target)),
+                Outcome::Err(Error::Custom(message)) if message == "native comparison failure")
+            );
+            assert!(owners.iter().all(|owner| !owner.target.is_loaded()));
+            assert_eq!(session.tracked_count(), 0);
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.queried[0].1, values);
+            assert!(
+                guard.queried[0].0.contains("SELECT 1 AS"),
+                "both request indices must survive deduplication"
+            );
+        }
+
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        session.add(&BooleanKey { id: true });
+        let owners = [LazyBatchOwner {
+            id: 1,
+            target: Lazy::<BooleanKey>::from_fk(1_i64),
+        }];
+        assert!(
+            matches!(rt.block_on(session.load_many(&cx, &owners, |owner| &owner.target)),
+            Outcome::Err(Error::Custom(message)) if message.contains("mixed parameter domains"))
+        );
+        assert!(!owners[0].target.is_loaded());
+        assert_eq!(
+            state.lock().unwrap().query_calls,
+            0,
+            "a BOOL probe must not merge into an integer request before preflight"
+        );
+        assert_eq!(session.tracked_count(), 1);
+        assert_eq!(session.pending_new_count(), 1);
+    }
+
+    #[test]
+    fn pending_relationship_keys_refuse_mixed_comparison_domains_before_query() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection {
+            state: Arc::clone(&state),
+            dialect: sqlmodel_core::Dialect::Mysql,
+        });
+        let local = CollatedIdentity {
+            id: "03".into(),
+            name: "pending".into(),
+        };
+        let token = session.add(&local);
+        let owners = [
+            LazyBatchOwner {
+                id: 1,
+                target: Lazy::<CollatedIdentity>::from_fk("prefix"),
+            },
+            LazyBatchOwner {
+                id: 2,
+                target: Lazy::from_fk(3_i64),
+            },
+        ];
+        // MySQL's numeric 3 matches stored text "3" and pending text "03",
+        // but a text "03" probe need not match stored text "3". Disjoint
+        // witness sets therefore cannot prove that this pending row is absent.
+        state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+            vec!["id".into(), "name".into(), "__sqlmodel_lookup_index".into()],
+            vec!["3".into(), "stored".into(), 1_i64.into()],
+        )]));
+        assert!(
+            matches!(rt.block_on(session.load_many(&cx, &owners, |owner| &owner.target)),
+            Outcome::Err(Error::Custom(message)) if message.contains("mixed parameter domains")
+                && message.contains("flush pending changes before loading"))
+        );
+        assert!(owners.iter().all(|owner| !owner.target.is_loaded()));
+        assert_eq!(state.lock().unwrap().query_calls, 0);
+        assert_eq!(session.tracked_count(), 1);
+        assert_eq!(session.tracked::<CollatedIdentity>(&token), Some(local));
+        assert_eq!(session.pending_new_count(), 1);
+    }
+
+    #[test]
+    fn pending_relationship_aliases_do_not_compare_versions_across_batch_statements() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        rt.block_on(async {
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![alternate_team_row(1, "before", 0)]));
+            let mut local = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+            local.name = "after".into();
+            session.mark_dirty(&local);
+            let owners: Vec<_> = (0..500).map(|index| LazyBatchOwner {
+                id: index,
+                target: Lazy::<Team>::from_fk_columns(
+                    if index == 0 { "before".into() } else { format!("missing-{index}") },
+                    &["name"],
+                ),
+            }).collect();
+            // The appended local probe is key 501, in a second statement.
+            // A concurrent rename could return the same stored PK at "before"
+            // in the first SELECT and "after" in the second. That must never
+            // make the pending edit a member of the old relationship.
+            state.lock().unwrap().query_outcomes.extend([
+                Outcome::Ok(vec![alternate_team_row(1, "before", 0)]),
+                Outcome::Ok(vec![alternate_team_row(1, "after", 500)]),
+            ]);
+            assert!(matches!(session.load_many(&cx, &owners, |owner| &owner.target).await,
+                Outcome::Err(Error::Custom(message)) if message.contains("separate database statements")
+                    && message.contains("flush pending changes before loading")));
+            assert!(owners.iter().all(|owner| !owner.target.is_loaded()));
+            assert_eq!(state.lock().unwrap().query_calls, 1, "reject unprovable correlation before SELECTs");
+            assert_eq!(session.tracked::<Team>(&ObjectKey::from_model(&local)), Some(local));
+            assert_eq!(session.tracked_count(), 1);
+            assert_eq!(session.pending_dirty_count(), 1);
+            assert!(session.rollback_snapshots.is_empty());
+        });
+    }
+
+    #[test]
+    fn alternate_batches_preserve_pending_key_moves_new_objects_and_deletions() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        rt.block_on(async {
+            state.lock().unwrap().query_outcomes.extend([
+                Outcome::Ok(vec![composite_batch_row(1, Some(11), "before")]),
+                Outcome::Ok(vec![composite_batch_row(2, Some(22), "deleted")]),
+            ]);
+            let mut dirty = unwrap_outcome(
+                session
+                    .get_by_pk::<CompositeBatchTarget>(&cx, &[1_i64.into(), 11_i64.into()])
+                    .await,
+            )
+            .unwrap();
+            let deleted = unwrap_outcome(
+                session
+                    .get_by_pk::<CompositeBatchTarget>(&cx, &[2_i64.into(), 22_i64.into()])
+                    .await,
+            )
+            .unwrap();
+            dirty.name = "after".into();
+            session.mark_dirty(&dirty);
+            session.delete(&deleted);
+            let new = CompositeBatchTarget {
+                tenant: 3,
+                id: None,
+                name: "new".into(),
+            };
+            let token = session.add(&new);
+            let mut owners: Vec<_> = [
+                (1, "before"),
+                (1, "after"),
+                (2, "deleted"),
+                (3, "new"),
+                (4, "new"),
+                (3, "new"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(id, (tenant, name))| LazyBatchOwner {
+                id: id as i64,
+                target: Lazy::<CompositeBatchTarget>::from_fk_columns(
+                    Value::Array(vec![Value::Int(tenant), Value::from(name)]),
+                    &["tenant", "name"],
+                ),
+            })
+            .collect();
+            owners.push(LazyBatchOwner {
+                id: 7,
+                target: Lazy::empty(),
+            });
+            owners.push(LazyBatchOwner {
+                id: 8,
+                target: Lazy::from_fk(Value::Array(vec![1_i64.into(), 11_i64.into()])),
+            });
+            state.lock().unwrap().query_outcomes.extend([
+                Outcome::Ok(vec![
+                    alternate_composite_row(1, 11, "before", 0),
+                    alternate_composite_row(2, 22, "deleted", 2),
+                ]),
+                Outcome::Ok(vec![alternate_composite_row(1, 11, "before", 0)]),
+            ]);
+            assert_eq!(
+                unwrap_outcome(session.load_many(&cx, &owners, |owner| &owner.target).await),
+                4
+            );
+            assert!(
+                owners[0].target.get().is_none(),
+                "pending key move leaves old relationship"
+            );
+            assert_eq!(owners[1].target.get(), Some(&dirty));
+            assert!(owners[2].target.get().is_none());
+            assert_eq!(owners[3].target.get(), Some(&new));
+            assert!(
+                owners[4].target.get().is_none(),
+                "complete tenant/name tuple"
+            );
+            assert_eq!(owners[5].target.get(), Some(&new));
+            assert!(owners[6].target.get().is_none());
+            assert_eq!(
+                owners[7].target.get(),
+                Some(&dirty),
+                "mixed primary-key request"
+            );
+            assert_eq!(session.tracked::<CompositeBatchTarget>(&token), Some(new));
+            assert_eq!(session.pending_new_count(), 1);
+            assert_eq!(session.pending_dirty_count(), 1);
+            assert_eq!(session.pending_delete_count(), 1);
+            assert_eq!(session.tracked_count(), 3);
+            assert!(session.rollback_snapshots.is_empty());
+        });
+    }
+
+    #[test]
+    fn alternate_batch_ambiguity_never_publishes_database_or_pending_prefixes() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for conflict in ["database", "pending", "two_transient"] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![alternate_team_row(70, "baseline", 0)]));
+                let baseline = unwrap_outcome(session.get::<Team>(&cx, 70_i64).await).unwrap();
+                unwrap_outcome(session.begin(&cx).await);
+                if conflict != "database" {
+                    session.add(&Team { id: None, name: "duplicate".into() });
+                }
+                if conflict == "two_transient" {
+                    session.add(&Team { id: None, name: "duplicate".into() });
+                }
+                let before = session.tracked_count();
+                let owners = [
+                    LazyBatchOwner { id: 1, target: Lazy::<Team>::from_fk_columns("changed", &["name"]) },
+                    LazyBatchOwner { id: 2, target: Lazy::from_fk_columns("duplicate", &["name"]) },
+                    LazyBatchOwner { id: 3, target: Lazy::empty() },
+                ];
+                let mut rows = vec![alternate_team_row(70, "changed", 0)];
+                if conflict != "two_transient" {
+                    rows.push(alternate_team_row(23, "duplicate", 1));
+                }
+                if conflict == "database" {
+                    rows.push(alternate_team_row(24, "duplicate", 1));
+                }
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(rows));
+                assert!(matches!(
+                    session.load_many(&cx, &owners, |owner| &owner.target).await,
+                    Outcome::Err(Error::Custom(message)) if message.contains("ambiguous to-one relationship")
+                ), "{conflict}");
+                assert!(owners.iter().all(|owner| !owner.target.is_loaded()));
+                assert_eq!(session.tracked_count(), before);
+                assert_eq!(session.tracked::<Team>(&ObjectKey::from_model(&baseline)), Some(baseline));
+                assert!(session.rollback_snapshots.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn alternate_pending_keys_require_native_equality_evidence_before_publication() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for case in [
+            "case_edit",
+            "new_collision",
+            "moved_collision",
+            "unproven",
+            "exact_new",
+            "probe_only",
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                state.lock().unwrap().query_outcome =
+                    Some(Outcome::Ok(vec![alternate_team_row(70, "baseline", 0)]));
+                let baseline = unwrap_outcome(session.get::<Team>(&cx, 70_i64).await).unwrap();
+                let local = if matches!(case, "case_edit" | "moved_collision") {
+                    let id = if case == "case_edit" { 23 } else { 24 };
+                    let name = if case == "case_edit" { "alpha" } else { "old" };
+                    state.lock().unwrap().query_outcome =
+                        Some(Outcome::Ok(vec![alternate_team_row(id, name, 0)]));
+                    let mut local = unwrap_outcome(session.get::<Team>(&cx, id).await).unwrap();
+                    local.name = "ALPHA".into();
+                    session.mark_dirty(&local);
+                    local
+                } else {
+                    let local = Team { id: None, name: "ALPHA".into() };
+                    session.add(&local);
+                    local
+                };
+                let requested = match case {
+                    "exact_new" => "ALPHA",
+                    "probe_only" => "missing",
+                    _ => "alpha",
+                };
+                let owners = [
+                    LazyBatchOwner { id: 1, target: Lazy::<Team>::from_fk_columns("changed", &["name"]) },
+                    LazyBatchOwner { id: 2, target: Lazy::from_fk_columns(requested, &["name"]) },
+                ];
+                let mut rows = vec![alternate_team_row(70, "changed", 0)];
+                if matches!(case, "case_edit" | "new_collision" | "moved_collision") {
+                    rows.push(alternate_team_row(23, "alpha", 1));
+                    rows.push(alternate_team_row(23, "alpha", 2));
+                } else if case == "probe_only" {
+                    rows.push(alternate_team_row(23, "alpha", 2));
+                }
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(rows));
+                let before = session.tracked_count();
+                let outcome = session.load_many(&cx, &owners, |owner| &owner.target).await;
+                if matches!(case, "new_collision" | "moved_collision" | "unproven") {
+                    let expected = if case == "unproven" {
+                        "flush pending changes before loading"
+                    } else {
+                        "ambiguous to-one relationship"
+                    };
+                    assert!(matches!(outcome, Outcome::Err(Error::Custom(message)) if message.contains(expected)), "{case}");
+                    assert!(owners.iter().all(|owner| !owner.target.is_loaded()));
+                    assert_eq!(session.tracked::<Team>(&ObjectKey::from_model(&baseline)), Some(baseline));
+                } else {
+                    let loaded = unwrap_outcome(outcome);
+                    assert_eq!(loaded, if case == "probe_only" { 1 } else { 2 }, "{case}");
+                    assert_eq!(owners[1].target.get(), (case != "probe_only").then_some(&local), "{case}");
+                }
+                assert_eq!(session.tracked_count(), before, "{case}: probes must not enroll unrelated identities");
+                assert_eq!(session.pending_dirty_count(), usize::from(matches!(case, "case_edit" | "moved_collision")), "{case}");
+                assert_eq!(session.pending_new_count(), usize::from(!matches!(case, "case_edit" | "moved_collision")), "{case}");
+                assert!(session.rollback_snapshots.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn alternate_pending_tuple_inequality_does_not_guess_sql_coercions() {
+        let key = |tenant: Value, name: &str| Value::Array(vec![tenant, Value::from(name)]);
+        assert!(relationship_keys_provably_distinct::<CompositeBatchTarget>(
+            &["tenant", "name"],
+            &key(Value::Int(1), "alpha"),
+            &key(Value::BigInt(2), "ALPHA"),
+        ));
+        for other in [
+            Value::BigInt(1),
+            Value::Double(1.0),
+            Value::Decimal("1.00".into()),
+        ] {
+            assert!(
+                !relationship_keys_provably_distinct::<CompositeBatchTarget>(
+                    &["tenant", "name"],
+                    &key(Value::Int(1), "alpha"),
+                    &key(other, "ALPHA"),
+                )
+            );
+        }
+        assert!(!relationship_keys_provably_distinct::<Team>(
+            &["name"],
+            &Value::from("alpha"),
+            &Value::from("ALPHA"),
+        ));
+    }
+
+    #[test]
+    fn alternate_autoflush_collects_pending_aliases_after_generated_id_assignment() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::with_config(
+            MockConnection::new(Arc::clone(&state)),
+            SessionConfig {
+                auto_flush: true,
+                ..SessionConfig::default()
+            },
+        );
+        rt.block_on(async {
+            let token = session.add(&GeneratedTeam::new("alpha"));
+            let invalid = Lazy::<GeneratedTeam>::from_fk_columns("alpha", &["missing"]);
+            assert!(matches!(
+                session.load_lazy(&invalid, &cx).await,
+                Outcome::Err(_)
+            ));
+            assert_eq!(
+                state.lock().unwrap().insert_calls,
+                0,
+                "mapping preflight precedes writes"
+            );
+            state.lock().unwrap().query_outcome =
+                Some(Outcome::Ok(vec![alternate_team_row(1, "alpha", 0)]));
+            let related = Lazy::<GeneratedTeam>::from_fk_columns("ALPHA", &["name"]);
+            assert!(unwrap_outcome(session.load_lazy(&related, &cx).await));
+            assert_eq!(related.get().unwrap().id, Some(1));
+            assert_eq!(
+                session.tracked_count(),
+                1,
+                "no stale transient identity survives autoflush"
+            );
+            assert_eq!(session.pending_new_count(), 0);
+            assert_eq!(
+                session.tracked::<GeneratedTeam>(&token).unwrap().id,
+                Some(1)
+            );
+            assert_eq!(state.lock().unwrap().insert_calls, 1);
+            assert_eq!(state.lock().unwrap().query_calls, 1);
+            unwrap_outcome(session.rollback(&cx).await);
+        });
+    }
+
+    #[test]
+    fn alternate_nonreflexive_values_reach_the_driver_without_panicking() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for value in [Value::Float(f32::NAN), Value::Double(f64::NAN)] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            state.lock().unwrap().query_outcome = Some(Outcome::Err(Error::Custom(
+                "database rejects incompatible numeric lookup".into(),
+            )));
+            let related = Lazy::<Team>::from_fk_columns(value, &["name"]);
+            assert!(matches!(
+                rt.block_on(session.load_lazy(&related, &cx)),
+                Outcome::Err(Error::Custom(message)) if message == "database rejects incompatible numeric lookup"
+            ));
+            assert!(!related.is_loaded());
+            assert_eq!(session.tracked_count(), 0);
+            assert_eq!(state.lock().unwrap().query_calls, 1);
+        }
+    }
+
+    #[test]
+    fn alternate_batches_share_collated_results_and_preserve_refresh_rollback_snapshots() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        rt.block_on(async {
+            state.lock().unwrap().query_outcome =
+                Some(Outcome::Ok(vec![alternate_team_row(23, "before", 0)]));
+            let before = unwrap_outcome(session.get::<Team>(&cx, 23_i64).await).unwrap();
+            unwrap_outcome(session.begin(&cx).await);
+            let owners = [
+                LazyBatchOwner {
+                    id: 1,
+                    target: Lazy::<Team>::from_fk_columns("AFTER", &["name"]),
+                },
+                LazyBatchOwner {
+                    id: 2,
+                    target: Lazy::from_fk_columns("after", &["name"]),
+                },
+            ];
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                alternate_team_row(23, "after", 0),
+                alternate_team_row(23, "after", 1),
+            ]));
+            assert_eq!(
+                unwrap_outcome(session.load_many(&cx, &owners, |owner| &owner.target).await),
+                2
+            );
+            assert_eq!(owners[0].target.get(), owners[1].target.get());
+            assert_eq!(session.tracked_count(), 1);
+            assert_eq!(session.rollback_snapshots.len(), 1);
+            let changed = owners[0].target.get().unwrap().clone();
+            unwrap_outcome(session.rollback(&cx).await);
+            session.add(&before);
+            assert_eq!(session.pending_dirty_count(), 0);
+            session.add(&changed);
+            assert_eq!(session.pending_dirty_count(), 1);
+        });
+    }
+
+    #[test]
+    fn alternate_batch_failures_and_invalid_request_tags_leave_every_cache_unloaded() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for failure in [
+            "error",
+            "cancelled",
+            "panicked",
+            "missing_tag",
+            "bad_tag",
+            "bad_model",
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let owners: Vec<_> = (0..501)
+                .map(|id| LazyBatchOwner {
+                    id,
+                    target: Lazy::<Team>::from_fk_columns(format!("name-{id}"), &["name"]),
+                })
+                .collect();
+            let outcome = match failure {
+                "error" => Outcome::Err(Error::Custom("second batch failed".into())),
+                "cancelled" => Outcome::Cancelled(CancelReason::user("second batch cancelled")),
+                "panicked" => Outcome::Panicked(asupersync::types::PanicPayload::new(
+                    "second batch panicked",
+                )),
+                "missing_tag" => Outcome::Ok(vec![Row::new(
+                    vec!["id".into(), "name".into()],
+                    vec![2_i64.into(), "name-500".into()],
+                )]),
+                "bad_tag" => Outcome::Ok(vec![alternate_team_row(2, "name-500", -1)]),
+                _ => Outcome::Ok(vec![Row::new(
+                    vec!["id".into(), "name".into(), "__sqlmodel_lookup_index".into()],
+                    vec![2_i64.into(), Value::Null, 500_i64.into()],
+                )]),
+            };
+            state.lock().unwrap().query_outcomes.extend([
+                Outcome::Ok(vec![alternate_team_row(1, "name-0", 0)]),
+                outcome,
+            ]);
+            assert!(
+                !rt.block_on(session.load_many(&cx, &owners, |owner| &owner.target))
+                    .is_ok(),
+                "{failure}"
+            );
+            assert_eq!(session.tracked_count(), 0, "{failure}");
+            assert!(owners.iter().all(|owner| !owner.target.is_loaded()));
+            state.lock().unwrap().query_outcomes.extend([
+                Outcome::Ok(vec![alternate_team_row(1, "name-499", 499)]),
+                Outcome::Ok(vec![alternate_team_row(2, "name-500", 500)]),
+            ]);
+            assert_eq!(
+                unwrap_outcome(rt.block_on(session.load_many(&cx, &owners, |owner| &owner.target))),
+                2
+            );
+            assert_eq!(owners[499].target.get().unwrap().id, Some(1));
+            assert_eq!(owners[500].target.get().unwrap().id, Some(2));
+            assert!(owners.iter().all(|owner| owner.target.is_loaded()));
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.query_calls, 4);
+            assert!(guard.queried.iter().all(|(_, params)| params.len() <= 500));
+        }
+    }
+
+    #[test]
+    fn alternate_lookup_sql_keeps_parameter_types_and_inherited_projection_bindings() {
+        for dialect in [
+            sqlmodel_core::Dialect::Sqlite,
+            sqlmodel_core::Dialect::Postgres,
+            sqlmodel_core::Dialect::Mysql,
+        ] {
+            let keys = [Value::Array(vec![
+                Value::Uuid([7; 16]),
+                Value::Decimal("123.450".into()),
+            ])];
+            let (sql, params) = build_alternate_batch_select(
+                dialect,
+                "targets",
+                &["external_uuid", "amount"],
+                &keys,
+                None,
+                7,
+                "request",
+            )
+            .unwrap();
+            assert_eq!(
+                params,
+                [Value::Uuid([7; 16]), Value::Decimal("123.450".into())]
+            );
+            assert!(
+                sql.contains(&format!(
+                    "SELECT 7 AS {}",
+                    dialect.quote_identifier("lookup_index")
+                )),
+                "{sql}"
+            );
+            for (index, column) in ["external_uuid", "amount"].iter().enumerate() {
+                assert!(
+                    sql.contains(&format!(
+                        "{}.{} = {}",
+                        dialect.quote_identifier("__sqlmodel_related"),
+                        dialect.quote_identifier(column),
+                        dialect.placeholder(index + 1)
+                    )),
+                    "{sql}"
+                );
+            }
+            let joined =
+                InheritedRelationshipSource::for_model::<InheritedBatchTarget<true>>(dialect)
+                    .unwrap()
+                    .unwrap();
+            let (sql, params) = build_alternate_batch_select(
+                dialect,
+                "inherited_children",
+                &["team_id"],
+                &[7_i64.into()],
+                Some(&joined),
+                0,
+                "request",
+            )
+            .unwrap();
+            assert_eq!(params, [7_i64.into()]);
+            assert!(
+                sql.contains(&dialect.quote_identifier("inherited_parents__team_id")),
+                "{sql}"
+            );
+            let single =
+                InheritedRelationshipSource::for_model::<InheritedBatchTarget<false>>(dialect)
+                    .unwrap()
+                    .unwrap();
+            let (sql, params) = build_alternate_batch_select(
+                dialect,
+                "inherited_children",
+                &["team_id"],
+                &[7_i64.into()],
+                Some(&single),
+                0,
+                "request",
+            )
+            .unwrap();
+            assert_eq!(params, ["wanted".into(), 7_i64.into()]);
+            assert!(
+                sql.contains(&format!(
+                    "{}.{} IN ({})",
+                    dialect.quote_identifier("__sqlmodel_related"),
+                    dialect.quote_identifier("team_id"),
+                    dialect.placeholder(2)
+                )),
+                "{sql}"
+            );
         }
     }
 
@@ -9448,13 +11340,13 @@ mod tests {
             },
             Hero {
                 id: Some(3),
-                team: Lazy::from_fk_columns(1_i64, &["name"]),
+                team: Lazy::from_fk_columns(1_i64, &["missing"]),
             },
         ];
         rt.block_on(async {
             assert!(matches!(
                 session.load_many::<Hero, Team, _>(&cx, &heroes, |hero| &hero.team).await,
-                Outcome::Err(Error::Custom(message)) if message.contains("alternate-key")
+                Outcome::Err(Error::Custom(message)) if message.contains("unknown mapped lookup column")
             ));
             assert!(heroes.iter().all(|hero| !hero.team.is_loaded()));
             assert_eq!(session.tracked_count(), 0);
@@ -9550,8 +11442,8 @@ mod tests {
                     },
                 ];
                 state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
-                    vec!["id".into()],
-                    vec![key.clone()],
+                    vec!["id".into(), "__sqlmodel_lookup_index".into()],
+                    vec![key.clone(), Value::BigInt(0)],
                 )]));
                 assert_eq!(
                     unwrap_outcome(
@@ -9568,8 +11460,10 @@ mod tests {
                 assert!(owners[3].target.get().is_none());
                 let guard = state.lock().unwrap();
                 assert_eq!(guard.query_calls, 2);
-                assert_eq!(guard.queried[1].1, [key.clone(), key.clone(), missing]);
-                assert!(guard.queried[1].0.contains("\"id\" IN ($1, $2, $3)"));
+                assert_eq!(guard.queried[1].1, [key.clone(), missing]);
+                assert!(guard.queried[1].0.contains("\"id\" IN ($1)"));
+                assert!(guard.queried[1].0.contains("\"id\" IN ($2)"));
+                assert!(!guard.queried[1].0.contains("$3"));
             });
             assert_eq!(lazy.get().unwrap().id, key);
             let guard = state.lock().unwrap();

@@ -142,6 +142,7 @@ struct CompositeLazyTarget {
     tenant: i64,
     #[sqlmodel(primary_key, column = "target_key")]
     id: i64,
+    #[sqlmodel(sql_type = "VARCHAR(255)")]
     label: String,
 }
 
@@ -153,12 +154,19 @@ struct CompositeLazyOwner {
     target_tenant: Option<i64>,
     #[sqlmodel(column = "target_ref")]
     target_id: Option<i64>,
+    target_label: Option<String>,
     #[sqlmodel(relationship(
         model = "CompositeLazyTarget",
         local_keys = ["target_ref", "target_tenant"],
         remote_keys = ["target_key", "tenant"]
     ))]
     target: Lazy<CompositeLazyTarget>,
+    #[sqlmodel(relationship(
+        model = "CompositeLazyTarget",
+        local_keys = ["target_label", "target_tenant"],
+        remote_keys = ["label", "tenant"]
+    ))]
+    by_label: Lazy<CompositeLazyTarget>,
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
@@ -2479,8 +2487,14 @@ impl OwnedScenario for ForeignKeyOrdering {
         for new_parent in [false, true] {
             let previous = OrderedRoot { id: 10 };
             let destination = OrderedRoot { id: 11 };
-            let original = OrderedBranch { id: 20, root_id: 10 };
-            let moved = OrderedBranch { id: 20, root_id: 11 };
+            let original = OrderedBranch {
+                id: 20,
+                root_id: 10,
+            };
+            let moved = OrderedBranch {
+                id: 20,
+                root_id: 11,
+            };
             session.add(&previous);
             session.add(&original);
             if !new_parent {
@@ -2493,9 +2507,19 @@ impl OwnedScenario for ForeignKeyOrdering {
                 }
                 session.mark_dirty(&moved);
                 session.delete(&previous);
-                expect_outcome(session.flush(cx).await, &format!("{d}: move before parent DELETE"));
+                expect_outcome(
+                    session.flush(cx).await,
+                    &format!("{d}: move before parent DELETE"),
+                );
                 let stored = expect_outcome(
-                    session.connection().query(cx, &format!("SELECT root_id FROM {branches} WHERE id = 20"), &[]).await,
+                    session
+                        .connection()
+                        .query(
+                            cx,
+                            &format!("SELECT root_id FROM {branches} WHERE id = 20"),
+                            &[],
+                        )
+                        .await,
                     d,
                 );
                 assert_eq!(stored[0].get_named::<i64>("root_id").unwrap(), 11, "{d}");
@@ -2503,9 +2527,12 @@ impl OwnedScenario for ForeignKeyOrdering {
                     expect_outcome(session.commit(cx).await, d);
                 } else {
                     expect_outcome(session.rollback(cx).await, d);
-                    let restored = expect_outcome(session.get::<OrderedBranch>(cx, 20_i64).await, d).unwrap();
+                    let restored =
+                        expect_outcome(session.get::<OrderedBranch>(cx, 20_i64).await, d).unwrap();
                     assert_eq!(restored.root_id, 10, "{d}: rolled-back move");
-                    assert!(expect_outcome(session.get::<OrderedRoot>(cx, 10_i64).await, d).is_some());
+                    assert!(
+                        expect_outcome(session.get::<OrderedRoot>(cx, 10_i64).await, d).is_some()
+                    );
                     assert_eq!(
                         expect_outcome(session.get::<OrderedRoot>(cx, 11_i64).await, d).is_none(),
                         new_parent,
@@ -3769,6 +3796,44 @@ impl OwnedScenario for InheritedRelationshipLoads {
         expect_outcome(seed.commit(cx).await, d);
 
         let mut session = Session::new(seed.into_connection());
+        // Resolve UNIQUE child fields and alternate parent fields through the
+        // complete joined projection, retaining the actual model identity.
+        let by_detail = Lazy::<BulkChild>::from_fk_columns("joined-three", &["detail"]);
+        assert!(expect_outcome(session.load_lazy(&by_detail, cx).await, d));
+        let found = by_detail.get().unwrap();
+        assert_eq!(found.id, Some(3), "{d}");
+        assert_eq!(found.parent.id, Some(3), "{d}");
+        assert_eq!(found.parent.name, "owner-2", "{d}");
+        assert!(session.contains(found), "{d}: enrolled by the surviving PK");
+        let mut by_parent = Lazy::<BulkChild>::from_fk_columns("owner-2", &["name"]);
+        assert_eq!(
+            expect_outcome(by_parent.load(cx, &mut session).await, d)
+                .unwrap()
+                .detail,
+            "joined-three"
+        );
+        let ambiguous = Lazy::<BulkChild>::from_fk_columns("owner-1", &["name"]);
+        let before = session.tracked_count();
+        assert!(
+            matches!(session.load_lazy(&ambiguous, cx).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("ambiguous to-one relationship")),
+            "{d}"
+        );
+        assert!(!ambiguous.is_loaded());
+        assert_eq!(
+            session.tracked_count(),
+            before,
+            "{d}: no ambiguous result prefix"
+        );
+        let cat = Lazy::<InheritedCat>::from_fk_columns("cat-1", &["name"]);
+        assert!(expect_outcome(session.load_lazy(&cat, cx).await, d));
+        assert_eq!(cat.get().unwrap().id, 1, "{d}");
+        let sibling = Lazy::<InheritedCat>::from_fk_columns("dog-2", &["name"]);
+        assert!(!expect_outcome(session.load_lazy(&sibling, cx).await, d));
+        assert!(
+            sibling.is_loaded() && sibling.get().is_none(),
+            "{d}: alternate lookup preserves subtype ownership"
+        );
         let owners = || {
             [
                 InheritedOwner::new(1),
@@ -4412,6 +4477,26 @@ impl OwnedScenario for CompositeLazyLoads {
         {
             expect_outcome(conn.execute(cx, &sql, &[]).await, d);
         }
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!(
+                    "CREATE UNIQUE INDEX {} ON {targets} ({}, {})",
+                    dialect.quote_identifier("e2e_session_lazy_target_labels"),
+                    dialect.quote_identifier("tenant"),
+                    dialect.quote_identifier("label"),
+                ),
+                &[],
+            )
+            .await,
+            d,
+        );
+        if dialect == Dialect::Mysql {
+            expect_outcome(conn.execute(cx, &format!(
+                "ALTER TABLE {targets} MODIFY {} VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL",
+                dialect.quote_identifier("label"),
+            ), &[]).await, d);
+        }
         let mut session = Session::new(CapturingConnection::new(conn));
         session.add_all(&[
             CompositeLazyTarget {
@@ -4427,7 +4512,7 @@ impl OwnedScenario for CompositeLazyLoads {
             CompositeLazyTarget {
                 tenant: 8,
                 id: 11,
-                label: "Same id in another tenant".into(),
+                label: "Correct tuple".into(),
             },
             CompositeLazyTarget {
                 tenant: 7,
@@ -4449,11 +4534,19 @@ impl OwnedScenario for CompositeLazyLoads {
             (6, Some(99), Some(11)),
             (7, None, Some(11)),
         ] {
+            let target_label = match (target_tenant, target_id) {
+                (Some(7 | 8), Some(11)) => Some("Correct tuple".into()),
+                (Some(11), Some(7)) => Some("Reversed tuple".into()),
+                (Some(_), Some(_)) => Some("Missing label".into()),
+                _ => None,
+            };
             session.add(&CompositeLazyOwner {
                 id,
                 target_tenant,
                 target_id,
+                target_label,
                 target: Lazy::empty(),
+                by_label: Lazy::empty(),
             });
         }
         expect_outcome(session.commit(cx).await, d);
@@ -4519,19 +4612,34 @@ impl OwnedScenario for CompositeLazyLoads {
         assert!(session.connection().statements().is_empty());
 
         let mut alternate = Lazy::<CompositeLazyTarget>::from_fk_columns(
-            Value::Array(vec![Value::BigInt(7), Value::BigInt(11)]),
+            Value::Array(vec![Value::BigInt(7), Value::from("Correct tuple")]),
             &["tenant", "label"],
         );
-        assert!(matches!(
-            session.load_lazy(&alternate, cx).await,
-            Outcome::Err(Error::Custom(message)) if message.contains("alternate-key")
-        ));
-        assert!(matches!(
-            alternate.load(cx, &mut session).await,
-            Outcome::Err(Error::Custom(message)) if message.contains("alternate-key")
-        ));
-        assert!(!alternate.is_loaded());
-        assert!(session.connection().statements().is_empty());
+        assert!(expect_outcome(session.load_lazy(&alternate, cx).await, d));
+        let found = expect_outcome(alternate.load(cx, &mut session).await, d).unwrap();
+        assert_eq!(
+            (found.tenant, found.id),
+            (7, 11),
+            "{d}: alternate tuple resolves real PK"
+        );
+        assert_eq!(
+            session.connection().statements().len(),
+            1,
+            "{d}: alternate result cached"
+        );
+        let ambiguous = Lazy::<CompositeLazyTarget>::from_fk_columns("Correct tuple", &["label"]);
+        let before = session.tracked_count();
+        assert!(
+            matches!(session.load_lazy(&ambiguous, cx).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("ambiguous to-one relationship")),
+            "{d}"
+        );
+        assert!(!ambiguous.is_loaded());
+        assert_eq!(
+            session.tracked_count(),
+            before,
+            "{d}: no incomplete alternate tuple enrollment"
+        );
 
         // Resolve complete tuples across tenants in one SELECT. Distinct
         // requested pairs deliberately have existing crossed-pair distractors,
@@ -4621,6 +4729,167 @@ impl OwnedScenario for CompositeLazyLoads {
             session.connection().statements().len(),
             1,
             "{d}: complete caches are reused"
+        );
+
+        session.connection().clear();
+        assert_eq!(
+            expect_outcome(
+                session.load_many(cx, &batch, |owner| &owner.by_label).await,
+                d
+            ),
+            4
+        );
+        for owner in &batch {
+            assert_eq!(
+                owner
+                    .by_label
+                    .get()
+                    .map(|target| (target.tenant, target.id)),
+                owner.target.get().map(|target| (target.tenant, target.id)),
+                "{d}: derived alternate lookup for owner {}",
+                owner.id,
+            );
+        }
+        assert_eq!(
+            session.connection().statements().len(),
+            1,
+            "{d}: one alternate-key batch"
+        );
+
+        if dialect == Dialect::Mysql {
+            let aliases: Vec<_> = ["CORRECT TUPLE", "Correct tuple"]
+                .into_iter()
+                .enumerate()
+                .map(|(id, label)| {
+                    let mut owner = batch[0].clone();
+                    owner.id = id as i64;
+                    owner.by_label = Lazy::from_fk_columns(
+                        Value::Array(vec![Value::from(label), Value::BigInt(7)]),
+                        &["label", "tenant"],
+                    );
+                    owner
+                })
+                .collect();
+            session.connection().clear();
+            assert_eq!(
+                expect_outcome(
+                    session
+                        .load_many(cx, &aliases, |owner| &owner.by_label)
+                        .await,
+                    d
+                ),
+                2
+            );
+            for owner in &aliases {
+                let found = owner.by_label.get().unwrap();
+                assert_eq!(
+                    (found.tenant, found.id),
+                    (7, 11),
+                    "{d}: database collation owns both aliases"
+                );
+            }
+            assert_eq!(session.connection().statements().len(), 1, "{d}");
+            let ambiguous =
+                Lazy::<CompositeLazyTarget>::from_fk_columns("CORRECT TUPLE", &["label"]);
+            assert!(
+                matches!(session.load_lazy(&ambiguous, cx).await,
+                Outcome::Err(Error::Custom(message)) if message.contains("ambiguous to-one relationship")),
+                "{d}: collation ambiguity is not resolved arbitrarily"
+            );
+            assert!(!ambiguous.is_loaded());
+        }
+
+        let mut changed = batch[0].by_label.get().unwrap().clone();
+        changed.label = "Moved locally".into();
+        session.mark_dirty(&changed);
+        let deleted = batch[2].by_label.get().unwrap().clone();
+        session.delete(&deleted);
+        let inserted = CompositeLazyTarget {
+            tenant: 4,
+            id: 44,
+            label: "Pending alternate".into(),
+        };
+        session.add(&inserted);
+        let pending: Vec<_> = [
+            (7_i64, "Correct tuple"),
+            (7, "Moved locally"),
+            (8, "Correct tuple"),
+            (4, "Pending alternate"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (tenant, label))| {
+            let mut owner = batch[0].clone();
+            owner.id = id as i64;
+            owner.by_label = Lazy::from_fk_columns(
+                Value::Array(vec![Value::from(label), Value::BigInt(tenant)]),
+                &["label", "tenant"],
+            );
+            owner
+        })
+        .collect();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_many(cx, &pending, |owner| &owner.by_label)
+                    .await,
+                d
+            ),
+            2
+        );
+        assert!(
+            pending[0].by_label.get().is_none(),
+            "{d}: old key no longer owns pending object"
+        );
+        assert_eq!(
+            pending[1].by_label.get().unwrap().label,
+            changed.label,
+            "{d}"
+        );
+        assert!(
+            pending[2].by_label.get().is_none(),
+            "{d}: pending DELETE wins"
+        );
+        assert_eq!(
+            pending[3].by_label.get().unwrap().id,
+            inserted.id,
+            "{d}: pending INSERT visible"
+        );
+        assert_eq!(session.pending_dirty_count(), 1, "{d}");
+        assert_eq!(session.pending_delete_count(), 1, "{d}");
+        assert_eq!(session.pending_new_count(), 1, "{d}");
+        expect_outcome(session.commit(cx).await, d);
+        let durable = expect_outcome(
+            session
+                .get_by_pk::<CompositeLazyTarget>(cx, &[7_i64.into(), 11_i64.into()])
+                .await,
+            d,
+        )
+        .unwrap();
+        assert_eq!(
+            durable.label, "Moved locally",
+            "{d}: alternate-loaded edits persist"
+        );
+        assert!(
+            expect_outcome(
+                session
+                    .get_by_pk::<CompositeLazyTarget>(cx, &[8_i64.into(), 11_i64.into()])
+                    .await,
+                d
+            )
+            .is_none()
+        );
+        assert_eq!(
+            expect_outcome(
+                session
+                    .get_by_pk::<CompositeLazyTarget>(cx, &[4_i64.into(), 44_i64.into()])
+                    .await,
+                d
+            )
+            .unwrap()
+            .label,
+            inserted.label,
+            "{d}"
         );
 
         for table in [&owners, &targets] {

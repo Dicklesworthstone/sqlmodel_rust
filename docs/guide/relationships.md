@@ -130,14 +130,33 @@ local columns. A composite key is stored as `Value::Array`; a missing or NULL
 component leaves the wrapper empty. `Lazy::load` and `Session::load_lazy`
 resolve complete composite primary keys, including explicit remote columns in a
 different order. Resetting an eager-loaded `Lazy` retains its foreign key and
-lookup columns for a later reload.
+lookup columns for a later reload. Batch primary-key lookups also preserve the
+database's equality rules: text aliases under a case-insensitive collation
+resolve to the stored primary key and share one tracked identity.
 
 Alternate remote keys (for example, a unique name instead of the primary key)
-work with eager loading. Primary-key-only lazy loaders reject those mappings
-explicitly before SQL rather than interpreting the alternate value as an ID.
-`Session::load_many` resolves both scalar and complete composite primary
-keys in one batch query. The `load_one_to_many` interface still accepts a
-single foreign-key column; use `EagerLoader` for composite collection joins.
+work with eager loading, `Lazy::load` through a Session, `Session::load_lazy`,
+and `Session::load_many`. Use `remote_key = "name"` or an ordered `remote_keys`
+tuple to declare the related columns. Results are tracked by their actual
+primary keys, and multiple matching identities return an error before any
+relationship cache is populated. Batch loads group matching column mappings
+and use bounded statements; database comparisons retain column collations.
+Custom `LazyLoader` implementations that only provide `get` still reject
+alternate keys; implement `get_by_lookup` to resolve them explicitly.
+
+Pending inserts, edits, key moves and deletes are reflected in these lookups
+without changing their unit-of-work state. Within one statement, stored rows
+establish whether local keys compare equal under the database's collation when
+their bound parameter types are compatible. When an unflushed key and a
+requested key have no stored representative, an exact value match still works;
+a distinct integer or UUID component can also rule out a tuple match. Other
+unproven comparisons return a flush-first error instead of guessing string
+collation or SQL value coercions. Comparisons that would require evidence from
+different batch statements also need a flush, because those statements can
+observe different versions of the same row. Flush the pending changes (or enable
+autoflush) before retrying that lookup. A failed batch leaves every unloaded
+relationship cache untouched and publishes no fetched identities.
+
 The explicit `Session::load_many_to_many_pk` and `flush_related_many_pk`
 methods accept complete parent tuples for composite link-table operations.
 

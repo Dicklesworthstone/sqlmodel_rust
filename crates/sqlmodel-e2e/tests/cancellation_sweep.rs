@@ -1285,6 +1285,120 @@ fn cancellation_sweep_session_ops_on_c_sqlite_memory() {
         })
         .await;
 
+        let mut alternate_family = family_fixture();
+        alternate_family.ddl[0] = "CREATE TABLE e2e_cancel_parents (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL UNIQUE)";
+        sweep_session("session alternate lazy lookup", &alternate_family, family_state, async |s, cx| {
+            let mut related = Lazy::<Parent>::from_fk_columns("ANN", &["name"]);
+            let outcome = related.load(cx, s).await.map(|value| {
+                let value = value.expect("case-insensitive unique-name target");
+                assert_eq!(value.id, 1);
+                assert_eq!(value.name, "ann");
+            });
+            if !outcome.is_ok() {
+                assert!(!related.is_loaded());
+                assert_eq!(s.tracked_count(), 0);
+            }
+            outcome
+        }).await;
+
+        sweep_session("session bounded alternate relationship batch", &alternate_family, family_state, async |s, cx| {
+            let kids: Vec<_> = (0..501).map(|index| {
+                let mut kid = child(index, 1, "lookup owner");
+                let name = match index {
+                    0 => "ANN".to_owned(),
+                    1 => "ann".to_owned(),
+                    500 => "BOB".to_owned(),
+                    _ => format!("missing-{index}"),
+                };
+                kid.parent = Lazy::from_fk_columns(name, &["name"]);
+                kid
+            }).collect();
+            let outcome = s.load_many(cx, &kids, |kid| &kid.parent).await;
+            if let Outcome::Ok(loaded) = &outcome {
+                assert_eq!(*loaded, 3);
+                assert_eq!(kids[0].parent.get().unwrap().id, 1);
+                assert_eq!(kids[1].parent.get().unwrap().id, 1);
+                assert_eq!(kids[500].parent.get().unwrap().id, 2);
+                assert_eq!(s.tracked_count(), 2);
+            } else {
+                assert!(kids.iter().all(|kid| !kid.parent.is_loaded()));
+                assert_eq!(s.tracked_count(), 0, "a cancelled suffix must not enroll a valid prefix");
+            }
+            outcome.map(|_| ())
+        }).await;
+
+        sweep_session("session alternate pending collated collision", &alternate_family, family_state, async |s, cx| {
+            s.add(&parent(90, "ANN"));
+            let mut kids = [child(11, 2, "valid prefix"), child(12, 1, "collision")];
+            kids[0].parent = Lazy::from_fk_columns("bob", &["name"]);
+            kids[1].parent = Lazy::from_fk_columns("ann", &["name"]);
+            let outcome = s.load_many(cx, &kids, |kid| &kid.parent).await;
+            assert!(kids.iter().all(|kid| !kid.parent.is_loaded()));
+            assert_eq!(s.tracked_count(), 1, "the valid database prefix must not be enrolled");
+            assert_eq!(s.pending_new_count(), 1);
+            match outcome {
+                Outcome::Err(Error::Custom(message)) => {
+                    assert!(message.contains("ambiguous to-one relationship"), "{message}");
+                    Outcome::Ok(())
+                }
+                Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+                other => panic!("pending ANN must collide with stored ann under NOCASE: {other:?}"),
+            }
+        }).await;
+
+        let mut empty_alternate_family = family_fixture();
+        empty_alternate_family.ddl[0] = alternate_family.ddl[0];
+        empty_alternate_family.seed.clear();
+        sweep_session("session alternate unresolved pending collation", &empty_alternate_family, family_state, async |s, cx| {
+            s.add(&parent(90, "ann"));
+            let unresolved = Lazy::<Parent>::from_fk_columns("ANN", &["name"]);
+            let outcome = s.load_lazy(&unresolved, cx).await;
+            assert!(!unresolved.is_loaded());
+            assert_eq!(s.tracked_count(), 1);
+            assert_eq!(s.pending_new_count(), 1);
+            match outcome {
+                Outcome::Err(Error::Custom(message)) => assert!(
+                    message.contains("flush pending changes before loading"), "{message}"
+                ),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                other => panic!("an absent NOCASE representative must require flush: {other:?}"),
+            }
+            let exact = Lazy::<Parent>::from_fk_columns("ann", &["name"]);
+            let outcome = s.load_lazy(&exact, cx).await;
+            if let Outcome::Ok(true) = &outcome {
+                assert_eq!(exact.get().unwrap().id, 90, "exact pending lookups still work before flush");
+            } else if outcome.is_ok() {
+                panic!("exact pending lookup was lost");
+            } else {
+                assert!(!exact.is_loaded());
+            }
+            assert_eq!(s.pending_new_count(), 1);
+            outcome.map(|_| ())
+        }).await;
+
+        sweep_session("session alternate collated pending edit", &alternate_family, family_state, async |s, cx| {
+            let mut ann = match s.get::<Parent>(cx, 1_i64).await {
+                Outcome::Ok(Some(ann)) => ann,
+                Outcome::Ok(None) => panic!("seeded parent missing"),
+                failure => return failure.map(|_| ()),
+            };
+            ann.name = "ANN".into();
+            s.mark_dirty(&ann);
+            let related = Lazy::<Parent>::from_fk_columns("ann", &["name"]);
+            let outcome = s.load_lazy(&related, cx).await;
+            if let Outcome::Ok(true) = &outcome {
+                let found = related.get().unwrap();
+                assert_eq!((found.id, found.name.as_str()), (1, "ANN"));
+            } else if outcome.is_ok() {
+                panic!("a case-only pending key edit must retain native membership");
+            } else {
+                assert!(!related.is_loaded());
+            }
+            assert_eq!(s.tracked_count(), 1);
+            assert_eq!(s.pending_dirty_count(), 1);
+            outcome.map(|_| ())
+        }).await;
+
         sweep_session(
             "session load_one_to_many",
             &family,

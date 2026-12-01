@@ -23,6 +23,24 @@ struct Child {
     parent_id: i64,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[sqlmodel(table = "collated_records")]
+struct CollatedRecord {
+    #[sqlmodel(primary_key)]
+    id: String,
+    name: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "collated_owners")]
+struct CollatedOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    record_id: String,
+    #[sqlmodel(relationship(model = "CollatedRecord", foreign_key = "record_id"))]
+    record: Lazy<CollatedRecord>,
+}
+
 fn ok<T>(outcome: Outcome<T, Error>) -> T {
     match outcome {
         Outcome::Ok(value) => value,
@@ -320,5 +338,152 @@ fn plain_model_views_share_reference_invalidation_before_a_parent_delete() {
         assert_eq!(ok(session.get::<Child>(&cx, 10_i64).await).unwrap().parent_id, 1);
         assert_eq!(ok(session.get::<ChildView>(&cx, 10_i64).await).unwrap().parent_id, 1);
         assert!(ok(session.get::<Parent>(&cx, 2_i64).await).is_some());
+    });
+}
+
+#[test]
+fn primary_key_collation_aliases_share_tracking_edits_and_refresh_history() {
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().expect("SQLite");
+        for sql in [
+            "CREATE TABLE collated_records (id TEXT COLLATE NOCASE PRIMARY KEY NOT NULL, name TEXT NOT NULL)",
+            "INSERT INTO collated_records VALUES ('Alpha', 'stored')",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let mut record = ok(session.get::<CollatedRecord>(&cx, "ALPHA").await).expect("record");
+        assert_eq!(record.id, "Alpha");
+        assert!(session.contains(&record));
+        assert_eq!(session.tracked_count(), 1);
+        record.name = "edited through alias".into();
+        session.mark_dirty(&record);
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "alpha").await), Some(record.clone()));
+        assert_eq!(session.tracked_count(), 1);
+        ok(session.commit(&cx).await);
+        let rows = ok(session.connection().query(&cx, "SELECT name FROM collated_records", &[]).await);
+        assert_eq!(rows[0].get_named::<String>("name").unwrap(), record.name);
+        record = ok(session.get::<CollatedRecord>(&cx, "aLpHa").await).expect("committed record");
+        assert_eq!(session.tracked_count(), 1);
+
+        ok(session.begin(&cx).await);
+        ok(session.connection().execute(&cx, "UPDATE collated_records SET name='transactional value'", &[]).await);
+        let mut dirty = record.clone();
+        dirty.name = "discard this edit".into();
+        session.mark_dirty(&dirty);
+        let alias = CollatedRecord { id: "ALPHA".into(), name: String::new() };
+        let refreshed = ok(session.refresh(&cx, &alias).await).expect("refreshed record");
+        assert_eq!(refreshed.id, "Alpha");
+        assert_eq!(refreshed.name, "transactional value");
+        assert_eq!(session.pending_dirty_count(), 0);
+        assert_eq!(session.tracked_count(), 1);
+        ok(session.rollback(&cx).await);
+        let restored = ok(session.get::<CollatedRecord>(&cx, "alpha").await).expect("rolled back record");
+        assert_eq!(restored, record);
+
+        session.delete(&restored);
+        assert!(ok(session.get::<CollatedRecord>(&cx, "ALPHA").await).is_none());
+        assert!(matches!(session.refresh(&cx, &alias).await, Outcome::Err(Error::Custom(message)) if message.contains("pending deletion")));
+        assert_eq!(session.pending_delete_count(), 1);
+        assert_eq!(session.tracked_count(), 1);
+        ok(session.rollback(&cx).await);
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "ALPHA").await), Some(record.clone()));
+
+        session.expunge(&record);
+        let new = CollatedRecord { id: "Alpha".into(), name: "unflushed replacement".into() };
+        let token = session.add(&new);
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "ALPHA").await), Some(new.clone()));
+        assert!(matches!(session.refresh(&cx, &alias).await, Outcome::Err(Error::Custom(message)) if message.contains("pending INSERT")));
+        assert_eq!(session.tracked::<CollatedRecord>(&token), Some(new));
+        assert_eq!(session.pending_new_count(), 1);
+        session.delete_tracked(&token);
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "alpha").await), Some(record));
+        assert_eq!(session.tracked_count(), 1);
+    });
+}
+
+#[test]
+fn primary_key_batches_resolve_collated_aliases_without_losing_pending_changes() {
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().expect("SQLite");
+        for sql in [
+            "CREATE TABLE collated_records (id TEXT COLLATE NOCASE PRIMARY KEY NOT NULL, name TEXT NOT NULL)",
+            "INSERT INTO collated_records VALUES ('Alpha', 'stored alpha'), ('Beta', 'stored beta')",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let owners = |keys: &[&str]| -> Vec<CollatedOwner> {
+            keys.iter().enumerate().map(|(index, key)| CollatedOwner {
+                id: index as i64,
+                record_id: (*key).into(),
+                record: Lazy::from_fk(*key),
+            }).collect()
+        };
+        let mut session = Session::new(conn);
+        let initial = owners(&["ALPHA", "alpha", "ALPHA", "missing"]);
+        assert_eq!(ok(session.load_many(&cx, &initial, |owner| &owner.record).await), 3);
+        assert_eq!(session.tracked_count(), 1, "three aliases enroll one stored identity");
+        let mut alpha = initial[0].record.get().unwrap().clone();
+        assert_eq!(alpha.id, "Alpha");
+        assert!(initial[..3].iter().all(|owner| owner.record.get() == Some(&alpha)));
+        assert!(initial[3].record.is_loaded() && initial[3].record.get().is_none());
+
+        alpha.name = "pending alpha".into();
+        session.mark_dirty(&alpha);
+        let edited = owners(&["alpha", "ALPHA", "BETA"]);
+        assert_eq!(ok(session.load_many(&cx, &edited, |owner| &owner.record).await), 3);
+        assert_eq!(edited[0].record.get(), Some(&alpha));
+        assert_eq!(edited[1].record.get(), Some(&alpha));
+        let beta = edited[2].record.get().unwrap().clone();
+        assert_eq!(beta.id, "Beta");
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(session.tracked_count(), 2);
+
+        let collision = session.add(&CollatedRecord {
+            id: "ALpha".into(), name: "colliding pending INSERT".into(),
+        });
+        let ambiguous = owners(&["BETA", "ALPHA"]);
+        assert!(matches!(session.load_many(&cx, &ambiguous, |owner| &owner.record).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("ambiguous to-one relationship")));
+        assert!(ambiguous.iter().all(|owner| !owner.record.is_loaded()));
+        assert_eq!(session.tracked_count(), 3);
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(session.pending_new_count(), 1);
+        session.delete_tracked(&collision);
+
+        session.delete(&beta);
+        let gamma = CollatedRecord { id: "Gamma".into(), name: "pending gamma".into() };
+        session.add(&gamma);
+        let pending = owners(&["ALPHA", "alpha", "BETA", "Gamma"]);
+        assert_eq!(ok(session.load_many(&cx, &pending, |owner| &owner.record).await), 3);
+        assert_eq!(pending[0].record.get(), Some(&alpha));
+        assert_eq!(pending[1].record.get(), Some(&alpha));
+        assert!(pending[2].record.get().is_none(), "a collated alias must not resurrect a deletion");
+        assert_eq!(pending[3].record.get(), Some(&gamma));
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(session.pending_delete_count(), 1);
+        assert_eq!(session.pending_new_count(), 1);
+
+        let unresolved = owners(&["ALPHA", "GAMMA"]);
+        assert!(matches!(session.load_many(&cx, &unresolved, |owner| &owner.record).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("flush pending changes before loading")));
+        assert!(unresolved.iter().all(|owner| !owner.record.is_loaded()));
+        assert_eq!(session.tracked_count(), 3);
+        ok(session.commit(&cx).await);
+        let stored = ok(session.connection().query(&cx, "SELECT id, name FROM collated_records ORDER BY id", &[]).await);
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].get_named::<String>("name").unwrap(), alpha.name);
+        assert_eq!(stored[1].get_named::<String>("name").unwrap(), gamma.name);
+        let durable = owners(&["alpha", "GAMMA", "gamma"]);
+        assert_eq!(ok(session.load_many(&cx, &durable, |owner| &owner.record).await), 3);
+        assert_eq!(durable[0].record.get(), Some(&alpha));
+        assert_eq!(durable[1].record.get(), Some(&gamma));
+        assert_eq!(durable[2].record.get(), Some(&gamma));
+        assert_eq!(session.tracked_count(), 2);
     });
 }

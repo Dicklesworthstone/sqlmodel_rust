@@ -75,7 +75,8 @@ pub use model::{
 };
 pub use relationship::{
     Lazy, LazyLoader, LinkTableInfo, PassiveDeletes, Related, RelatedMany, RelationshipInfo,
-    RelationshipKind, find_back_relationship, find_relationship, validate_back_populates,
+    RelationshipKind, RelationshipLookup, find_back_relationship, find_relationship,
+    validate_back_populates,
 };
 pub use retry::{RetryDecision, RetryPolicy, retry_transaction};
 
