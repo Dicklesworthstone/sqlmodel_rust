@@ -334,30 +334,24 @@ fn model_key_predicate(
         .unwrap_or_else(|| Expr::raw("1 = 0"))
 }
 
-/// The WHERE fragment (without the keyword) an UPDATE or DELETE uses: the
-/// explicit filter with any single-table-inheritance discriminator folded in,
-/// or, for a model instance, its primary key (plus the discriminator). Shared
-/// by the statement builders and the MySQL RETURNING fallback, which must read
-/// the affected rows with exactly the predicate the statement used.
+/// Instance identity and subtype are mandatory for all model-based mutation
+/// paths, including MySQL's pre-write locking SELECT. An explicit filter can
+/// narrow their intersection. A type-wide builder has no instance identity.
 fn dml_where_fragment<M: Model>(
     dialect: Dialect,
     where_clause: Option<&Where>,
     model: Option<&M>,
     param_offset: usize,
 ) -> (String, Vec<Value>) {
-    let where_clause = where_clause.cloned().or_else(|| {
-        model.map(|m| {
-            Where::new(model_key_predicate(
-                M::PRIMARY_KEY,
-                m.primary_key_value(),
-                None,
-            ))
-        })
-    });
-    let predicate = match (where_clause, crate::select::sti_discriminator_filter::<M>()) {
-        (Some(w), Some(d)) => Some(w.and(d)),
-        (None, Some(d)) => Some(Where::new(d)),
-        (w, None) => w,
+    let identity = model.map(|m| model_key_predicate(M::PRIMARY_KEY, m.primary_key_value(), None));
+    let guard = match (identity, crate::select::sti_discriminator_filter::<M>()) {
+        (Some(key), Some(subtype)) => Some(key.and(subtype)),
+        (key, subtype) => key.or(subtype),
+    };
+    let predicate = match (where_clause.cloned(), guard) {
+        (Some(filter), Some(guard)) => Some(filter.and_guard(guard)),
+        (None, Some(guard)) => Some(Where::new(guard)),
+        (filter, None) => filter,
     };
     predicate.map_or_else(Default::default, |w| {
         w.build_with_dialect(dialect, param_offset)
@@ -1519,7 +1513,7 @@ fn joined_identity_filter<M: Model>(
 ) -> Where {
     let identity = model_key_predicate(M::PRIMARY_KEY, key, Some((M::TABLE_NAME, dialect)));
     match filter {
-        Some(filter) => filter.and(identity),
+        Some(filter) => filter.and_guard(identity),
         None => Where::new(identity),
     }
 }
@@ -2995,7 +2989,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         self
     }
 
-    /// Add a WHERE condition (defaults to primary key match).
+    /// Add a WHERE condition. For an instance this further restricts its primary-key match.
     pub fn filter(mut self, expr: Expr) -> Self {
         self.where_clause = Some(match self.where_clause {
             Some(existing) => existing.and(expr),
@@ -3080,9 +3074,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             set_clauses
         );
 
-        // Single-table inheritance child models always carry their implicit
-        // discriminator predicate so an UPDATE can never touch sibling kinds;
-        // without a filter a model instance is matched by its primary key.
+        // Keep the instance key and subtype alongside the caller's filter.
         let (where_sql, where_params) = dml_where_fragment::<M>(
             dialect,
             self.where_clause.as_ref(),
@@ -3516,7 +3508,7 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
 
     /// Create a DELETE builder for a specific model instance.
     ///
-    /// This automatically adds a WHERE clause matching the primary key.
+    /// This always requires a matching primary key, including when filters are added.
     pub fn from_model(model: &'a M) -> Self {
         log_inheritance_mapping::<M>();
         Self {
@@ -3556,9 +3548,7 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
         let mut sql = format!("DELETE FROM {}", dialect.quote_table(M::TABLE_NAME));
         let mut params = Vec::new();
-        // Explicit filter (with the discriminator folded in), or, for STI children
-        // without any filter, the discriminator alone; a model instance without a
-        // filter is deleted by its primary key.
+        // A filter never widens the instance identity or the selected subtype.
         let (where_sql, where_params) =
             dml_where_fragment::<M>(dialect, self.where_clause.as_ref(), self.model, 0);
         if !where_sql.is_empty() {
@@ -3963,6 +3953,12 @@ mod tests {
             "SELECT `id` FROM `heroes` WHERE `age` > ? ORDER BY `id` FOR UPDATE"
         );
         assert_eq!(params, vec![Value::Int(18)]);
+        for full_rows in [false, true] {
+            let (sql, params) =
+                mysql_returning_target::<TestHero>(Some(&filter), Some(&hero), full_rows).unwrap();
+            assert!(sql.contains("WHERE (`age` > ?) AND `id` = ? ORDER BY `id` FOR UPDATE"));
+            assert_eq!(params, vec![Value::Int(18), Value::BigInt(7)]);
+        }
         let (sql, params) = mysql_returning_readback::<TestHero>(&[vec![Value::BigInt(7)]], true);
         assert_eq!(
             sql,

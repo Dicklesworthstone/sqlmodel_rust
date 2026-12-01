@@ -22,6 +22,12 @@ impl Where {
         }
     }
 
+    /// Group a caller-supplied predicate before applying a mandatory model
+    /// condition. A raw filter may itself contain an unparenthesized OR.
+    pub(crate) fn and_guard(self, guard: Expr) -> Self {
+        Self::new(self.expr.paren().and(guard))
+    }
+
     /// Add an OR condition.
     pub fn or(self, expr: Expr) -> Self {
         Self {

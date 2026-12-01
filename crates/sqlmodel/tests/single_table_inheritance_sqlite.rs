@@ -469,3 +469,70 @@ fn active_cascade_to_a_subtype_only_deletes_and_detaches_its_matching_kind() {
         assert!(session.contains(&report));
     });
 }
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "entries")]
+struct ScopedEntry {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    id: Option<i64>,
+    name: String,
+}
+
+#[test]
+fn instance_dml_filters_guard_the_complete_identity_and_subtype() {
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().expect("SQLite");
+        for statement in [
+            "CREATE TABLE entries (tenant INTEGER, id INTEGER, name TEXT, PRIMARY KEY(tenant,id))",
+            "INSERT INTO entries VALUES (1,1,'old'),(2,1,'old'),(1,2,'old')",
+            "CREATE TABLE employees (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT, department TEXT)",
+            "INSERT INTO employees VALUES (1,'manager','old',NULL),(2,'manager','old',NULL),(3,'engineer','old',NULL)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, statement, &[]).await);
+        }
+        let entry = ScopedEntry { tenant: 1, id: Some(1), name: "new".into() };
+        let broad = || Expr::col("tenant").eq(1_i64).or(Expr::col("id").eq(1_i64));
+        let rows = unwrap_outcome(
+            update!(&entry).filter(broad()).execute_returning(&cx, &conn).await,
+        );
+        assert_eq!(rows.len(), 1, "broad filter must narrow the instance update");
+        assert_eq!(rows[0].get_named::<String>("name").unwrap(), "new");
+        let stale = update!(&entry).filter(Expr::col("name").eq("old"));
+        assert_eq!(unwrap_outcome(stale.execute(&cx, &conn).await), 0);
+
+        let incomplete = ScopedEntry { tenant: 1, id: None, name: "missing id".into() };
+        let missing_update = update!(&incomplete).filter(broad());
+        assert_eq!(unwrap_outcome(missing_update.execute(&cx, &conn).await), 0);
+        let missing_delete = DeleteBuilder::from_model(&incomplete).filter(broad());
+        assert!(unwrap_outcome(missing_delete.execute_returning(&cx, &conn).await).is_empty());
+
+        // Raw SQL has opaque precedence. The identity must guard the entire OR.
+        let delete = DeleteBuilder::from_model(&entry).filter(Expr::raw("tenant = 1 OR id = 1"));
+        let deleted = unwrap_outcome(delete.execute_returning(&cx, &conn).await);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].get_named::<i64>("tenant").unwrap(), 1);
+        assert_eq!(deleted[0].get_named::<i64>("id").unwrap(), 1);
+        let bulk = sqlmodel_query::UpdateBuilder::<ScopedEntry>::empty()
+            .set("name", "bulk")
+            .filter(broad());
+        assert_eq!(unwrap_outcome(bulk.execute(&cx, &conn).await), 2);
+
+        let manager = Manager { id: 1, name: "updated".into(), department: None };
+        let all_employees = || Expr::col("id").ge(1_i64);
+        let update = update!(&manager).filter(all_employees());
+        assert_eq!(unwrap_outcome(update.execute(&cx, &conn).await), 1);
+        let wrong_kind = Manager { id: 3, ..manager.clone() };
+        let guarded = DeleteBuilder::from_model(&wrong_kind).filter(all_employees());
+        assert!(unwrap_outcome(guarded.execute_returning(&cx, &conn).await).is_empty());
+        let delete = DeleteBuilder::from_model(&manager).filter(all_employees());
+        assert_eq!(unwrap_outcome(delete.execute(&cx, &conn).await), 1);
+        let raw = DeleteBuilder::<Manager>::new().filter(Expr::raw("kind = 'engineer' OR id = 1"));
+        assert_eq!(unwrap_outcome(raw.execute(&cx, &conn).await), 0);
+        assert_eq!(count_where(&cx, &conn, "kind = 'manager' AND name = 'old'").await, 1);
+        assert_eq!(count_where(&cx, &conn, "kind = 'engineer'").await, 1);
+    });
+}

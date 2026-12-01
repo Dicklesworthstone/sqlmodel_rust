@@ -322,7 +322,10 @@ fn joined_writes_reconcile_shared_keys_and_reject_contradictory_identities() {
         // A caller-supplied condition guards an instance write; it cannot
         // transfer that write to a different student matching the condition.
         wrong_edit.person.id = wrong_edit.id;
-        let other = Expr::qualified(Student::TABLE_NAME, "id").eq(70_i64);
+        let other = Expr::raw(format!(
+            "{table}.id = 70 OR {table}.id = 71",
+            table = Student::TABLE_NAME
+        ));
         assert_eq!(
             unwrap_outcome(
                 update!(&wrong_edit)
