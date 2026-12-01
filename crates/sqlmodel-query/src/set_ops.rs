@@ -56,9 +56,20 @@ impl SetOpType {
             SetOpType::ExceptAll => "EXCEPT ALL",
         }
     }
+
+    /// PostgreSQL and MySQL bind INTERSECT more tightly than UNION and EXCEPT.
+    const fn precedence(self) -> u8 {
+        match self {
+            Self::Intersect | Self::IntersectAll => 2,
+            _ => 1,
+        }
+    }
 }
 
 /// A set operation combining multiple queries.
+///
+/// Operations apply to the accumulated result in method-call order. For example,
+/// `a.union(b).intersect(c)` means `(a UNION b) INTERSECT c` in every dialect.
 #[derive(Debug, Clone)]
 pub struct SetOperation {
     /// The queries to combine (in order)
@@ -156,7 +167,19 @@ impl SetOperation {
 
     /// Build the SQL query with a specific dialect.
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
-        let mut sql = String::new();
+        // A higher-precedence operation must apply to the entire accumulated
+        // result. Every grouping starts at the beginning, so open them once
+        // and close each before its operator instead of repeatedly copying SQL.
+        let grouped_prefixes = if dialect == Dialect::Sqlite {
+            // SQLite's compound operators already associate left to right.
+            0
+        } else {
+            self.op_types
+                .windows(2)
+                .filter(|ops| ops[0].precedence() < ops[1].precedence())
+                .count()
+        };
+        let mut sql = "(".repeat(grouped_prefixes);
         let mut params = Vec::new();
 
         // Build each query with set operations between them
@@ -164,6 +187,12 @@ impl SetOperation {
             if i > 0 {
                 // Add the set operation before this query
                 let op = &self.op_types[i - 1];
+                if i > 1
+                    && dialect != Dialect::Sqlite
+                    && self.op_types[i - 2].precedence() < op.precedence()
+                {
+                    sql.push(')');
+                }
                 sql.push(' ');
                 sql.push_str(op.as_sql());
                 sql.push(' ');
@@ -650,5 +679,55 @@ mod tests {
             assert!(sql.ends_with(suffix));
             assert!(params.is_empty());
         }
+    }
+
+    #[test]
+    fn mixed_set_operations_group_the_accumulated_result() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let marker = dialect.placeholder(1);
+            let (sql, params) = SetOperation::new(
+                format!("SELECT {marker} AS id"),
+                vec![Value::Int(1)],
+            )
+            .union(format!("SELECT {marker} AS id"), vec![Value::Int(2)])
+            .intersect("SELECT id FROM eligible", vec![])
+            .except("SELECT id FROM blocked", vec![])
+            .intersect_all("SELECT id FROM permitted", vec![])
+            .build_with_dialect(dialect);
+            assert_eq!(
+                sql,
+                format!(
+                    "(((SELECT {} AS id) UNION (SELECT {} AS id)) INTERSECT (SELECT id FROM eligible) EXCEPT (SELECT id FROM blocked)) INTERSECT ALL (SELECT id FROM permitted)",
+                    dialect.placeholder(1),
+                    dialect.placeholder(2)
+                )
+            );
+            assert_eq!(params, [Value::Int(1), Value::Int(2)]);
+        }
+    }
+
+    #[test]
+    fn mixed_compound_ordering_keeps_duplicate_names_and_global_page() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let (sql, _) = SetOperation::new("SELECT 1 AS id, 2 AS id", vec![])
+                .union_all("SELECT 3 AS id, 4 AS id", vec![])
+                .intersect("SELECT 3, 4", vec![])
+                .order_by(Expr::raw("2").desc())
+                .limit(1)
+                .offset(0)
+                .build_with_dialect(dialect);
+            assert_eq!(
+                sql,
+                "((SELECT 1 AS id, 2 AS id) UNION ALL (SELECT 3 AS id, 4 AS id)) INTERSECT (SELECT 3, 4) ORDER BY 2 DESC LIMIT 1 OFFSET 0"
+            );
+        }
+        let (sql, _) = SetOperation::new("SELECT 1 AS id", vec![])
+            .union("SELECT 2 AS id", vec![])
+            .intersect("SELECT 2 AS id", vec![])
+            .build_with_dialect(Dialect::Sqlite);
+        assert_eq!(
+            sql,
+            "SELECT * FROM (SELECT 1 AS id) UNION SELECT * FROM (SELECT 2 AS id) INTERSECT SELECT * FROM (SELECT 2 AS id)"
+        );
     }
 }

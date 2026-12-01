@@ -869,6 +869,77 @@ impl Scenario for Expressions {
             "{d}: branch-local ordering and limits survive"
         );
 
+        // Chained operations apply to the accumulated result. PostgreSQL and
+        // MySQL otherwise bind INTERSECT more tightly and admit extra rows.
+        let subset = |predicate: Expr| {
+            select!(Item)
+                .columns(&["id"])
+                .filter(predicate)
+                .build_with_dialect(dialect)
+        };
+        let (a, a_params) = subset(price().ge(120));
+        let (b, b_params) = subset(Expr::col("category").eq("hardware"));
+        let (c, c_params) = subset(Expr::col("id").gt(3));
+        let (sql, params) = SetOperation::new(a, a_params)
+            .union(b, b_params)
+            .intersect(c, c_params)
+            .order_by(Expr::col("id").asc())
+            .build_with_dialect(dialect);
+        let rows = expect_outcome(
+            conn.query(cx, &sql, &params).await,
+            "UNION followed by INTERSECT",
+        );
+        let selected: Vec<i64> = rows.iter().map(|row| row.get_as(0).unwrap()).collect();
+        assert_eq!(
+            selected,
+            [4, 5],
+            "{d}: intersection restricts the entire union"
+        );
+
+        let (a, a_params) = subset(Expr::col("id").ge(1));
+        let (b, b_params) = subset(Expr::col("id").le(3));
+        let (c, c_params) = subset(Expr::col("id").between(2, 4));
+        let (sql, params) = SetOperation::new(a, a_params)
+            .except(b, b_params)
+            .intersect(c, c_params)
+            .order_by(Expr::col("id").asc())
+            .build_with_dialect(dialect);
+        let rows = expect_outcome(
+            conn.query(cx, &sql, &params).await,
+            "EXCEPT followed by INTERSECT",
+        );
+        let selected: Vec<i64> = rows.iter().map(|row| row.get_as(0).unwrap()).collect();
+        assert_eq!(
+            selected,
+            [4],
+            "{d}: intersection restricts the entire difference"
+        );
+
+        let (a, a_params) = subset(Expr::col("id").le(2));
+        let (b, b_params) = subset(Expr::col("id").between(2, 3));
+        let (c, c_params) = subset(Expr::col("id").in_list(vec![1, 3]));
+        let (d_sql, d_params) = subset(Expr::col("id").between(4, 5));
+        let (e, e_params) = subset(Expr::col("id").between(3, 4));
+        let (sql, params) = SetOperation::new(a, a_params)
+            .union_all(b, b_params)
+            .intersect(c, c_params)
+            .union(d_sql, d_params)
+            .intersect(e, e_params)
+            .order_by(Expr::col("id").desc())
+            .limit(1)
+            .offset(1)
+            .build_with_dialect(dialect);
+        let rows = expect_outcome(
+            conn.query(cx, &sql, &params).await,
+            "repeated mixed set operations with global pagination",
+        );
+        let selected: Vec<i64> = rows.iter().map(|row| row.get_as(0).unwrap()).collect();
+        assert_eq!(
+            selected,
+            [3],
+            "{d}: repeated intersections precede final pagination"
+        );
+
         // Compound results need an outer SELECT for general ORDER BY
         // expressions on PostgreSQL/SQLite and NULL ranking on MySQL.
         let (sql, params) = SetOperation::new(
