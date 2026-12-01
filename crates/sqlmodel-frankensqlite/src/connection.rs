@@ -1122,25 +1122,26 @@ impl Connection for FrankenConnection {
         cx: &Cx,
         sql: &str,
     ) -> impl Future<Output = Outcome<PreparedStatement, Error>> + Send {
-        // Count parameters (simple heuristic: count ?N placeholders)
-        let param_count = count_params(sql);
-        let id = sql.as_ptr() as u64;
-
         let outcome = match sqlmodel_core::cancel_requested(cx) {
             Some(reason) => Outcome::Cancelled(reason),
             None => {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner
-                    .ensure_access(None)
-                    .map(|()| {
-                        let columns = projection_columns(sql, &inner);
-                        if columns.is_empty() {
-                            PreparedStatement::new(id, sql.to_owned(), param_count)
-                        } else {
-                            PreparedStatement::with_columns(id, sql.to_owned(), param_count, columns)
-                        }
+                let prepared = inner.ensure_access(None).and_then(|()| {
+                    enforce_profile_sql(self.profile, sql)?;
+                    inner
+                        .conn
+                        .prepare_sync(sql)
+                        .map_err(|error| franken_to_query_error(&error, sql))?;
+                    let param_count = fsqlite_parser::bind_parameter_slots(sql).count;
+                    let columns = projection_columns(sql, &inner);
+                    let id = sql.as_ptr() as u64;
+                    Ok(if columns.is_empty() {
+                        PreparedStatement::new(id, sql.to_owned(), param_count)
+                    } else {
+                        PreparedStatement::with_columns(id, sql.to_owned(), param_count, columns)
                     })
-                    .map_or_else(Outcome::Err, Outcome::Ok)
+                });
+                prepared.map_or_else(Outcome::Err, Outcome::Ok)
             }
         };
         async move { outcome }
@@ -1506,36 +1507,6 @@ fn is_insert_sql(sql: &str) -> bool {
     trimmed.starts_with("INSERT")
         || trimmed.starts_with("REPLACE")
         || trimmed.starts_with("INSERT OR")
-}
-
-/// Count parameter placeholders in SQL (?1, ?2, etc. or bare ?).
-fn count_params(sql: &str) -> usize {
-    let mut max_param = 0usize;
-    let mut bare_count = 0usize;
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == b'?' {
-            i += 1;
-            let mut num = 0u64;
-            let mut has_digits = false;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                num = num * 10 + u64::from(bytes[i] - b'0');
-                has_digits = true;
-                i += 1;
-            }
-            if has_digits {
-                max_param = max_param.max(num as usize);
-            } else {
-                bare_count += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-
-    if max_param > 0 { max_param } else { bare_count }
 }
 
 // ── Error conversion ──────────────────────────────────────────────────────
@@ -2362,19 +2333,40 @@ mod tests {
     }
 
     #[test]
-    fn count_params_numbered() {
-        assert_eq!(count_params("SELECT ?1, ?2, ?3"), 3);
-        assert_eq!(count_params("INSERT INTO t VALUES (?1, ?2)"), 2);
-    }
-
-    #[test]
-    fn count_params_bare() {
-        assert_eq!(count_params("SELECT ?, ?"), 2);
-    }
-
-    #[test]
-    fn count_params_none() {
-        assert_eq!(count_params("SELECT 1"), 0);
+    fn prepared_handles_use_engine_validation_and_sqlite_bind_slots() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        let conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE items (id INTEGER, label TEXT)")
+            .unwrap();
+        rt.block_on(async {
+            assert!(matches!(
+                conn.prepare(&cx, "SELECT FROM").await,
+                Outcome::Err(_)
+            ));
+            // ?3 reserves slots 1–3. Each distinct named parameter takes the next
+            // slot, and the final anonymous parameter follows the named ones.
+            let sql = "SELECT items.*, '?99' tag FROM items WHERE id IN (?3, :id, :id, @id, ?, $id) /* ?90 */";
+            let stmt = conn.prepare(&cx, sql).await.into_result().unwrap();
+            assert_eq!(stmt.param_count(), 7);
+            assert_eq!(stmt.columns().unwrap(), ["id", "label", "tag"]);
+            let insert = conn
+                .prepare(&cx, "INSERT INTO items VALUES (?1, ?)")
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(insert.param_count(), 2);
+            conn.execute_prepared(&cx, &insert, &[Value::BigInt(7), Value::Text("seven".into())])
+                .await
+                .into_result()
+                .unwrap();
+            let rows = conn
+                .query_sync("SELECT label FROM items WHERE id=7", &[])
+                .unwrap();
+            assert_eq!(rows[0].get_named::<String>("label").unwrap(), "seven");
+        });
     }
 
     #[test]
