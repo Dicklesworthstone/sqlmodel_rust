@@ -552,6 +552,7 @@ struct TrackedObject {
 struct InsertTracking {
     key: ObjectKey,
     assign_key: fn(&mut TrackedObject, &str, i64) -> Result<(), Error>,
+    parent_row: fn(&TrackedObject) -> Option<Vec<(&'static str, Value)>>,
 }
 
 #[allow(clippy::result_large_err)]
@@ -873,25 +874,95 @@ impl TrackedObject {
     #[allow(clippy::result_large_err)]
     fn insert_statement(&self, dialect: sqlmodel_core::Dialect) -> Result<SessionInsert, Error> {
         self.validate_discriminator()?;
-        let discriminator = self.discriminator();
+        let joined = self.inheritance.strategy.requires_join() && self.inheritance.parent.is_some();
+        let required_keys = if joined { self.pk_columns.as_slice() } else { &[] };
+        SessionInsert::build(
+            dialect,
+            self.table_name,
+            self.fields,
+            self.column_names.iter().copied().zip(&self.values),
+            self.discriminator(),
+            required_keys,
+        )
+    }
+
+    /// Plan the embedded parent's insert before issuing either half. Both models
+    /// represent the same entity, so every supplied key component must agree.
+    #[allow(clippy::result_large_err)]
+    fn parent_insert(&self, dialect: sqlmodel_core::Dialect) -> Result<Option<SessionInsert>, Error> {
+        let Some(parent) = self.inheritance.parent.filter(|_| self.inheritance.strategy.requires_join()) else {
+            return Ok(None);
+        };
+        let fields = self.inheritance.parent_fields_fn.ok_or_else(|| {
+            Error::Custom("joined Session insert requires parent field metadata".into())
+        })?();
+        let row = self.insert_tracking.and_then(|tracking| (tracking.parent_row)(self))
+            .ok_or_else(|| Error::Custom("joined Session insert requires an embedded parent row".into()))?;
+        if self.pk_columns.is_empty() || self.pk_columns.len() != self.pk_values.len()
+            || fields.iter().filter(|field| field.primary_key).count() != self.pk_columns.len() {
+            return Err(Error::Custom("joined parent and child primary keys must match".into()));
+        }
+        for (column, child_key) in self.pk_columns.iter().zip(&self.pk_values) {
+            let key_field = fields.iter().find(|field| field.primary_key && field.column_name == *column);
+            let parent_key = row.iter().find(|(name, _)| name == column).map(|(_, value)| value);
+            let Some((field, parent_key)) = key_field.zip(parent_key) else {
+                return Err(Error::Custom(format!("missing shared joined primary key {column}")));
+            };
+            let placeholders = matches!(parent_key, Value::Null | Value::Default)
+                && matches!(child_key, Value::Null | Value::Default);
+            let matches = parent_key == child_key || parent_key.as_i64().zip(child_key.as_i64()).is_some_and(|(a, b)| a == b);
+            if (placeholders && !field.auto_increment)
+                || (!placeholders && !matches)
+                || (field.skip_insert && !field.auto_increment)
+                || !self.column_names.contains(column)
+            {
+                return Err(Error::Custom(format!("joined parent and child require the same primary key {column}")));
+            }
+        }
+        SessionInsert::build(
+            dialect,
+            parent,
+            fields,
+            row.iter().map(|(column, value)| (*column, value)),
+            None,
+            &[],
+        ).map(Some)
+    }
+}
+
+impl SessionInsert {
+    #[allow(clippy::result_large_err)]
+    fn build<'a>(
+        dialect: sqlmodel_core::Dialect,
+        table: &str,
+        fields: &[sqlmodel_core::FieldInfo],
+        row: impl IntoIterator<Item = (&'static str, &'a Value)>,
+        discriminator: Option<(&str, &str)>,
+        required_keys: &[&str],
+    ) -> Result<Self, Error> {
         let mut generated_column = None;
         let mut columns = Vec::new();
         let mut values = Vec::new();
-        for (column, value) in self.column_names.iter().zip(&self.values) {
-            if discriminator.is_some_and(|(tag, _)| *column == tag) {
+        for (column, value) in row {
+            if required_keys.contains(&column) {
+                if matches!(value, Value::Null | Value::Default) {
+                    return Err(Error::Custom(format!("joined child is missing primary key {column}")));
+                }
+                columns.push(dialect.quote_identifier(column));
+                values.push(value.clone());
+                continue;
+            }
+            if discriminator.is_some_and(|(tag, _)| column == tag) {
                 continue; // Written once from the concrete model's metadata below.
             }
-            let field = self
-                .fields
-                .iter()
-                .find(|field| field.column_name == *column);
+            let field = fields.iter().find(|field| field.column_name == column);
             let generated = field.is_some_and(|field| {
                 field.primary_key
                     && field.auto_increment
                     && (field.skip_insert || matches!(value, Value::Null | Value::Default))
             });
             if generated {
-                if generated_column.replace(*column).is_some() {
+                if generated_column.replace(column).is_some() {
                     return Err(Error::Custom(
                         "Session insert supports one generated primary-key column per row"
                             .to_string(),
@@ -911,7 +982,7 @@ impl TrackedObject {
             values.push(Value::from(value));
         }
 
-        let table = dialect.quote_table(self.table_name);
+        let table = dialect.quote_table(table);
         let mut sql = if columns.is_empty() {
             if dialect == sqlmodel_core::Dialect::Mysql {
                 format!("INSERT INTO {table} () VALUES ()")
@@ -1164,8 +1235,14 @@ impl<C: Connection> Session<C> {
 
         // An untracked insert-skipped generated key cannot identify the future
         // row. The database assigns its actual identity during flush.
+        let inheritance = M::inheritance();
+        let key_fields = if inheritance.strategy.requires_join() && inheritance.parent.is_some() {
+            inheritance.parent_fields_fn.map_or_else(M::fields, |fields| fields())
+        } else {
+            M::fields()
+        };
         let key = if !key.is_transient()
-            && M::fields()
+            && key_fields
                 .iter()
                 .any(|field| field.primary_key && field.auto_increment && field.skip_insert)
         {
@@ -1186,6 +1263,7 @@ impl<C: Connection> Session<C> {
             insert_tracking: Some(InsertTracking {
                 key,
                 assign_key: assign_generated_key::<M>,
+                parent_row: |tracked| tracked.object.downcast_ref::<M>()?.joined_parent_row(),
             }),
             original_state: None, // New objects have no original state
             snapshot_row: snapshot_model_row::<M>,
@@ -3037,65 +3115,62 @@ impl<C: Connection> Session<C> {
                     continue;
                 }
 
-                let insert = match tracked.insert_statement(dialect) {
-                    Ok(insert) => insert,
+                let mut parent = match tracked.parent_insert(dialect) {
+                    Ok(parent) => parent,
                     Err(error) => return Outcome::Err(error),
                 };
-
-                if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
-                    return outcome;
-                }
-                if let Some(error) =
-                    arm_flush_write(self.in_transaction, &mut self.rollback_required)
-                {
-                    return Outcome::Err(error);
-                }
-
-                if let Some(column) = insert.generated_column {
-                    let Some(tracking) = tracked.insert_tracking else {
-                        return Outcome::Err(Error::Custom(
-                            "Session has no generated-key assignment callback for this model"
-                                .to_string(),
-                        ));
+                // A joined row inserts the parent first. Build the child statement
+                // only after its database-assigned parent key has reached the model.
+                loop {
+                    let writing_parent = parent.is_some();
+                    let insert = match parent.take().map_or_else(|| tracked.insert_statement(dialect), Ok) {
+                        Ok(insert) => insert,
+                        Err(error) => return Outcome::Err(error),
                     };
-                    // An interrupted INSERT may already have reached the database.
-                    // Until both its ID and the identity-map transition are known,
-                    // require rollback instead of risking a duplicate on retry.
-                    let id = match self
-                        .connection
-                        .insert(cx, &insert.sql, &insert.values)
-                        .await
-                    {
-                        Outcome::Ok(id) => id,
-                        Outcome::Err(error) => return Outcome::Err(error),
-                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-                    };
-                    // Record the acknowledged write before calling user model code.
-                    tracked.state = ObjectState::Persistent;
-                    self.inserted_in_transaction.insert(*key);
-                    if let Err(error) = (tracking.assign_key)(tracked, column, id) {
+                    if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                        return outcome;
+                    }
+                    if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
                         return Outcome::Err(error);
                     }
-                    persisted_key = ObjectKey {
-                        type_id: key.type_id,
-                        pk_hash: hash_values(&tracked.pk_values),
-                        transient: false,
+                    let generated = if let Some(column) = insert.generated_column {
+                        let Some(tracking) = tracked.insert_tracking else {
+                            return Outcome::Err(Error::Custom(
+                                "Session has no generated-key assignment callback for this model".into()
+                            ));
+                        };
+                        match self.connection.insert(cx, &insert.sql, &insert.values).await {
+                            Outcome::Ok(id) => Some((tracking, column, id)),
+                            Outcome::Err(error) => return Outcome::Err(error),
+                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                        }
+                    } else {
+                        match self.connection.execute(cx, &insert.sql, &insert.values).await {
+                            Outcome::Ok(_) => None,
+                            Outcome::Err(error) => return Outcome::Err(error),
+                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                        }
                     };
-                } else {
-                    match self
-                        .connection
-                        .execute(cx, &insert.sql, &insert.values)
-                        .await
-                    {
-                        Outcome::Ok(_) => {}
-                        Outcome::Err(error) => return Outcome::Err(error),
-                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                    // An acknowledged parent is already a write even if assigning
+                    // its key or inserting the child subsequently fails.
+                    self.inserted_in_transaction.insert(*key);
+                    if !writing_parent {
+                        tracked.state = ObjectState::Persistent;
                     }
-                    tracked.state = ObjectState::Persistent;
-                    if self.in_transaction {
-                        self.inserted_in_transaction.insert(*key);
+                    if let Some((tracking, column, id)) = generated {
+                        if let Err(error) = (tracking.assign_key)(tracked, column, id) {
+                            return Outcome::Err(error);
+                        }
+                        persisted_key = ObjectKey {
+                            type_id: key.type_id,
+                            pk_hash: hash_values(&tracked.pk_values),
+                            transient: false,
+                        };
+                    }
+                    if !writing_parent {
+                        break;
                     }
                 }
                 tracked.original_state = serde_json::to_vec(&tracked.values).ok();

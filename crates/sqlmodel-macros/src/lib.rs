@@ -392,15 +392,27 @@ fn generate_set_generated_primary_key(
     model: &ModelDef,
     core: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
+    let parent = model.fields.iter().find(|field| field.parent)
+        .filter(|_| model.config.inheritance == InheritanceStrategy::Joined && model.config.inherits.is_some());
     let arms = model.fields.iter().filter_map(|field| {
-        if !field.primary_key || !field.auto_increment || field.skip {
+        if !field.primary_key || field.skip || (!field.auto_increment && parent.is_none()) {
             return None;
         }
         let column = &field.column_name;
         let name = &field.name;
+        let assign = if let Some(parent) = parent {
+            let parent_name = &parent.name;
+            quote::quote! {
+                let assigned = ::std::convert::TryFrom::try_from(value.clone())?;
+                #core::Model::set_generated_primary_key(&mut self.#parent_name, column, value)?;
+                self.#name = assigned;
+            }
+        } else {
+            quote::quote! { self.#name = ::std::convert::TryFrom::try_from(value)?; }
+        };
         Some(quote::quote! {
             #column => {
-                self.#name = ::std::convert::TryFrom::try_from(value)?;
+                #assign
                 Ok(())
             }
         })

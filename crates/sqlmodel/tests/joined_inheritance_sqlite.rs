@@ -404,3 +404,84 @@ fn sqlite_joined_inheritance_diagnostics_logging() {
         "expected exactly 1 polymorphic query TRACE event, got {poly_trace_count}"
     );
 }
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "people_with_keys", inheritance = "joined")]
+struct GeneratedPerson {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    name: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "students_with_keys", inherits = "GeneratedPerson")]
+struct GeneratedStudent {
+    #[sqlmodel(parent)]
+    person: GeneratedPerson,
+    #[sqlmodel(primary_key)]
+    id: Option<i64>,
+    course: String,
+}
+
+#[test]
+fn session_add_inserts_both_joined_rows_and_tracks_the_parent_generated_key() {
+    let _guard = TRACING_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().expect("SQLite");
+        for ddl in [
+            "CREATE TABLE people_with_keys (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE students_with_keys (id INTEGER PRIMARY KEY REFERENCES people_with_keys(id), course TEXT UNIQUE)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, ddl, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let model = |id, name: &str, course: &str| GeneratedStudent {
+            person: GeneratedPerson { id, name: name.to_string() },
+            id,
+            course: course.to_string(),
+        };
+        let explicit = model(Some(41), "Alice", "History");
+        session.add(&explicit);
+        unwrap_outcome(session.commit(&cx).await);
+        let enrolled = unwrap_outcome(session.get::<GeneratedStudent>(&cx, 41_i64).await).unwrap();
+        assert_eq!(enrolled.person.name, "Alice");
+        assert_eq!(enrolled.course, "History");
+
+        let generated = model(None, "Bob", "Physics");
+        let token = session.add(&generated);
+        unwrap_outcome(session.flush(&cx).await);
+        let enrolled = session.tracked::<GeneratedStudent>(&token).unwrap();
+        let id = enrolled.id.expect("database-assigned key");
+        assert_eq!(enrolled.person.id, Some(id));
+        assert_ne!(id, 41);
+        assert_eq!(generated.id, None);
+        unwrap_outcome(session.rollback(&cx).await);
+        assert!(session.tracked::<GeneratedStudent>(&token).is_none());
+        assert!(unwrap_outcome(session.get::<GeneratedPerson>(&cx, id).await).is_none());
+        assert!(unwrap_outcome(session.get::<GeneratedStudent>(&cx, id).await).is_none());
+
+        // The parent INSERT succeeds, then the child's UNIQUE constraint fails.
+        let conflict = session.add(&model(None, "Unenrolled", "History"));
+        assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+        assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+        unwrap_outcome(session.rollback(&cx).await);
+        assert!(session.tracked::<GeneratedStudent>(&conflict).is_none());
+        let parents = unwrap_outcome(
+            session.connection().query(&cx, "SELECT name FROM people_with_keys", &[]).await
+        );
+        assert_eq!(parents.len(), 1);
+        assert_eq!(parents[0].get_as::<String>(0).unwrap(), "Alice");
+
+        let mut mismatch = model(Some(50), "Miskeyed", "Biology");
+        mismatch.person.id = Some(51);
+        session.add(&mismatch);
+        assert!(matches!(
+            session.flush(&cx).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("same primary key")
+        ));
+        unwrap_outcome(session.rollback(&cx).await);
+        assert!(unwrap_outcome(session.get::<GeneratedPerson>(&cx, 51_i64).await).is_none());
+    });
+}
