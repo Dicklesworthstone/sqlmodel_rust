@@ -4463,6 +4463,46 @@ impl<C: Connection> Session<C> {
         Outcome::Ok(loaded_count)
     }
 
+    /// Publish a fully validated database child without losing its insertion
+    /// token or the snapshot needed to undo a transactional refresh.
+    fn track_collection_child<Child>(
+        &mut self,
+        child: &Child,
+        key: ObjectKey,
+        pk_values: Vec<Value>,
+    ) where
+        Child: Model + Clone + Send + Sync + 'static,
+    {
+        let row = child.to_row();
+        let column_names = row.iter().map(|(name, _)| *name).collect();
+        let values: Vec<Value> = row.into_iter().map(|(_, value)| value).collect();
+        let tracked = TrackedObject {
+            object: Box::new(child.clone()),
+            insert_tracking: self
+                .identity_map
+                .get(&key)
+                .and_then(|item| item.insert_tracking),
+            original_state: snapshot_values(&values, child.joined_parent_row().as_deref()).ok(),
+            parent_row: tracked_parent_row::<Child>,
+            snapshot_row: snapshot_model_row::<Child>,
+            snapshot_query: model_lookup_query::<Child>,
+            inheritance: Child::inheritance(),
+            shared_row_stale: false,
+            state: ObjectState::Persistent,
+            table_name: Child::TABLE_NAME,
+            column_names,
+            values,
+            pk_columns: Child::PRIMARY_KEY.to_vec(),
+            pk_values,
+            relationships: Child::RELATIONSHIPS,
+            fields: Child::fields(),
+            expired_attributes: None,
+        };
+        self.remember_rollback_snapshot(&key);
+        self.identity_map.insert(key, tracked);
+        self.rollback_expired_snapshots.remove(&key);
+    }
+
     /// Batch load many-to-many relationships for multiple parent objects.
     ///
     /// This method loads related objects via a link table in bounded batches,
@@ -4513,6 +4553,9 @@ impl<C: Connection> Session<C> {
     /// missing parent aliases, and child decoding failures return an error before
     /// any collection or parent-key metadata is updated. Loaded collections are skipped.
     /// A NULL component has no matching links and resolves to an empty collection.
+    /// Children are tracked by their complete identities. Pending deletions are
+    /// omitted and pending local edits override database values, while link rows
+    /// continue to determine collection membership.
     /// Large loads use several SELECTs under the current transaction's isolation.
     #[tracing::instrument(level = "debug", skip(self, cx, objects, accessor, parent_pk))]
     pub async fn load_many_to_many_pk<P, Child, FA, FP>(
@@ -4584,7 +4627,7 @@ impl<C: Connection> Session<C> {
         let aliases: Vec<_> = (0..local_cols.len())
             .map(|index| collection_parent_alias::<Child>(format!("__parent_pk{index}")))
             .collect();
-        let mut by_parent = vec![Vec::new(); keys.values.len()];
+        let mut hydrated = Vec::new();
         if !keys.values.is_empty() {
             self.record_lazy_load(P::TABLE_NAME, Child::TABLE_NAME);
             let child = dialect.quote_table(Child::TABLE_NAME);
@@ -4650,14 +4693,42 @@ impl<C: Connection> Session<C> {
                         "link-table result does not match a requested parent tuple".into(),
                     ));
                 };
-                match Child::from_row(row) {
-                    Ok(child) => by_parent[group].push(child),
+                let child = match Child::from_row(row) {
+                    Ok(child) => child,
                     Err(error) => return Outcome::Err(error),
-                }
+                };
+                let pk_values = child.primary_key_value();
+                let key = match ObjectKey::try_from_pk::<Child>(&pk_values) {
+                    Ok(key) => key,
+                    Err(error) => return Outcome::Err(error),
+                };
+                hydrated.push((group, child, pk_values, key));
             }
         }
 
-        // Only publish once the entire batch has hydrated successfully.
+        // Every row and identity is valid before any Session state changes.
+        let mut by_parent = vec![Vec::new(); keys.values.len()];
+        let mut seen = vec![std::collections::HashSet::new(); keys.values.len()];
+        for (group, child, pk_values, key) in hydrated {
+            if !seen[group].insert(key) {
+                continue;
+            }
+            if let Some(tracked) = self.identity_map.get(&key) {
+                if tracked.state == ObjectState::Deleted {
+                    continue;
+                }
+                if (tracked.state == ObjectState::New || self.pending_dirty.contains(&key))
+                    && let Some(local) = tracked.object.downcast_ref::<Child>()
+                {
+                    by_parent[group].push(local.clone());
+                    continue;
+                }
+            }
+            self.track_collection_child(&child, key, pk_values);
+            by_parent[group].push(child);
+        }
+
+        // Publish caller-owned caches only after reconciling the complete batch.
         let mut loaded_count = 0;
         for (index, key, group) in pending {
             let children = group
@@ -4681,6 +4752,9 @@ impl<C: Connection> Session<C> {
     /// A scalar array-valued FK is bound as a single value.
     ///
     /// All mappings and result rows are validated before publishing any cache.
+    /// Pending deletions are omitted. Pending inserts and edits use their current
+    /// complete foreign-key tuple, so an unflushed move appears under the new
+    /// parent and a generated-key child can appear before its INSERT.
     /// Large loads use several SELECTs under the current transaction's isolation.
     #[tracing::instrument(level = "debug", skip(self, cx, objects, accessor, parent_pk))]
     pub async fn load_one_to_many<P, Child, FA, FP>(
@@ -4869,8 +4943,58 @@ impl<C: Connection> Session<C> {
             hydrated.push((group, child, pk_values, key));
         }
 
-        // Group by parent PK and enroll the successfully decoded batch.
+        // Stage pending rows before enrolling database rows. Their current FK
+        // controls membership, even when the query returns an older FK or no row.
+        // Reuse transient identity tokens for inserts with generated child keys.
+        let mut local_children = Vec::new();
+        let mut local_seen = std::collections::HashSet::new();
+        for key in self.pending_new.iter().chain(&self.pending_dirty) {
+            if !local_seen.insert(*key) {
+                continue;
+            }
+            let Some(tracked) = self.identity_map.get(key) else {
+                continue;
+            };
+            if tracked.state == ObjectState::Deleted
+                || (tracked.state != ObjectState::New && !self.pending_dirty.contains(key))
+            {
+                continue;
+            }
+            let Some(child) = tracked.object.downcast_ref::<Child>() else {
+                continue;
+            };
+            let row = child.to_row();
+            let mut tuple = Vec::with_capacity(columns.len());
+            for column in &columns {
+                let Some((_, value)) = row.iter().find(|(name, _)| name == column) else {
+                    return Outcome::Err(Error::Custom(format!(
+                        "pending {} child has no relationship column {column}",
+                        Child::TABLE_NAME
+                    )));
+                };
+                if matches!(value, Value::Default) {
+                    return Outcome::Err(Error::Custom(
+                        "pending collection children require concrete foreign-key values".into(),
+                    ));
+                }
+                tuple.push(value.clone());
+            }
+            if tuple.iter().any(Value::is_null) {
+                continue;
+            }
+            let tuple = if tuple.len() == 1 {
+                tuple.remove(0)
+            } else {
+                Value::Array(tuple)
+            };
+            if let Some(group) = keys.lookup(&tuple) {
+                local_children.push((group, *key, child.clone()));
+            }
+        }
+
+        // Group by the current parent tuple and enroll only clean database rows.
         let mut by_parent = vec![Vec::new(); keys.values.len()];
+        let mut seen = vec![std::collections::HashSet::new(); keys.values.len()];
         for (group, child, pk_values, key) in hydrated {
             // A keyless projection can populate a collection, but cannot
             // safely share a persistent identity with another result row.
@@ -4878,39 +5002,22 @@ impl<C: Connection> Session<C> {
                 by_parent[group].push(child);
                 continue;
             };
-            self.identity_map.entry(key).or_insert_with(|| {
-                // Extract column data from the model while we have the concrete type
-                let row_data = child.to_row();
-                let column_names: Vec<&'static str> =
-                    row_data.iter().map(|(name, _)| *name).collect();
-                let values: Vec<Value> = row_data.into_iter().map(|(_, v)| v).collect();
-
-                // Serialize values for dirty checking (must match format used in flush)
-                let serialized =
-                    snapshot_values(&values, child.joined_parent_row().as_deref()).ok();
-
-                TrackedObject {
-                    object: Box::new(child.clone()),
-                    insert_tracking: None,
-                    original_state: serialized,
-                    parent_row: tracked_parent_row::<Child>,
-                    snapshot_row: snapshot_model_row::<Child>,
-                    snapshot_query: model_lookup_query::<Child>,
-                    inheritance: Child::inheritance(),
-                    shared_row_stale: false,
-                    state: ObjectState::Persistent,
-                    table_name: Child::TABLE_NAME,
-                    column_names,
-                    values,
-                    pk_columns: Child::PRIMARY_KEY.to_vec(),
-                    pk_values: pk_values.clone(),
-                    relationships: Child::RELATIONSHIPS,
-                    fields: Child::fields(),
-                    expired_attributes: None,
-                }
-            });
-
+            if self.identity_map.get(&key).is_some_and(|tracked| {
+                matches!(tracked.state, ObjectState::New | ObjectState::Deleted)
+                    || self.pending_dirty.contains(&key)
+            }) {
+                continue;
+            }
+            if !seen[group].insert(key) {
+                continue;
+            }
+            self.track_collection_child(&child, key, pk_values);
             by_parent[group].push(child);
+        }
+        for (group, key, child) in local_children {
+            if seen[group].insert(key) {
+                by_parent[group].push(child);
+            }
         }
 
         // Populate each RelatedMany only after the entire result is valid.
@@ -9323,6 +9430,225 @@ mod tests {
     }
 
     #[test]
+    fn one_to_many_preserves_pending_membership_and_rollback_snapshots() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let row = |id, team_id| {
+            Row::new(
+                vec!["id".into(), "team_id".into(), "__parent_pk".into()],
+                vec![
+                    Value::BigInt(id),
+                    Value::BigInt(team_id),
+                    Value::BigInt(team_id),
+                ],
+            )
+        };
+        let parent = |id| TeamWithHeroes {
+            id: Some(id),
+            heroes: sqlmodel_core::RelatedMany::new("team_id"),
+        };
+        let child = |id, team_id| HeroChild { id, team_id };
+        let mut baseline = [parent(1), parent(2), parent(9)];
+        state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+            row(101, 1),
+            row(102, 1),
+            row(103, 2),
+            row(104, 9),
+        ]));
+        runtime.block_on(async {
+            assert_eq!(
+                unwrap_outcome(
+                    session
+                        .load_one_to_many(
+                            &cx,
+                            &mut baseline,
+                            |team| &mut team.heroes,
+                            |team| Value::BigInt(team.id.unwrap()),
+                        )
+                        .await
+                ),
+                4
+            );
+            unwrap_outcome(session.begin(&cx).await);
+            session.mark_dirty(&child(Some(101), 2));
+            session.mark_dirty(&child(Some(104), 1));
+            session.delete(&child(Some(102), 1));
+            let first = session.add(&child(None, 1));
+            let second = session.add(&child(None, 1));
+            assert_ne!(
+                first, second,
+                "distinct generated-key children must survive"
+            );
+            session.add(&child(Some(105), 2));
+            let clean_key = ObjectKey::from_model(&child(Some(103), 2));
+            session
+                .identity_map
+                .get_mut(&clean_key)
+                .unwrap()
+                .shared_row_stale = true;
+            let original = session.identity_map[&clean_key].original_state.clone();
+            let tracked_count = session.tracked_count();
+            let mut parents = [parent(1), parent(2)];
+
+            // A valid refreshed prefix followed by a malformed row must not
+            // publish either the database prefix or any pending local child.
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                row(103, 1),
+                Row::new(
+                    vec!["team_id".into(), "__parent_pk".into()],
+                    vec![Value::BigInt(1), Value::BigInt(1)],
+                ),
+            ]));
+            assert!(matches!(
+                session
+                    .load_one_to_many(
+                        &cx,
+                        &mut parents,
+                        |team| &mut team.heroes,
+                        |team| Value::BigInt(team.id.unwrap()),
+                    )
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert!(parents.iter().all(|team| !team.heroes.is_loaded()));
+            assert_eq!(session.tracked_count(), tracked_count);
+            assert_eq!(session.identity_map[&clean_key].original_state, original);
+            assert!(!session.rollback_snapshots.contains_key(&clean_key));
+            assert!(session.identity_map[&clean_key].shared_row_stale);
+
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                row(101, 1),
+                row(102, 1),
+                row(103, 1),
+                row(103, 1),
+            ]));
+            assert_eq!(
+                unwrap_outcome(
+                    session
+                        .load_one_to_many(
+                            &cx,
+                            &mut parents,
+                            |team| &mut team.heroes,
+                            |team| Value::BigInt(team.id.unwrap()),
+                        )
+                        .await
+                ),
+                6
+            );
+            let ids = |team: &TeamWithHeroes| {
+                let mut values = team.heroes.iter().map(|hero| hero.id).collect::<Vec<_>>();
+                values.sort();
+                values
+            };
+            assert_eq!(ids(&parents[0]), [None, None, Some(103), Some(104)]);
+            assert_eq!(ids(&parents[1]), [Some(101), Some(105)]);
+            assert!(parents.iter().all(|team| {
+                team.heroes
+                    .iter()
+                    .all(|hero| hero.team_id == team.id.unwrap())
+            }));
+            assert_eq!(session.pending_new_count(), 3);
+            assert_eq!(session.pending_dirty_count(), 2);
+            assert_eq!(session.pending_delete_count(), 1);
+            assert_eq!(session.tracked_count(), tracked_count);
+            assert!(!session.identity_map[&clean_key].shared_row_stale);
+            assert_eq!(
+                unwrap_outcome(session.get::<HeroChild>(&cx, 103_i64).await)
+                    .unwrap()
+                    .team_id,
+                1,
+                "a clean tracked child is refreshed from the collection query"
+            );
+            assert_eq!(
+                session.rollback_snapshots.get(&clean_key),
+                original.as_ref()
+            );
+
+            unwrap_outcome(session.rollback(&cx).await);
+            assert_eq!(session.identity_map[&clean_key].original_state, original);
+            assert_eq!(
+                session.object_state(&child(Some(102), 1)),
+                Some(ObjectState::Expired)
+            );
+            assert!(!session.identity_map.contains_key(&first));
+            assert!(!session.identity_map.contains_key(&second));
+        });
+    }
+
+    #[test]
+    fn pending_collection_membership_uses_the_complete_foreign_key_tuple() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let mut parents = [1, 2].map(|id| TeamWithHeroes {
+            id: Some(id),
+            heroes: sqlmodel_core::RelatedMany::with_key_columns(&[], &["team_id", "id"]),
+        });
+        runtime.block_on(async {
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+                vec!["id".into(), "team_id".into()],
+                vec![Value::BigInt(11), Value::BigInt(1)],
+            )]));
+            let mut moved = unwrap_outcome(session.get::<HeroChild>(&cx, 11_i64).await).unwrap();
+            moved.team_id = 2;
+            session.mark_dirty(&moved);
+            session.add(&HeroChild {
+                id: Some(12),
+                team_id: 1,
+            });
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+                vec![
+                    "id".into(),
+                    "team_id".into(),
+                    "__parent_pk0".into(),
+                    "__parent_pk1".into(),
+                ],
+                vec![
+                    Value::BigInt(11),
+                    Value::BigInt(1),
+                    Value::Int(1),
+                    Value::SmallInt(11),
+                ],
+            )]));
+            assert_eq!(
+                unwrap_outcome(
+                    session
+                        .load_one_to_many(
+                            &cx,
+                            &mut parents,
+                            |team| &mut team.heroes,
+                            |team| Value::Array(vec![
+                                Value::BigInt(team.id.unwrap()),
+                                Value::Int(11)
+                            ]),
+                        )
+                        .await
+                ),
+                1
+            );
+            assert!(parents[0].heroes.get().unwrap().is_empty());
+            assert_eq!(
+                parents[1]
+                    .heroes
+                    .iter()
+                    .map(|hero| hero.id)
+                    .collect::<Vec<_>>(),
+                [Some(11)]
+            );
+            assert_eq!(parents[1].heroes.get().unwrap()[0].team_id, 2);
+            assert_eq!(
+                session.pending_new_count(),
+                1,
+                "the crossed tuple is not enrolled in a collection"
+            );
+            assert_eq!(session.pending_dirty_count(), 1);
+        });
+    }
+
+    #[test]
     fn one_to_many_rejects_incompatible_mappings_before_cache_or_query() {
         let rt = RuntimeBuilder::current_thread().build().unwrap();
         let cx = Cx::for_testing();
@@ -10388,6 +10714,137 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn many_to_many_reconciles_children_without_inventing_link_membership() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let link = sqlmodel_core::LinkTableInfo::new("child_links", "parent_id", "child_id");
+        let row = |id, team_id, parent_id| {
+            Row::new(
+                vec!["id".into(), "team_id".into(), "__parent_pk0".into()],
+                vec![
+                    Value::BigInt(id),
+                    Value::BigInt(team_id),
+                    Value::BigInt(parent_id),
+                ],
+            )
+        };
+        let child = |id, team_id| HeroChild {
+            id: Some(id),
+            team_id,
+        };
+        let mut parents = [1, 2].map(|id| TeamWithHeroes {
+            id: Some(id),
+            heroes: sqlmodel_core::RelatedMany::with_link_table(link),
+        });
+        runtime.block_on(async {
+            for id in [101, 102, 103] {
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![row(id, 1, 1)]));
+                unwrap_outcome(session.get::<HeroChild>(&cx, id).await).unwrap();
+            }
+            unwrap_outcome(session.begin(&cx).await);
+            session.mark_dirty(&child(101, 7));
+            session.delete(&child(102, 1));
+            session.add(&child(104, 8));
+            let clean_key = ObjectKey::from_model(&child(103, 1));
+            let original = session.identity_map[&clean_key].original_state.clone();
+            let untracked = child(105, 9);
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                row(103, 8, 1),
+                row(105, 9, 1),
+                Row::new(
+                    vec!["team_id".into(), "__parent_pk0".into()],
+                    vec![Value::BigInt(1), Value::BigInt(1)],
+                ),
+            ]));
+            assert!(matches!(
+                session
+                    .load_many_to_many(
+                        &cx,
+                        &mut parents,
+                        |parent| &mut parent.heroes,
+                        |parent| Value::BigInt(parent.id.unwrap()),
+                        &link,
+                    )
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert!(!session.contains(&untracked));
+            assert!(parents.iter().all(|parent| !parent.heroes.is_loaded()));
+            assert_eq!(session.identity_map[&clean_key].original_state, original);
+            assert!(!session.rollback_snapshots.contains_key(&clean_key));
+            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
+                row(101, 1, 1),
+                row(102, 1, 1),
+                row(103, 8, 1),
+                row(103, 8, 2),
+                row(103, 8, 1),
+                row(105, 9, 1),
+            ]));
+            assert_eq!(
+                unwrap_outcome(
+                    session
+                        .load_many_to_many(
+                            &cx,
+                            &mut parents,
+                            |parent| &mut parent.heroes,
+                            |parent| Value::BigInt(parent.id.unwrap()),
+                            &link,
+                        )
+                        .await
+                ),
+                4
+            );
+            let values = |parent: &TeamWithHeroes| {
+                let mut values = parent
+                    .heroes
+                    .iter()
+                    .map(|hero| (hero.id, hero.team_id))
+                    .collect::<Vec<_>>();
+                values.sort();
+                values
+            };
+            assert_eq!(
+                values(&parents[0]),
+                [(Some(101), 7), (Some(103), 8), (Some(105), 9)]
+            );
+            assert_eq!(values(&parents[1]), [(Some(103), 8)]);
+            assert!(
+                session.contains(&untracked),
+                "a linked child joins the Session identity map"
+            );
+            assert_eq!(
+                session.object_state(&child(102, 1)),
+                Some(ObjectState::Deleted)
+            );
+            assert_eq!(session.object_state(&child(104, 8)), Some(ObjectState::New));
+            assert_eq!(session.pending_new_count(), 1);
+            assert_eq!(session.pending_dirty_count(), 1);
+            let mut edited = untracked.clone();
+            edited.team_id = 10;
+            session.mark_dirty(&edited);
+            assert_eq!(
+                session.pending_dirty_count(),
+                2,
+                "loaded link targets can be updated"
+            );
+            assert_eq!(
+                unwrap_outcome(session.get::<HeroChild>(&cx, 105_i64).await)
+                    .unwrap()
+                    .team_id,
+                10
+            );
+            assert_eq!(
+                session.rollback_snapshots.get(&clean_key),
+                original.as_ref()
+            );
+            unwrap_outcome(session.rollback(&cx).await);
+            assert_eq!(session.identity_map[&clean_key].original_state, original);
+        });
     }
 
     #[test]

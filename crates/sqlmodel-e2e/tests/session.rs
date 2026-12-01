@@ -1823,6 +1823,10 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
+    let ran = run_owned_on_every_driver(&cx, &CollectionUnitOfWork);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
     let ran = run_owned_on_every_driver(&cx, &BatchOps);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
@@ -3575,6 +3579,359 @@ async fn fresh_tables<C: Connection>(cx: &Cx, conn: &C, driver: &DriverUnderTest
             conn.execute(cx, &stmt, &[]).await,
             &format!("{d}: ddl `{stmt}`"),
         );
+    }
+}
+
+/// Relationship collections reconcile database membership with pending Session
+/// changes, track their children, and refresh clean rows without losing rollback.
+struct CollectionUnitOfWork;
+
+impl OwnedScenario for CollectionUnitOfWork {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        fresh_tables(cx, &conn, driver).await;
+        let mut seed = Session::new(CapturingConnection::new(conn));
+        seed.add_all(&[
+            Author::new(1, "One", None),
+            Author::new(2, "Two", None),
+            Author::new(3, "Outside requested parents", None),
+        ]);
+        seed.add_all(&[
+            book(1, 1, "Move", "collection-1"),
+            book(2, 1, "Delete", "collection-2"),
+            book(3, 2, "Clean", "collection-3"),
+            book(5, 3, "Move into requested parents", "collection-5"),
+        ]);
+        seed.add_all(&[Tag::new(1, "One"), Tag::new(2, "Two"), Tag::new(3, "Clean")]);
+        seed.add_all(&[
+            AuthorTag {
+                author_id: 1,
+                tag_id: 1,
+            },
+            AuthorTag {
+                author_id: 1,
+                tag_id: 2,
+            },
+            AuthorTag {
+                author_id: 1,
+                tag_id: 3,
+            },
+            AuthorTag {
+                author_id: 2,
+                tag_id: 1,
+            },
+        ]);
+        expect_outcome(
+            seed.commit(cx).await,
+            &format!("{d}: seed collection state"),
+        );
+        let mut session = Session::new(seed.into_connection());
+        let parents = || [Author::new(1, "One", None), Author::new(2, "Two", None)];
+        let mut initial = parents();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_one_to_many(
+                        cx,
+                        &mut initial,
+                        |author| &mut author.books,
+                        |author| Value::BigInt(author.id)
+                    )
+                    .await,
+                d
+            ),
+            3
+        );
+        let mut moved = initial[0]
+            .books
+            .iter()
+            .find(|book| book.id == 1)
+            .unwrap()
+            .clone();
+        let deleted = initial[0]
+            .books
+            .iter()
+            .find(|book| book.id == 2)
+            .unwrap()
+            .clone();
+        let mut incoming = expect_outcome(session.get::<Book>(cx, 5_i64).await, d).unwrap();
+        expect_outcome(session.begin(cx).await, d);
+        moved.author_id = 2;
+        moved.title = "Moved locally".into();
+        session.mark_dirty(&moved);
+        incoming.author_id = 1;
+        incoming.title = "Moved into requested parents locally".into();
+        session.mark_dirty(&incoming);
+        session.delete(&deleted);
+        session.add(&book(4, 1, "Pending insert", "collection-4"));
+        let books = dialect.quote_table(Book::TABLE_NAME);
+        let tags = dialect.quote_table(Tag::TABLE_NAME);
+        let raw_update = |table: &str, column: &str| {
+            format!(
+                "UPDATE {table} SET {} = {} WHERE {} = {}",
+                dialect.quote_identifier(column),
+                dialect.placeholder(1),
+                dialect.quote_identifier("id"),
+                dialect.placeholder(2),
+            )
+        };
+        expect_outcome(
+            session
+                .connection()
+                .execute(
+                    cx,
+                    &raw_update(&books, "title"),
+                    &[Value::Text("Uncommitted refresh".into()), Value::BigInt(3)],
+                )
+                .await,
+            d,
+        );
+
+        let mut pending = parents();
+        session.connection().clear();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_one_to_many(
+                        cx,
+                        &mut pending,
+                        |author| &mut author.books,
+                        |author| Value::BigInt(author.id)
+                    )
+                    .await,
+                d
+            ),
+            4
+        );
+        let book_values = |author: &Author| {
+            let mut values = author
+                .books
+                .iter()
+                .map(|book| (book.id, book.author_id, book.title.clone()))
+                .collect::<Vec<_>>();
+            values.sort();
+            values
+        };
+        assert_eq!(
+            book_values(&pending[0]),
+            [
+                (4, 1, "Pending insert".to_string()),
+                (5, 1, "Moved into requested parents locally".to_string()),
+            ],
+            "{d}"
+        );
+        assert_eq!(
+            book_values(&pending[1]),
+            [
+                (1, 2, "Moved locally".to_string()),
+                (3, 2, "Uncommitted refresh".to_string()),
+            ],
+            "{d}"
+        );
+        assert_eq!(session.pending_new_count(), 1, "{d}");
+        assert_eq!(session.pending_dirty_count(), 2, "{d}");
+        assert_eq!(session.pending_delete_count(), 1, "{d}");
+        assert_eq!(
+            expect_outcome(session.get::<Book>(cx, 3_i64).await, d)
+                .unwrap()
+                .title,
+            "Uncommitted refresh",
+            "{d}: collection refresh updates the clean identity"
+        );
+        let statements = session.connection().statements();
+        assert_eq!(statements.len(), 1, "{d}: one read and no implicit flush");
+        assert!(statements[0].0.starts_with("SELECT"), "{d}");
+        expect_outcome(session.rollback(cx).await, d);
+        let mut restored = parents();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_one_to_many(
+                        cx,
+                        &mut restored,
+                        |author| &mut author.books,
+                        |author| Value::BigInt(author.id)
+                    )
+                    .await,
+                d
+            ),
+            3
+        );
+        assert_eq!(
+            book_values(&restored[0]),
+            [(1, 1, "Move".to_string()), (2, 1, "Delete".to_string()),],
+            "{d}"
+        );
+        assert_eq!(
+            book_values(&restored[1]),
+            [(3, 2, "Clean".to_string())],
+            "{d}"
+        );
+
+        let mut initial = parents();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_many_to_many(
+                        cx,
+                        &mut initial,
+                        |author| &mut author.tags,
+                        |author| Value::BigInt(author.id),
+                        &AUTHOR_TAGS,
+                    )
+                    .await,
+                d
+            ),
+            4
+        );
+        for tag in initial[0].tags.iter() {
+            assert!(
+                session.contains(tag),
+                "{d}: linked children must join the identity map"
+            );
+        }
+        let mut edited = initial[0]
+            .tags
+            .iter()
+            .find(|tag| tag.id == 1)
+            .unwrap()
+            .clone();
+        let deleted = initial[0]
+            .tags
+            .iter()
+            .find(|tag| tag.id == 2)
+            .unwrap()
+            .clone();
+        expect_outcome(session.begin(cx).await, d);
+        edited.label = "Edited through collection".into();
+        session.mark_dirty(&edited);
+        session.delete(&deleted);
+        session.add(&Tag::new(4, "No link row"));
+        expect_outcome(
+            session
+                .connection()
+                .execute(
+                    cx,
+                    &raw_update(&tags, "label"),
+                    &[
+                        Value::Text("Uncommitted tag refresh".into()),
+                        Value::BigInt(3),
+                    ],
+                )
+                .await,
+            d,
+        );
+        let mut pending = parents();
+        session.connection().clear();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_many_to_many(
+                        cx,
+                        &mut pending,
+                        |author| &mut author.tags,
+                        |author| Value::BigInt(author.id),
+                        &AUTHOR_TAGS,
+                    )
+                    .await,
+                d
+            ),
+            3
+        );
+        let tag_values = |author: &Author| {
+            let mut values = author
+                .tags
+                .iter()
+                .map(|tag| (tag.id, tag.label.clone()))
+                .collect::<Vec<_>>();
+            values.sort();
+            values
+        };
+        assert_eq!(
+            tag_values(&pending[0]),
+            [
+                (1, "Edited through collection".to_string()),
+                (3, "Uncommitted tag refresh".to_string()),
+            ],
+            "{d}"
+        );
+        assert_eq!(
+            tag_values(&pending[1]),
+            [(1, "Edited through collection".to_string())],
+            "{d}"
+        );
+        assert_eq!(
+            session.pending_new_count(),
+            1,
+            "{d}: an unlinked insert stays pending"
+        );
+        assert_eq!(session.pending_dirty_count(), 1, "{d}");
+        assert_eq!(session.pending_delete_count(), 1, "{d}");
+        assert_eq!(session.connection().statements().len(), 1, "{d}");
+        expect_outcome(session.rollback(cx).await, d);
+
+        let mut restored = parents();
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_many_to_many(
+                        cx,
+                        &mut restored,
+                        |author| &mut author.tags,
+                        |author| Value::BigInt(author.id),
+                        &AUTHOR_TAGS,
+                    )
+                    .await,
+                d
+            ),
+            4
+        );
+        assert_eq!(
+            tag_values(&restored[0]),
+            [
+                (1, "One".to_string()),
+                (2, "Two".to_string()),
+                (3, "Clean".to_string()),
+            ],
+            "{d}"
+        );
+        let mut persisted = restored[0]
+            .tags
+            .iter()
+            .find(|tag| tag.id == 3)
+            .unwrap()
+            .clone();
+        persisted.label = "Persisted through collection".into();
+        session.mark_dirty(&persisted);
+        expect_outcome(session.commit(cx).await, d);
+        let durable = expect_outcome(
+            select!(Tag)
+                .filter(Expr::col("id").eq(3_i64))
+                .one(cx, session.connection())
+                .await,
+            d,
+        );
+        assert_eq!(durable.label, "Persisted through collection", "{d}");
+        assert_eq!(count(cx, session.connection(), &tags, d).await, 3, "{d}");
+        for table in [
+            AuthorTag::TABLE_NAME,
+            Book::TABLE_NAME,
+            Tag::TABLE_NAME,
+            Author::TABLE_NAME,
+        ] {
+            expect_outcome(
+                session
+                    .connection()
+                    .execute(
+                        cx,
+                        &format!("DROP TABLE {}", dialect.quote_table(table)),
+                        &[],
+                    )
+                    .await,
+                d,
+            );
+        }
     }
 }
 
