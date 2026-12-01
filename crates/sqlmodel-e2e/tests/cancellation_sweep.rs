@@ -71,6 +71,27 @@ fn item_of(id: i64, name: &str) -> Item {
     }
 }
 
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(
+    table = "e2e_cancel_subtypes",
+    inheritance = "single",
+    discriminator = "kind"
+)]
+struct SubtypeItemBase {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    name: String,
+    kind: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(inherits = "SubtypeItemBase", discriminator_value = "owned")]
+struct SubtypeItem {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    name: String,
+}
+
 /// One-to-many + many-to-many fixture for session sweeps.
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "e2e_cancel_parents")]
@@ -528,6 +549,40 @@ fn cancellation_sweep_builder_and_schema_ops_on_c_sqlite_memory() {
             },
         )
         .await;
+
+        let subtypes = Fixture {
+            ddl: vec!["CREATE TABLE e2e_cancel_subtypes (id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL)"],
+            seed: vec!["INSERT INTO e2e_cancel_subtypes VALUES (1, 'first', 'owned'), (2, 'sibling', 'other')"],
+        };
+        for operation in 0..4 {
+            let name = match operation {
+                0 => "subtype upsert execute",
+                1 => "subtype upsert RETURNING",
+                2 => "bulk subtype upsert execute",
+                _ => "bulk subtype upsert RETURNING",
+            };
+            sweep(
+                name,
+                &subtypes,
+                Oracle::Snapshot,
+                async |cx, conn| {
+                    snapshot_table(cx, conn, "SELECT CAST(id AS TEXT), name, kind FROM e2e_cancel_subtypes ORDER BY id").await
+                },
+                async |cx, conn| {
+                    let values = [
+                        SubtypeItem { id: Some(1), name: "updated".into() },
+                        SubtypeItem { id: None, name: "inserted".into() },
+                    ];
+                    match operation {
+                        0 => insert!(&values[0]).on_conflict_do_update(&["name"]).execute(cx, conn).await.map(|_| ()),
+                        1 => insert!(&values[0]).on_conflict_do_update(&["name"]).execute_returning(cx, conn).await.map(|_| ()),
+                        2 => insert_many!(&values).on_conflict_do_update(&["name"]).execute(cx, conn).await.map(|_| ()),
+                        _ => insert_many!(&values).on_conflict_do_update(&["name"]).execute_returning(cx, conn).await.map(|_| ()),
+                    }
+                },
+            )
+            .await;
+        }
 
         sweep(
             "select all",

@@ -612,3 +612,116 @@ fn session_bulk_update_refreshes_shared_rows_and_preserves_pending_edits() {
         );
     });
 }
+
+#[test]
+fn subtype_upserts_preserve_siblings_and_roll_back_complete_batches() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, department TEXT, specialty TEXT)",
+            "INSERT INTO employees VALUES (1, 'sibling', 'engineer', NULL, 'Storage'), (2, 'owned', 'manager', 'Sales', NULL)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let snapshot = async || {
+            unwrap_outcome(
+                select!(Employee)
+                    .order_by(Expr::col("id").asc())
+                    .all(&cx, &conn)
+                    .await,
+            )
+        };
+        let before = snapshot().await;
+        let wrong = Manager {
+            id: 1,
+            name: "sibling".into(),
+            department: Some("must-not-write".into()),
+        };
+        assert!(matches!(
+            insert!(&wrong).on_conflict_do_update(&[]).execute(&cx, &conn).await,
+            Outcome::Err(_)
+        ));
+        assert!(matches!(
+            insert!(&wrong)
+                .on_conflict_do_update(&["department"])
+                .execute_returning(&cx, &conn)
+                .await,
+            Outcome::Err(_)
+        ));
+        assert_eq!(snapshot().await, before);
+
+        let mixed = [
+            Manager { id: 99, name: "owned".into(), department: Some("changed-prefix".into()) },
+            Manager { id: 3, name: "inserted-prefix".into(), department: None },
+            Manager { id: 100, ..wrong.clone() },
+        ];
+        assert!(matches!(
+            insert_many!(&mixed)
+                .on_conflict_target_do_update(&["name"], &["department"])
+                .execute_returning(&cx, &conn)
+                .await,
+            Outcome::Err(_)
+        ));
+        assert_eq!(snapshot().await, before);
+        assert!(matches!(
+            insert_many!(&mixed)
+                .on_conflict_target_do_update(&["name"], &["department"])
+                .execute(&cx, &conn)
+                .await,
+            Outcome::Err(_)
+        ));
+        assert_eq!(snapshot().await, before);
+
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        assert!(matches!(
+            insert_many!(&mixed)
+                .on_conflict_target_do_update(&["name"], &["department"])
+                .execute_in_transaction(&cx, &tx, Dialect::Sqlite)
+                .await,
+            Outcome::Err(_)
+        ));
+        unwrap_outcome(tx.rollback(&cx).await);
+        assert_eq!(snapshot().await, before);
+
+        let repeated = [
+            Manager { id: 99, name: "owned".into(), department: Some("first".into()) },
+            Manager { id: 100, name: "owned".into(), department: Some("second".into()) },
+        ];
+        let rows = unwrap_outcome(
+            insert_many!(&repeated)
+                .on_conflict_target_do_update(&["name"], &["department"])
+                .execute_returning(&cx, &conn)
+                .await,
+        );
+        assert_eq!(rows.len(), 2);
+        for (row, department) in rows.iter().zip(["first", "second"]) {
+            assert_eq!(row.get_named::<i64>("id").unwrap(), 2);
+            assert_eq!(row.get_named::<String>("kind").unwrap(), "manager");
+            assert_eq!(row.get_named::<String>("department").unwrap(), department);
+        }
+
+        let plain = [Manager { id: 3, name: "plain bulk".into(), department: None }];
+        assert_eq!(unwrap_outcome(insert_many!(&plain).execute(&cx, &conn).await), 1);
+        assert_eq!(count_where(&cx, &conn, "id = 3 AND kind = 'manager'").await, 1);
+
+        let before_trigger = snapshot().await;
+        unwrap_outcome(conn.execute(&cx,
+            "CREATE TRIGGER retype_manager AFTER UPDATE ON employees WHEN NEW.department = 'redirect' BEGIN UPDATE employees SET kind = 'engineer' WHERE id = NEW.id; END",
+            &[]).await);
+        let redirected = [
+            Manager { id: 4, name: "trigger-prefix".into(), department: None },
+            Manager { id: 99, name: "owned".into(), department: Some("redirect".into()) },
+        ];
+        assert!(matches!(
+            insert_many!(&redirected)
+                .on_conflict_target_do_update(&["name"], &["department"])
+                .execute_returning(&cx, &conn)
+                .await,
+            Outcome::Err(_)
+        ));
+        assert_eq!(snapshot().await, before_trigger);
+        assert_eq!(count_where(&cx, &conn, "id = 2 AND kind = 'manager' AND department = 'second'").await, 1);
+    });
+}

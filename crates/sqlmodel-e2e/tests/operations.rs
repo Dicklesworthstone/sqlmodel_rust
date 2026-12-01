@@ -2863,8 +2863,8 @@ fn joined_upserts_write_only_the_surviving_parent_and_child() {
     discriminator = "kind"
 )]
 struct UpsertRecord {
-    #[sqlmodel(primary_key)]
-    id: i64,
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
     #[sqlmodel(unique)]
     name: String,
     kind: String,
@@ -2874,24 +2874,30 @@ struct UpsertRecord {
 #[derive(sqlmodel::Model, Debug, Clone)]
 #[sqlmodel(inherits = "UpsertRecord", discriminator_value = "owned")]
 struct OwnedUpsertRecord {
-    #[sqlmodel(primary_key)]
-    id: i64,
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
     #[sqlmodel(unique)]
     name: String,
     note: String,
 }
 
-struct MysqlSubtypeUpserts;
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(inherits = "UpsertRecord", discriminator_value = "owned")]
+struct ReadOnlyUpsertRecord {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(skip_update)]
+    name: String,
+    #[sqlmodel(skip_update)]
+    kind: String,
+    #[sqlmodel(skip_update)]
+    note: String,
+}
 
-impl Scenario for MysqlSubtypeUpserts {
+struct SubtypeUpserts;
+
+impl Scenario for SubtypeUpserts {
     async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
-        if driver.dialect() != Dialect::Mysql {
-            eprintln!(
-                "{}: MySQL upsert ownership scenario not applicable",
-                driver.name()
-            );
-            return;
-        }
         let table = driver.dialect().quote_table(UpsertRecord::TABLE_NAME);
         expect_outcome(
             conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
@@ -2911,13 +2917,13 @@ impl Scenario for MysqlSubtypeUpserts {
         }
         let seed = [
             UpsertRecord {
-                id: 1,
+                id: None,
                 name: "sibling".into(),
                 kind: "other".into(),
                 note: "sibling-original".into(),
             },
             UpsertRecord {
-                id: 2,
+                id: None,
                 name: "owned".into(),
                 kind: "owned".into(),
                 note: "owned-original".into(),
@@ -2939,27 +2945,52 @@ impl Scenario for MysqlSubtypeUpserts {
         let before = snapshot().await;
         for (id, target) in [(1, "id"), (99, "name")] {
             let wrong = OwnedUpsertRecord {
-                id,
+                id: Some(id),
                 name: "sibling".into(),
                 note: "must-not-change-sibling".into(),
             };
-            assert!(matches!(
-                insert!(&wrong)
-                    .on_conflict_target_do_update(&[target], &["note"])
-                    .execute_returning(cx, conn)
-                    .await,
-                Outcome::Err(_)
-            ));
-            assert_eq!(snapshot().await, before);
+            for columns in [&["note"][..], &[][..]] {
+                assert!(matches!(
+                    insert!(&wrong)
+                        .on_conflict_target_do_update(&[target], columns)
+                        .execute_returning(cx, conn)
+                        .await,
+                    Outcome::Err(_)
+                ));
+                assert_eq!(snapshot().await, before);
+                assert!(matches!(
+                    insert!(&wrong)
+                        .on_conflict_target_do_update(&[target], columns)
+                        .execute(cx, conn)
+                        .await,
+                    Outcome::Err(_)
+                ));
+                assert_eq!(snapshot().await, before);
+            }
+            assert!(
+                expect_outcome(
+                    insert!(&wrong)
+                        .on_conflict_do_nothing()
+                        .execute_returning(cx, conn)
+                        .await,
+                    "DO NOTHING still skips a sibling collision",
+                )
+                .is_none()
+            );
         }
         let mixed = [
             OwnedUpsertRecord {
-                id: 99,
+                id: Some(99),
                 name: "owned".into(),
                 note: "must-roll-back".into(),
             },
             OwnedUpsertRecord {
-                id: 100,
+                id: None,
+                name: "batch-prefix".into(),
+                note: "must-roll-back-insert".into(),
+            },
+            OwnedUpsertRecord {
+                id: Some(100),
                 name: "sibling".into(),
                 note: "must-not-change-sibling".into(),
             },
@@ -2972,9 +3003,34 @@ impl Scenario for MysqlSubtypeUpserts {
             Outcome::Err(_)
         ));
         assert_eq!(snapshot().await, before);
+        assert!(matches!(
+            insert_many!(&mixed)
+                .on_conflict_target_do_update(&["name"], &["note"])
+                .execute(cx, conn)
+                .await,
+            Outcome::Err(_)
+        ));
+        assert_eq!(snapshot().await, before);
+
+        let tx = expect_outcome(
+            conn.begin_with(cx, IsolationLevel::RepeatableRead).await,
+            "borrowed subtype upsert transaction",
+        );
+        assert!(matches!(
+            insert_many!(&mixed)
+                .on_conflict_target_do_update(&["name"], &["note"])
+                .execute_in_transaction(cx, &tx, driver.dialect())
+                .await,
+            Outcome::Err(_)
+        ));
+        expect_outcome(
+            tx.rollback(cx).await,
+            "owner rolls back failed subtype batch",
+        );
+        assert_eq!(snapshot().await, before);
 
         let valid = OwnedUpsertRecord {
-            id: 99,
+            id: Some(99),
             name: "owned".into(),
             note: "valid-update".into(),
         };
@@ -2989,32 +3045,177 @@ impl Scenario for MysqlSubtypeUpserts {
         assert_eq!(row.get_named::<i64>("id").unwrap(), 2);
         assert_eq!(row.get_named::<String>("kind").unwrap(), "owned");
         assert_eq!(row.get_named::<String>("note").unwrap(), "valid-update");
-        let before_trigger = snapshot().await;
-        expect_outcome(
-            conn.execute(
-                cx,
-                &format!("CREATE TRIGGER e2e_ops_upsert_retype BEFORE UPDATE ON {table} FOR EACH ROW SET NEW.kind = 'other'"),
-                &[],
-            )
-            .await,
-            "install subtype redirect trigger",
+        assert_eq!(
+            expect_outcome(
+                insert!(&valid)
+                    .on_conflict_target_do_update(&["name"], &["note"])
+                    .execute(cx, conn)
+                    .await,
+                "scalar ID identifies the surviving subtype row",
+            ),
+            2
         );
-        assert!(matches!(
-            insert!(&valid)
+
+        let repeated = [
+            OwnedUpsertRecord {
+                id: None,
+                name: "owned".into(),
+                note: "first-image".into(),
+            },
+            OwnedUpsertRecord {
+                id: Some(100),
+                name: "owned".into(),
+                note: "second-image".into(),
+            },
+        ];
+        let images = expect_outcome(
+            insert_many!(&repeated)
                 .on_conflict_target_do_update(&["name"], &["note"])
                 .execute_returning(cx, conn)
                 .await,
-            Outcome::Err(_)
-        ));
-        assert_eq!(snapshot().await, before_trigger);
+            "preserve sequential subtype post-images",
+        );
+        assert_eq!(images.len(), 2);
+        for (row, note) in images.iter().zip(["first-image", "second-image"]) {
+            assert_eq!(row.get_named::<i64>("id").unwrap(), 2);
+            assert_eq!(row.get_named::<String>("note").unwrap(), note);
+            assert_eq!(row.get_named::<String>("kind").unwrap(), "owned");
+        }
+
+        let readonly = ReadOnlyUpsertRecord {
+            id: Some(2),
+            name: "must-not-replace-name".into(),
+            kind: "owned".into(),
+            note: "must-not-replace-note".into(),
+        };
+        let unchanged = expect_outcome(
+            insert!(&readonly)
+                .on_conflict_do_update(&[])
+                .execute_returning(cx, conn)
+                .await,
+            "empty writable update set returns the owned survivor",
+        )
+        .unwrap();
+        assert_eq!(unchanged.get_named::<String>("name").unwrap(), "owned");
+        assert_eq!(
+            unchanged.get_named::<String>("note").unwrap(),
+            "second-image"
+        );
+
+        let generated = OwnedUpsertRecord {
+            id: None,
+            name: "generated".into(),
+            note: "generated-insert".into(),
+        };
+        let generated = expect_outcome(
+            insert!(&generated)
+                .on_conflict_target_do_update(&["name"], &[])
+                .execute_returning(cx, conn)
+                .await,
+            "insert a generated subtype identity",
+        )
+        .unwrap();
+        assert!(generated.get_named::<i64>("id").unwrap() > 2);
+        assert_eq!(generated.get_named::<String>("kind").unwrap(), "owned");
+
+        let plain = [
+            OwnedUpsertRecord {
+                id: None,
+                name: "plain-bulk-first".into(),
+                note: "plain-first".into(),
+            },
+            OwnedUpsertRecord {
+                id: None,
+                name: "plain-bulk-second".into(),
+                note: "plain-second".into(),
+            },
+        ];
+        assert_eq!(
+            expect_outcome(
+                insert_many!(&plain).execute(cx, conn).await,
+                "plain bulk insertion retains the hidden discriminator",
+            ),
+            2
+        );
+        let typed = expect_outcome(
+            select!(OwnedUpsertRecord).all(cx, conn).await,
+            "read typed bulk inserts",
+        );
+        assert!(
+            plain
+                .iter()
+                .all(|model| typed.iter().any(|stored| stored.name == model.name))
+        );
+
+        let before_trigger = snapshot().await;
+        if matches!(driver, DriverUnderTest::Franken(_)) {
+            eprintln!(
+                "{}: subtype trigger redirect case not exercised; triggers are unsupported",
+                driver.name()
+            );
+        } else {
+            let trigger = match driver.dialect() {
+                Dialect::Mysql => format!(
+                    "CREATE TRIGGER e2e_ops_upsert_retype BEFORE UPDATE ON {table} FOR EACH ROW SET NEW.kind = IF(NEW.note = 'trigger-now', 'other', NEW.kind)"
+                ),
+                Dialect::Sqlite => format!(
+                    "CREATE TRIGGER e2e_ops_upsert_retype AFTER UPDATE ON {table} WHEN NEW.note = 'trigger-now' BEGIN UPDATE {table} SET kind = 'other' WHERE id = NEW.id; END"
+                ),
+                Dialect::Postgres => {
+                    expect_outcome(conn.execute(cx, "CREATE OR REPLACE FUNCTION e2e_ops_upsert_retype_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.note = 'trigger-now' THEN NEW.kind := 'other'; END IF; RETURN NEW; END $$", &[]).await, "install subtype trigger function");
+                    format!(
+                        "CREATE TRIGGER e2e_ops_upsert_retype BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION e2e_ops_upsert_retype_fn()"
+                    )
+                }
+            };
+            expect_outcome(
+                conn.execute(cx, &trigger, &[]).await,
+                "install subtype redirect trigger",
+            );
+            let redirected = [
+                OwnedUpsertRecord {
+                    id: None,
+                    name: "trigger-prefix".into(),
+                    note: "must-roll-back".into(),
+                },
+                OwnedUpsertRecord {
+                    id: None,
+                    name: "owned".into(),
+                    note: "trigger-now".into(),
+                },
+            ];
+            assert!(matches!(
+                insert_many!(&redirected)
+                    .on_conflict_target_do_update(&["name"], &["note"])
+                    .execute_returning(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert_eq!(snapshot().await, before_trigger);
+            assert!(matches!(
+                insert_many!(&redirected)
+                    .on_conflict_target_do_update(&["name"], &["note"])
+                    .execute(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert_eq!(snapshot().await, before_trigger);
+        }
         expect_outcome(
             conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
             "cleanup subtype upsert fixture",
         );
+        if driver.dialect() == Dialect::Postgres {
+            expect_outcome(
+                conn.execute(cx, "DROP FUNCTION e2e_ops_upsert_retype_fn()", &[])
+                    .await,
+                "cleanup subtype trigger function",
+            );
+        }
     }
 }
 
 #[test]
-fn mysql_upsert_returning_preserves_subtype_ownership() {
-    run_on_every_driver(&Cx::for_testing(), &MysqlSubtypeUpserts);
+fn upserts_preserve_subtype_ownership_on_every_driver() {
+    run_on_every_driver(&Cx::for_testing(), &SubtypeUpserts);
 }

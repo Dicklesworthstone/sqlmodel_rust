@@ -392,7 +392,7 @@ fn mysql_returning_target<M: Model>(
 /// Extract whole key tuples by column name, including from DELETE's full-row
 /// snapshot, before any mutation is dispatched.
 #[allow(clippy::result_large_err)]
-fn mysql_returning_keys<M: Model>(rows: &[Row]) -> Result<Vec<Vec<Value>>, sqlmodel_core::Error> {
+fn returning_keys<M: Model>(rows: &[Row]) -> Result<Vec<Vec<Value>>, sqlmodel_core::Error> {
     rows.iter()
         .map(|row| {
             M::PRIMARY_KEY
@@ -402,7 +402,7 @@ fn mysql_returning_keys<M: Model>(rows: &[Row]) -> Result<Vec<Vec<Value>>, sqlmo
                         Ok(value.clone())
                     }
                     _ => Err(sqlmodel_core::Error::Custom(format!(
-                        "MySQL RETURNING target has no complete primary key column {column}"
+                        "RETURNING target has no complete primary key column {column}"
                     ))),
                 })
                 .collect()
@@ -1093,6 +1093,193 @@ impl MysqlReturningPlan {
     }
 }
 
+fn requires_native_subtype_upsert<M: Model>(
+    dialect: Dialect,
+    conflict: Option<&OnConflict>,
+) -> bool {
+    dialect != Dialect::Mysql
+        && matches!(conflict, Some(OnConflict::DoUpdate { .. }))
+        && crate::select::sti_discriminator_filter::<M>().is_some()
+}
+
+/// A native upsert must not silently skip a sibling conflict or publish a
+/// trigger-retyped row. Prepare every input before beginning an owned batch;
+/// each RETURNING result identifies the row to verify inside that transaction.
+struct NativeSubtypeUpsert {
+    sql: String,
+    params: Vec<Value>,
+    discriminator: &'static str,
+    expected: &'static str,
+}
+
+impl NativeSubtypeUpsert {
+    #[allow(clippy::result_large_err)]
+    fn plan<M: Model>(
+        model: &M,
+        dialect: Dialect,
+        conflict: &OnConflict,
+    ) -> Result<Self, sqlmodel_core::Error> {
+        let inheritance = M::inheritance();
+        let (Some(discriminator), Some(expected)) = (
+            inheritance.discriminator_column,
+            inheritance.discriminator_value,
+        ) else {
+            return Err(sqlmodel_core::Error::Custom(
+                "subtype upsert requires a discriminator column and value".into(),
+            ));
+        };
+        if M::PRIMARY_KEY.is_empty() {
+            return Err(sqlmodel_core::Error::Custom(
+                "subtype upsert requires a primary key to verify the written row".into(),
+            ));
+        }
+        let row = model.to_row();
+        let fields = M::fields();
+        let discriminator_values: Vec<_> = row
+            .iter()
+            .filter(|(column, _)| *column == discriminator)
+            .map(|(_, value)| value)
+            .collect();
+        if discriminator_values.len() != 1
+            || discriminator_values[0].as_str() != Some(expected)
+            || fields
+                .iter()
+                .any(|field| field.column_name == discriminator && field.skip_insert)
+        {
+            return Err(sqlmodel_core::Error::Custom(format!(
+                "subtype upsert must insert discriminator {discriminator} = {expected:?}"
+            )));
+        }
+        let OnConflict::DoUpdate { columns, .. } = conflict else {
+            return Err(sqlmodel_core::Error::Custom(
+                "subtype upsert requires a DO UPDATE conflict action".into(),
+            ));
+        };
+        for column in columns {
+            let writable = fields
+                .iter()
+                .find(|field| field.column_name == column)
+                .map_or(column == discriminator, |field| {
+                    !field.skip_insert && !field.skip_update && !field.computed
+                });
+            if !writable || !row.iter().any(|(name, _)| *name == column.as_str()) {
+                return Err(sqlmodel_core::Error::Custom(format!(
+                    "unknown or unwritable subtype upsert column '{column}'"
+                )));
+            }
+        }
+        let builder = InsertBuilder {
+            model,
+            returning: true,
+            on_conflict: Some(conflict.clone()),
+        };
+        let (sql, params) = builder.build_from_row(dialect, &row);
+        if params.len() > bind_limit(dialect) {
+            return Err(sqlmodel_core::Error::Custom(
+                "subtype upsert exceeds the database's bind parameter limit".into(),
+            ));
+        }
+        Ok(Self {
+            sql,
+            params,
+            discriminator,
+            expected,
+        })
+    }
+
+    async fn run<E: DmlExecutor, M: Model>(
+        &self,
+        cx: &Cx,
+        executor: &E,
+        dialect: Dialect,
+    ) -> Outcome<Row, sqlmodel_core::Error> {
+        let row = match executor.query_one_dml(cx, &self.sql, &self.params).await {
+            Outcome::Ok(Some(row)) => row,
+            Outcome::Ok(None) => {
+                return Outcome::Err(sqlmodel_core::Error::Custom(
+                    "subtype upsert did not write a row; its conflict may belong to another subtype"
+                        .into(),
+                ));
+            }
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        };
+        let keys = match returning_keys::<M>(std::slice::from_ref(&row)) {
+            Ok(keys) => keys,
+            Err(error) => return Outcome::Err(error),
+        };
+        let (predicate, mut params) = build_pk_in_where(dialect, M::PRIMARY_KEY, &keys, 0);
+        let discriminator = self.discriminator;
+        let expected = self.expected;
+        if row.get_by_name(discriminator).and_then(Value::as_str) != Some(expected) {
+            return Outcome::Err(sqlmodel_core::Error::Custom(
+                "subtype upsert returned a row belonging to another subtype".into(),
+            ));
+        }
+        params.push(Value::from(expected));
+        let sql = format!(
+            "SELECT * FROM {} WHERE ({predicate}) AND {} = {}",
+            dialect.quote_table(M::TABLE_NAME),
+            dialect.quote_identifier(discriminator),
+            dialect.placeholder(params.len()),
+        );
+        // SQLite RETURNING precedes AFTER triggers. Re-read the actual row so
+        // neither a changed key nor a discriminator redirect can be committed
+        // while the caller receives an obsolete pre-trigger image.
+        match executor.query_one_dml(cx, &sql, &params).await {
+            Outcome::Ok(Some(row)) => Outcome::Ok(row),
+            Outcome::Ok(None) => Outcome::Err(sqlmodel_core::Error::Custom(
+                "subtype upsert could not verify its written row; a trigger may have changed its identity or subtype"
+                    .into(),
+            )),
+            Outcome::Err(error) => Outcome::Err(error),
+            Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => Outcome::Panicked(info),
+        }
+    }
+}
+
+async fn native_subtype_upsert_returning<C: Connection, M: Model>(
+    cx: &Cx,
+    conn: &C,
+    models: &[M],
+    conflict: &OnConflict,
+) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+    if models.is_empty() {
+        return Outcome::Ok(Vec::new());
+    }
+    let dialect = conn.dialect();
+    let plans = match models
+        .iter()
+        .map(|model| NativeSubtypeUpsert::plan(model, dialect, conflict))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(plans) => plans,
+        Err(error) => return Outcome::Err(error),
+    };
+    let tx = match conn.begin(cx).await {
+        Outcome::Ok(tx) => tx,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(info) => return Outcome::Panicked(info),
+    };
+    let result = async {
+        let mut rows = Vec::with_capacity(models.len());
+        for plan in plans {
+            match plan.run::<_, M>(cx, &tx, dialect).await {
+                Outcome::Ok(row) => rows.push(row),
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            }
+        }
+        Outcome::Ok(rows)
+    }
+    .await;
+    finish_dml_transaction(tx, cx, result).await
+}
+
 fn rewrite_insert_as_ignore(sql: &mut String) {
     if let Some(rest) = sql.strip_prefix("INSERT INTO ") {
         *sql = format!("INSERT IGNORE INTO {rest}");
@@ -1108,13 +1295,14 @@ fn quoted_list(dialect: Dialect, columns: &[&str]) -> String {
         .join(", ")
 }
 
-fn append_on_conflict_clause(
+fn append_on_conflict_clause<M: Model>(
     dialect: Dialect,
     sql: &mut String,
-    pk_cols: &[&'static str],
+    params: &mut Vec<Value>,
     insert_columns: &[&'static str],
     on_conflict: &OnConflict,
 ) {
+    let pk_cols = M::PRIMARY_KEY;
     if dialect == Dialect::Mysql {
         match on_conflict {
             OnConflict::DoNothing => {
@@ -1153,6 +1341,10 @@ fn append_on_conflict_clause(
         }
     }
 
+    let inheritance = M::inheritance();
+    let ownership = inheritance
+        .discriminator_column
+        .zip(inheritance.discriminator_value);
     match on_conflict {
         OnConflict::DoNothing => {
             sql.push_str(" ON CONFLICT DO NOTHING");
@@ -1185,28 +1377,48 @@ fn append_on_conflict_clause(
                 insert_columns
                     .iter()
                     .filter(|c| !pk_cols.contains(c))
+                    .filter(|column| {
+                        ownership.is_none()
+                            || !M::fields().iter().any(|field| {
+                                field.column_name == **column
+                                    && (field.skip_update || field.computed)
+                            })
+                    })
                     .map(|c| (*c).to_string())
                     .collect()
             } else {
                 columns.clone()
             };
 
-            if update_cols.is_empty() {
-                sql.push_str(" DO NOTHING");
-                return;
-            }
-
-            sql.push_str(" DO UPDATE SET ");
-            sql.push_str(
-                &update_cols
+            let update = if update_cols.is_empty() {
+                if let Some(key) = pk_cols.first().filter(|_| ownership.is_some()) {
+                    let key = dialect.quote_identifier(key);
+                    format!("{key} = {}.{key}", dialect.quote_table(M::TABLE_NAME))
+                } else {
+                    sql.push_str(" DO NOTHING");
+                    return;
+                }
+            } else {
+                update_cols
                     .iter()
                     .map(|c| {
                         let q = dialect.quote_identifier(c);
                         format!("{q} = EXCLUDED.{q}")
                     })
                     .collect::<Vec<_>>()
-                    .join(", "),
-            );
+                    .join(", ")
+            };
+            sql.push_str(" DO UPDATE SET ");
+            sql.push_str(&update);
+            if let Some((column, value)) = ownership {
+                let column = dialect.quote_identifier(column);
+                let owner = format!("{}.{column}", dialect.quote_table(M::TABLE_NAME));
+                params.push(Value::from(value));
+                let bind = dialect.placeholder(params.len());
+                sql.push_str(&format!(
+                    " WHERE {owner} = {bind} AND EXCLUDED.{column} = {bind}"
+                ));
+            }
         }
     }
 }
@@ -2161,6 +2373,8 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
     ///
     /// If `columns` is empty, all non-primary-key columns are updated.
     /// The conflict target defaults to the primary key.
+    /// A subtype may update only a row with its own discriminator. Execution
+    /// reports a sibling conflict as an error and rolls back its owned batch.
     ///
     /// # Example
     ///
@@ -2263,7 +2477,7 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
 
         // Add ON CONFLICT/UPSERT clause if specified
         if let Some(on_conflict) = &self.on_conflict {
-            append_on_conflict_clause(dialect, &mut sql, M::PRIMARY_KEY, &columns, on_conflict);
+            append_on_conflict_clause::<M>(dialect, &mut sql, &mut params, &columns, on_conflict);
         }
 
         // Add RETURNING clause if requested
@@ -2279,7 +2493,9 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
     /// With a conflict clause the insert may be skipped (`DO NOTHING`) or turn
     /// into an update; the result is then the key of the row that was inserted
     /// or updated where the database reports one (PostgreSQL), else the model's
-    /// own key, else 0. SQLite and MySQL report their last-insert-id as usual.
+    /// own key, else 0. Subtype DO UPDATE returns the actual surviving scalar
+    /// integer key and requires a connection without an active transaction.
+    /// Plain SQLite and MySQL inserts report their last-insert-id as usual.
     pub async fn execute<C: Connection>(
         self,
         cx: &Cx,
@@ -2351,6 +2567,27 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
                 }
             });
         }
+        if requires_native_subtype_upsert::<M>(dialect, self.on_conflict.as_ref())
+            && let Some(conflict) = self.on_conflict.as_ref()
+        {
+            return native_subtype_upsert_returning(
+                cx,
+                conn,
+                std::slice::from_ref(self.model),
+                conflict,
+            )
+            .await
+            .map(|rows| {
+                if let [key] = M::PRIMARY_KEY {
+                    rows.first()
+                        .and_then(|row| row.get_by_name(key))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                } else {
+                    0
+                }
+            });
+        }
         let wants_returning = self.returning;
         let (mut sql, params) = self.build_with_dialect(dialect);
         // PostgreSQL has no last-insert-id: the driver reads the id from the first
@@ -2413,6 +2650,18 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
                 conn,
                 std::slice::from_ref(self.model),
                 self.on_conflict.as_ref(),
+            )
+            .await
+            .map(|mut rows| rows.pop());
+        }
+        if requires_native_subtype_upsert::<M>(dialect, self.on_conflict.as_ref())
+            && let Some(conflict) = self.on_conflict.as_ref()
+        {
+            return native_subtype_upsert_returning(
+                cx,
+                conn,
+                std::slice::from_ref(self.model),
+                conflict,
             )
             .await
             .map(|mut rows| rows.pop());
@@ -2525,6 +2774,14 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         }
 
         let fields: Vec<_> = M::fields().iter().filter(|f| !f.skip_insert).collect();
+        let synthetic_discriminator = M::inheritance()
+            .discriminator_column
+            .filter(|column| !M::fields().iter().any(|field| field.column_name == *column));
+        // Native subtype conflict predicates reuse one numbered binding after
+        // VALUES, so reserve that slot before splitting the input into chunks.
+        let max_bindings = max_bindings.saturating_sub(usize::from(
+            requires_native_subtype_upsert::<M>(dialect, self.on_conflict.as_ref()),
+        ));
         let mut statements = Vec::new();
         let mut batch_columns = Vec::new();
         let mut batch_rows = Vec::new();
@@ -2554,6 +2811,18 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 }
                 columns.push(field.column_name);
                 values.push(value);
+            }
+            // Derived STI children may not have a discriminator Rust field.
+            // Their to_row() supplies it; omitting it here would insert an
+            // untyped row (or fail its NOT NULL constraint) only in bulk paths.
+            if let Some(column) = synthetic_discriminator
+                && let Some((_, value)) = row.iter().find(|(name, _)| *name == column)
+            {
+                if !matches!(value, Value::Default) || dialect != Dialect::Sqlite {
+                    columns.push(column);
+                    values.push(value.clone());
+                    bindings += usize::from(!matches!(value, Value::Default));
+                }
             }
 
             // DEFAULT VALUES is a one-row statement in PostgreSQL and SQLite.
@@ -2613,7 +2882,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 value_groups.join(", ")
             )
         };
-        self.append_on_conflict(dialect, &mut sql, columns);
+        self.append_on_conflict(dialect, &mut sql, &mut params, columns);
         self.append_returning(&mut sql);
         (sql, params)
     }
@@ -2622,10 +2891,11 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         &self,
         dialect: Dialect,
         sql: &mut String,
+        params: &mut Vec<Value>,
         insert_columns: &[&'static str],
     ) {
         if let Some(on_conflict) = &self.on_conflict {
-            append_on_conflict_clause(dialect, sql, M::PRIMARY_KEY, insert_columns, on_conflict);
+            append_on_conflict_clause::<M>(dialect, sql, params, insert_columns, on_conflict);
         }
     }
 
@@ -2645,6 +2915,9 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     /// REPEATABLE READ or SERIALIZABLE so locking reads protect absent keys. For
     /// single-table MySQL upserts, an insert counts as one affected row, a changed
     /// update as two, and an unchanged update as zero.
+    /// A native subtype upsert reports an error for a sibling conflict or a
+    /// trigger that changes its identity/subtype. The owner must roll back any
+    /// earlier writes from this batch before reusing the transaction.
     pub async fn execute_in_transaction<E: DmlExecutor>(
         self,
         cx: &Cx,
@@ -2674,6 +2947,26 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 .await
                 {
                     Outcome::Ok((count, _)) => total += count,
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(info) => return Outcome::Panicked(info),
+                }
+            }
+        } else if requires_native_subtype_upsert::<M>(dialect, self.on_conflict.as_ref())
+            && let Some(conflict) = self.on_conflict.as_ref()
+        {
+            let plans = match self
+                .models
+                .iter()
+                .map(|model| NativeSubtypeUpsert::plan(model, dialect, conflict))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(plans) => plans,
+                Err(error) => return Outcome::Err(error),
+            };
+            for plan in plans {
+                match plan.run::<_, M>(cx, executor, dialect).await {
+                    Outcome::Ok(_) => total += 1,
                     Outcome::Err(error) => return Outcome::Err(error),
                     Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                     Outcome::Panicked(info) => return Outcome::Panicked(info),
@@ -2735,6 +3028,8 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     /// statements in one transaction. A statement failure or cancellation
     /// before commit rolls back the entire batch instead of leaving a prefix
     /// inserted. This path requires a connection without an active transaction.
+    /// Subtype DO UPDATE operations always own a transaction, including a
+    /// single input, and a sibling conflict rolls back the complete batch.
     pub async fn execute<C: Connection>(
         self,
         cx: &Cx,
@@ -2742,6 +3037,13 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     ) -> Outcome<u64, sqlmodel_core::Error> {
         if self.models.is_empty() {
             return Outcome::Ok(0);
+        }
+        if requires_native_subtype_upsert::<M>(conn.dialect(), self.on_conflict.as_ref())
+            && let Some(conflict) = self.on_conflict.as_ref()
+        {
+            return native_subtype_upsert_returning(cx, conn, self.models, conflict)
+                .await
+                .map(|rows| rows.len() as u64);
         }
         if is_joined_inheritance_child::<M>()
             || (conn.dialect() == Dialect::Mysql && self.on_conflict.is_some())
@@ -2812,6 +3114,9 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     /// Its update columns must be writable non-key columns. Returned images
     /// are captured before a later input can update that same row again.
     /// Joined DO NOTHING skips duplicate parent keys.
+    /// Native subtype DO UPDATE returns each input's verified post-image in
+    /// input order. A sibling conflict or invalid trigger result rolls back
+    /// the entire owned transaction instead of silently omitting that input.
     pub async fn execute_returning<C: Connection>(
         mut self,
         cx: &Cx,
@@ -2921,6 +3226,11 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
 
         if conn.dialect() == Dialect::Mysql {
             return mysql_insert_returning(cx, conn, self.models, self.on_conflict.as_ref()).await;
+        }
+        if requires_native_subtype_upsert::<M>(conn.dialect(), self.on_conflict.as_ref())
+            && let Some(conflict) = self.on_conflict.as_ref()
+        {
+            return native_subtype_upsert_returning(cx, conn, self.models, conflict).await;
         }
 
         let batches = self.build_batches_with_dialect(conn.dialect());
@@ -3044,7 +3354,7 @@ async fn mysql_update_returning_rows<Tx: TransactionOps, M: Model>(
         if moves_keys {
             let (sql, params) = mysql_returning_readback::<M>(&new_keys, false);
             let existing = match tx.query(cx, &sql, &params).await {
-                Outcome::Ok(rows) => match mysql_returning_keys::<M>(&rows) {
+                Outcome::Ok(rows) => match returning_keys::<M>(&rows) {
                     Ok(keys) => keys,
                     Err(error) => return Outcome::Err(error),
                 },
@@ -3665,7 +3975,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             };
             let result = async {
                 let keys = match tx.query(cx, &select, &params).await {
-                    Outcome::Ok(rows) => match mysql_returning_keys::<M>(&rows) {
+                    Outcome::Ok(rows) => match returning_keys::<M>(&rows) {
                         Ok(keys) => keys,
                         Err(error) => return Outcome::Err(error),
                     },
@@ -3957,7 +4267,7 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                     Outcome::Ok(rows) => rows,
                     failure => return failure,
                 };
-                let keys = match mysql_returning_keys::<M>(&rows) {
+                let keys = match returning_keys::<M>(&rows) {
                     Ok(keys) => keys,
                     Err(error) => return Outcome::Err(error),
                 };
@@ -4156,6 +4466,151 @@ mod tests {
         }
     }
 
+    struct TestSubtype {
+        id: i64,
+        name: String,
+        kind: Value,
+    }
+
+    impl Model for TestSubtype {
+        const TABLE_NAME: &'static str = "tenant.records";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        const INHERITANCE: sqlmodel_core::InheritanceInfo =
+            sqlmodel_core::InheritanceInfo::single_table()
+                .with_discriminator_column("kind")
+                .with_discriminator_value("owner's kind");
+
+        fn fields() -> &'static [FieldInfo] {
+            static FIELDS: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("name", "name", SqlType::Text).unique(true),
+                FieldInfo::new("managed", "managed", SqlType::Integer).skip_update(true),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("id", Value::from(self.id)),
+                ("name", Value::from(self.name.clone())),
+                ("managed", Value::Int(7)),
+                // Like a derived child, the discriminator is not in fields().
+                ("kind", self.kind.clone()),
+            ]
+        }
+
+        fn from_row(_row: &Row) -> sqlmodel_core::Result<Self> {
+            Err(sqlmodel_core::Error::Custom("unused decoder".into()))
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![Value::from(self.id)]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    fn subtype(id: i64, name: &str) -> TestSubtype {
+        TestSubtype {
+            id,
+            name: name.into(),
+            kind: Value::from("owner's kind"),
+        }
+    }
+
+    #[test]
+    fn subtype_insert_batches_keep_the_synthetic_discriminator() {
+        let values = [subtype(1, "first"), subtype(2, "second")];
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, params) = InsertManyBuilder::new(&values).build_with_dialect(dialect);
+            let column = dialect.quote_identifier("kind");
+            assert!(sql.contains(&format!(", {column}) VALUES")), "{sql}");
+            assert_eq!(
+                params,
+                [
+                    Value::BigInt(1),
+                    Value::from("first"),
+                    Value::Int(7),
+                    Value::from("owner's kind"),
+                    Value::BigInt(2),
+                    Value::from("second"),
+                    Value::Int(7),
+                    Value::from("owner's kind"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn native_subtype_conflicts_bind_both_discriminator_checks_after_values() {
+        let values = [subtype(1, "first"), subtype(2, "second")];
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            let (single, params) = InsertBuilder::new(&values[0])
+                .on_conflict_do_update(&[])
+                .returning()
+                .build_with_dialect(dialect);
+            let bind = dialect.placeholder(5);
+            let guard = format!(
+                " WHERE \"tenant\".\"records\".\"kind\" = {bind} AND EXCLUDED.\"kind\" = {bind} RETURNING *"
+            );
+            assert!(single.ends_with(&guard), "{single}");
+            assert!(!single.contains("owner's kind"), "{single}");
+            assert!(!single.contains("\"managed\" = EXCLUDED"), "{single}");
+            assert!(single.contains("\"name\" = EXCLUDED.\"name\""), "{single}");
+            assert_eq!(params.len(), 5);
+            assert_eq!(params.last(), Some(&Value::from("owner's kind")));
+
+            let (bulk, params) = InsertManyBuilder::new(&values)
+                .on_conflict_target_do_update(&["name"], &["name"])
+                .build_with_dialect(dialect);
+            let bind = dialect.placeholder(9);
+            assert!(
+                bulk.ends_with(&format!(
+                    " WHERE \"tenant\".\"records\".\"kind\" = {bind} AND EXCLUDED.\"kind\" = {bind}"
+                )),
+                "{bulk}"
+            );
+            assert_eq!(params.len(), 9);
+            assert_eq!(params.last(), Some(&Value::from("owner's kind")));
+
+            let batches = InsertManyBuilder::new(&values)
+                .on_conflict_do_update(&[])
+                .build_batches(dialect, 8);
+            assert_eq!(
+                batches.len(),
+                2,
+                "reserve one binding for each statement's guard"
+            );
+            assert!(batches.iter().all(|(_, params)| params.len() == 5));
+        }
+    }
+
+    #[test]
+    fn native_subtype_upsert_preflights_discriminator_and_writable_columns() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            let conflict = OnConflict::DoUpdate {
+                columns: vec!["name".into()],
+                target: vec!["name".into()],
+            };
+            let mut model = subtype(1, "first");
+            assert!(NativeSubtypeUpsert::plan(&model, dialect, &conflict).is_ok());
+            for kind in [Value::Null, Value::Default, Value::from("sibling")] {
+                model.kind = kind;
+                assert!(NativeSubtypeUpsert::plan(&model, dialect, &conflict).is_err());
+            }
+            model.kind = Value::from("owner's kind");
+            for name in ["managed", "unknown"] {
+                let invalid = OnConflict::DoUpdate {
+                    columns: vec![name.into()],
+                    target: vec![],
+                };
+                assert!(NativeSubtypeUpsert::plan(&model, dialect, &invalid).is_err());
+            }
+        }
+    }
+
     #[test]
     fn mysql_upsert_returning_validates_keys_targets_and_writable_columns() {
         let conflict = |target: &[&str], columns: &[&str]| OnConflict::DoUpdate {
@@ -4262,15 +4717,15 @@ mod tests {
             vec![Value::from("seven"), Value::BigInt(7)],
         );
         assert_eq!(
-            mysql_returning_keys::<TestHero>(&[row]).unwrap(),
+            returning_keys::<TestHero>(&[row]).unwrap(),
             vec![vec![Value::BigInt(7)]]
         );
         for value in [Value::Null, Value::Default] {
             let row = Row::new(vec!["id".into()], vec![value]);
-            assert!(mysql_returning_keys::<TestHero>(&[row]).is_err());
+            assert!(returning_keys::<TestHero>(&[row]).is_err());
         }
         let row = Row::new(vec!["name".into()], vec![Value::from("missing id")]);
-        assert!(mysql_returning_keys::<TestHero>(&[row]).is_err());
+        assert!(returning_keys::<TestHero>(&[row]).is_err());
     }
 
     #[test]
