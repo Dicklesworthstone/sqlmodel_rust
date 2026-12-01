@@ -17,7 +17,7 @@
 #![allow(clippy::cast_sign_loss)]
 #![allow(clippy::result_large_err)]
 
-use crate::pragma::infer_pragma_columns;
+use crate::pragma::{TableSource, infer_pragma_columns};
 use crate::value::{sqlite_to_value, value_to_sqlite};
 use fsqlite::compat::OpenFlags;
 use fsqlite_types::value::SqliteValue;
@@ -1533,7 +1533,7 @@ fn convert_rows_with_schema(
 /// Falls back to empty vec if parsing fails.
 fn infer_column_names(sql: &str) -> Vec<String> {
     let trimmed = sql.trim();
-    let upper = trimmed.to_uppercase();
+    let upper = trimmed.to_ascii_uppercase();
 
     // PRAGMA column name lookup
     if upper.starts_with("PRAGMA") {
@@ -1558,7 +1558,7 @@ fn infer_column_names(sql: &str) -> Vec<String> {
 /// Extracts aliases and bare column references from the result column list.
 fn infer_select_columns(sql: &str) -> Vec<String> {
     // Find the columns between SELECT and FROM (or end of statement)
-    let upper = sql.to_uppercase();
+    let upper = sql.to_ascii_uppercase();
 
     // Skip past WITH clause if present
     let select_start = if upper.starts_with("WITH") {
@@ -1620,7 +1620,7 @@ fn infer_select_columns(sql: &str) -> Vec<String> {
 /// For `RETURNING *`, we return `["*"]` and let the caller handle expansion.
 /// For explicit columns, we parse them like SELECT columns.
 fn infer_returning_columns(sql: &str) -> Vec<String> {
-    let upper = sql.to_uppercase();
+    let upper = sql.to_ascii_uppercase();
 
     // Find RETURNING keyword
     let Some(returning_pos) = find_keyword_at_depth_zero(&upper, "RETURNING") else {
@@ -1639,7 +1639,7 @@ fn infer_returning_columns(sql: &str) -> Vec<String> {
         // Extract table name from INSERT INTO or UPDATE or DELETE FROM.
         if let Some(table_name) = extract_table_name_for_returning(sql) {
             // Return a marker that indicates we need schema lookup
-            return vec![format!("__returning_star_table:{table_name}")];
+            return vec![format!("__returning_star_table:{}", table_name.name)];
         }
         return vec!["*".to_string()];
     }
@@ -1673,7 +1673,7 @@ fn infer_returning_columns(sql: &str) -> Vec<String> {
 /// and falls back to text inference.
 fn star_columns_from_schema(sql: &str, inner: &FrankenInner) -> Option<Vec<String>> {
     let (table_name, extra_columns) = extract_star_projection(sql)?;
-    let pragma_sql = format!("PRAGMA table_xinfo({})", quote_pragma_table(&table_name));
+    let pragma_sql = table_name.column_pragma();
     let pragma_rows = inner.conn.query_sync(&pragma_sql).ok()?;
     // SELECT * includes generated columns (roles 2 and 3), but omits
     // virtual-table hidden columns (role 1). Preserve their catalog order.
@@ -1696,25 +1696,18 @@ fn star_columns_from_schema(sql: &str, inner: &FrankenInner) -> Option<Vec<Strin
     Some(columns)
 }
 
-/// Always quoted: a bare reserved word such as `order` or `select` is a syntax
-/// error inside `PRAGMA table_info(...)`, and that lookup is what gives
-/// `SELECT *` its column names.
-fn quote_pragma_table(table: &str) -> String {
-    format!("\"{}\"", table.replace('"', "\"\""))
-}
-
 /// The single source table of a statement whose result projection is `*`
 /// (test helper over [`extract_star_projection`]).
 #[cfg(test)]
 fn extract_table_name_for_star_projection(sql: &str) -> Option<String> {
-    extract_star_projection(sql).map(|(table, _)| table)
+    extract_star_projection(sql).map(|(table, _)| table.name)
 }
 
 /// The single source table of a statement whose projection starts with `*`
 /// (or `<table>.*`), plus the result names of any select items that follow the
 /// star (`SELECT *, fk AS __parent_pk FROM t`).
-fn extract_star_projection(sql: &str) -> Option<(String, Vec<String>)> {
-    let upper = sql.to_uppercase();
+fn extract_star_projection(sql: &str) -> Option<(TableSource, Vec<String>)> {
+    let upper = sql.to_ascii_uppercase();
     if upper.contains(" RETURNING *") || upper.ends_with("RETURNING *") {
         return extract_table_name_for_returning(sql).map(|table| (table, Vec::new()));
     }
@@ -1725,9 +1718,9 @@ fn extract_star_projection(sql: &str) -> Option<(String, Vec<String>)> {
 /// `SELECT <table>.*[, item...] FROM <table> ...` over exactly one table (no
 /// JOIN, no comma-separated FROM list). Extra items are named by their alias
 /// (`expr AS name`) or by the last identifier of the expression.
-fn extract_select_star_projection(sql: &str) -> Option<(String, Vec<String>)> {
+fn extract_select_star_projection(sql: &str) -> Option<(TableSource, Vec<String>)> {
     let trimmed = sql.trim().trim_start_matches('(');
-    let upper = trimmed.to_uppercase();
+    let upper = trimmed.to_ascii_uppercase();
     let rest = upper.strip_prefix("SELECT")?;
     let rest = rest.trim_start();
     let rest = if let Some(r) = rest.strip_prefix("DISTINCT ") {
@@ -1747,28 +1740,28 @@ fn extract_select_star_projection(sql: &str) -> Option<(String, Vec<String>)> {
         None
     } else {
         match star.rsplit_once('.') {
-            Some((qualifier, "*")) => Some(qualifier.trim_matches('"').to_string()),
+            Some((qualifier, "*")) => {
+                let (source, suffix) = TableSource::parse(qualifier)?;
+                if !suffix.trim().is_empty() {
+                    return None;
+                }
+                Some(source.name)
+            }
             _ => return None,
         }
     };
     let after_from = &trimmed[projection_start + from_pos + " FROM ".len()..];
-    let table = extract_identifier(after_from);
-    if table.is_empty() {
-        return None;
-    }
+    let (table, tail) = TableSource::parse(after_from)?;
     // Anything that widens the row shape disqualifies the schema lookup for a
     // bare `*`. A qualified `"t".*` is exactly t's columns whatever is joined,
     // which is what `select!(Model)` emits as soon as a JOIN is added.
-    let tail_upper = after_from.to_uppercase();
-    let widened = tail_upper.contains(" JOIN ")
-        || tail_upper[table.len().min(tail_upper.len())..]
-            .trim_start()
-            .starts_with(',');
+    let widened =
+        tail.to_ascii_uppercase().contains(" JOIN ") || tail.trim_start().starts_with(',');
     if widened && star_qualifier.is_none() {
         return None;
     }
     if let Some(qualifier) = star_qualifier
-        && !qualifier.eq_ignore_ascii_case(&table)
+        && !qualifier.eq_ignore_ascii_case(&table.name)
     {
         return None;
     }
@@ -1807,7 +1800,7 @@ fn split_top_level_commas(projection: &str) -> Vec<&str> {
 /// identifier of a plain column reference. Expressions without an alias are
 /// not named (the caller falls back to text inference).
 fn select_item_result_name(item: &str) -> Option<String> {
-    let upper = item.to_uppercase();
+    let upper = item.to_ascii_uppercase();
     if let Some(pos) = upper.rfind(" AS ") {
         let alias = item[pos + " AS ".len()..].trim();
         return Some(alias.trim_matches(|c| c == '"' || c == '`').to_string());
@@ -1821,65 +1814,30 @@ fn select_item_result_name(item: &str) -> Option<String> {
     }
 }
 
-fn extract_table_name_for_returning(sql: &str) -> Option<String> {
-    let upper = sql.to_uppercase();
-
-    // INSERT INTO table_name (...)
-    if upper.starts_with("INSERT")
-        && let Some(into_pos) = upper.find(" INTO ")
-    {
-        let after_into = &sql[into_pos + 6..].trim_start();
-        // Table name is the next word (may be quoted)
-        let table = extract_identifier(after_into);
-        if !table.is_empty() {
-            return Some(table);
+fn extract_table_name_for_returning(sql: &str) -> Option<TableSource> {
+    let sql = sql.trim_start();
+    let upper = sql.to_ascii_uppercase();
+    let after = if upper.starts_with("INSERT") || upper.starts_with("REPLACE") {
+        find_keyword_at_depth_zero(sql, "INTO")? + 4
+    } else if upper.starts_with("UPDATE") {
+        let after_update = sql[6..].trim_start();
+        let mut words = after_update.split_whitespace();
+        if words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("OR"))
+        {
+            let action = words.next()?;
+            let end = after_update[2..].trim_start();
+            sql.len() - end.len() + action.len()
+        } else {
+            6
         }
-    }
-
-    // UPDATE table_name SET ...
-    if upper.starts_with("UPDATE") {
-        let after_update = &sql[6..].trim_start();
-        let table = extract_identifier(after_update);
-        if !table.is_empty() {
-            return Some(table);
-        }
-    }
-
-    // DELETE FROM table_name ...
-    if upper.starts_with("DELETE")
-        && let Some(from_pos) = upper.find(" FROM ")
-    {
-        let after_from = &sql[from_pos + 6..].trim_start();
-        let table = extract_identifier(after_from);
-        if !table.is_empty() {
-            return Some(table);
-        }
-    }
-
-    None
-}
-
-/// Extract an identifier (table/column name) from the start of a string.
-/// Handles quoted identifiers with double quotes.
-fn extract_identifier(s: &str) -> String {
-    let trimmed = s.trim_start();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-
-    // Quoted identifier
-    if let Some(stripped) = trimmed.strip_prefix('"') {
-        if let Some(end) = stripped.find('"') {
-            return stripped[..end].to_string();
-        }
-        return String::new();
-    }
-
-    // Unquoted identifier
-    let end = trimmed
-        .find(|c: char| !c.is_alphanumeric() && c != '_')
-        .unwrap_or(trimmed.len());
-    trimmed[..end].to_string()
+    } else if upper.starts_with("DELETE") {
+        find_keyword_at_depth_zero(sql, "FROM")? + 4
+    } else {
+        return None;
+    };
+    TableSource::parse(&sql[after..]).map(|(table, _)| table)
 }
 
 /// Extract a column name or alias from a result column expression.
@@ -1941,8 +1899,8 @@ fn find_last_as_at_depth_zero(s: &str) -> Option<usize> {
 
 /// Find a keyword at parentheses depth 0.
 fn find_keyword_at_depth_zero(s: &str, keyword: &str) -> Option<usize> {
-    let upper = s.to_uppercase();
-    let kw_upper = keyword.to_uppercase();
+    let upper = s.to_ascii_uppercase();
+    let kw_upper = keyword.to_ascii_uppercase();
     let kw_len = kw_upper.len();
     let mut depth = 0i32;
 
@@ -2009,7 +1967,7 @@ fn find_main_select(upper: &str) -> Option<usize> {
 
 /// Check if SQL is an INSERT statement (case-insensitive).
 fn is_insert_sql(sql: &str) -> bool {
-    let trimmed = sql.trim().to_uppercase();
+    let trimmed = sql.trim().to_ascii_uppercase();
     trimmed.starts_with("INSERT")
         || trimmed.starts_with("REPLACE")
         || trimmed.starts_with("INSERT OR")
@@ -2893,7 +2851,7 @@ mod tests {
             "SELECT *, \"author_id\" AS __parent_pk FROM \"books\" WHERE \"author_id\" IN (?1)",
         )
         .expect("star projection with an aliased extra item");
-        assert_eq!(table, "books");
+        assert_eq!(table.name, "books");
         assert_eq!(extras, vec!["__parent_pk".to_string()]);
         let (_, extras) =
             extract_star_projection("SELECT t.*, t.x, upper(name) AS up, y FROM t").unwrap();
@@ -2937,6 +2895,26 @@ mod tests {
     }
 
     #[test]
+    fn star_labels_use_the_selected_schema_and_original_utf8_offsets() {
+        for sql in [
+            r#"SELECT * FROM "t.ß"."é""chantillon""#,
+            r#"UPDATE OR IGNORE "t.ß"."é""chantillon" SET base=4 RETURNING *"#,
+            r#"DELETE FROM "t.ß"."é""chantillon" WHERE 0 RETURNING *"#,
+        ] {
+            let (table, _) = extract_star_projection(sql).unwrap();
+            assert_eq!(
+                table.column_pragma(),
+                r#"PRAGMA "t.ß".table_xinfo("é""chantillon")"#
+            );
+        }
+        assert!(extract_star_projection(r#"SELECT * FROM "é", "ö""#).is_none());
+        assert_eq!(
+            infer_column_names("WITH ﬃ AS (SELECT 1) SELECT 'ﬃ' AS name FROM ﬃ"),
+            ["name"]
+        );
+    }
+
+    #[test]
     fn generated_fields_and_index_metadata_keep_their_catalog_names() {
         let conn = FrankenConnection::open_memory().unwrap();
         conn.execute_raw(
@@ -2949,9 +2927,13 @@ mod tests {
         let rows = conn.query_sync("SELECT * FROM metrics", &[]).unwrap();
         assert_eq!(rows[0].get_named::<i64>("doubled").unwrap(), 8);
         assert_eq!(rows[0].get_named::<String>("label").unwrap(), "four");
-        let cols = conn.query_sync("PRAGMA main.table_xinfo(metrics)", &[]).unwrap();
+        let cols = conn
+            .query_sync("PRAGMA main.table_xinfo(metrics)", &[])
+            .unwrap();
         assert_eq!(cols[1].get_named::<i64>("hidden").unwrap(), 2);
-        let index = conn.query_sync("PRAGMA main.index_xinfo(label_idx)", &[]).unwrap();
+        let index = conn
+            .query_sync("PRAGMA main.index_xinfo(label_idx)", &[])
+            .unwrap();
         assert_eq!(index[0].get_named::<String>("name").unwrap(), "label");
         assert_eq!(index[0].get_named::<i64>("key").unwrap(), 1);
         assert_eq!(index[0].get_named::<i64>("desc").unwrap(), 1);

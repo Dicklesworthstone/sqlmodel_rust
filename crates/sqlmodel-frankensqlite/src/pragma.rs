@@ -26,6 +26,56 @@ fn identifier(input: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Table used for star expansion. Keep schema and table separate: either may
+/// contain a literal dot, and another database may contain the same table.
+pub(super) struct TableSource {
+    pub(super) name: String,
+    schema: Option<String>,
+}
+
+impl TableSource {
+    pub(super) fn parse(sql: &str) -> Option<(Self, &str)> {
+        fn part(sql: &str) -> Option<(String, &str)> {
+            let (name, rest) = identifier(sql)?;
+            let decoded = match sql.trim_start().as_bytes().first()? {
+                b'"' => name.replace(r#""""#, "\""),
+                b'`' => name.replace("``", "`"),
+                b'\'' => name.replace("''", "'"),
+                _ => name.to_string(),
+            };
+            Some((decoded, rest))
+        }
+        let (first, rest) = part(sql)?;
+        if let Some(qualified) = rest.trim_start().strip_prefix('.') {
+            let (name, rest) = part(qualified)?;
+            Some((
+                Self {
+                    name,
+                    schema: Some(first),
+                },
+                rest,
+            ))
+        } else {
+            Some((
+                Self {
+                    name: first,
+                    schema: None,
+                },
+                rest,
+            ))
+        }
+    }
+
+    pub(super) fn column_pragma(&self) -> String {
+        let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let schema = self
+            .schema
+            .as_deref()
+            .map_or_else(String::new, |s| format!("{}.", quote(s)));
+        format!("PRAGMA {schema}table_xinfo({})", quote(&self.name))
+    }
+}
+
 pub(super) fn infer_pragma_columns(upper_sql: &str) -> Vec<String> {
     let Some((mut name, mut rest)) = upper_sql.strip_prefix("PRAGMA").and_then(identifier) else {
         return Vec::new();
@@ -38,11 +88,28 @@ pub(super) fn infer_pragma_columns(upper_sql: &str) -> Vec<String> {
     }
     let names: &[&str] = match name {
         "TABLE_INFO" => &["cid", "name", "type", "notnull", "dflt_value", "pk"],
-        "TABLE_XINFO" => &["cid", "name", "type", "notnull", "dflt_value", "pk", "hidden"],
+        "TABLE_XINFO" => &[
+            "cid",
+            "name",
+            "type",
+            "notnull",
+            "dflt_value",
+            "pk",
+            "hidden",
+        ],
         "INDEX_LIST" => &["seq", "name", "unique", "origin", "partial"],
         "INDEX_INFO" => &["seqno", "cid", "name"],
         "INDEX_XINFO" => &["seqno", "cid", "name", "desc", "coll", "key"],
-        "FOREIGN_KEY_LIST" => &["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"],
+        "FOREIGN_KEY_LIST" => &[
+            "id",
+            "seq",
+            "table",
+            "from",
+            "to",
+            "on_update",
+            "on_delete",
+            "match",
+        ],
         "FOREIGN_KEY_CHECK" => &["table", "rowid", "parent", "fkid"],
         "DATABASE_LIST" => &["seq", "name", "file"],
         "TABLE_LIST" => &["schema", "name", "type", "ncol", "wr", "strict"],
@@ -65,7 +132,15 @@ mod tests {
     fn qualified_catalog_labels_follow_sqlite_column_order() {
         assert_eq!(
             infer_pragma_columns(r#"PRAGMA "ATTACHED.DB ""A""" . TABLE_XINFO("A")"#),
-            ["cid", "name", "type", "notnull", "dflt_value", "pk", "hidden"]
+            [
+                "cid",
+                "name",
+                "type",
+                "notnull",
+                "dflt_value",
+                "pk",
+                "hidden"
+            ]
         );
         assert_eq!(
             infer_pragma_columns("PRAGMA [MAIN].INDEX_XINFO('IDX')"),
