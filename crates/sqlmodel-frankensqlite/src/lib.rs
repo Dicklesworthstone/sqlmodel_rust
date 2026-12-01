@@ -17,8 +17,8 @@
 //! `FrankenConnection` is both `Send` and `Sync`. The fsqlite engine handle is
 //! owned by a dedicated worker thread and reached through a channel handle
 //! (`fsqlite::AsyncConnection`), so no `Rc`/`RefCell` engine state ever crosses
-//! a thread boundary; the mutex only guards the adapter's own bookkeeping
-//! (`in_transaction`, `last_insert_rowid`). Connections can be shared across
+//! a thread boundary. The adapter checks typed transaction ownership under the
+//! connection mutex before dispatching statements. Connections can be shared across
 //! async tasks safely without any `unsafe impl Send/Sync` wrappers.
 
 pub mod connection;

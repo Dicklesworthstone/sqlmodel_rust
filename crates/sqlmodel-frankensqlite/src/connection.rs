@@ -40,23 +40,50 @@ enum ConnectionProfile {
 struct FrankenInner {
     /// Channel handle for the worker-owned FrankenSQLite connection.
     conn: fsqlite::AsyncConnection,
-    /// Whether we are currently inside a transaction.
-    in_transaction: bool,
-    /// Failed schema cleanup makes the connection unsafe to reuse.
-    schema_change_failed: bool,
+    /// Held until the typed handle finalizes, even if the engine rolls back early.
+    transaction_owner: Option<Arc<()>>,
+    /// Failed transaction cleanup makes the connection unsafe to reuse.
+    cleanup_failed: bool,
     /// The last inserted rowid (tracked manually since frankensqlite stubs it).
     last_insert_rowid: i64,
 }
 
 impl FrankenInner {
     fn ensure_usable(&self) -> Result<(), Error> {
-        if self.schema_change_failed {
+        if self.cleanup_failed {
             return Err(Error::Connection(ConnectionError {
                 kind: ConnectionErrorKind::Disconnected,
-                message: "FrankenSQLite schema-change cleanup failed; reopen the connection"
+                message: "FrankenSQLite transaction cleanup failed; reopen the connection"
                     .to_string(),
                 source: None,
             }));
+        }
+        Ok(())
+    }
+
+    fn ensure_owner(&self, owner: Option<&Arc<()>>) -> Result<(), Error> {
+        match (&self.transaction_owner, owner) {
+            (None, None) => Ok(()),
+            (Some(expected), Some(actual)) if Arc::ptr_eq(expected, actual) => Ok(()),
+            _ => Err(Error::Custom(
+                "FrankenSQLite connection is owned by a typed transaction; use its transaction handle".into(),
+            )),
+        }
+    }
+
+    fn ensure_active(&self) -> Result<(), Error> {
+        if self.conn.in_transaction() {
+            Ok(())
+        } else {
+            Err(Error::Custom("Not in a transaction".into()))
+        }
+    }
+
+    fn ensure_access(&self, owner: Option<&Arc<()>>) -> Result<(), Error> {
+        self.ensure_usable()?;
+        self.ensure_owner(owner)?;
+        if owner.is_some() {
+            self.ensure_active()?;
         }
         Ok(())
     }
@@ -273,8 +300,8 @@ impl FrankenConnection {
         Self {
             inner: Arc::new(Mutex::new(FrankenInner {
                 conn,
-                in_transaction: false,
-                schema_change_failed: false,
+                transaction_owner: None,
+                cleanup_failed: false,
                 last_insert_rowid: 0,
             })),
             path,
@@ -488,9 +515,13 @@ impl FrankenConnection {
 
     /// Execute SQL directly without parameter binding (for DDL, PRAGMAs, etc.)
     pub fn execute_raw(&self, sql: &str) -> Result<(), Error> {
+        self.execute_raw_with_owner(sql, None)
+    }
+
+    fn execute_raw_with_owner(&self, sql: &str, owner: Option<&Arc<()>>) -> Result<(), Error> {
         enforce_profile_sql(self.profile, sql)?;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.ensure_usable()?;
+        inner.ensure_access(owner)?;
         inner
             .conn
             .execute_sync(sql)
@@ -500,9 +531,18 @@ impl FrankenConnection {
 
     /// Prepare and execute a query synchronously, returning all rows.
     pub fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, Error> {
+        self.query_with_owner(sql, params, None)
+    }
+
+    fn query_with_owner(
+        &self,
+        sql: &str,
+        params: &[Value],
+        owner: Option<&Arc<()>>,
+    ) -> Result<Vec<Row>, Error> {
         enforce_profile_sql(self.profile, sql)?;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.ensure_usable()?;
+        inner.ensure_access(owner)?;
         let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
         let schema_columns = star_columns_from_schema(sql, &inner);
 
@@ -522,15 +562,24 @@ impl FrankenConnection {
 
     /// Prepare and execute a statement synchronously, returning rows affected.
     pub fn execute_sync(&self, sql: &str, params: &[Value]) -> Result<u64, Error> {
+        self.execute_with_owner(sql, params, None)
+    }
+
+    fn execute_with_owner(
+        &self,
+        sql: &str,
+        params: &[Value],
+        owner: Option<&Arc<()>>,
+    ) -> Result<u64, Error> {
         enforce_profile_sql(self.profile, sql)?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_access(owner)?;
         Self::execute_locked(&mut inner, sql, params)
     }
 
     /// Execute while retaining the caller's connection lock so generated-key
     /// retrieval cannot observe another thread's statement.
     fn execute_locked(inner: &mut FrankenInner, sql: &str, params: &[Value]) -> Result<u64, Error> {
-        inner.ensure_usable()?;
         let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
 
         let count = if sqlite_params.is_empty() {
@@ -573,18 +622,19 @@ impl FrankenConnection {
     fn insert_sync(&self, sql: &str, params: &[Value]) -> Result<i64, Error> {
         enforce_profile_sql(self.profile, sql)?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_access(None)?;
         Self::execute_locked(&mut inner, sql, params)?;
         Ok(inner.last_insert_rowid)
     }
 
     /// Begin a transaction, mapping the isolation level onto SQLite's locking forms.
-    fn begin_sync(&self, isolation: IsolationLevel) -> Result<(), Error> {
+    fn begin_sync(&self, isolation: IsolationLevel, owner: Option<Arc<()>>) -> Result<(), Error> {
         let begin_sql = match isolation {
             IsolationLevel::Serializable => "BEGIN EXCLUSIVE",
             IsolationLevel::RepeatableRead | IsolationLevel::ReadCommitted => "BEGIN IMMEDIATE",
             IsolationLevel::ReadUncommitted => "BEGIN DEFERRED",
         };
-        self.begin_statement_sync(begin_sql)
+        self.begin_statement_sync(begin_sql, owner)
     }
 
     /// Begin a transaction with explicit [`TransactionOptions`].
@@ -595,13 +645,15 @@ impl FrankenConnection {
     /// (`Error::is_retryable()` is true). `Immediate`/`Exclusive`/`Deferred`
     /// select SQLite's locking forms directly; `Default` uses the
     /// isolation-level mapping of [`Connection::begin_with`].
-    fn begin_options_sync(&self, options: TransactionOptions) -> Result<(), Error> {
+    fn begin_options_sync(&self, options: TransactionOptions, owner: Arc<()>) -> Result<(), Error> {
         match options.mode {
-            TransactionMode::Default => self.begin_sync(options.isolation),
-            TransactionMode::Concurrent => self.begin_statement_sync("BEGIN CONCURRENT"),
-            TransactionMode::Immediate => self.begin_statement_sync("BEGIN IMMEDIATE"),
-            TransactionMode::Exclusive => self.begin_statement_sync("BEGIN EXCLUSIVE"),
-            TransactionMode::Deferred => self.begin_statement_sync("BEGIN DEFERRED"),
+            TransactionMode::Default => self.begin_sync(options.isolation, Some(owner)),
+            TransactionMode::Concurrent => {
+                self.begin_statement_sync("BEGIN CONCURRENT", Some(owner))
+            }
+            TransactionMode::Immediate => self.begin_statement_sync("BEGIN IMMEDIATE", Some(owner)),
+            TransactionMode::Exclusive => self.begin_statement_sync("BEGIN EXCLUSIVE", Some(owner)),
+            TransactionMode::Deferred => self.begin_statement_sync("BEGIN DEFERRED", Some(owner)),
         }
     }
 
@@ -611,14 +663,14 @@ impl FrankenConnection {
     /// TransactionOptions::concurrent())` for callers using the sync helper
     /// family (`execute_sync`, `query_sync`, `commit_sync`, `rollback_sync`).
     pub fn begin_concurrent_sync(&self) -> Result<(), Error> {
-        self.begin_statement_sync("BEGIN CONCURRENT")
+        self.begin_statement_sync("BEGIN CONCURRENT", None)
     }
 
     /// Issue the given `BEGIN ...` statement and mark the connection as in a transaction.
-    fn begin_statement_sync(&self, begin_sql: &str) -> Result<(), Error> {
+    fn begin_statement_sync(&self, begin_sql: &str, owner: Option<Arc<()>>) -> Result<(), Error> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.ensure_usable()?;
-        if inner.in_transaction {
+        inner.ensure_access(None)?;
+        if inner.conn.in_transaction() {
             return Err(Error::Query(QueryError {
                 kind: QueryErrorKind::Database,
                 sql: None,
@@ -636,16 +688,16 @@ impl FrankenConnection {
             .execute_sync(begin_sql)
             .map_err(|e| franken_to_query_error(&e, begin_sql))?;
 
-        inner.in_transaction = true;
+        inner.transaction_owner = owner;
         Ok(())
     }
 
     /// Capture and suppress foreign keys before BEGIN while holding one lock.
-    fn begin_schema_change_sync(&self) -> Result<bool, Error> {
+    fn begin_schema_change_sync(&self, owner: Arc<()>) -> Result<bool, Error> {
         enforce_profile_sql(self.profile, "PRAGMA foreign_keys = OFF")?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.ensure_usable()?;
-        if inner.in_transaction || inner.conn.in_transaction() {
+        inner.ensure_access(None)?;
+        if inner.conn.in_transaction() {
             return Err(Error::Custom(
                 "cannot begin a FrankenSQLite schema change inside an active transaction"
                     .to_string(),
@@ -667,13 +719,19 @@ impl FrankenConnection {
                 ))),
             };
         }
-        inner.in_transaction = true;
+        inner.transaction_owner = Some(owner);
         Ok(foreign_keys)
     }
 
     /// Complete and restore the connection without consulting a cancelled Cx.
-    fn finish_schema_change_sync(&self, commit: bool, foreign_keys: bool) -> Result<(), Error> {
+    fn finish_schema_change_sync(
+        &self,
+        commit: bool,
+        foreign_keys: bool,
+        owner: &Arc<()>,
+    ) -> Result<(), Error> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ensure_owner(Some(owner))?;
         let result = if commit {
             inner
                 .conn
@@ -684,6 +742,7 @@ impl FrankenConnection {
             Ok(())
         };
         let cleanup = cleanup_franken_schema_change(&mut inner, foreign_keys);
+        inner.transaction_owner = None;
         match (result, cleanup) {
             (Ok(()), result) | (result, Ok(())) => result,
             (Err(error), Err(cleanup)) => Err(Error::Custom(format!(
@@ -692,64 +751,42 @@ impl FrankenConnection {
         }
     }
 
-    /// Commit the current transaction.
-    fn commit_sync(&self) -> Result<(), Error> {
+    fn finish_transaction_sync(&self, commit: bool, owner: Option<&Arc<()>>) -> Result<(), Error> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.in_transaction {
-            return Err(Error::Query(QueryError {
-                kind: QueryErrorKind::Database,
-                sql: None,
-                sqlstate: None,
-                message: "Not in a transaction".to_string(),
-                detail: None,
-                hint: None,
-                position: None,
-                source: None,
-            }));
+        inner.ensure_owner(owner)?;
+        let result = if commit {
+            inner.ensure_active().and_then(|()| {
+                inner
+                    .conn
+                    .execute_sync("COMMIT")
+                    .map(|_| ())
+                    .map_err(|error| franken_to_query_error(&error, "COMMIT"))
+            })
+        } else if owner.is_none() {
+            inner.ensure_active()
+        } else {
+            Ok(())
+        };
+        // A rejected MVCC commit may still hold the old snapshot. End it
+        // before admitting the next caller, or retire this connection.
+        let cleanup = rollback_if_active(&mut inner);
+        inner.transaction_owner = None;
+        match (result, cleanup) {
+            (Ok(()), result) | (result, Ok(())) => result,
+            (Err(error), Err(cleanup)) => Err(Error::Custom(format!(
+                "FrankenSQLite commit failed ({error}); rollback also failed: {cleanup}"
+            ))),
         }
-
-        let committed = inner
-            .conn
-            .execute_sync("COMMIT")
-            .map_err(|e| franken_to_query_error(&e, "COMMIT"));
-        if let Err(e) = committed {
-            // A failed COMMIT (snapshot conflict, busy) leaves the transaction
-            // open on its old snapshot. Until 2026-09 the driver kept its
-            // `in_transaction` flag too, so the connection went on reading
-            // stale data and a retry re-created tables that already existed
-            // (found by the e2e migration-runner race). Roll back so the
-            // connection is back in autocommit with a fresh snapshot.
-            let _ = inner.conn.execute_sync("ROLLBACK");
-            inner.in_transaction = false;
-            return Err(e);
-        }
-
-        inner.in_transaction = false;
-        Ok(())
     }
 
-    /// Rollback the current transaction.
-    fn rollback_sync(&self) -> Result<(), Error> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.in_transaction {
-            return Err(Error::Query(QueryError {
-                kind: QueryErrorKind::Database,
-                sql: None,
-                sqlstate: None,
-                message: "Not in a transaction".to_string(),
-                detail: None,
-                hint: None,
-                position: None,
-                source: None,
-            }));
-        }
+    /// Commit a transaction opened by a synchronous helper or raw SQL.
+    pub fn commit_sync(&self) -> Result<(), Error> {
+        self.finish_transaction_sync(true, None)
+    }
 
-        inner.in_transaction = false;
-        match inner.conn.execute_sync("ROLLBACK") {
-            Ok(_) => Ok(()),
-            Err(fsqlite_error::FrankenError::NoActiveTransaction) => Ok(()),
-            Err(e) => Err(franken_to_query_error(&e, "ROLLBACK")),
-        }
+    /// Roll back a transaction opened by a synchronous helper or raw SQL.
+    pub fn rollback_sync(&self) -> Result<(), Error> {
+        self.finish_transaction_sync(false, None)
     }
 
     /// Execute a closure while holding one exclusive database transaction and
@@ -784,9 +821,9 @@ impl FrankenConnection {
     ) -> Result<T, FrankenExclusiveTransactionError<E>> {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         inner
-            .ensure_usable()
+            .ensure_access(None)
             .map_err(|error| FrankenExclusiveTransactionError::Database(Box::new(error)))?;
-        if inner.in_transaction {
+        if inner.conn.in_transaction() {
             return Err(FrankenExclusiveTransactionError::Database(Box::new(
                 Error::Custom(
                     "cannot start nested exclusive FrankenSQLite transaction".to_string(),
@@ -802,15 +839,11 @@ impl FrankenConnection {
                     "BEGIN EXCLUSIVE",
                 )))
             })?;
-        inner.in_transaction = true;
         if self.profile == ConnectionProfile::StrictDurableControlPlane
             && let Err(error) = verify_strict_durable_control_plane_profile(&inner.conn)
         {
-            return match inner.conn.execute_sync("ROLLBACK") {
-                Ok(_) => {
-                    inner.in_transaction = false;
-                    Err(FrankenExclusiveTransactionError::Database(Box::new(error)))
-                }
+            return match rollback_if_active(&mut inner) {
+                Ok(()) => Err(FrankenExclusiveTransactionError::Database(Box::new(error))),
                 Err(rollback_error) => Err(FrankenExclusiveTransactionError::Database(Box::new(
                     Error::Custom(format!(
                         "strict profile verification failed ({error}); rollback also failed and the connection remains transaction-bound: {rollback_error}"
@@ -895,6 +928,7 @@ pub struct FrankenExclusiveTransaction<'a> {
 impl FrankenExclusiveTransaction<'_> {
     /// Execute DDL or a parameter-free statement inside the transaction.
     pub fn execute_raw(&mut self, sql: &str) -> Result<(), Error> {
+        self.inner.ensure_active()?;
         enforce_scoped_transaction_sql(sql)?;
         enforce_profile_sql(self.profile, sql)?;
         self.inner
@@ -906,6 +940,7 @@ impl FrankenExclusiveTransaction<'_> {
 
     /// Execute a query inside the transaction and return converted SQLModel rows.
     pub fn query_sync(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, Error> {
+        self.inner.ensure_active()?;
         enforce_scoped_transaction_sql(sql)?;
         enforce_profile_sql(self.profile, sql)?;
         let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
@@ -926,6 +961,7 @@ impl FrankenExclusiveTransaction<'_> {
 
     /// Execute a parameterized statement inside the transaction.
     pub fn execute_sync(&mut self, sql: &str, params: &[Value]) -> Result<u64, Error> {
+        self.inner.ensure_active()?;
         enforce_scoped_transaction_sql(sql)?;
         enforce_profile_sql(self.profile, sql)?;
         let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
@@ -940,20 +976,16 @@ impl FrankenExclusiveTransaction<'_> {
     }
 
     fn commit(&mut self) -> Result<(), Error> {
+        self.inner.ensure_active()?;
         match self.inner.conn.execute_sync("COMMIT") {
             Ok(_) => {
-                self.inner.in_transaction = false;
                 self.finished = true;
                 Ok(())
             }
-            Err(commit_error) => match self.inner.conn.execute_sync("ROLLBACK") {
-                Ok(_) => {
-                    self.inner.in_transaction = false;
-                    self.finished = true;
-                    Err(franken_to_query_error(&commit_error, "COMMIT"))
-                }
-                Err(rollback_error) => Err(Error::Custom(format!(
-                    "exclusive transaction commit failed ({commit_error}); rollback also failed and the connection remains transaction-bound: {rollback_error}"
+            Err(error) => match self.rollback() {
+                Ok(()) => Err(franken_to_query_error(&error, "COMMIT")),
+                Err(cleanup) => Err(Error::Custom(format!(
+                    "exclusive transaction commit failed ({error}); rollback also failed: {cleanup}"
                 ))),
             },
         }
@@ -961,20 +993,14 @@ impl FrankenExclusiveTransaction<'_> {
 
     fn rollback(&mut self) -> Result<(), Error> {
         self.finished = true;
-        self.inner.in_transaction = false;
-        match self.inner.conn.execute_sync("ROLLBACK") {
-            Ok(_) => Ok(()),
-            Err(fsqlite_error::FrankenError::NoActiveTransaction) => Ok(()),
-            Err(error) => Err(franken_to_query_error(&error, "ROLLBACK")),
-        }
+        rollback_if_active(self.inner)
     }
 }
 
 impl Drop for FrankenExclusiveTransaction<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.inner.conn.execute_sync("ROLLBACK");
-            self.inner.in_transaction = false;
+            let _ = self.rollback();
         }
     }
 }
@@ -1021,7 +1047,7 @@ impl Connection for FrankenConnection {
             Some(reason) => Outcome::Cancelled(reason),
             None => self
                 .query_sync(sql, params)
-                .map(|mut rows| rows.pop())
+                .map(|rows| rows.into_iter().next())
                 .map_or_else(Outcome::Err, Outcome::Ok),
         };
         async move { outcome }
@@ -1092,11 +1118,12 @@ impl Connection for FrankenConnection {
         &self,
         cx: &Cx,
     ) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
+        let owner = Arc::new(());
         let outcome = match sqlmodel_core::cancel_requested(cx) {
             Some(reason) => Outcome::Cancelled(reason),
             None => self
-                .begin_schema_change_sync()
-                .map(|foreign_keys| FrankenTransaction::schema_change(self, foreign_keys))
+                .begin_schema_change_sync(Arc::clone(&owner))
+                .map(|foreign_keys| FrankenTransaction::schema_change(self, foreign_keys, owner))
                 .map_or_else(Outcome::Err, Outcome::Ok),
         };
         async move { outcome }
@@ -1107,11 +1134,12 @@ impl Connection for FrankenConnection {
         cx: &Cx,
         isolation: IsolationLevel,
     ) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
+        let owner = Arc::new(());
         let outcome = match sqlmodel_core::cancel_requested(cx) {
             Some(reason) => Outcome::Cancelled(reason),
             None => self
-                .begin_sync(isolation)
-                .map(|()| FrankenTransaction::new(self))
+                .begin_sync(isolation, Some(Arc::clone(&owner)))
+                .map(|()| FrankenTransaction::new(self, owner))
                 .map_or_else(Outcome::Err, Outcome::Ok),
         };
         async move { outcome }
@@ -1128,11 +1156,12 @@ impl Connection for FrankenConnection {
         cx: &Cx,
         options: TransactionOptions,
     ) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
+        let owner = Arc::new(());
         let outcome = match sqlmodel_core::cancel_requested(cx) {
             Some(reason) => Outcome::Cancelled(reason),
             None => self
-                .begin_options_sync(options)
-                .map(|()| FrankenTransaction::new(self))
+                .begin_options_sync(options, Arc::clone(&owner))
+                .map(|()| FrankenTransaction::new(self, owner))
                 .map_or_else(Outcome::Err, Outcome::Ok),
         };
         async move { outcome }
@@ -1162,7 +1191,7 @@ impl Connection for FrankenConnection {
                 .inner
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .ensure_usable()
+                .ensure_access(None)
                 .map(|()| stmt)
                 .map_or_else(Outcome::Err, Outcome::Ok),
         };
@@ -1216,22 +1245,25 @@ impl Connection for FrankenConnection {
 /// A FrankenSQLite transaction.
 pub struct FrankenTransaction<'conn> {
     conn: &'conn FrankenConnection,
+    owner: Arc<()>,
     committed: bool,
     schema_foreign_keys: Option<bool>,
 }
 
 impl<'conn> FrankenTransaction<'conn> {
-    fn new(conn: &'conn FrankenConnection) -> Self {
+    fn new(conn: &'conn FrankenConnection, owner: Arc<()>) -> Self {
         Self {
             conn,
+            owner,
             committed: false,
             schema_foreign_keys: None,
         }
     }
 
-    fn schema_change(conn: &'conn FrankenConnection, foreign_keys: bool) -> Self {
+    fn schema_change(conn: &'conn FrankenConnection, foreign_keys: bool, owner: Arc<()>) -> Self {
         Self {
             conn,
+            owner,
             committed: false,
             schema_foreign_keys: Some(foreign_keys),
         }
@@ -1239,11 +1271,10 @@ impl<'conn> FrankenTransaction<'conn> {
 
     fn finish(&mut self, commit: bool) -> Result<(), Error> {
         let result = if let Some(foreign_keys) = self.schema_foreign_keys {
-            self.conn.finish_schema_change_sync(commit, foreign_keys)
-        } else if commit {
-            self.conn.commit_sync()
+            self.conn
+                .finish_schema_change_sync(commit, foreign_keys, &self.owner)
         } else {
-            self.conn.rollback_sync()
+            self.conn.finish_transaction_sync(commit, Some(&self.owner))
         };
         self.committed = true;
         self.schema_foreign_keys = None;
@@ -1273,7 +1304,7 @@ impl TransactionOps for FrankenTransaction<'_> {
             Outcome::Cancelled(reason)
         } else {
             self.conn
-                .query_sync(sql, params)
+                .query_with_owner(sql, params, Some(&self.owner))
                 .map_or_else(Outcome::Err, Outcome::Ok)
         };
         async move { result }
@@ -1289,8 +1320,8 @@ impl TransactionOps for FrankenTransaction<'_> {
             Outcome::Cancelled(reason)
         } else {
             self.conn
-                .query_sync(sql, params)
-                .map(|mut rows| rows.pop())
+                .query_with_owner(sql, params, Some(&self.owner))
+                .map(|rows| rows.into_iter().next())
                 .map_or_else(Outcome::Err, Outcome::Ok)
         };
         async move { result }
@@ -1306,7 +1337,7 @@ impl TransactionOps for FrankenTransaction<'_> {
             Outcome::Cancelled(reason)
         } else {
             self.conn
-                .execute_sync(sql, params)
+                .execute_with_owner(sql, params, Some(&self.owner))
                 .map_or_else(Outcome::Err, Outcome::Ok)
         };
         async move { result }
@@ -1319,7 +1350,7 @@ impl TransactionOps for FrankenTransaction<'_> {
             Outcome::Cancelled(reason)
         } else {
             self.conn
-                .execute_raw(&sql)
+                .execute_raw_with_owner(&sql, Some(&self.owner))
                 .map_or_else(Outcome::Err, Outcome::Ok)
         };
         async move { result }
@@ -1332,7 +1363,7 @@ impl TransactionOps for FrankenTransaction<'_> {
             Outcome::Cancelled(reason)
         } else {
             self.conn
-                .execute_raw(&sql)
+                .execute_raw_with_owner(&sql, Some(&self.owner))
                 .map_or_else(Outcome::Err, Outcome::Ok)
         };
         async move { result }
@@ -1345,7 +1376,7 @@ impl TransactionOps for FrankenTransaction<'_> {
             Outcome::Cancelled(reason)
         } else {
             self.conn
-                .execute_raw(&sql)
+                .execute_raw_with_owner(&sql, Some(&self.owner))
                 .map_or_else(Outcome::Err, Outcome::Ok)
         };
         async move { result }
@@ -1401,10 +1432,7 @@ fn set_franken_foreign_keys(conn: &fsqlite::AsyncConnection, enabled: bool) -> R
     Ok(())
 }
 
-fn cleanup_franken_schema_change(
-    inner: &mut FrankenInner,
-    foreign_keys: bool,
-) -> Result<(), Error> {
+fn rollback_if_active(inner: &mut FrankenInner) -> Result<(), Error> {
     let rollback = if inner.conn.in_transaction() {
         inner
             .conn
@@ -1414,19 +1442,33 @@ fn cleanup_franken_schema_change(
     } else {
         Ok(())
     };
-    inner.in_transaction = inner.conn.in_transaction();
+    let result = rollback.and_then(|()| {
+        if inner.conn.in_transaction() {
+            Err(Error::Custom(
+                "FrankenSQLite rollback left an active transaction".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    });
+    inner.cleanup_failed |= result.is_err();
+    result
+}
+
+fn cleanup_franken_schema_change(
+    inner: &mut FrankenInner,
+    foreign_keys: bool,
+) -> Result<(), Error> {
+    let rollback = rollback_if_active(inner);
     let restored = set_franken_foreign_keys(&inner.conn, foreign_keys);
-    if rollback.is_err() || restored.is_err() || inner.in_transaction {
-        inner.schema_change_failed = true;
+    if rollback.is_err() || restored.is_err() {
+        inner.cleanup_failed = true;
     }
     match (rollback, restored) {
         (Err(error), Err(restore)) => Err(Error::Custom(format!(
             "FrankenSQLite schema-change rollback failed ({error}); foreign-key restoration failed: {restore}"
         ))),
         (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) if inner.in_transaction => Err(Error::Custom(
-            "FrankenSQLite schema-change cleanup left an active transaction".to_string(),
-        )),
         (Ok(()), Ok(())) => Ok(()),
     }
 }
@@ -2117,6 +2159,100 @@ mod tests {
     use super::*;
 
     #[test]
+    fn typed_transaction_excludes_other_users_until_finalization() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        let conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        rt.block_on(async {
+            let stmt = conn
+                .prepare(&cx, "INSERT INTO t VALUES (9)")
+                .await
+                .into_result()
+                .unwrap();
+            let tx = conn
+                .begin_with_options(&cx, TransactionOptions::concurrent())
+                .await
+                .into_result()
+                .unwrap();
+            tx.execute(&cx, "INSERT INTO t VALUES (1), (2)", &[])
+                .await
+                .into_result()
+                .unwrap();
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        assert!(conn.query_sync("SELECT id FROM t", &[]).is_err());
+                        assert!(conn.execute_raw("COMMIT").is_err());
+                        assert!(conn.execute_sync("DELETE FROM t", &[]).is_err());
+                        assert!(conn.rollback_sync().is_err());
+                        assert!(conn.begin_concurrent_sync().is_err());
+                        assert!(conn.with_exclusive_transaction(|_| Ok(())).is_err());
+                    })
+                    .join()
+                    .unwrap()
+            });
+            assert!(matches!(
+                conn.execute_prepared(&cx, &stmt, &[]).await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                conn.insert(&cx, "INSERT INTO t VALUES (3)", &[]).await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                conn.begin_schema_change(&cx).await,
+                Outcome::Err(_)
+            ));
+            let first = tx
+                .query_one(&cx, "SELECT id FROM t ORDER BY id", &[])
+                .await
+                .into_result()
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.get(0), Some(&Value::BigInt(1)));
+            tx.savepoint(&cx, "s").await.into_result().unwrap();
+            tx.execute(&cx, "DELETE FROM t", &[])
+                .await
+                .into_result()
+                .unwrap();
+            tx.rollback_to(&cx, "s").await.into_result().unwrap();
+            tx.release(&cx, "s").await.into_result().unwrap();
+            tx.commit(&cx).await.into_result().unwrap();
+            let first = conn
+                .query_one(&cx, "SELECT id FROM t ORDER BY id", &[])
+                .await
+                .into_result()
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.get(0), Some(&Value::BigInt(1)));
+            assert_eq!(conn.query_sync("SELECT id FROM t", &[]).unwrap().len(), 2);
+        });
+    }
+
+    #[test]
+    fn exclusive_scope_cannot_autocommit_after_automatic_rollback() {
+        let conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        conn.execute_raw("INSERT INTO t VALUES (1)").unwrap();
+        let result = conn.with_exclusive_transaction(|tx| {
+            tx.execute_raw("INSERT INTO t VALUES (2)")?;
+            assert!(
+                tx.execute_raw("INSERT OR ROLLBACK INTO t VALUES (1)")
+                    .is_err()
+            );
+            assert!(tx.execute_sync("INSERT INTO t VALUES (3)", &[]).is_err());
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(conn.query_sync("SELECT id FROM t", &[]).unwrap().len(), 1);
+    }
+
+    #[test]
     fn schema_change_commit_restores_original_foreign_keys() {
         let rt = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -2139,7 +2275,11 @@ mod tests {
             rt.block_on(async {
                 let tx = conn.begin_schema_change(&cx).await.into_result().unwrap();
                 assert_eq!(
-                    conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
+                    tx.query(&cx, "PRAGMA foreign_keys", &[])
+                        .await
+                        .into_result()
+                        .unwrap()[0]
+                        .get(0),
                     Some(&Value::BigInt(0))
                 );
                 tx.execute(&cx, "INSERT INTO child VALUES (1, 1)", &[])
@@ -2220,7 +2360,8 @@ mod tests {
                     .is_empty(),
                     "{completion} must roll back schema changes"
                 );
-                conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+                conn.begin_sync(IsolationLevel::ReadCommitted, None)
+                    .unwrap();
                 conn.rollback_sync().unwrap();
             }
         }
@@ -2232,10 +2373,7 @@ mod tests {
         conn.execute_raw("PRAGMA foreign_keys = ON").unwrap();
         let cx = Cx::for_testing();
         let pending = conn.begin_schema_change(&cx);
-        assert_eq!(
-            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
-            Some(&Value::BigInt(0))
-        );
+        assert!(conn.query_sync("PRAGMA foreign_keys", &[]).is_err());
         drop(pending);
         assert_eq!(
             conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
@@ -2253,7 +2391,8 @@ mod tests {
             conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
             Some(&Value::BigInt(1))
         );
-        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+        conn.begin_sync(IsolationLevel::ReadCommitted, None)
+            .unwrap();
         conn.rollback_sync().unwrap();
     }
 
@@ -2317,6 +2456,12 @@ mod tests {
                     .await,
                 Outcome::Err(_)
             ));
+            assert!(matches!(
+                tx.execute(&cx, "INSERT INTO t VALUES (3)", &[]).await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(tx.savepoint(&cx, "new_tx").await, Outcome::Err(_)));
+            assert!(conn.execute_raw("BEGIN").is_err());
             assert!(matches!(tx.commit(&cx).await, Outcome::Err(_)));
         });
         assert_eq!(
@@ -2324,7 +2469,8 @@ mod tests {
             Some(&Value::BigInt(1))
         );
         assert_eq!(conn.query_sync("SELECT * FROM t", &[]).unwrap().len(), 1);
-        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+        conn.begin_sync(IsolationLevel::ReadCommitted, None)
+            .unwrap();
         conn.rollback_sync().unwrap();
     }
 
@@ -2517,7 +2663,8 @@ mod tests {
         conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)")
             .unwrap();
 
-        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+        conn.begin_sync(IsolationLevel::ReadCommitted, None)
+            .unwrap();
         conn.execute_sync(
             "INSERT INTO t (val) VALUES (?1)",
             &[Value::Text("a".into())],
@@ -2535,7 +2682,8 @@ mod tests {
         conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)")
             .unwrap();
 
-        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+        conn.begin_sync(IsolationLevel::ReadCommitted, None)
+            .unwrap();
         conn.execute_sync(
             "INSERT INTO t (val) VALUES (?1)",
             &[Value::Text("a".into())],
@@ -3193,7 +3341,7 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1, "b sees the table a created");
         // ... and can run a new transaction.
-        b.begin_sync(IsolationLevel::ReadCommitted).unwrap();
+        b.begin_sync(IsolationLevel::ReadCommitted, None).unwrap();
         b.execute_sync("UPDATE t SET val = 30 WHERE id = 1", &[])
             .unwrap();
         b.commit_sync().unwrap();
@@ -3359,7 +3507,7 @@ mod tests {
         let conn = FrankenConnection::open_memory().unwrap();
         conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY)")
             .unwrap();
-        conn.begin_sync(IsolationLevel::Serializable).unwrap();
+        conn.begin_sync(IsolationLevel::Serializable, None).unwrap();
         conn.execute_sync("INSERT INTO t VALUES (1)", &[]).unwrap();
         conn.commit_sync().unwrap();
         let rows = conn.query_sync("SELECT count(*) FROM t", &[]).unwrap();
@@ -3371,7 +3519,8 @@ mod tests {
         let conn = FrankenConnection::open_memory().unwrap();
         conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY)")
             .unwrap();
-        conn.begin_sync(IsolationLevel::ReadUncommitted).unwrap();
+        conn.begin_sync(IsolationLevel::ReadUncommitted, None)
+            .unwrap();
         conn.execute_sync("INSERT INTO t VALUES (1)", &[]).unwrap();
         conn.commit_sync().unwrap();
         let rows = conn.query_sync("SELECT count(*) FROM t", &[]).unwrap();
@@ -3381,8 +3530,11 @@ mod tests {
     #[test]
     fn double_begin_returns_error() {
         let conn = FrankenConnection::open_memory().unwrap();
-        conn.begin_sync(IsolationLevel::ReadCommitted).unwrap();
-        let err = conn.begin_sync(IsolationLevel::ReadCommitted).unwrap_err();
+        conn.begin_sync(IsolationLevel::ReadCommitted, None)
+            .unwrap();
+        let err = conn
+            .begin_sync(IsolationLevel::ReadCommitted, None)
+            .unwrap_err();
         assert!(err.to_string().contains("Already in a transaction"));
     }
 
