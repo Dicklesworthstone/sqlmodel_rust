@@ -666,7 +666,13 @@ async fn sqlite_table_layouts<T: TransactionOps>(
                 .map(|row| {
                     Ok(SqliteColumnLayout {
                         name: row.get_named("name")?,
-                        hidden: row.get_named("hidden")?,
+                        // STORED (3) and VIRTUAL (2) are both readable and
+                        // non-writable in triggers. Changing storage alone keeps
+                        // their column references and write restrictions intact.
+                        hidden: match row.get_named::<i64>("hidden")? {
+                            3 => 2,
+                            role => role,
+                        },
                         primary_key: row.get_named("pk")?,
                     })
                 })

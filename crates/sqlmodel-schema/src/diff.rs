@@ -75,6 +75,13 @@ pub enum SchemaOperation {
         to_default: Option<String>,
         table_info: Option<TableInfo>,
     },
+    /// Change whether or how SQLite generates a column. An ordinary source
+    /// holds independently writable values that cannot be recovered on rollback.
+    AlterSqliteGeneratedColumn {
+        from: Box<ColumnInfo>,
+        to: Box<ColumnInfo>,
+        table_info: TableInfo,
+    },
     /// Rename a column.
     RenameColumn {
         table: String,
@@ -140,6 +147,7 @@ impl SchemaOperation {
             SchemaOperation::DropTable(_)
                 | SchemaOperation::DropColumn { .. }
                 | SchemaOperation::AlterColumnType { .. }
+                | SchemaOperation::AlterSqliteGeneratedColumn { .. }
         )
     }
 
@@ -147,6 +155,7 @@ impl SchemaOperation {
     /// before the operation runs (SQLite recreation needs it).
     fn table_info_before(&self) -> Option<&TableInfo> {
         match self {
+            SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. } => Some(table_info),
             SchemaOperation::DropColumn { table_info, .. }
             | SchemaOperation::AlterColumnType { table_info, .. }
             | SchemaOperation::AlterColumnNullable { table_info, .. }
@@ -165,7 +174,7 @@ impl SchemaOperation {
     /// operation needs. Without it a SQLite rollback of any recreate-based
     /// change rendered as an unrunnable `SELECT __sqlmodel_error__(...)`
     /// (found by the e2e schema fixpoint scenario, 2026-09).
-    fn table_info_after(&self) -> Option<TableInfo> {
+    pub(crate) fn table_info_after(&self) -> Option<TableInfo> {
         let mut after = self.table_info_before()?.clone();
         sqlite_apply_op_to_table_info(&mut after, self);
         Some(after)
@@ -237,6 +246,15 @@ impl SchemaOperation {
                 to_default: from_default.clone(),
                 table_info: self.table_info_after(),
             }),
+            SchemaOperation::AlterSqliteGeneratedColumn { from, to, .. } => {
+                // Recomputing an ordinary column overwrites its original values.
+                from.sqlite_generated.as_ref()?;
+                Some(SchemaOperation::AlterSqliteGeneratedColumn {
+                    from: to.clone(),
+                    to: from.clone(),
+                    table_info: self.table_info_after()?,
+                })
+            }
             SchemaOperation::RenameColumn { table, from, to } => {
                 Some(SchemaOperation::RenameColumn {
                     table: table.clone(),
@@ -321,6 +339,9 @@ impl SchemaOperation {
     /// Get the table this operation affects.
     pub fn table(&self) -> Option<&str> {
         match self {
+            SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. } => {
+                Some(&table_info.name)
+            }
             SchemaOperation::CreateTable(t) => Some(&t.name),
             SchemaOperation::DropTable(name) => Some(name),
             SchemaOperation::RenameTable { from, .. } => Some(from),
@@ -372,7 +393,9 @@ impl SchemaOperation {
             SchemaOperation::CreateTable(_) => 10,
             SchemaOperation::RenameTable { .. } => 11,
             SchemaOperation::RenameColumn { .. } => 12,
-            SchemaOperation::AddPrimaryKey { .. } => 13,
+            // The new expression may reference an added or renamed column.
+            SchemaOperation::AlterSqliteGeneratedColumn { .. }
+            | SchemaOperation::AddPrimaryKey { .. } => 13,
             SchemaOperation::AddUnique { .. } => 14,
             SchemaOperation::CreateIndex { .. } => 15,
             SchemaOperation::AddForeignKey { .. } => 16,
@@ -515,6 +538,11 @@ impl SchemaDiff {
             let before = state.get(&table).cloned();
 
             match op {
+                SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. } => {
+                    if let Some(snapshot) = before {
+                        *table_info = snapshot;
+                    }
+                }
                 SchemaOperation::DropColumn { table_info, .. }
                 | SchemaOperation::AlterColumnType { table_info, .. }
                 | SchemaOperation::AlterColumnNullable { table_info, .. }
@@ -735,6 +763,15 @@ impl SchemaDiffer {
 
 fn sqlite_apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
     match op {
+        SchemaOperation::AlterSqliteGeneratedColumn { to, .. } => {
+            if let Some(col) = table.columns.iter_mut().find(|c| c.name == to.name) {
+                col.sqlite_generated.clone_from(&to.sqlite_generated);
+                col.sql_type.clone_from(&to.sql_type);
+                col.parsed_type.clone_from(&to.parsed_type);
+                col.default.clone_from(&to.default);
+                col.nullable = to.nullable;
+            }
+        }
         SchemaOperation::AddColumn { column, .. } => {
             table.columns.push(column.clone());
         }
@@ -968,6 +1005,30 @@ fn diff_column_details(
 ) {
     let table = current_table.name.as_str();
     let col = &current.name;
+
+    if dialect == Dialect::Sqlite
+        && !crate::introspect::sqlite_generation_matches(
+            current.sqlite_generated.as_deref(),
+            expected.sqlite_generated.as_deref(),
+        )
+    {
+        diff.add_destructive_op(
+            SchemaOperation::AlterSqliteGeneratedColumn {
+                from: Box::new(current.clone()),
+                to: Box::new(expected.clone()),
+                table_info: current_table.clone(),
+            },
+            if current.sqlite_generated.is_none() { WarningSeverity::DataLoss } else { WarningSeverity::Warning },
+            if current.sqlite_generated.is_none() {
+                format!("Generating '{table}.{col}' will overwrite its stored values and cannot be rolled back automatically")
+            } else {
+                format!("Changing the generated definition of '{table}.{col}' rebuilds its existing values")
+            },
+        );
+        // Install the complete target column together: generated columns cannot
+        // carry defaults and a replacement expression can change nullability.
+        return;
+    }
 
     // Type change (normalize for comparison)
     let current_type = normalize_type(&current.sql_type, dialect);
@@ -1370,8 +1431,8 @@ fn column_signature(col: &ColumnInfo, dialect: Dialect) -> String {
     let ty = normalize_type(&col.sql_type, dialect);
     let default = col.default.as_deref().unwrap_or("");
     format!(
-        "type={};nullable={};default={};pk={};ai={}",
-        ty, col.nullable, default, col.primary_key, col.auto_increment
+        "type={};nullable={};default={};pk={};ai={};generated={:?}",
+        ty, col.nullable, default, col.primary_key, col.auto_increment, col.sqlite_generated
     )
 }
 

@@ -25,6 +25,33 @@ impl DdlGenerator for SqliteDdlGenerator {
             SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
                 vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
             }
+            SchemaOperation::AlterSqliteGeneratedColumn {
+                from,
+                to,
+                table_info,
+            } => {
+                let source_matches = table_info.column(&from.name).is_some_and(|c| {
+                    crate::introspect::sqlite_generation_matches(
+                        c.sqlite_generated.as_deref(),
+                        from.sqlite_generated.as_deref(),
+                    )
+                });
+                if !source_matches || from.name != to.name {
+                    return vec!["SELECT __sqlmodel_error__('SQLite generated column does not match its source definition')".to_owned()];
+                }
+                let updated = op
+                    .table_info_after()
+                    .expect("generated column change carries its snapshot");
+                let replacement = format!(
+                    "__sqlmodel_new_{}_generated_{}",
+                    sanitize_temp_ident(&updated.name),
+                    sanitize_temp_ident(&to.name)
+                );
+                let cast = (!from.sql_type.eq_ignore_ascii_case(&to.sql_type)
+                    && !to.sql_type.trim().is_empty())
+                .then_some((to.name.as_str(), to.sql_type.as_str()));
+                sqlite_recreate_with_cast(table_info, &updated, &replacement, cast)
+            }
             // Tables
             SchemaOperation::CreateTable(table) => {
                 // For SQLite, implement UNIQUE constraints via named UNIQUE indexes so they can
@@ -632,28 +659,32 @@ fn sqlite_alter_column_type_recreate(
         }
     }
 
-    let insert_cols: Vec<String> = writable_columns(&new_table)
-        .map(|c| quote_identifier(&c.name, Dialect::Sqlite))
-        .collect();
-
-    let select_exprs: Vec<String> = writable_columns(&new_table)
-        .map(|c| {
-            let q = quote_identifier(&c.name, Dialect::Sqlite);
-            if c.name == column {
-                format!("CAST({} AS {})", q, to_type)
-            } else {
-                q
-            }
-        })
-        .collect();
-
-    sqlite_recreate_table(
+    sqlite_recreate_with_cast(
         table,
         &new_table,
         &replacement_name,
-        &insert_cols,
-        &select_exprs,
+        Some((column, to_type)),
     )
+}
+
+fn sqlite_recreate_with_cast(
+    table: &TableInfo,
+    updated: &TableInfo,
+    replacement: &str,
+    cast: Option<(&str, &str)>,
+) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut sources = Vec::new();
+    for column in writable_columns(updated) {
+        let name = quote_identifier(&column.name, Dialect::Sqlite);
+        let source = match cast {
+            Some((target, ty)) if target == column.name => format!("CAST({name} AS {ty})"),
+            _ => name.clone(),
+        };
+        targets.push(name);
+        sources.push(source);
+    }
+    sqlite_recreate_table(table, updated, replacement, &targets, &sources)
 }
 
 fn sqlite_alter_column_nullable_recreate(

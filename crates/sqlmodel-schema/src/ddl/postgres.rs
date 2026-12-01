@@ -25,6 +25,9 @@ impl DdlGenerator for PostgresDdlGenerator {
             SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
                 vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
             }
+            SchemaOperation::AlterSqliteGeneratedColumn { .. } => {
+                vec!["SELECT __sqlmodel_sqlite_generated_column_requires_sqlite__()".to_owned()]
+            }
             // Tables
             SchemaOperation::CreateTable(table) => {
                 let mut stmts = vec![generate_create_table(table, Dialect::Postgres)];

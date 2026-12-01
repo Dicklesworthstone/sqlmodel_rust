@@ -1629,3 +1629,190 @@ fn sqlite_column_and_key_collations_survive_rebuild_and_rollback() {
     let drivers = [DriverUnderTest::CSqliteMemory];
     assert_eq!(run_on_drivers(&cx, &drivers, &ColumnCollations).len(), 1);
 }
+
+struct ChangeGeneratedColumn;
+
+impl Scenario for ChangeGeneratedColumn {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let table = unique_table("changing_generated");
+        let history = unique_table("generated_history");
+        let audit = unique_table("generated_audit");
+        let trigger = unique_table("log_generated");
+        for sql in [
+            format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL, label TEXT AS ('a' || qty) VIRTUAL UNIQUE)"
+            ),
+            format!("INSERT INTO {table}(id, qty) VALUES (43, 3), (77, 4)"),
+            format!("CREATE TABLE {audit} (label TEXT)"),
+            format!(
+                "CREATE TRIGGER {trigger} AFTER UPDATE OF qty ON {table} BEGIN INSERT INTO {audit} VALUES (NEW.label); END"
+            ),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let inspect = Introspector::new(Dialect::Sqlite);
+        let before = expect_outcome(inspect.table_info(cx, conn, &table).await, d);
+        let mut original = DatabaseSchema::new(Dialect::Sqlite);
+        original.tables.insert(table.clone(), before.clone());
+        let mut changed = before;
+        changed
+            .columns
+            .iter_mut()
+            .find(|column| column.name == "label")
+            .unwrap()
+            .sqlite_generated = Some("AS ('A' || (qty * 2)) STORED".to_owned());
+        let mut target = DatabaseSchema::new(Dialect::Sqlite);
+        target.tables.insert(table.clone(), changed);
+        let diff = schema_diff(&original, &target);
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [SchemaOperation::AlterSqliteGeneratedColumn { .. }]
+        ));
+        assert!(diff.requires_confirmation());
+
+        let ddl = generator_for_dialect(Dialect::Sqlite);
+        let migration =
+            Migration::from_operations(&diff.operations, &*ddl, "update generated expression");
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        for up in [true, false] {
+            if up {
+                expect_outcome(runner.migrate(cx, conn).await, d);
+            } else {
+                expect_outcome(runner.rollback(cx, conn).await, d);
+            }
+            let mut actual = DatabaseSchema::new(Dialect::Sqlite);
+            actual.tables.insert(
+                table.clone(),
+                expect_outcome(inspect.table_info(cx, conn, &table).await, d),
+            );
+            assert!(schema_diff(&actual, if up { &target } else { &original }).is_empty());
+            let rows = expect_outcome(
+                conn.query(cx, &format!("SELECT label FROM {table} ORDER BY id"), &[])
+                    .await,
+                d,
+            );
+            let labels: Vec<_> = rows
+                .iter()
+                .map(|r| r.get_as::<String>(0).unwrap())
+                .collect();
+            assert_eq!(labels, if up { ["A6", "A8"] } else { ["a3", "a4"] });
+            expect_outcome(
+                conn.execute(cx, &format!("UPDATE {table} SET qty=qty WHERE id=43"), &[])
+                    .await,
+                d,
+            );
+            let duplicate = format!("INSERT INTO {table}(qty) VALUES (3)");
+            assert!(matches!(
+                conn.execute(cx, &duplicate, &[]).await,
+                Outcome::Err(_)
+            ));
+        }
+
+        let logged = expect_outcome(
+            conn.query(
+                cx,
+                &format!("SELECT label FROM {audit} ORDER BY rowid"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        assert_eq!(
+            logged
+                .iter()
+                .map(|r| r.get_as::<String>(0).unwrap())
+                .collect::<Vec<_>>(),
+            ["A6", "a3"]
+        );
+        // Switching writability can invalidate a trigger. The runner checks this separately.
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TRIGGER {trigger}"), &[])
+                .await,
+            d,
+        );
+        let mut ordinary = original.clone();
+        let column = ordinary
+            .tables
+            .get_mut(&table)
+            .unwrap()
+            .columns
+            .iter_mut()
+            .find(|column| column.name == "label")
+            .unwrap();
+        column.sqlite_generated = None;
+        column.nullable = false;
+        column.default = Some("'manual'".to_owned());
+        let materialize = schema_diff(&original, &ordinary);
+        assert_eq!(materialize.operations.len(), 1);
+        let uncompute =
+            Migration::from_operations(&materialize.operations, &*ddl, "materialize labels");
+        let runner = MigrationRunner::new(vec![uncompute]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        expect_outcome(
+            conn.execute(cx, &format!("UPDATE {table} SET qty=9 WHERE id=43"), &[])
+                .await,
+            d,
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {table}(id,qty) VALUES(90,6)"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        let select = format!("SELECT label FROM {table} ORDER BY id");
+        let rows = expect_outcome(conn.query(cx, &select, &[]).await, d);
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.get_as::<String>(0).unwrap())
+                .collect::<Vec<_>>(),
+            ["a3", "a4", "manual"]
+        );
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let rows = expect_outcome(conn.query(cx, &select, &[]).await, d);
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.get_as::<String>(0).unwrap())
+                .collect::<Vec<_>>(),
+            ["a9", "a4", "a6"]
+        );
+
+        let overwrite = schema_diff(&ordinary, &original);
+        assert!(overwrite.requires_confirmation());
+        assert_eq!(overwrite.operations.len(), 1);
+        assert!(overwrite.operations[0].inverse().is_none());
+        let down = ddl.generate_rollback(&overwrite.operations);
+        assert_eq!(down, ["SELECT __sqlmodel_no_automatic_rollback__()"]);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("UPDATE {table} SET label='independent' WHERE id=43"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        let generate =
+            Migration::from_operations(&overwrite.operations, &*ddl, "overwrite raw labels");
+        let generate = MigrationRunner::new(vec![generate])
+            .table_name(unique_table("generated_overwrite_history"));
+        expect_outcome(generate.migrate(cx, conn).await, d);
+        assert!(matches!(generate.rollback(cx, conn).await, Outcome::Err(_)));
+        let rows = expect_outcome(conn.query(cx, &select, &[]).await, d);
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), "a9");
+    }
+}
+
+#[test]
+fn sqlite_generated_expression_and_storage_changes_recompute_and_roll_back() {
+    let cx = Cx::for_testing();
+    let drivers = [DriverUnderTest::CSqliteMemory];
+    assert_eq!(
+        run_on_drivers(&cx, &drivers, &ChangeGeneratedColumn).len(),
+        1
+    );
+}

@@ -1714,6 +1714,42 @@ fn sqlite_generated_expressions(sql: &str) -> HashMap<String, &str> {
     expressions
 }
 
+/// Introspection expands AS (...) to GENERATED ALWAYS AS (...) VIRTUAL.
+/// Compare expression tokens and the effective storage mode so equivalent DDL
+/// reaches a fixpoint, while quoted literals retain case and whitespace.
+pub(crate) fn sqlite_generation_matches(left: Option<&str>, right: Option<&str>) -> bool {
+    fn parts(clause: &str) -> Option<(Vec<&str>, bool)> {
+        let mut tokens = sqlite_tokens(clause).map(|(_, token)| token);
+        tokens.find(|token| token.eq_ignore_ascii_case("AS"))?;
+        if tokens.next()? != "(" {
+            return None;
+        }
+        let mut rest: Vec<_> = tokens.collect();
+        let stored = rest.last()?.eq_ignore_ascii_case("STORED");
+        if stored || rest.last()?.eq_ignore_ascii_case("VIRTUAL") {
+            rest.pop();
+        }
+        (rest.pop()? == ")").then_some((rest, stored))
+    }
+
+    if left == right {
+        return true;
+    }
+    let (Some((a, a_stored)), Some((b, b_stored))) = (left.and_then(parts), right.and_then(parts))
+    else {
+        return false;
+    };
+    a_stored == b_stored
+        && a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            if a.starts_with(['\'', '"', '`', '[']) {
+                *a == b
+            } else {
+                a.eq_ignore_ascii_case(b)
+            }
+        })
+}
+
 fn sqlite_inline_desc_primary_key(sql: &str) -> Option<String> {
     let mut tokens = sqlite_tokens(sql).map(|(_, token)| token);
     if !tokens.any(|token| token == "(") {
