@@ -17,6 +17,7 @@
 #![allow(clippy::cast_sign_loss)]
 #![allow(clippy::result_large_err)]
 
+use crate::pragma::infer_pragma_columns;
 use crate::value::{sqlite_to_value, value_to_sqlite};
 use fsqlite::compat::OpenFlags;
 use fsqlite_types::value::SqliteValue;
@@ -1552,66 +1553,6 @@ fn infer_column_names(sql: &str) -> Vec<String> {
     Vec::new()
 }
 
-/// Infer column names for PRAGMA results.
-fn infer_pragma_columns(upper_sql: &str) -> Vec<String> {
-    // Extract PRAGMA name (e.g., "PRAGMA table_info(x)" -> "table_info")
-    let after_pragma = upper_sql.trim_start_matches("PRAGMA").trim();
-    let pragma_name = after_pragma
-        .split(|c: char| c == '(' || c == ';' || c == '=' || c.is_whitespace())
-        .next()
-        .unwrap_or("")
-        .trim();
-
-    match pragma_name {
-        "TABLE_INFO" | "TABLE_XINFO" => {
-            vec![
-                "cid".into(),
-                "name".into(),
-                "type".into(),
-                "notnull".into(),
-                "dflt_value".into(),
-                "pk".into(),
-            ]
-        }
-        "INDEX_LIST" => vec![
-            "seq".into(),
-            "name".into(),
-            "unique".into(),
-            "origin".into(),
-            "partial".into(),
-        ],
-        "INDEX_INFO" | "INDEX_XINFO" => {
-            vec!["seqno".into(), "cid".into(), "name".into()]
-        }
-        "FOREIGN_KEY_LIST" => vec![
-            "id".into(),
-            "seq".into(),
-            "table".into(),
-            "from".into(),
-            "to".into(),
-            "on_update".into(),
-            "on_delete".into(),
-            "match".into(),
-        ],
-        "DATABASE_LIST" => vec!["seq".into(), "name".into(), "file".into()],
-        "COMPILE_OPTIONS" => vec!["compile_option".into()],
-        "COLLATION_LIST" => vec!["seq".into(), "name".into()],
-        "INTEGRITY_CHECK" => vec!["integrity_check".into()],
-        "QUICK_CHECK" => vec!["quick_check".into()],
-        "WAL_CHECKPOINT" => vec!["busy".into(), "log".into(), "checkpointed".into()],
-        "FREELIST_COUNT" => vec!["freelist_count".into()],
-        "PAGE_COUNT" => vec!["page_count".into()],
-        _ => {
-            // For simple PRAGMA (e.g., PRAGMA journal_mode), return the pragma name
-            if !after_pragma.contains('(') && !after_pragma.contains('=') {
-                vec![pragma_name.to_lowercase()]
-            } else {
-                Vec::new()
-            }
-        }
-    }
-}
-
 /// Infer column names from a SELECT statement.
 ///
 /// Extracts aliases and bare column references from the result column list.
@@ -1732,11 +1673,13 @@ fn infer_returning_columns(sql: &str) -> Vec<String> {
 /// and falls back to text inference.
 fn star_columns_from_schema(sql: &str, inner: &FrankenInner) -> Option<Vec<String>> {
     let (table_name, extra_columns) = extract_star_projection(sql)?;
-    let pragma_sql = format!("PRAGMA table_info({})", quote_pragma_table(&table_name));
+    let pragma_sql = format!("PRAGMA table_xinfo({})", quote_pragma_table(&table_name));
     let pragma_rows = inner.conn.query_sync(&pragma_sql).ok()?;
-    // PRAGMA table_info returns: cid, name, type, notnull, dflt_value, pk
+    // SELECT * includes generated columns (roles 2 and 3), but omits
+    // virtual-table hidden columns (role 1). Preserve their catalog order.
     let mut columns: Vec<String> = pragma_rows
         .iter()
+        .filter(|row| !matches!(row.get(6), Some(SqliteValue::Integer(1))))
         .filter_map(|row| {
             row.values().get(1).and_then(|v| match v {
                 SqliteValue::Text(s) => Some(s.to_string()),
@@ -2991,6 +2934,27 @@ mod tests {
     fn infer_select_column_names() {
         let names = infer_column_names("SELECT id, name AS username, count(*) AS total FROM t");
         assert_eq!(names, vec!["id", "username", "total"]);
+    }
+
+    #[test]
+    fn generated_fields_and_index_metadata_keep_their_catalog_names() {
+        let conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw(
+            "CREATE TABLE metrics (base INTEGER, doubled INTEGER GENERATED ALWAYS AS (base * 2) VIRTUAL, label TEXT)",
+        ).unwrap();
+        conn.execute_raw("CREATE INDEX label_idx ON metrics (label COLLATE NOCASE DESC)")
+            .unwrap();
+        conn.execute_raw("INSERT INTO metrics (base, label) VALUES (4, 'four')")
+            .unwrap();
+        let rows = conn.query_sync("SELECT * FROM metrics", &[]).unwrap();
+        assert_eq!(rows[0].get_named::<i64>("doubled").unwrap(), 8);
+        assert_eq!(rows[0].get_named::<String>("label").unwrap(), "four");
+        let cols = conn.query_sync("PRAGMA main.table_xinfo(metrics)", &[]).unwrap();
+        assert_eq!(cols[1].get_named::<i64>("hidden").unwrap(), 2);
+        let index = conn.query_sync("PRAGMA main.index_xinfo(label_idx)", &[]).unwrap();
+        assert_eq!(index[0].get_named::<String>("name").unwrap(), "label");
+        assert_eq!(index[0].get_named::<i64>("key").unwrap(), 1);
+        assert_eq!(index[0].get_named::<i64>("desc").unwrap(), 1);
     }
 
     #[test]

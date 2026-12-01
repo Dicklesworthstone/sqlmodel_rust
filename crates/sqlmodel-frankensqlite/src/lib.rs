@@ -22,6 +22,7 @@
 //! async tasks safely without any `unsafe impl Send/Sync` wrappers.
 
 pub mod connection;
+mod pragma;
 pub mod value;
 
 pub use connection::{
