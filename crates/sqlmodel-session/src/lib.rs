@@ -528,6 +528,9 @@ struct TrackedObject {
     snapshot_query: fn(sqlmodel_core::Dialect, &[Value]) -> (String, Cow<'_, [Value]>),
     /// Subtype identity used by writes after the concrete model is erased.
     inheritance: sqlmodel_core::InheritanceInfo,
+    /// A different tracked model wrote this row. Reattaching an older clone
+    /// can submit its edited fields but cannot validate its other fields.
+    shared_row_stale: bool,
     /// Current object state.
     state: ObjectState,
     /// Table name for this object.
@@ -847,6 +850,38 @@ struct SessionInsert {
 }
 
 impl TrackedObject {
+    /// Different model types can declare the same composite key in different
+    /// orders and decode its components at different integer widths.
+    fn physical_key_hash(&self) -> u64 {
+        let mut columns: Vec<_> = self.pk_columns.iter().zip(&self.pk_values).collect();
+        columns.sort_unstable_by_key(|(column, _)| **column);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (column, value) in columns {
+            column.hash(&mut hasher);
+            CollectionBatchKeys::hash(value).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn same_primary_key(&self, other: &Self) -> bool {
+        self.pk_columns.len() == self.pk_values.len()
+            && self.pk_columns.len() == other.pk_columns.len()
+            && other.pk_columns.len() == other.pk_values.len()
+            && self
+                .pk_columns
+                .iter()
+                .zip(&self.pk_values)
+                .all(|(name, value)| {
+                    other
+                        .pk_columns
+                        .iter()
+                        .position(|column| column == name)
+                        .is_some_and(|i| {
+                            CollectionBatchKeys::equivalent(value, &other.pk_values[i])
+                        })
+                })
+    }
+
     fn serialized_values(&self) -> serde_json::Result<Vec<u8>> {
         snapshot_values(&self.values, (self.parent_row)(self).as_deref())
     }
@@ -1379,6 +1414,7 @@ impl<C: Connection> Session<C> {
             snapshot_row: snapshot_model_row::<M>,
             snapshot_query: model_lookup_query::<M>,
             inheritance: M::inheritance(),
+            shared_row_stale: false,
             state: ObjectState::New,
             table_name: M::TABLE_NAME,
             column_names,
@@ -1655,6 +1691,7 @@ impl<C: Connection> Session<C> {
             }
             if !refresh
                 && !options.with_for_update
+                && !tracked.shared_row_stale
                 && matches!(tracked.state, ObjectState::New | ObjectState::Persistent)
             {
                 return Outcome::Ok(tracked.object.downcast_ref::<M>().cloned());
@@ -1711,6 +1748,17 @@ impl<C: Connection> Session<C> {
         };
 
         if rows.is_empty() {
+            // A base-model update can change the discriminator of an existing
+            // identity. Keep a queued edit until flush can report the conflict.
+            if !refresh
+                && !self.pending_dirty.contains(&key)
+                && self
+                    .identity_map
+                    .get(&key)
+                    .is_some_and(|row| row.shared_row_stale)
+            {
+                self.forget_deleted_object(&key);
+            }
             return Outcome::Ok(None);
         }
 
@@ -1749,6 +1797,7 @@ impl<C: Connection> Session<C> {
             snapshot_row: snapshot_model_row::<M>,
             snapshot_query: model_lookup_query::<M>,
             inheritance: M::inheritance(),
+            shared_row_stale: false,
             state: ObjectState::Persistent,
             table_name: M::TABLE_NAME,
             column_names,
@@ -3009,18 +3058,7 @@ impl<C: Connection> Session<C> {
                     {
                         continue;
                     }
-                    let same_key = candidate.pk_columns.iter().zip(&candidate.pk_values).all(
-                        |(name, value)| {
-                            tracked
-                                .pk_columns
-                                .iter()
-                                .position(|column| column == name)
-                                .is_some_and(|i| {
-                                    CollectionBatchKeys::equivalent(value, &tracked.pk_values[i])
-                                })
-                        },
-                    );
-                    if same_key && candidate.pk_values.len() == tracked.pk_values.len() {
+                    if candidate.same_primary_key(tracked) {
                         base_aliases.entry(*key).or_default().push(*base_key);
                         covered_base_deletes.insert(*base_key);
                     }
@@ -3528,6 +3566,7 @@ impl<C: Connection> Session<C> {
 
         // 3. Execute UPDATEs for dirty objects
         let dirty = self.pending_dirty.clone();
+        let mut shared_writes: HashMap<(&'static str, u64), Vec<ObjectKey>> = HashMap::new();
         for key in &dirty {
             if let Some(tracked) = self.identity_map.get_mut(key) {
                 // Explicit expiration preserves queued edits until flush.
@@ -3549,6 +3588,13 @@ impl<C: Connection> Session<C> {
 
                 if tracked.pk_columns.len() != tracked.pk_values.len() {
                     return Outcome::Err(Error::Custom("incomplete UPDATE primary key".into()));
+                }
+
+                if tracked.shared_row_stale {
+                    // Keep the old snapshot for changed-column comparison. Reads
+                    // after this flush must still reload the rest of this clone.
+                    tracked.state = ObjectState::Expired;
+                    tracked.expired_attributes = None;
                 }
 
                 // Check if actually dirty by comparing serialized state
@@ -3615,6 +3661,22 @@ impl<C: Connection> Session<C> {
                         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
                     }
                 }
+                if tracked.inheritance.strategy.is_inheritance()
+                    || tracked.discriminator().is_some()
+                {
+                    let hash = tracked.physical_key_hash();
+                    if parent_update.is_some()
+                        && let Some((table, _, _)) = &parent
+                    {
+                        shared_writes.entry((*table, hash)).or_default().push(*key);
+                    }
+                    if child_update.is_some() {
+                        shared_writes
+                            .entry((tracked.table_name, hash))
+                            .or_default()
+                            .push(*key);
+                    }
+                }
                 for (sql, params) in [parent_update, child_update].into_iter().flatten() {
                     if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx)
                     {
@@ -3672,6 +3734,45 @@ impl<C: Connection> Session<C> {
             }
         }
         self.pending_dirty.clear();
+
+        // Every queued edit has now used its own original snapshot. Expiring
+        // another view earlier could discard its pending child or parent edit.
+        if !shared_writes.is_empty() {
+            let stale: Vec<_> = self
+                .identity_map
+                .iter()
+                .filter_map(|(key, row)| {
+                    if !matches!(row.state, ObjectState::Persistent | ObjectState::Expired) {
+                        return None;
+                    }
+                    let base = row
+                        .inheritance
+                        .parent
+                        .filter(|_| row.inheritance.strategy.requires_join());
+                    let hash = row.physical_key_hash();
+                    let changed_by_another =
+                        std::iter::once(row.table_name).chain(base).any(|table| {
+                            shared_writes.get(&(table, hash)).is_some_and(|writers| {
+                                writers.iter().any(|writer| {
+                                    writer != key
+                                        && self
+                                            .identity_map
+                                            .get(writer)
+                                            .is_some_and(|source| source.same_primary_key(row))
+                                })
+                            })
+                        });
+                    changed_by_another.then_some(*key)
+                })
+                .collect();
+            for key in stale {
+                if let Some(row) = self.identity_map.get_mut(&key) {
+                    row.shared_row_stale = true;
+                    row.state = ObjectState::Expired;
+                    row.expired_attributes = None;
+                }
+            }
+        }
 
         // Fire after_flush event
         if let Err(e) = self.event_callbacks.fire(SessionEvent::AfterFlush) {
@@ -4324,6 +4425,7 @@ impl<C: Connection> Session<C> {
                 snapshot_row: snapshot_model_row::<T>,
                 snapshot_query: model_lookup_query::<T>,
                 inheritance: T::inheritance(),
+                shared_row_stale: false,
                 state: ObjectState::Persistent,
                 table_name: T::TABLE_NAME,
                 column_names,
@@ -4795,6 +4897,7 @@ impl<C: Connection> Session<C> {
                     snapshot_row: snapshot_model_row::<Child>,
                     snapshot_query: model_lookup_query::<Child>,
                     inheritance: Child::inheritance(),
+                    shared_row_stale: false,
                     state: ObjectState::Persistent,
                     table_name: Child::TABLE_NAME,
                     column_names,
@@ -9490,6 +9593,7 @@ mod tests {
                 snapshot_row: snapshot_model_row::<TeamComposite>,
                 snapshot_query: model_lookup_query::<TeamComposite>,
                 inheritance: TeamComposite::inheritance(),
+                shared_row_stale: false,
                 column_names: vec!["id1", "id2"],
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id1", "id2"],
@@ -9526,6 +9630,7 @@ mod tests {
                     snapshot_row: snapshot_model_row::<HeroCompositeChild>,
                     snapshot_query: model_lookup_query::<HeroCompositeChild>,
                     inheritance: HeroCompositeChild::inheritance(),
+                    shared_row_stale: false,
                     column_names: vec!["id", "team_id1", "team_id2"],
                     values: vec![Value::BigInt(child_id), Value::BigInt(1), Value::BigInt(2)],
                     pk_columns: vec!["id"],
@@ -9601,6 +9706,7 @@ mod tests {
                 snapshot_row: snapshot_model_row::<TeamCompositePassive>,
                 snapshot_query: model_lookup_query::<TeamCompositePassive>,
                 inheritance: TeamCompositePassive::inheritance(),
+                shared_row_stale: false,
                 column_names: vec!["id1", "id2"],
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id1", "id2"],
@@ -9628,6 +9734,7 @@ mod tests {
                 snapshot_row: snapshot_model_row::<HeroCompositeChild>,
                 snapshot_query: model_lookup_query::<HeroCompositeChild>,
                 inheritance: HeroCompositeChild::inheritance(),
+                shared_row_stale: false,
                 column_names: vec!["id", "team_id1", "team_id2"],
                 values: vec![Value::BigInt(10), Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id"],
@@ -9804,6 +9911,7 @@ mod tests {
                 snapshot_row: snapshot_model_row::<MmParentComposite>,
                 snapshot_query: model_lookup_query::<MmParentComposite>,
                 inheritance: MmParentComposite::inheritance(),
+                shared_row_stale: false,
                 column_names: vec!["id1", "id2"],
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id1", "id2"],

@@ -631,3 +631,72 @@ fn session_flushes_joined_parent_edits_and_rolls_back_both_tables() {
         unwrap_outcome(session.rollback(&cx).await);
     });
 }
+
+#[test]
+fn joined_views_observe_shared_writes_without_losing_independent_edits() {
+    let _guard = TRACING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for statement in [
+            "CREATE TABLE people_with_keys (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE students_with_keys (id INTEGER PRIMARY KEY REFERENCES people_with_keys(id), course TEXT)",
+            "INSERT INTO people_with_keys VALUES (1, 'Ada'), (2, 'Other')",
+            "INSERT INTO students_with_keys VALUES (1, 'Math'), (2, 'Chemistry')",
+        ] {
+            unwrap_outcome(conn.execute(&cx, statement, &[]).await);
+        }
+        let mut session = Session::with_config(conn, SessionConfig {
+            expire_on_commit: false, ..SessionConfig::default()
+        });
+        let mut base = unwrap_outcome(session.get::<GeneratedPerson>(&cx, 1_i64).await).unwrap();
+        let mut child = unwrap_outcome(session.get::<GeneratedStudent>(&cx, 1_i64).await).unwrap();
+        let other = unwrap_outcome(session.get::<GeneratedStudent>(&cx, 2_i64).await).unwrap();
+
+        child.person.name = "Ada Lovelace".into();
+        session.mark_dirty(&child);
+        unwrap_outcome(session.flush(&cx).await);
+        assert_eq!(unwrap_outcome(session.get::<GeneratedPerson>(&cx, 1_i64).await).unwrap().name, child.person.name);
+        assert!(!session.is_expired(&other));
+        unwrap_outcome(session.commit(&cx).await);
+
+        base.name = "A. Lovelace".into();
+        session.mark_dirty(&base);
+        child.course = "Analysis".into();
+        session.mark_dirty(&child);
+        unwrap_outcome(session.commit(&cx).await);
+        let mut reread = unwrap_outcome(session.get::<GeneratedStudent>(&cx, 1_i64).await).unwrap();
+        assert_eq!(reread.person.name, base.name);
+        assert_eq!(reread.course, "Analysis");
+        assert!(!session.is_expired(&other));
+
+        // A child-only edit does not invalidate a clean base or another identity.
+        reread.course = "Logic".into();
+        session.mark_dirty(&reread);
+        unwrap_outcome(session.flush(&cx).await);
+        assert!(!session.is_expired(&base));
+        assert!(!session.is_expired(&other));
+
+        // Reuse a previously loaded child clone after another base write. Its
+        // unchanged nested name cannot replace the newer database value.
+        base.name = "Tentative".into();
+        session.mark_dirty(&base);
+        unwrap_outcome(session.flush(&cx).await);
+        reread.course = "Computing".into();
+        session.add(&reread);
+        assert_eq!(session.modified_attributes(&reread), vec!["course"]);
+        unwrap_outcome(session.flush(&cx).await);
+        let changed = unwrap_outcome(session.get::<GeneratedStudent>(&cx, 1_i64).await).unwrap();
+        assert_eq!(changed.person.name, "Tentative");
+        assert_eq!(changed.course, "Computing");
+
+        unwrap_outcome(session.rollback(&cx).await);
+        let restored = unwrap_outcome(session.get::<GeneratedStudent>(&cx, 1_i64).await).unwrap();
+        assert_eq!(restored.person.name, "A. Lovelace");
+        assert_eq!(restored.course, "Analysis");
+        assert_eq!(unwrap_outcome(session.get::<GeneratedPerson>(&cx, 1_i64).await).unwrap().name, "A. Lovelace");
+    });
+}
