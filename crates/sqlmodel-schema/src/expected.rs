@@ -80,7 +80,17 @@ pub fn table_schema_from_fields(
 
     for field in fields {
         // Convert FieldInfo to ColumnInfo
-        let sql_type = field.effective_sql_type_for(dialect);
+        // The model CREATE builder uses a rowid alias for this field. SQLite
+        // requires the exact declared type INTEGER even when Rust uses i64.
+        let sql_type = if dialect == Dialect::Sqlite
+            && field.primary_key
+            && field.auto_increment
+            && primary_key_cols == [field.column_name]
+        {
+            "INTEGER".to_owned()
+        } else {
+            field.effective_sql_type_for(dialect)
+        };
         columns.push(ColumnInfo {
             name: field.column_name.to_string(),
             sql_type: sql_type.clone(),
@@ -471,13 +481,41 @@ mod tests {
         assert_eq!(schema.columns.len(), 4);
 
         let id_col = schema.column("id").unwrap();
-        assert_eq!(id_col.sql_type, "BIGINT");
+        assert_eq!(id_col.sql_type, "INTEGER");
+        assert_eq!(schema.sqlite_rowid_alias(), Some("id"));
+        assert!(!schema.has_sqlite_autoincrement());
         assert!(id_col.primary_key);
         assert!(id_col.auto_increment);
 
         let name_col = schema.column("name").unwrap();
         assert_eq!(name_col.sql_type, "VARCHAR(100)");
         assert!(!name_col.nullable);
+    }
+
+    #[test]
+    fn only_single_generated_sqlite_keys_get_the_rowid_type() {
+        let generated = FieldInfo::new("id", "id", SqlType::BigInt)
+            .primary_key(true)
+            .auto_increment(true);
+        let manual = FieldInfo::new("other", "other", SqlType::BigInt).primary_key(true);
+        let composite = table_schema_from_fields(
+            Dialect::Sqlite,
+            "pairs",
+            &[generated, manual.clone()],
+            &["id", "other"],
+        );
+        assert!(composite.columns.iter().all(|col| col.sql_type == "BIGINT"));
+        let manual_key = table_schema_from_fields(Dialect::Sqlite, "manual", &[manual], &["other"]);
+        assert_eq!(manual_key.columns[0].sql_type, "BIGINT");
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            assert_eq!(
+                TestHero::table_schema(dialect)
+                    .column("id")
+                    .unwrap()
+                    .sql_type,
+                "BIGINT"
+            );
+        }
     }
 
     #[test]
