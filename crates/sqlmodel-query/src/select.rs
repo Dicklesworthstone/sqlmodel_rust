@@ -662,8 +662,8 @@ impl<M: Model> Select<M> {
     /// The child tables are combined with `UNION ALL`: every branch projects
     /// the unified column set (typed `CAST(NULL AS ..)` fillers where a branch
     /// lacks a column) plus a `__type` tag naming the branch's table, so each
-    /// row hydrates to the right child model in one round trip. Filters apply
-    /// per branch; ORDER BY and LIMIT/OFFSET apply to the union.
+    /// row hydrates to the right child model in one round trip. Filters, joins,
+    /// and ordering can reference these unified columns through the base table name.
     #[must_use]
     pub fn polymorphic_concrete<Child: Model>(self) -> PolymorphicConcreteSelect<M, Child> {
         PolymorphicConcreteSelect {
@@ -747,6 +747,18 @@ impl<M: Model> Select<M> {
     ) -> sqlmodel_core::Result<String> {
         let mut sql = format!(" FROM {}", dialect.quote_table(M::TABLE_NAME));
         Self::append_eager_joins(&mut sql, dialect, plan, params)?;
+        self.append_relational_clauses(&mut sql, dialect, joins, where_clause, params);
+        Ok(sql)
+    }
+
+    fn append_relational_clauses(
+        &self,
+        sql: &mut String,
+        dialect: Dialect,
+        joins: &[Join],
+        where_clause: Option<&Where>,
+        params: &mut Vec<Value>,
+    ) {
         for join in joins {
             sql.push_str(&join.build_with_dialect(dialect, params, 0));
         }
@@ -766,7 +778,6 @@ impl<M: Model> Select<M> {
             sql.push_str(&having_sql);
             params.extend(having_params);
         }
-        Ok(sql)
     }
 
     #[allow(clippy::result_large_err)]
@@ -1244,33 +1255,13 @@ impl<M: Model> Select<M> {
         sql.push_str(" FROM ");
         sql.push_str(&dialect.quote_table(M::TABLE_NAME));
 
-        // JOINs
-        for join in &joins {
-            sql.push_str(&join.build_with_dialect(dialect, &mut params, 0));
-        }
-
-        // WHERE
-        if let Some(where_clause) = &where_clause {
-            let (where_sql, where_params) = where_clause.build_with_dialect(dialect, params.len());
-            sql.push_str(" WHERE ");
-            sql.push_str(&where_sql);
-            params.extend(where_params);
-        }
-
-        // GROUP BY
-        if !self.group_by.is_empty() {
-            sql.push_str(" GROUP BY ");
-            sql.push_str(&self.group_by.join(", "));
-        }
-
-        // HAVING
-        if let Some(having) = &self.having {
-            let (having_sql, having_params) = having.build_with_dialect(dialect, params.len());
-            sql.push_str(" HAVING ");
-            sql.push_str(&having_sql);
-            params.extend(having_params);
-        }
-
+        self.append_relational_clauses(
+            &mut sql,
+            dialect,
+            &joins,
+            where_clause.as_ref(),
+            &mut params,
+        );
         self.append_order_and_page(&mut sql, dialect, &mut params);
         (sql, params)
     }
@@ -2165,9 +2156,9 @@ fn concrete_child_check<Base: Model, Child: Model>(op: &str) -> Result<(), sqlmo
     Ok(())
 }
 
-/// Build the concrete-table UNION ALL for `branches` (table name + fields),
-/// applying the select's filters per branch and its ORDER BY / LIMIT / OFFSET
-/// to the union as a whole. Placeholders stay dense across branches.
+/// Expose the normalized child rows as the logical base relation. All query
+/// clauses can then reference the base, the variant tag, and typed NULL
+/// fillers for columns a particular child does not declare.
 fn build_concrete_union_sql<Base: Model>(
     select: &Select<Base>,
     dialect: Dialect,
@@ -2190,7 +2181,7 @@ fn build_concrete_union_sql<Base: Model>(
             let projection = match fields.iter().find(|f| f.column_name == *name) {
                 Some(_) => format!(
                     "{}.{} AS {alias}",
-                    dialect.quote_identifier(table),
+                    dialect.quote_table(table),
                     dialect.quote_identifier(name)
                 ),
                 // A column this branch lacks: typed NULL keeps every branch's
@@ -2199,38 +2190,28 @@ fn build_concrete_union_sql<Base: Model>(
             };
             projections.push(projection);
         }
-        projections.push(format!("'{}' AS {tag_alias}", table));
+        params.push(Value::Text((*table).to_owned()));
+        projections.push(format!(
+            "{} AS {tag_alias}",
+            dialect.placeholder(params.len())
+        ));
         sql.push_str(&projections.join(", "));
 
         sql.push_str(" FROM ");
-        sql.push_str(&dialect.quote_identifier(table));
-
-        if let Some(where_clause) = &select.where_clause {
-            let (where_sql, where_params) = where_clause.build_with_dialect(dialect, params.len());
-            sql.push_str(" WHERE ");
-            sql.push_str(&where_sql);
-            params.extend(where_params);
-        }
+        sql.push_str(&dialect.quote_table(table));
     }
 
-    // A compound SELECT restricts ORDER BY to its output columns on SQLite
-    // and PostgreSQL. An outer SELECT permits arbitrary ordering expressions
-    // while retaining the complete union's projection and pagination.
-    if !select.order_by.is_empty() {
-        sql = format!(
-            "SELECT * FROM ({sql}) AS {}",
-            dialect.quote_identifier("__sqlmodel_concrete"),
-        );
-        sql.push_str(" ORDER BY ");
-        let order_strs: Vec<_> = select
-            .order_by
-            .iter()
-            .map(|o| o.build(dialect, &mut params, 0))
-            .collect();
-        sql.push_str(&order_strs.join(", "));
-    }
-    append_pagination(&mut sql, dialect, select.limit, select.offset);
-
+    let base = dialect.quote_identifier(Base::TABLE_NAME);
+    let distinct = if select.distinct { "DISTINCT " } else { "" };
+    let mut sql = format!("SELECT {distinct}{base}.* FROM ({sql}) AS {base}");
+    select.append_relational_clauses(
+        &mut sql,
+        dialect,
+        &select.joins,
+        select.where_clause.as_ref(),
+        &mut params,
+    );
+    select.append_order_and_page(&mut sql, dialect, &mut params);
     (sql, params)
 }
 
@@ -2256,7 +2237,7 @@ pub struct PolymorphicConcreteSelect<Base: Model, Child: Model> {
 }
 
 impl<Base: Model, Child: Model> PolymorphicConcreteSelect<Base, Child> {
-    /// Add a WHERE condition (applied to this child's branch).
+    /// Filter normalized rows of the concrete hierarchy.
     #[must_use]
     pub fn filter(mut self, expr: Expr) -> Self {
         self.select = self.select.filter(expr);
@@ -2362,7 +2343,7 @@ pub struct PolymorphicConcreteSelect2<Base: Model, C1: Model, C2: Model> {
 }
 
 impl<Base: Model, C1: Model, C2: Model> PolymorphicConcreteSelect2<Base, C1, C2> {
-    /// Add a WHERE condition (applied to every branch).
+    /// Filter normalized rows of the concrete hierarchy.
     #[must_use]
     pub fn filter(mut self, expr: Expr) -> Self {
         self.select = self.select.filter(expr);
@@ -2480,7 +2461,7 @@ pub struct PolymorphicConcreteSelect3<Base: Model, C1: Model, C2: Model, C3: Mod
 }
 
 impl<Base: Model, C1: Model, C2: Model, C3: Model> PolymorphicConcreteSelect3<Base, C1, C2, C3> {
-    /// Add a WHERE condition (applied to every branch).
+    /// Filter normalized rows of the concrete hierarchy.
     #[must_use]
     pub fn filter(mut self, expr: Expr) -> Self {
         self.select = self.select.filter(expr);
@@ -4199,25 +4180,22 @@ mod tests {
             .limit(10);
         let (sql, params) = query.build_with_dialect(Dialect::Sqlite);
 
-        // Branch 1 owns `office`, branch 2 owns `badge`; the other branch of
-        // each fills the column with a typed NULL. Placeholders stay dense
-        // across branches ($-free dialect: ?1, ?2), and ORDER BY / LIMIT scope
-        // the whole union.
         assert_eq!(
             sql,
-            "SELECT * FROM (SELECT \"managers\".\"id\" AS \"id\", \"managers\".\"name\" AS \"name\", \
+            "SELECT \"persons\".* FROM (SELECT \"managers\".\"id\" AS \"id\", \"managers\".\"name\" AS \"name\", \
              \"managers\".\"office\" AS \"office\", CAST(NULL AS BIGINT) AS \"badge\", \
-             'managers' AS \"__type\" FROM \"managers\" WHERE \"name\" = ?1 \
+             ?1 AS \"__type\" FROM \"managers\" \
              UNION ALL SELECT \"engineers\".\"id\" AS \"id\", \"engineers\".\"name\" AS \"name\", \
              CAST(NULL AS TEXT) AS \"office\", \"engineers\".\"badge\" AS \"badge\", \
-             'engineers' AS \"__type\" FROM \"engineers\" WHERE \"name\" = ?2) \
-             AS \"__sqlmodel_concrete\" ORDER BY \"id\" ASC LIMIT 10"
+             ?2 AS \"__type\" FROM \"engineers\") AS \"persons\" \
+             WHERE \"name\" = ?3 ORDER BY \"id\" ASC LIMIT 10"
         );
         assert_eq!(
             params,
             vec![
-                Value::Text("ada".to_string()),
-                Value::Text("ada".to_string())
+                Value::Text("managers".into()),
+                Value::Text("engineers".into()),
+                Value::Text("ada".into()),
             ]
         );
     }
@@ -4234,13 +4212,17 @@ mod tests {
                 .offset(1);
             let (sql, params) = query.build_with_dialect(dialect);
 
-            assert!(sql.starts_with("SELECT * FROM (SELECT "), "{sql}");
+            let base = dialect.quote_identifier("persons");
+            assert!(
+                sql.starts_with(&format!("SELECT {base}.* FROM (SELECT ")),
+                "{sql}"
+            );
             assert!(
                 sql.contains(&format!(
-                    ") AS {} ORDER BY {} = {} DESC",
-                    dialect.quote_identifier("__sqlmodel_concrete"),
-                    dialect.quote_identifier("name"),
+                    ") AS {base} WHERE {name} LIKE {} ORDER BY {name} = {} DESC",
                     dialect.placeholder(3),
+                    dialect.placeholder(4),
+                    name = dialect.quote_identifier("name"),
                 )),
                 "{sql}"
             );
@@ -4248,7 +4230,8 @@ mod tests {
             assert_eq!(
                 params,
                 vec![
-                    Value::Text("%a%".to_string()),
+                    Value::Text("managers".into()),
+                    Value::Text("engineers".into()),
                     Value::Text("%a%".to_string()),
                     Value::Text("ada".to_string()),
                 ]
@@ -4265,9 +4248,8 @@ mod tests {
 
         assert!(sql.contains("CAST(NULL AS BIGINT) AS \"badge\""));
         assert!(sql.contains("CAST(NULL AS TEXT) AS \"office\""));
-        assert!(sql.contains("WHERE \"name\" = $1"));
-        assert!(sql.contains("WHERE \"name\" = $2"));
-        assert_eq!(params.len(), 2);
+        assert!(sql.ends_with("AS \"persons\" WHERE \"name\" = $3"));
+        assert_eq!(params.len(), 3);
     }
 
     #[test]
@@ -4280,9 +4262,14 @@ mod tests {
         // SIGNED and text with CHAR.
         assert!(sql.contains("CAST(NULL AS SIGNED) AS `badge`"));
         assert!(sql.contains("CAST(NULL AS CHAR) AS `office`"));
-        assert!(sql.contains("'managers' AS `__type`"));
-        assert!(sql.contains("'engineers' AS `__type`"));
-        assert!(params.is_empty());
+        assert_eq!(sql.matches("? AS `__type`").count(), 2);
+        assert_eq!(
+            params,
+            vec![
+                Value::Text("managers".into()),
+                Value::Text("engineers".into())
+            ]
+        );
     }
 
     #[test]
@@ -4291,8 +4278,8 @@ mod tests {
         let (sql, params) = query.build_with_dialect(Dialect::Sqlite);
 
         assert!(!sql.contains("UNION ALL"));
-        assert!(sql.contains("'managers' AS \"__type\""));
-        assert_eq!(params.len(), 0);
+        assert!(sql.contains("?1 AS \"__type\""));
+        assert_eq!(params, vec![Value::Text("managers".into())]);
     }
 
     #[test]
@@ -4303,8 +4290,8 @@ mod tests {
         let (sql, _) = query.build_with_dialect(Dialect::Sqlite);
 
         assert_eq!(sql.matches(" UNION ALL ").count(), 2);
-        // Filters are applied per branch: three branches, three placeholders.
-        assert_eq!(sql.matches('?').count(), 3);
+        assert_eq!(sql.matches("WHERE ").count(), 1);
+        assert!(sql.ends_with("AS \"persons\" WHERE \"name\" = ?4"));
     }
 
     #[test]

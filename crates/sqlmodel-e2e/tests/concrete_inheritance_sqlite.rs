@@ -163,6 +163,47 @@ impl Scenario for ConcreteInheritance {
             );
         }
 
+        // Missing subtype columns participate as SQL NULLs in expressions.
+        // Filter by the branch tag to distinguish a stored NULL from a filler.
+        let rows = expect_outcome(
+            select!(CtiContent)
+                .polymorphic_concrete2::<CtiArticle, CtiVideo>()
+                .filter(Expr::qualified(CtiContent::TABLE_NAME, "duration_secs").is_null())
+                .filter(Expr::col("__type").eq(CtiVideo::TABLE_NAME))
+                .all(cx, conn)
+                .await,
+            "filter the normalized variant and its nullable column",
+        );
+        assert_eq!(
+            rows,
+            vec![PolymorphicConcrete2::C2(video(4, "video-delta", None))]
+        );
+
+        // The joined article also has id, title and body. Its columns must
+        // neither shadow the normalized projection nor duplicate distinct rows.
+        let rows = expect_outcome(
+            select!(CtiContent)
+                .join(Join::inner(
+                    CtiArticle::TABLE_NAME,
+                    Expr::qualified(CtiArticle::TABLE_NAME, "id")
+                        .lt(Expr::qualified(CtiContent::TABLE_NAME, "id")),
+                ))
+                .distinct()
+                .polymorphic_concrete2::<CtiArticle, CtiVideo>()
+                .filter(Expr::qualified(CtiContent::TABLE_NAME, "body").is_null())
+                .order_by(Expr::qualified(CtiContent::TABLE_NAME, "id").desc())
+                .all(cx, conn)
+                .await,
+            "join concrete rows through the logical base",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                PolymorphicConcrete2::C2(video(4, "video-delta", None)),
+                PolymorphicConcrete2::C2(video(2, "video-beta", Some(120))),
+            ]
+        );
+
         // LIMIT scopes the union as a whole, not per branch.
         let rows = expect_outcome(
             select!(CtiContent)
@@ -184,7 +225,7 @@ impl Scenario for ConcreteInheritance {
         assert_eq!(ids, vec![4, 3, 2], "desc order across branches: {ids:?}");
 
         // An expression in ORDER BY needs an outer SELECT around the UNION.
-        // Its parameter follows the separate filter binding in each branch.
+        // Its parameter follows the outer filter binding.
         let rows = expect_outcome(
             select!(CtiContent)
                 .polymorphic_concrete2::<CtiArticle, CtiVideo>()
