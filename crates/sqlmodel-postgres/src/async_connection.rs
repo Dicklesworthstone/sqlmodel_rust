@@ -3540,7 +3540,10 @@ mod tests {
                     tx.release(&cx, "forbidden").await,
                     Outcome::Err(Error::Custom(_))
                 ));
-                assert!(matches!(tx.commit(&cx).await, Outcome::Err(Error::Custom(_))));
+                assert!(matches!(
+                    tx.commit(&cx).await,
+                    Outcome::Err(Error::Custom(_))
+                ));
                 let Outcome::Ok(affected) = conn.execute(&cx, "UPDATE outside", &[]).await else {
                     panic!("released idle connection must be reusable");
                 };

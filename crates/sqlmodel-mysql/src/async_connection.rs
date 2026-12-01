@@ -2672,7 +2672,10 @@ impl std::fmt::Debug for SharedMySqlConnection {
 /// releases a reusable connection. A lost COMMIT acknowledgement has an unknown
 /// outcome: closing prevents reuse but does not prove the commit was rolled back.
 /// MySQL implicit DDL commits and nontransactional tables retain their native
-/// semantics.
+/// semantics. Once the server reports an ended transaction, further commands
+/// through this handle and COMMIT are refused. A server error has no transaction
+/// status; the next command first refreshes it with a nonmutating protocol ping.
+/// This cannot undo transaction boundaries inside an already executed SQL call.
 pub struct SharedMySqlTransaction<'conn> {
     state: Arc<Mutex<MySqlTransactionState>>,
     _marker: std::marker::PhantomData<&'conn ()>,
@@ -2682,6 +2685,8 @@ pub struct SharedMySqlTransaction<'conn> {
 struct MySqlTransactionState {
     connection: Option<OwnedMutexGuard<MySqlAsyncConnection>>,
     finalized: bool,
+    /// ERR packets carry no status flags and may follow an implicit rollback.
+    status_refresh_needed: bool,
 }
 
 impl MySqlTransactionState {
@@ -2689,6 +2694,37 @@ impl MySqlTransactionState {
         self.connection
             .as_mut()
             .expect("transaction connection is owned until finalization")
+    }
+
+    async fn ensure_active(&mut self, cx: &Cx) -> Outcome<(), Error> {
+        if self.status_refresh_needed {
+            // COM_PING reports the current flags without starting a transaction.
+            // In particular, a deadlock or a failed DDL statement can end the
+            // transaction while its ERR packet leaves our old IN_TRANS bit set.
+            match self.connection_mut().ping_async(cx).await {
+                Outcome::Ok(()) => self.status_refresh_needed = false,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            }
+        }
+        let connection = self.connection_mut();
+        if !matches!(
+            connection.state,
+            ConnectionState::Ready | ConnectionState::InTransaction
+        ) || connection.stream.is_none()
+        {
+            return Outcome::Err(disconnected_error(
+                "MySQL transaction connection is not ready",
+            ));
+        }
+        if connection.status_flags & crate::protocol::server_status::SERVER_STATUS_IN_TRANS == 0 {
+            return Outcome::Err(Error::Custom(
+                "MySQL typed transaction is no longer active; finalize this handle before starting another transaction"
+                    .to_string(),
+            ));
+        }
+        Outcome::Ok(())
     }
 
     fn release_connection(&mut self) {
@@ -2730,7 +2766,17 @@ impl SharedMySqlTransaction<'_> {
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         };
-        state.connection_mut().query_async(cx, sql, params).await
+        match state.ensure_active(cx).await {
+            Outcome::Ok(()) => {}
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
+        let outcome = state.connection_mut().query_async(cx, sql, params).await;
+        if matches!(&outcome, Outcome::Err(_)) {
+            state.status_refresh_needed = true;
+        }
+        outcome
     }
 
     async fn execute_owned(
@@ -2748,7 +2794,17 @@ impl SharedMySqlTransaction<'_> {
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         };
-        state.connection_mut().execute_async(cx, sql, params).await
+        match state.ensure_active(cx).await {
+            Outcome::Ok(()) => {}
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
+        let outcome = state.connection_mut().execute_async(cx, sql, params).await;
+        if matches!(&outcome, Outcome::Err(_)) {
+            state.status_refresh_needed = true;
+        }
+        outcome
     }
 
     fn savepoint_command(
@@ -2771,10 +2827,26 @@ impl SharedMySqlTransaction<'_> {
     async fn finish(self, cx: &Cx, sql: &str) -> Outcome<(), Error> {
         let outcome = match lock_owned(Arc::clone(&self.state), cx).await {
             Outcome::Ok(mut state) => {
-                let outcome = state
-                    .connection_mut()
-                    .transaction_command(cx, sql, false)
-                    .await;
+                let outcome = if sql == "COMMIT" {
+                    match state.ensure_active(cx).await {
+                        Outcome::Ok(()) => {
+                            state
+                                .connection_mut()
+                                .transaction_command(cx, sql, false)
+                                .await
+                        }
+                        Outcome::Err(error) => Outcome::Err(error),
+                        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+                        Outcome::Panicked(info) => Outcome::Panicked(info),
+                    }
+                } else {
+                    // Explicit rollback is safe even when the preceding ERR
+                    // omitted its status; it remains the direct recovery path.
+                    state
+                        .connection_mut()
+                        .transaction_command(cx, sql, false)
+                        .await
+                };
                 state.finalized = matches!(&outcome, Outcome::Ok(()));
                 state.release_connection();
                 outcome
@@ -2837,6 +2909,7 @@ impl SharedMySqlConnection {
         let mut state = MySqlTransactionState {
             connection: Some(guard),
             finalized: false,
+            status_refresh_needed: false,
         };
         if let Some(level) = isolation {
             let sql = format!("SET TRANSACTION ISOLATION LEVEL {}", level.as_sql());
@@ -4708,6 +4781,216 @@ mod tests {
                 drop(conn);
             });
             server.finish();
+        }
+    }
+
+    #[test]
+    fn ended_typed_transaction_rejects_further_commands_and_false_commit() {
+        for boundary in [
+            "COMMIT",
+            "ROLLBACK",
+            "CREATE TABLE implicit_commit (id INT)",
+        ] {
+            for rollback in [false, true] {
+                let mut steps = vec![
+                    ScriptStep::ok("BEGIN", ACTIVE_STATUS),
+                    ScriptStep::ok(boundary, IDLE_STATUS),
+                ];
+                if rollback {
+                    steps.push(ScriptStep::ok("ROLLBACK", IDLE_STATUS));
+                    steps.push(ScriptStep::ok("UPDATE outside", IDLE_STATUS));
+                }
+                let server = ScriptServer::start(steps);
+                run(async {
+                    let cx = Cx::for_testing();
+                    let conn = server.connect().await;
+                    let tx = ok(conn.begin(&cx).await);
+                    ok(tx.execute(&cx, boundary, &[]).await);
+                    assert!(matches!(
+                        tx.query(&cx, "INSERT forbidden VALUES (?)", &[Value::Int(1)])
+                            .await,
+                        Outcome::Err(Error::Custom(_))
+                    ));
+                    assert!(matches!(
+                        tx.query_one(&cx, "INSERT forbidden", &[]).await,
+                        Outcome::Err(Error::Custom(_))
+                    ));
+                    assert!(matches!(
+                        tx.execute(&cx, "INSERT forbidden", &[]).await,
+                        Outcome::Err(Error::Custom(_))
+                    ));
+                    assert!(matches!(
+                        tx.savepoint(&cx, "forbidden").await,
+                        Outcome::Err(Error::Custom(_))
+                    ));
+                    assert!(matches!(
+                        tx.rollback_to(&cx, "forbidden").await,
+                        Outcome::Err(Error::Custom(_))
+                    ));
+                    assert!(matches!(
+                        tx.release(&cx, "forbidden").await,
+                        Outcome::Err(Error::Custom(_))
+                    ));
+                    if rollback {
+                        ok(tx.rollback(&cx).await);
+                        assert_eq!(ok(conn.execute(&cx, "UPDATE outside", &[]).await), 1);
+                    } else {
+                        assert!(matches!(
+                            tx.commit(&cx).await,
+                            Outcome::Err(Error::Custom(_))
+                        ));
+                        assert_closed(&conn).await;
+                    }
+                });
+                server.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn server_error_status_is_refreshed_before_more_work_or_commit() {
+        // Timeout behavior depends on innodb_rollback_on_timeout. The ERR
+        // packet cannot tell us which outcome occurred, even for the same code.
+        for (code, sqlstate, status) in [
+            (1213_u16, "40001", IDLE_STATUS),
+            (1205, "HY000", IDLE_STATUS),
+            (1205, "HY000", ACTIVE_STATUS),
+            (1062, "23000", ACTIVE_STATUS),
+        ] {
+            for commit_only in [false, true] {
+                let mut error = vec![0xff];
+                error.extend_from_slice(&code.to_le_bytes());
+                error.push(b'#');
+                error.extend_from_slice(sqlstate.as_bytes());
+                error.extend_from_slice(b"original statement failure");
+                let mut steps = vec![
+                    ScriptStep::ok("BEGIN", ACTIVE_STATUS),
+                    ScriptStep {
+                        command: "UPDATE failing",
+                        reply: ScriptReply::Packets(vec![error]),
+                    },
+                    ScriptStep::ok("PING", status),
+                ];
+                if status == ACTIVE_STATUS {
+                    if !commit_only {
+                        steps.push(ScriptStep::ok("UPDATE recovered", ACTIVE_STATUS));
+                    }
+                    steps.push(ScriptStep::ok("COMMIT", IDLE_STATUS));
+                    steps.push(ScriptStep::ok("UPDATE outside", IDLE_STATUS));
+                }
+                let server = ScriptServer::start(steps);
+                run(async {
+                    let cx = Cx::for_testing();
+                    let conn = server.connect().await;
+                    let tx = ok(conn.begin(&cx).await);
+                    assert!(matches!(
+                        tx.execute(&cx, "UPDATE failing", &[]).await,
+                        Outcome::Err(Error::Query(error))
+                            if error.sqlstate.as_deref() == Some(sqlstate)
+                                && error.message == "original statement failure"
+                    ));
+                    if !commit_only {
+                        let outcome = tx.execute(&cx, "UPDATE recovered", &[]).await;
+                        if status == ACTIVE_STATUS {
+                            assert_eq!(ok(outcome), 1);
+                        } else {
+                            assert!(matches!(outcome, Outcome::Err(Error::Custom(_))));
+                        }
+                    }
+                    if status == ACTIVE_STATUS {
+                        ok(tx.commit(&cx).await);
+                        assert_eq!(ok(conn.execute(&cx, "UPDATE outside", &[]).await), 1);
+                    } else {
+                        assert!(matches!(
+                            tx.commit(&cx).await,
+                            Outcome::Err(Error::Custom(_))
+                        ));
+                        assert_closed(&conn).await;
+                    }
+                });
+                server.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn failed_status_probe_is_propagated_and_must_be_retried_before_dispatch() {
+        let server = ScriptServer::start(vec![
+            ScriptStep::ok("BEGIN", ACTIVE_STATUS),
+            ScriptStep {
+                command: "invalid SQL",
+                reply: ScriptReply::Packets(vec![error_payload()]),
+            },
+            ScriptStep {
+                command: "PING",
+                reply: ScriptReply::Packets(vec![error_payload()]),
+            },
+            ScriptStep::ok("PING", ACTIVE_STATUS),
+            ScriptStep::ok("UPDATE recovered", ACTIVE_STATUS),
+            ScriptStep::ok("ROLLBACK", IDLE_STATUS),
+        ]);
+        run(async {
+            let cx = Cx::for_testing();
+            let conn = server.connect().await;
+            let tx = ok(conn.begin(&cx).await);
+            assert!(matches!(
+                tx.execute(&cx, "invalid SQL", &[]).await,
+                Outcome::Err(Error::Query(_))
+            ));
+            assert!(matches!(
+                tx.execute(&cx, "UPDATE forbidden", &[]).await,
+                Outcome::Err(Error::Query(error)) if error.sqlstate.as_deref() == Some("42000")
+            ));
+            assert_eq!(ok(tx.execute(&cx, "UPDATE recovered", &[]).await), 1);
+            ok(tx.rollback(&cx).await);
+        });
+        server.finish();
+    }
+
+    #[test]
+    fn interrupted_status_refresh_quarantines_the_owned_connection() {
+        for cancel in [false, true] {
+            for commit in [false, true] {
+                let server = ScriptServer::start(vec![
+                    ScriptStep::ok("BEGIN", ACTIVE_STATUS),
+                    ScriptStep {
+                        command: "invalid SQL",
+                        reply: ScriptReply::Packets(vec![error_payload()]),
+                    },
+                    ScriptStep::pending("PING"),
+                ]);
+                run(async {
+                    let cx = Cx::for_testing();
+                    let conn = server.connect().await;
+                    let tx = ok(conn.begin(&cx).await);
+                    assert!(matches!(
+                        tx.execute(&cx, "invalid SQL", &[]).await,
+                        Outcome::Err(Error::Query(_))
+                    ));
+                    if commit {
+                        let mut finish = Box::pin(tx.commit(&cx));
+                        server.wait_for_command(finish.as_mut(), "PING").await;
+                        if cancel {
+                            cx.set_cancel_requested(true);
+                            assert!(matches!(finish.as_mut().await, Outcome::Cancelled(_)));
+                            assert_closed(&conn).await;
+                        }
+                        drop(finish);
+                    } else {
+                        let mut query = Box::pin(tx.query(&cx, "UPDATE forbidden", &[]));
+                        server.wait_for_command(query.as_mut(), "PING").await;
+                        if cancel {
+                            cx.set_cancel_requested(true);
+                            assert!(matches!(query.as_mut().await, Outcome::Cancelled(_)));
+                            assert!(conn.physically_closed.load(Ordering::Acquire));
+                        }
+                        drop(query);
+                        drop(tx);
+                    }
+                    assert_closed(&conn).await;
+                });
+                server.finish();
+            }
         }
     }
 

@@ -536,7 +536,10 @@ fn postgres_ended_typed_handle_never_autocommits_a_later_write() {
                     .await,
                 Outcome::Err(Error::Custom(_))
             ));
-            assert!(matches!(tx.commit(&cx).await, Outcome::Err(Error::Custom(_))));
+            assert!(matches!(
+                tx.commit(&cx).await,
+                Outcome::Err(Error::Custom(_))
+            ));
 
             // The stale owner is gone. A fresh transaction is still usable,
             // and rollback cannot leave either its own row or the refused row.
@@ -551,13 +554,14 @@ fn postgres_ended_typed_handle_never_autocommits_a_later_write() {
                 conn.query(&cx, "SELECT id FROM typed_state_probe ORDER BY id", &[])
                     .await,
             );
-            let keys: Vec<i32> = rows
-                .iter()
-                .map(|row| row.get_as(0).expect("id"))
-                .collect();
+            let keys: Vec<i32> = rows.iter().map(|row| row.get_as(0).expect("id")).collect();
             assert_eq!(
                 keys,
-                if boundary == "COMMIT" { vec![1] } else { vec![] }
+                if boundary == "COMMIT" {
+                    vec![1]
+                } else {
+                    vec![]
+                }
             );
             conn.close(&cx).await.expect("close connection");
         }

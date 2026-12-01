@@ -111,6 +111,78 @@ fn mysql_insert_and_select_roundtrip() {
 
 #[test]
 #[ignore = "requires SQLMODEL_TEST_MYSQL_URL (run with -- --ignored)"]
+fn mysql_ended_typed_handle_never_autocommits_a_later_write() {
+    let cfg = common::require_mysql_config();
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for boundary in ["COMMIT", "ROLLBACK", "DDL", "failed DDL"] {
+            let conn = unwrap_outcome(SharedMySqlConnection::connect(&cx, cfg.clone()).await);
+            let table = test_table_name("sqlmodel_ended_tx");
+            let side_table = format!("{table}_ddl");
+            let create = format!("CREATE TABLE `{table}` (id BIGINT PRIMARY KEY) ENGINE=InnoDB");
+            unwrap_outcome(conn.execute(&cx, &create, &[]).await);
+            let tx = unwrap_outcome(conn.begin(&cx).await);
+            unwrap_outcome(
+                tx.execute(&cx, &format!("INSERT INTO `{table}` VALUES (1)"), &[])
+                    .await,
+            );
+            let sql = match boundary {
+                "DDL" => format!("CREATE TABLE `{side_table}` (id BIGINT) ENGINE=InnoDB"),
+                "failed DDL" => create.clone(),
+                command => command.to_string(),
+            };
+            let outcome = tx.execute(&cx, &sql, &[]).await;
+            if boundary == "failed DDL" {
+                // CREATE TABLE commits before execution, including when the
+                // already-existing table produces an ERR without status flags.
+                assert!(matches!(outcome, Outcome::Err(Error::Query(_))));
+            } else {
+                unwrap_outcome(outcome);
+            }
+            assert!(matches!(
+                tx.execute(&cx, &format!("INSERT INTO `{table}` VALUES (2)"), &[])
+                    .await,
+                Outcome::Err(Error::Custom(_))
+            ));
+            assert!(matches!(
+                tx.commit(&cx).await,
+                Outcome::Err(Error::Custom(_))
+            ));
+            conn.close(&cx).await.expect("close retired owner");
+
+            let observer = unwrap_outcome(SharedMySqlConnection::connect(&cx, cfg.clone()).await);
+            let rows = unwrap_outcome(
+                observer
+                    .query(&cx, &format!("SELECT id FROM `{table}` ORDER BY id"), &[])
+                    .await,
+            );
+            let keys: Vec<i64> = rows.iter().map(|row| row.get_as(0).expect("id")).collect();
+            assert_eq!(
+                keys,
+                if boundary == "ROLLBACK" {
+                    vec![]
+                } else {
+                    vec![1]
+                }
+            );
+            unwrap_outcome(
+                observer
+                    .execute(&cx, &format!("DROP TABLE IF EXISTS `{side_table}`"), &[])
+                    .await,
+            );
+            unwrap_outcome(
+                observer
+                    .execute(&cx, &format!("DROP TABLE `{table}`"), &[])
+                    .await,
+            );
+            observer.close(&cx).await.expect("close observer");
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires SQLMODEL_TEST_MYSQL_URL (run with -- --ignored)"]
 fn mysql_transaction_rollback_discards_changes() {
     let cfg = common::require_mysql_config();
 
