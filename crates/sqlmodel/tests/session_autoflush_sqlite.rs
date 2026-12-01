@@ -277,3 +277,48 @@ fn reference_moves_merge_dirty_fields_with_live_bulk_updated_foreign_keys() {
         assert!(ok(session.get::<MovingOwner>(&cx, 2_i64).await).is_some());
     });
 }
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "children")]
+struct ChildView {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "parents.id")]
+    parent_id: i64,
+}
+
+#[test]
+fn plain_model_views_share_reference_invalidation_before_a_parent_delete() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE parents (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents(id) ON DELETE CASCADE)",
+            "INSERT INTO parents VALUES (1), (2), (3)",
+            "INSERT INTO children VALUES (10, 1)",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        let removed = ok(session.get::<Parent>(&cx, 2_i64).await).unwrap();
+        let mut child = ok(session.get::<Child>(&cx, 10_i64).await).unwrap();
+        let mut alternate = ok(session.get::<ChildView>(&cx, 10_i64).await).unwrap();
+        alternate.parent_id = 2;
+        session.mark_dirty(&alternate);
+        ok(session.flush(&cx).await);
+        assert!(session.is_expired(&child));
+
+        child.parent_id = 3;
+        session.mark_dirty(&child);
+        session.delete(&removed);
+        ok(session.flush(&cx).await);
+        assert_eq!(ok(session.get::<Child>(&cx, 10_i64).await).unwrap().parent_id, 3);
+        ok(session.rollback(&cx).await);
+        assert_eq!(ok(session.get::<Child>(&cx, 10_i64).await).unwrap().parent_id, 1);
+        assert_eq!(ok(session.get::<ChildView>(&cx, 10_i64).await).unwrap().parent_id, 1);
+        assert!(ok(session.get::<Parent>(&cx, 2_i64).await).is_some());
+    });
+}

@@ -3523,21 +3523,19 @@ impl<C: Connection> Session<C> {
                         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
                     }
                 }
-                if tracked.inheritance.strategy.is_inheritance()
-                    || tracked.discriminator().is_some()
+                // Plain model types can also map the same physical table.
+                // Every write must invalidate other views of this complete key.
+                let hash = tracked.physical_key_hash();
+                if parent_update.is_some()
+                    && let Some((table, _, _)) = &parent
                 {
-                    let hash = tracked.physical_key_hash();
-                    if parent_update.is_some()
-                        && let Some((table, _, _)) = &parent
-                    {
-                        shared_writes.entry((*table, hash)).or_default().push(*key);
-                    }
-                    if child_update.is_some() {
-                        shared_writes
-                            .entry((tracked.table_name, hash))
-                            .or_default()
-                            .push(*key);
-                    }
+                    shared_writes.entry((*table, hash)).or_default().push(*key);
+                }
+                if child_update.is_some() {
+                    shared_writes
+                        .entry((tracked.table_name, hash))
+                        .or_default()
+                        .push(*key);
                 }
                 for (sql, params) in [parent_update, child_update].into_iter().flatten() {
                     if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx)
