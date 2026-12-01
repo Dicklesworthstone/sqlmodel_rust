@@ -200,6 +200,57 @@ fn pool_error_kind(e: &Error) -> Option<PoolErrorKind> {
     }
 }
 
+async fn exercise_abandoned_transaction<C, F, Fut>(cx: &Cx, factory: &F)
+where
+    C: Connection + 'static,
+    F: Fn() -> Fut,
+    Fut: Future<Output = Outcome<C, Error>>,
+{
+    let table = format!("pool_abandoned_{}", std::process::id());
+    for probe in [false, true] {
+        let pool = Pool::new(PoolConfig::new(1).test_on_checkout(probe));
+        let first = expect_outcome(pool.acquire(cx, factory).await, "acquire first lease");
+        let create = format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY)");
+        let write = format!("INSERT INTO {table} VALUES (1)");
+        let count = format!("SELECT COUNT(*) FROM {table}");
+        expect_outcome(first.execute(cx, &create, &[]).await, "create marker table");
+        expect_outcome(
+            first.execute(cx, "BEGIN", &[]).await,
+            "begin raw transaction",
+        );
+        expect_outcome(
+            first.execute(cx, &write, &[]).await,
+            "insert uncommitted marker",
+        );
+        drop(first);
+
+        let next = expect_outcome(pool.acquire(cx, factory).await, "replace dirty lease");
+        assert_eq!(
+            scalar_i64(cx, &*next, &count, &[], "count uncommitted markers").await,
+            0
+        );
+        assert_eq!(pool.stats().connections_created, 2);
+        expect_outcome(
+            next.execute(cx, &write, &[]).await,
+            "commit replacement write",
+        );
+        drop(next);
+
+        let clean = expect_outcome(pool.acquire(cx, factory).await, "reuse clean lease");
+        assert_eq!(
+            scalar_i64(cx, &*clean, &count, &[], "count committed markers").await,
+            1
+        );
+        assert_eq!(pool.stats().connections_created, 2);
+        expect_outcome(
+            clean.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+            "drop marker table",
+        );
+        drop(clean);
+        expect_outcome(pool.close_and_drain(cx).await, "drain pool");
+    }
+}
+
 async fn exercise<C, F, Fut>(cx: &Cx, name: &str, factory: F)
 where
     C: Connection + 'static,
@@ -1913,6 +1964,7 @@ fn pool_holds_real_connections_on_every_multi_connection_driver() {
                     }
                 };
                 rt.block_on(exercise(&cx, name, &factory));
+                rt.block_on(exercise_abandoned_transaction(&cx, &factory));
                 exercise_contention(&rt, &cx, name, &factory);
                 exercise_panicking_holder(&rt, &cx, name, &factory);
                 exercise_cancelled_drain(&rt, &cx, name, &factory);
@@ -1930,6 +1982,7 @@ fn pool_holds_real_connections_on_every_multi_connection_driver() {
                     }
                 };
                 rt.block_on(exercise(&cx, name, &factory));
+                rt.block_on(exercise_abandoned_transaction(&cx, &factory));
                 exercise_contention(&rt, &cx, name, &factory);
                 exercise_panicking_holder(&rt, &cx, name, &factory);
                 exercise_cancelled_drain(&rt, &cx, name, &factory);

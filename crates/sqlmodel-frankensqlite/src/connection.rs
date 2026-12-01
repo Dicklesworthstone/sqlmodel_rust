@@ -1175,6 +1175,35 @@ impl Connection for FrankenConnection {
         async move { outcome }
     }
 
+    fn validate_for_pool(
+        &self,
+        cx: &Cx,
+        check_connection: bool,
+    ) -> impl Future<Output = Outcome<(), Error>> + Send {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return std::future::ready(Outcome::Cancelled(reason));
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let result = inner.ensure_access(None).and_then(|()| {
+            // SELECT 1 can succeed inside a previous borrower's transaction.
+            if inner.conn.in_transaction() {
+                return Err(Error::Custom(
+                    "FrankenSQLite connection has an unfinished transaction at pool checkout".into(),
+                ));
+            }
+            if check_connection {
+                inner
+                    .conn
+                    .query_sync("SELECT 1")
+                    .map(|_| ())
+                    .map_err(|error| franken_to_query_error(&error, "SELECT 1"))
+            } else {
+                Ok(())
+            }
+        });
+        std::future::ready(result.map_or_else(Outcome::Err, Outcome::Ok))
+    }
+
     fn close(self, _cx: &Cx) -> impl Future<Output = sqlmodel_core::Result<()>> + Send {
         std::future::ready(self.close_sync())
     }

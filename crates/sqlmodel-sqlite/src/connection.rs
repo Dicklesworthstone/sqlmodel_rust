@@ -1178,6 +1178,31 @@ impl Connection for SqliteConnection {
         async move { outcome }
     }
 
+    fn validate_for_pool(
+        &self,
+        cx: &Cx,
+        check_connection: bool,
+    ) -> impl Future<Output = Outcome<(), Error>> + Send {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return std::future::ready(Outcome::Cancelled(reason));
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let result = inner.ensure_access(None).and_then(|()| {
+            // SELECT 1 can succeed inside a previous borrower's transaction.
+            if inner.in_transaction() {
+                return Err(sqlite_transaction_error(
+                    "SQLite connection has an unfinished transaction at pool checkout",
+                ));
+            }
+            if check_connection {
+                execute_raw_locked(inner.db, "SELECT 1")
+            } else {
+                Ok(())
+            }
+        });
+        std::future::ready(result.map_or_else(Outcome::Err, Outcome::Ok))
+    }
+
     fn close(self, _cx: &Cx) -> impl Future<Output = sqlmodel_core::Result<()>> + Send {
         // Connection is closed on drop
         std::future::ready(Ok(()))
