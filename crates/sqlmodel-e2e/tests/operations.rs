@@ -1128,6 +1128,61 @@ impl Scenario for BulkValueSemantics {
                 "remove upsert key redirect trigger",
             );
 
+            // The non-RETURNING builders honor the same target and preserve
+            // MySQL's affected-row convention (insert 1, change 2, no-op 0).
+            let id = expect_outcome(
+                insert!(&candidate)
+                    .on_conflict_target_do_update(&["name"], &["note"])
+                    .execute(cx, conn)
+                    .await,
+                "return the stored ID for an alternate-key upsert",
+            );
+            assert_eq!(id, 3000);
+            let before_counted = bulk_values(cx, conn).await;
+            assert!(matches!(
+                insert!(&other_key)
+                    .on_conflict_target_do_update(&["name"], &["note"])
+                    .execute(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                insert_many!(&unrelated)
+                    .on_conflict_do_update(&["note"])
+                    .execute(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert_eq!(bulk_values(cx, conn).await, before_counted);
+            let counted = [
+                bulk_value(None, "explicit-returning", Some("borrowed")),
+                bulk_value(None, "explicit-returning", Some("borrowed")),
+                bulk_value(None, "borrowed-counted", None),
+            ];
+            let tx = expect_outcome(
+                conn.begin_with(cx, IsolationLevel::RepeatableRead).await,
+                "borrowed upsert transaction",
+            );
+            assert_eq!(
+                expect_outcome(
+                    insert_many!(&counted)
+                        .on_conflict_target_do_update(&["name"], &["note"])
+                        .execute_in_transaction(cx, &tx, driver.dialect())
+                        .await,
+                    "count a change, a no-op and an insert",
+                ),
+                3
+            );
+            assert!(matches!(
+                insert_many!(std::slice::from_ref(&other_key))
+                    .on_conflict_target_do_update(&["name"], &["note"])
+                    .execute_in_transaction(cx, &tx, driver.dialect())
+                    .await,
+                Outcome::Err(_)
+            ));
+            expect_outcome(tx.rollback(cx).await, "roll back caller-owned upserts");
+            assert_eq!(bulk_values(cx, conn).await, before_counted);
+
             let ignored = [
                 bulk_value(None, "explicit-returning", None),
                 bulk_value(None, "after-ignored", None),
