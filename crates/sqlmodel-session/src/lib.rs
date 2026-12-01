@@ -572,6 +572,56 @@ struct FlushTableRow<'a> {
     values: Cow<'a, [Value]>,
 }
 
+/// A mapped reference can be scalar field metadata or an ORM relationship
+/// with a complete composite key. Tables name the owning model or physical row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FlushReference {
+    child_table: &'static str,
+    child_columns: Vec<&'static str>,
+    parent_table: &'static str,
+    parent_columns: Vec<&'static str>,
+}
+
+impl FlushReference {
+    fn tuple(
+        rows: &[FlushTableRow<'_>],
+        object: usize,
+        table: &str,
+        columns: &[&str],
+    ) -> Option<Value> {
+        let row = rows.iter().find(|row| row.object == object && row.table == table)?;
+        let mut values = Vec::with_capacity(columns.len());
+        for column in columns {
+            // A relationship declared on a joined child may use its parent's
+            // columns. Child columns retain precedence for overlapping names.
+            let value = row.value(column).or_else(|| {
+                rows.iter()
+                    .filter(|row| row.object == object)
+                    .find_map(|row| row.value(column))
+            })?;
+            if matches!(value, Value::Null | Value::Default) {
+                return None;
+            }
+            values.push(value.clone());
+        }
+        (!values.is_empty()).then_some(Value::Array(values))
+    }
+}
+
+impl FlushTableRow<'_> {
+    fn value(&self, column: &str) -> Option<&Value> {
+        self.columns.iter().position(|name| *name == column)
+            .and_then(|index| self.values.get(index))
+    }
+}
+
+#[derive(Default)]
+struct PreDeleteSaves {
+    inserts: Vec<ObjectKey>,
+    updates: Vec<ObjectKey>,
+    snapshots: HashMap<ObjectKey, Vec<u8>>,
+}
+
 fn tracked_parent_row<M: Model + 'static>(tracked: &TrackedObject) -> Option<ModelRow> {
     tracked.object.downcast_ref::<M>()?.joined_parent_row()
 }
@@ -2623,6 +2673,7 @@ impl<C: Connection> Session<C> {
         table: &str,
         columns: &[&str],
         parent_tuples: &[Vec<Value>],
+        snapshots: &HashMap<ObjectKey, Vec<u8>>,
     ) {
         let mut parents: HashMap<u64, Vec<&[Value]>> = HashMap::new();
         for tuple in parent_tuples {
@@ -2635,11 +2686,10 @@ impl<C: Connection> Session<C> {
                 if child.table_name != table {
                     return None;
                 }
-                // DELETE runs ahead of pending UPDATEs. Compare the FK that was in
-                // the database, even when a tracked clone already moved to another parent.
-                let snapshot = child
-                    .original_state
-                    .as_deref()
+                // Compare the last acknowledged FK. Pre-delete reference saves
+                // have already advanced this snapshot for children that moved.
+                let snapshot = snapshots.get(key).map(Vec::as_slice)
+                    .or(child.original_state.as_deref())
                     .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(bytes).ok());
                 let row = snapshot.as_deref().unwrap_or(&child.values);
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -2780,18 +2830,20 @@ impl<C: Connection> Session<C> {
         self.begin(cx).await
     }
 
-    /// Resolve rollback-expired DELETE snapshots before planning any writes.
-    /// Reads are staged as a batch: an error, cancellation or dropped future
-    /// must leave both the original snapshots and all caller intent intact.
-    async fn refresh_rollback_delete_snapshots(&mut self, cx: &Cx) -> Outcome<(), Error> {
+    /// Resolve rollback-expired dependency snapshots before planning writes.
+    /// Dirty rows participating in a delete also need their actual stored FKs:
+    /// their first observation may have followed a raw, subsequently rolled-back
+    /// write. Stage every read before replacing any original snapshot.
+    async fn refresh_rollback_dependency_snapshots(&mut self, cx: &Cx) -> Outcome<(), Error> {
         let keys: Vec<_> = self
             .pending_delete
             .iter()
+            .chain(self.pending_dirty.iter().filter(|_| !self.pending_delete.is_empty()))
             .filter(|key| self.rollback_expired_snapshots.contains(key))
             .filter(|key| {
-                self.identity_map
-                    .get(key)
-                    .is_some_and(|tracked| tracked.state == ObjectState::Deleted)
+                self.identity_map.get(key).is_some_and(|tracked| matches!(
+                    tracked.state, ObjectState::Deleted | ObjectState::Persistent | ObjectState::Expired
+                ))
             })
             .copied()
             .collect();
@@ -3052,6 +3104,541 @@ impl<C: Connection> Session<C> {
         order.sort_by_key(|&index| ranks[index]);
         order.into_iter().map(|index| objects[index].0).collect()
     }
+    /// Save reference changes that would otherwise be erased or rejected by
+    /// a pending parent DELETE. Insert only the new rows those saves require.
+    #[allow(clippy::result_large_err)]
+    fn saves_before_deletes(
+        &self,
+        locked_snapshots: &HashMap<ObjectKey, Vec<u8>>,
+        cascade_targets: &HashMap<FlushReference, CollectionBatchKeys>,
+    ) -> Result<PreDeleteSaves, Error> {
+        use std::collections::HashSet;
+
+        if self.pending_delete.is_empty() || self.pending_dirty.is_empty() {
+            return Ok(PreDeleteSaves::default());
+        }
+        let mut seen = HashSet::new();
+        let objects: Vec<_> = self.pending_dirty.iter()
+            .chain(&self.pending_new)
+            .chain(&self.pending_delete)
+            .filter(|key| seen.insert(**key))
+            .filter_map(|key| self.identity_map.get(key).map(|object| (*key, object)))
+            .collect();
+        let mut before = Vec::new();
+        let mut original = Vec::new();
+        let mut current = Vec::new();
+        let mut references = HashSet::new();
+        for (index, (key, tracked)) in objects.iter().enumerate() {
+            let snapshot = locked_snapshots.get(key)
+                .map(Vec::as_slice)
+                .or(tracked.original_state.as_deref());
+            tracked.flush_table_rows(index, snapshot, &mut before);
+            tracked.flush_table_rows(index, tracked.original_state.as_deref(), &mut original);
+            tracked.flush_table_rows(index, None, &mut current);
+            for relationship in tracked.relationships {
+                let (child_table, child_columns, parent_table, parent_columns) = match relationship.kind {
+                    sqlmodel_core::RelationshipKind::OneToMany | sqlmodel_core::RelationshipKind::OneToOne
+                        if !relationship.remote_key_cols().is_empty() => (
+                        relationship.related_table,
+                        relationship.remote_key_cols().to_vec(),
+                        tracked.table_name,
+                        if relationship.local_key_cols().is_empty() {
+                            tracked.pk_columns.clone()
+                        } else {
+                            relationship.local_key_cols().to_vec()
+                        },
+                    ),
+                    sqlmodel_core::RelationshipKind::ManyToOne => (
+                        tracked.table_name,
+                        relationship.local_key_cols().to_vec(),
+                        relationship.related_table,
+                        if relationship.remote_key_cols().is_empty() {
+                            let declared = (relationship.related_primary_key_fn)();
+                            if declared.is_empty() {
+                                (relationship.related_fields_fn)().iter()
+                                    .filter(|field| field.primary_key)
+                                    .map(|field| field.column_name).collect()
+                            } else {
+                                declared.to_vec()
+                            }
+                        } else {
+                            relationship.remote_key_cols().to_vec()
+                        },
+                    ),
+                    _ => continue,
+                };
+                if !child_columns.is_empty() && child_columns.len() == parent_columns.len() {
+                    references.insert(FlushReference {
+                        child_table, child_columns, parent_table, parent_columns,
+                    });
+                }
+            }
+        }
+        for row in &mut current {
+            let tracked = objects[row.object].1;
+            let prior = before.iter().find(|prior| prior.object == row.object && prior.table == row.table);
+            // A shared-table writer can change columns the caller never edited.
+            // Project the actual result of changed-column UPDATEs onto the
+            // freshly locked row before reasoning about its FK dependencies.
+            if tracked.state != ObjectState::Deleted && locked_snapshots.contains_key(&objects[row.object].0) {
+                let baseline = original.iter().find(|previous| previous.object == row.object && previous.table == row.table);
+                for (index, column) in row.columns.iter().enumerate() {
+                    if row.values.get(index) == baseline.and_then(|previous| previous.value(column))
+                        && let Some(stored) = prior.and_then(|previous| previous.value(column))
+                    {
+                        row.values.to_mut()[index] = stored.clone();
+                    }
+                }
+            }
+            for field in row.fields {
+                if let Some((table, column)) = field.foreign_key.and_then(|key| key.rsplit_once('.')) {
+                    references.insert(FlushReference {
+                        child_table: row.table,
+                        child_columns: vec![field.column_name],
+                        parent_table: table,
+                        parent_columns: vec![column],
+                    });
+                }
+                let Some(index) = row.columns.iter().position(|column| *column == field.column_name) else {
+                    continue;
+                };
+                // Plan the values SQL can actually write. Skipped columns
+                // cannot establish a new dependency or rescue a deleted child.
+                if tracked.state == ObjectState::New && (field.skip_insert || field.computed) {
+                    row.values.to_mut()[index] = Value::Default;
+                } else if tracked.state != ObjectState::New && field.skip_update
+                    && let Some(value) = prior.and_then(|prior| prior.value(field.column_name))
+                {
+                    row.values.to_mut()[index] = value.clone();
+                }
+            }
+        }
+        references.extend(cascade_targets.keys().cloned());
+        let removed: HashSet<_> = objects.iter().enumerate().filter_map(|(index, (_, tracked))| {
+            let deleted_through_another_view = objects.iter().enumerate().any(|(other, (_, candidate))| {
+                candidate.state == ObjectState::Deleted
+                    && candidate.same_primary_key(tracked)
+                    && current.iter().filter(|row| row.object == index).any(|row| {
+                        current.iter().any(|other_row| other_row.object == other && other_row.table == row.table)
+                    })
+            });
+            deleted_through_another_view.then_some(index)
+        }).collect();
+        let mut updates = HashSet::new();
+        let mut still_referenced = HashSet::new();
+        let mut prerequisites = vec![HashSet::new(); objects.len()];
+        for reference in references {
+            let mut deleted = CollectionBatchKeys::default();
+            if let Some(targets) = cascade_targets.get(&reference) {
+                for tuple in &targets.values {
+                    deleted.insert(tuple.clone());
+                }
+            }
+            let mut inserts: HashMap<u64, Vec<(usize, Value)>> = HashMap::new();
+            for (index, (_, tracked)) in objects.iter().enumerate() {
+                let rows = if tracked.state == ObjectState::Deleted { &before } else { &current };
+                let Some(tuple) = FlushReference::tuple(
+                    rows, index, reference.parent_table, &reference.parent_columns,
+                ) else { continue };
+                if tracked.state == ObjectState::Deleted {
+                    deleted.insert(tuple);
+                } else if tracked.state == ObjectState::New {
+                    inserts.entry(CollectionBatchKeys::hash(&tuple)).or_default().push((index, tuple));
+                }
+            }
+            for (index, (key, tracked)) in objects.iter().enumerate() {
+                if !matches!(tracked.state, ObjectState::New | ObjectState::Persistent | ObjectState::Expired) {
+                    continue;
+                }
+                let next = FlushReference::tuple(
+                    &current, index, reference.child_table, &reference.child_columns,
+                );
+                if next.as_ref().is_some_and(|tuple| deleted.lookup(tuple).is_some()) {
+                    still_referenced.insert(index);
+                }
+                if self.pending_dirty.contains(key) && !removed.contains(&index)
+                    && let Some(previous) = FlushReference::tuple(
+                        &before, index, reference.child_table, &reference.child_columns,
+                    )
+                    && deleted.lookup(&previous).is_some()
+                    && !next.as_ref().is_some_and(|next| CollectionBatchKeys::equivalent(&previous, next))
+                    && !next.as_ref().is_some_and(|next| deleted.lookup(next).is_some())
+                {
+                    updates.insert(index);
+                }
+                if let Some(next) = next
+                    && let Some(parents) = inserts.get(&CollectionBatchKeys::hash(&next))
+                {
+                    for (parent, tuple) in parents {
+                        if *parent != index && CollectionBatchKeys::equivalent(&next, tuple) {
+                            prerequisites[index].insert(*parent);
+                        }
+                    }
+                }
+            }
+        }
+        updates.retain(|index| !still_referenced.contains(index));
+        let mut queue: Vec<_> = updates.iter().copied().collect();
+        let mut needed = HashSet::new();
+        while let Some(index) = queue.pop() {
+            for parent in &prerequisites[index] {
+                if needed.insert(*parent) {
+                    queue.push(*parent);
+                }
+            }
+        }
+        let mut insert_indices: Vec<_> = (0..objects.len()).filter(|index| needed.contains(index)).collect();
+        let positions: HashMap<_, _> = insert_indices.iter().enumerate().map(|(position, index)| (*index, position)).collect();
+        let mut outgoing = vec![Vec::new(); insert_indices.len()];
+        for child in &insert_indices {
+            for parent in &prerequisites[*child] {
+                if let Some(position) = positions.get(parent) {
+                    outgoing[*position].push(positions[child]);
+                }
+            }
+        }
+        let tables: Vec<_> = insert_indices.iter().map(|index| objects[*index].1.table_name).collect();
+        if let Ok(ranks) = flush::dependency_ranks(&tables, &outgoing) {
+            insert_indices.sort_by_key(|index| ranks[positions[index]]);
+        }
+        let insert_keys = insert_indices.into_iter().map(|index| objects[index].0).collect();
+        let update_keys = objects.iter().enumerate()
+            .filter(|(index, _)| updates.contains(index))
+            .map(|(_, (key, _))| *key).collect();
+        let mut snapshots = HashMap::new();
+        for index in updates {
+            let (key, tracked) = objects[index];
+            let Some(row) = current.iter().find(|row| row.object == index && row.table == tracked.table_name) else {
+                continue;
+            };
+            let parent = tracked.inheritance.parent
+                .filter(|_| tracked.inheritance.strategy.requires_join())
+                .and_then(|table| current.iter().find(|row| row.object == index && row.table == table))
+                .map(|row| row.columns.iter().copied().zip(row.values.iter().cloned()).collect::<Vec<_>>());
+            let snapshot = snapshot_values(&row.values, parent.as_deref()).map_err(|error| {
+                Error::Custom(format!("cannot snapshot a reference save: {error}"))
+            })?;
+            snapshots.insert(key, snapshot);
+        }
+        Ok(PreDeleteSaves { inserts: insert_keys, updates: update_keys, snapshots })
+    }
+
+    async fn flush_inserts(&mut self, cx: &Cx, inserts: &[ObjectKey]) -> Outcome<(), Error> {
+        let dialect = self.connection.dialect();
+        for key in inserts {
+            let mut persisted_key = *key;
+            if let Some(tracked) = self.identity_map.get_mut(key) {
+                // A prerequisite save may already have inserted this queued row.
+                if tracked.state != ObjectState::New {
+                    continue;
+                }
+
+                let mut parent = match tracked.parent_insert(dialect) {
+                    Ok(parent) => parent,
+                    Err(error) => return Outcome::Err(error),
+                };
+                // A joined row inserts the parent first. Build the child statement
+                // only after its database-assigned parent key has reached the model.
+                loop {
+                    let writing_parent = parent.is_some();
+                    let insert = match parent
+                        .take()
+                        .map_or_else(|| tracked.insert_statement(dialect), Ok)
+                    {
+                        Ok(insert) => insert,
+                        Err(error) => return Outcome::Err(error),
+                    };
+                    if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx)
+                    {
+                        return outcome;
+                    }
+                    if let Some(error) =
+                        arm_flush_write(self.in_transaction, &mut self.rollback_required)
+                    {
+                        return Outcome::Err(error);
+                    }
+                    let generated = if let Some(column) = insert.generated_column {
+                        let Some(tracking) = tracked.insert_tracking else {
+                            return Outcome::Err(Error::Custom(
+                                "Session has no generated-key assignment callback for this model"
+                                    .into(),
+                            ));
+                        };
+                        match self
+                            .connection
+                            .insert(cx, &insert.sql, &insert.values)
+                            .await
+                        {
+                            Outcome::Ok(id) => Some((tracking, column, id)),
+                            Outcome::Err(error) => return Outcome::Err(error),
+                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                        }
+                    } else {
+                        match self
+                            .connection
+                            .execute(cx, &insert.sql, &insert.values)
+                            .await
+                        {
+                            Outcome::Ok(_) => None,
+                            Outcome::Err(error) => return Outcome::Err(error),
+                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                        }
+                    };
+                    // An acknowledged parent is already a write even if assigning
+                    // its key or inserting the child subsequently fails.
+                    self.inserted_in_transaction.insert(*key);
+                    if !writing_parent {
+                        tracked.state = ObjectState::Persistent;
+                    }
+                    if let Some((tracking, column, id)) = generated {
+                        if let Err(error) = (tracking.assign_key)(tracked, column, id) {
+                            return Outcome::Err(error);
+                        }
+                        persisted_key = ObjectKey {
+                            type_id: key.type_id,
+                            pk_hash: hash_values(&tracked.pk_values),
+                            transient: false,
+                        };
+                    }
+                    if !writing_parent {
+                        break;
+                    }
+                }
+                tracked.original_state = tracked.serialized_values().ok();
+            }
+            if persisted_key != *key {
+                if self.identity_map.contains_key(&persisted_key) {
+                    return Outcome::Err(Error::Custom(
+                        "generated primary key conflicts with another tracked model".to_string(),
+                    ));
+                }
+                if let Some(tracked) = self.identity_map.remove(key) {
+                    self.identity_map.insert(persisted_key, tracked);
+                }
+                self.inserted_in_transaction.remove(key);
+                self.inserted_in_transaction.insert(persisted_key);
+            }
+            self.pending_new.retain(|pending| pending != key);
+        }
+
+        Outcome::Ok(())
+    }
+
+    async fn flush_updates(&mut self, cx: &Cx, dirty: &[ObjectKey]) -> Outcome<(), Error> {
+        let dialect = self.connection.dialect();
+        let mut shared_writes: HashMap<(&'static str, u64), Vec<ObjectKey>> = HashMap::new();
+        for key in dirty {
+            if let Some(tracked) = self.identity_map.get_mut(key) {
+                // Explicit expiration preserves queued edits until flush.
+                if !matches!(
+                    tracked.state,
+                    ObjectState::Persistent | ObjectState::Expired
+                ) {
+                    continue;
+                }
+
+                // Skip objects without primary keys - cannot safely UPDATE without WHERE clause
+                if tracked.pk_columns.is_empty() || tracked.pk_values.is_empty() {
+                    tracing::warn!(
+                        table = tracked.table_name,
+                        "Skipping UPDATE for object without primary key - cannot identify row"
+                    );
+                    continue;
+                }
+
+                if tracked.pk_columns.len() != tracked.pk_values.len() {
+                    return Outcome::Err(Error::Custom("incomplete UPDATE primary key".into()));
+                }
+
+                if tracked.shared_row_stale {
+                    // Keep the old snapshot for changed-column comparison. Reads
+                    // after this flush must still reload the rest of this clone.
+                    tracked.state = ObjectState::Expired;
+                    tracked.expired_attributes = None;
+                }
+
+                // Check if actually dirty by comparing serialized state
+                let current_state = tracked.serialized_values().unwrap_or_default();
+                let is_dirty = tracked.original_state.as_ref() != Some(&current_state);
+
+                if !is_dirty {
+                    continue;
+                }
+
+                if let Err(error) = tracked.validate_discriminator() {
+                    return Outcome::Err(error);
+                }
+
+                // Build the UPDATE from the columns that changed since the
+                // snapshot. Setting every column resent every value and turned
+                // concurrent updates of different columns into lost updates
+                // (found 2026-09; SQLAlchemy only SETs changed attributes).
+                // Without a readable snapshot every non-key column is set.
+                let snapshot: Option<Vec<Value>> = tracked
+                    .original_state
+                    .as_deref()
+                    .and_then(|bytes| serde_json::from_slice(bytes).ok());
+                let parent = match tracked.validated_parent() {
+                    Ok(parent) => parent,
+                    Err(error) => return Outcome::Err(error),
+                };
+                let parent_update = parent.as_ref().and_then(|(table, fields, row)| {
+                    tracked.update_statement(
+                        dialect,
+                        table,
+                        fields,
+                        row.iter().map(|(column, value)| (*column, value)),
+                        snapshot
+                            .as_deref()
+                            .and_then(|values| values.get(tracked.values.len()..)),
+                    )
+                });
+                let child_update = tracked.update_statement(
+                    dialect,
+                    tracked.table_name,
+                    tracked.fields,
+                    tracked.column_names.iter().copied().zip(&tracked.values),
+                    snapshot.as_deref(),
+                );
+                if parent_update.is_none() && child_update.is_none() {
+                    continue;
+                }
+                if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                    return outcome;
+                }
+                if let Some(error) =
+                    arm_flush_write(self.in_transaction, &mut self.rollback_required)
+                {
+                    return Outcome::Err(error);
+                }
+                if parent.is_some() {
+                    // Protect the shared base even for a parent-only edit. A
+                    // removed child must never let its stale clone edit the base.
+                    match Self::lock_joined_row(&self.connection, cx, tracked).await {
+                        Outcome::Ok(_) => {}
+                        Outcome::Err(error) => return Outcome::Err(error),
+                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                    }
+                }
+                if tracked.inheritance.strategy.is_inheritance()
+                    || tracked.discriminator().is_some()
+                {
+                    let hash = tracked.physical_key_hash();
+                    if parent_update.is_some()
+                        && let Some((table, _, _)) = &parent
+                    {
+                        shared_writes.entry((*table, hash)).or_default().push(*key);
+                    }
+                    if child_update.is_some() {
+                        shared_writes
+                            .entry((tracked.table_name, hash))
+                            .or_default()
+                            .push(*key);
+                    }
+                }
+                for (sql, params) in [parent_update, child_update].into_iter().flatten() {
+                    if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx)
+                    {
+                        return outcome;
+                    }
+                    let affected = match self.connection.execute(cx, &sql, &params).await {
+                        Outcome::Ok(affected) => affected,
+                        Outcome::Err(error) => return Outcome::Err(error),
+                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                    };
+                    if affected == 0 && parent.is_some() && dialect != sqlmodel_core::Dialect::Mysql
+                    {
+                        return Outcome::Err(Error::Custom(
+                            "joined Session update did not affect the locked row".into(),
+                        ));
+                    }
+                    if affected == 0 && tracked.discriminator().is_some() {
+                        // MySQL counts changed rows. A matching row may already
+                        // contain the new values, so distinguish that case from a
+                        // missing/reclassified subtype with a current locking read.
+                        if dialect != sqlmodel_core::Dialect::Mysql {
+                            return Outcome::Err(tracked.missing_subtype());
+                        }
+                        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) =
+                            enforce_budget(cx)
+                        {
+                            return outcome;
+                        }
+                        let mut bindings = Vec::new();
+                        let predicate = tracked.write_predicate(dialect, &mut bindings);
+                        let lookup = format!(
+                            "SELECT 1 FROM {} WHERE {predicate} FOR UPDATE",
+                            dialect.quote_table(tracked.table_name)
+                        );
+                        match self.connection.query(cx, &lookup, &bindings).await {
+                            Outcome::Ok(rows) if rows.is_empty() => {
+                                return Outcome::Err(tracked.missing_subtype());
+                            }
+                            Outcome::Ok(_) => {}
+                            Outcome::Err(error) => return Outcome::Err(error),
+                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                        }
+                    }
+                }
+                let previous = tracked.original_state.replace(current_state);
+                if self.in_transaction
+                    && !self.inserted_in_transaction.contains(key)
+                    && !self.deleted_in_transaction.contains_key(key)
+                    && let Some(snapshot) = previous
+                {
+                    self.rollback_snapshots.entry(*key).or_insert(snapshot);
+                }
+            }
+        }
+        self.pending_dirty.retain(|key| !dirty.contains(key));
+
+        // Every queued edit has now used its own original snapshot. Expiring
+        // another view earlier could discard its pending child or parent edit.
+        if !shared_writes.is_empty() {
+            let stale: Vec<_> = self
+                .identity_map
+                .iter()
+                .filter_map(|(key, row)| {
+                    if !matches!(row.state, ObjectState::Persistent | ObjectState::Expired) {
+                        return None;
+                    }
+                    let base = row
+                        .inheritance
+                        .parent
+                        .filter(|_| row.inheritance.strategy.requires_join());
+                    let hash = row.physical_key_hash();
+                    let changed_by_another =
+                        std::iter::once(row.table_name).chain(base).any(|table| {
+                            shared_writes.get(&(table, hash)).is_some_and(|writers| {
+                                writers.iter().any(|writer| {
+                                    writer != key
+                                        && self
+                                            .identity_map
+                                            .get(writer)
+                                            .is_some_and(|source| source.same_primary_key(row))
+                                })
+                            })
+                        });
+                    changed_by_another.then_some(*key)
+                })
+                .collect();
+            for key in stale {
+                if let Some(row) = self.identity_map.get_mut(&key) {
+                    row.shared_row_stale = true;
+                    row.state = ObjectState::Expired;
+                    row.expired_attributes = None;
+                }
+            }
+        }
+
+        Outcome::Ok(())
+    }
+
     /// Begin a transaction in the session's configured [`TransactionMode`].
     ///
     /// The statement is chosen per dialect (`BEGIN`, `BEGIN CONCURRENT`,
@@ -3121,6 +3708,12 @@ impl<C: Connection> Session<C> {
     /// ordering satisfies the known dependencies, the entire group retains
     /// caller order so the database can enforce deferred constraints at commit
     /// or reject an immediate constraint violation during the flush.
+    /// Moves away from deleted parents are saved before their cascades. New
+    /// rows needed by those moves are inserted first, including their own
+    /// foreign-key prerequisites. Other insertions still follow deletions.
+    /// Refresh a model after direct SQL changes its references before submitting
+    /// further edits through this Session. Bulk writes and tracked shared-table
+    /// views participate in dependency reconciliation automatically.
     /// Foreign keys must already contain their target values. Flush a parent
     /// that needs a generated key before assigning its ID to a new child.
     /// After rollback, pending DELETEs reload their database snapshots before
@@ -3150,9 +3743,9 @@ impl<C: Connection> Session<C> {
         }
 
         // A row first loaded after a raw write has no reliable transaction-
-        // start snapshot. Refresh rollback-expired DELETEs before ordering or
-        // cascades, including when add/merge has since made them persistent.
-        match self.refresh_rollback_delete_snapshots(cx).await {
+        // start snapshot. Refresh rollback-expired rows participating in DELETE
+        // ordering or cascades, including re-submitted reference changes.
+        match self.refresh_rollback_dependency_snapshots(cx).await {
             Outcome::Ok(()) => {}
             failure => return failure,
         }
@@ -3195,6 +3788,39 @@ impl<C: Connection> Session<C> {
         let mut base_aliases: HashMap<ObjectKey, Vec<ObjectKey>> = HashMap::new();
         let mut covered_base_deletes = std::collections::HashSet::new();
         let mut locked_snapshots = HashMap::new();
+        // Bulk updates and other tracked model views retain the caller's dirty
+        // baseline, but may already have moved its stored FK. Read that current
+        // row while the transaction owns its lock before choosing early saves.
+        if !self.pending_delete.is_empty() {
+            for key in &self.pending_dirty {
+                let Some(tracked) = self.identity_map.get(key).filter(|row| row.shared_row_stale) else {
+                    continue;
+                };
+                if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                    return outcome;
+                }
+                if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
+                    return Outcome::Err(error);
+                }
+                let (mut sql, params) = (tracked.snapshot_query)(dialect, &tracked.pk_values);
+                if dialect != sqlmodel_core::Dialect::Sqlite {
+                    sql.push_str(" FOR UPDATE");
+                }
+                let rows = match self.connection.query(cx, &sql, &params).await {
+                    Outcome::Ok(rows) => rows,
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                };
+                if let Some(row) = rows.first() {
+                    match (tracked.snapshot_row)(row) {
+                        Ok(snapshot) => { locked_snapshots.insert(*key, snapshot); }
+                        Err(error) => return Outcome::Err(error),
+                    }
+                }
+            }
+        }
+        let mut cascade_targets: HashMap<FlushReference, CollectionBatchKeys> = HashMap::new();
         for key in &self.pending_delete {
             let Some(tracked) = self.identity_map.get(key) else {
                 continue;
@@ -3296,6 +3922,17 @@ impl<C: Connection> Session<C> {
                 match rel.kind {
                     sqlmodel_core::RelationshipKind::OneToMany
                     | sqlmodel_core::RelationshipKind::OneToOne => {
+                        let parent_columns = if rel.local_key_cols().is_empty() {
+                            tracked.pk_columns.clone()
+                        } else {
+                            rel.local_key_cols().to_vec()
+                        };
+                        cascade_targets.entry(FlushReference {
+                            child_table: rel.related_table,
+                            child_columns: target_columns.to_vec(),
+                            parent_table: tracked.table_name,
+                            parent_columns,
+                        }).or_default().insert(Value::Array(source.clone()));
                         // With passive_deletes, the DB will delete children when the parent is deleted.
                         // Orphan tracking for Passive is handled after the parent delete succeeds.
                         if matches!(rel.passive_deletes, sqlmodel_core::PassiveDeletes::Passive) {
@@ -3361,6 +3998,24 @@ impl<C: Connection> Session<C> {
             }
         }
 
+        // Persist moves away from deleted parents before either ORM or
+        // database cascades run. Their new targets may themselves need INSERTs.
+        let saves = match self.saves_before_deletes(&locked_snapshots, &cascade_targets) {
+            Ok(saves) => saves,
+            Err(error) => return Outcome::Err(error),
+        };
+        match self.flush_inserts(cx, &saves.inserts).await {
+            Outcome::Ok(()) => {}
+            failure => return failure,
+        }
+        match self.flush_updates(cx, &saves.updates).await {
+            Outcome::Ok(()) => {}
+            failure => return failure,
+        }
+        // Cascade cache cleanup must compare the FK that was just written,
+        // including shared columns preserved from the locked database row.
+        locked_snapshots.extend(saves.snapshots);
+
         // A joined DELETE owns its base row. Exclude separately queued aliases
         // before ranking so their cached FKs cannot introduce spurious edges.
         let delete_keys: Cow<'_, [ObjectKey]> = if covered_base_deletes.is_empty() {
@@ -3411,7 +4066,7 @@ impl<C: Connection> Session<C> {
             }
 
             let tuples = pks.into_iter().map(|pk| vec![pk]).collect::<Vec<_>>();
-            self.detach_cascaded_children(child_table, &[fk_col], &tuples);
+            self.detach_cascaded_children(child_table, &[fk_col], &tuples, &locked_snapshots);
         }
 
         // (a2) Delete children for composite foreign keys using row-value IN.
@@ -3480,7 +4135,7 @@ impl<C: Connection> Session<C> {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             }
 
-            self.detach_cascaded_children(key.table, &key.fk_cols, &tuples);
+            self.detach_cascaded_children(key.table, &key.fk_cols, &tuples, &locked_snapshots);
         }
 
         // (b) Clean up link-table rows for many-to-many relationships (association rows only).
@@ -3650,6 +4305,7 @@ impl<C: Connection> Session<C> {
                                 target.table,
                                 &target.fk_cols,
                                 std::slice::from_ref(&tuple),
+                                &locked_snapshots,
                             );
                         }
                     }
@@ -3658,314 +4314,15 @@ impl<C: Connection> Session<C> {
         }
         self.pending_delete.clear();
 
-        // 2. Execute INSERTs
-        for key in &inserts {
-            let mut persisted_key = *key;
-            if let Some(tracked) = self.identity_map.get_mut(key) {
-                // Skip if already persistent (was inserted in a previous attempt before error)
-                if tracked.state == ObjectState::Persistent {
-                    continue;
-                }
-
-                let mut parent = match tracked.parent_insert(dialect) {
-                    Ok(parent) => parent,
-                    Err(error) => return Outcome::Err(error),
-                };
-                // A joined row inserts the parent first. Build the child statement
-                // only after its database-assigned parent key has reached the model.
-                loop {
-                    let writing_parent = parent.is_some();
-                    let insert = match parent
-                        .take()
-                        .map_or_else(|| tracked.insert_statement(dialect), Ok)
-                    {
-                        Ok(insert) => insert,
-                        Err(error) => return Outcome::Err(error),
-                    };
-                    if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx)
-                    {
-                        return outcome;
-                    }
-                    if let Some(error) =
-                        arm_flush_write(self.in_transaction, &mut self.rollback_required)
-                    {
-                        return Outcome::Err(error);
-                    }
-                    let generated = if let Some(column) = insert.generated_column {
-                        let Some(tracking) = tracked.insert_tracking else {
-                            return Outcome::Err(Error::Custom(
-                                "Session has no generated-key assignment callback for this model"
-                                    .into(),
-                            ));
-                        };
-                        match self
-                            .connection
-                            .insert(cx, &insert.sql, &insert.values)
-                            .await
-                        {
-                            Outcome::Ok(id) => Some((tracking, column, id)),
-                            Outcome::Err(error) => return Outcome::Err(error),
-                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-                        }
-                    } else {
-                        match self
-                            .connection
-                            .execute(cx, &insert.sql, &insert.values)
-                            .await
-                        {
-                            Outcome::Ok(_) => None,
-                            Outcome::Err(error) => return Outcome::Err(error),
-                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-                        }
-                    };
-                    // An acknowledged parent is already a write even if assigning
-                    // its key or inserting the child subsequently fails.
-                    self.inserted_in_transaction.insert(*key);
-                    if !writing_parent {
-                        tracked.state = ObjectState::Persistent;
-                    }
-                    if let Some((tracking, column, id)) = generated {
-                        if let Err(error) = (tracking.assign_key)(tracked, column, id) {
-                            return Outcome::Err(error);
-                        }
-                        persisted_key = ObjectKey {
-                            type_id: key.type_id,
-                            pk_hash: hash_values(&tracked.pk_values),
-                            transient: false,
-                        };
-                    }
-                    if !writing_parent {
-                        break;
-                    }
-                }
-                tracked.original_state = tracked.serialized_values().ok();
-            }
-            if persisted_key != *key {
-                if self.identity_map.contains_key(&persisted_key) {
-                    return Outcome::Err(Error::Custom(
-                        "generated primary key conflicts with another tracked model".to_string(),
-                    ));
-                }
-                if let Some(tracked) = self.identity_map.remove(key) {
-                    self.identity_map.insert(persisted_key, tracked);
-                }
-                self.inserted_in_transaction.remove(key);
-                self.inserted_in_transaction.insert(persisted_key);
-            }
-            self.pending_new.retain(|pending| pending != key);
+        // Insert remaining rows after deletions release any unique keys.
+        match self.flush_inserts(cx, &inserts).await {
+            Outcome::Ok(()) => {}
+            failure => return failure,
         }
-        self.pending_new.clear();
-
-        // 3. Execute UPDATEs for dirty objects
         let dirty = self.pending_dirty.clone();
-        let mut shared_writes: HashMap<(&'static str, u64), Vec<ObjectKey>> = HashMap::new();
-        for key in &dirty {
-            if let Some(tracked) = self.identity_map.get_mut(key) {
-                // Explicit expiration preserves queued edits until flush.
-                if !matches!(
-                    tracked.state,
-                    ObjectState::Persistent | ObjectState::Expired
-                ) {
-                    continue;
-                }
-
-                // Skip objects without primary keys - cannot safely UPDATE without WHERE clause
-                if tracked.pk_columns.is_empty() || tracked.pk_values.is_empty() {
-                    tracing::warn!(
-                        table = tracked.table_name,
-                        "Skipping UPDATE for object without primary key - cannot identify row"
-                    );
-                    continue;
-                }
-
-                if tracked.pk_columns.len() != tracked.pk_values.len() {
-                    return Outcome::Err(Error::Custom("incomplete UPDATE primary key".into()));
-                }
-
-                if tracked.shared_row_stale {
-                    // Keep the old snapshot for changed-column comparison. Reads
-                    // after this flush must still reload the rest of this clone.
-                    tracked.state = ObjectState::Expired;
-                    tracked.expired_attributes = None;
-                }
-
-                // Check if actually dirty by comparing serialized state
-                let current_state = tracked.serialized_values().unwrap_or_default();
-                let is_dirty = tracked.original_state.as_ref() != Some(&current_state);
-
-                if !is_dirty {
-                    continue;
-                }
-
-                if let Err(error) = tracked.validate_discriminator() {
-                    return Outcome::Err(error);
-                }
-
-                // Build the UPDATE from the columns that changed since the
-                // snapshot. Setting every column resent every value and turned
-                // concurrent updates of different columns into lost updates
-                // (found 2026-09; SQLAlchemy only SETs changed attributes).
-                // Without a readable snapshot every non-key column is set.
-                let snapshot: Option<Vec<Value>> = tracked
-                    .original_state
-                    .as_deref()
-                    .and_then(|bytes| serde_json::from_slice(bytes).ok());
-                let parent = match tracked.validated_parent() {
-                    Ok(parent) => parent,
-                    Err(error) => return Outcome::Err(error),
-                };
-                let parent_update = parent.as_ref().and_then(|(table, fields, row)| {
-                    tracked.update_statement(
-                        dialect,
-                        table,
-                        fields,
-                        row.iter().map(|(column, value)| (*column, value)),
-                        snapshot
-                            .as_deref()
-                            .and_then(|values| values.get(tracked.values.len()..)),
-                    )
-                });
-                let child_update = tracked.update_statement(
-                    dialect,
-                    tracked.table_name,
-                    tracked.fields,
-                    tracked.column_names.iter().copied().zip(&tracked.values),
-                    snapshot.as_deref(),
-                );
-                if parent_update.is_none() && child_update.is_none() {
-                    continue;
-                }
-                if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
-                    return outcome;
-                }
-                if let Some(error) =
-                    arm_flush_write(self.in_transaction, &mut self.rollback_required)
-                {
-                    return Outcome::Err(error);
-                }
-                if parent.is_some() {
-                    // Protect the shared base even for a parent-only edit. A
-                    // removed child must never let its stale clone edit the base.
-                    match Self::lock_joined_row(&self.connection, cx, tracked).await {
-                        Outcome::Ok(_) => {}
-                        Outcome::Err(error) => return Outcome::Err(error),
-                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-                    }
-                }
-                if tracked.inheritance.strategy.is_inheritance()
-                    || tracked.discriminator().is_some()
-                {
-                    let hash = tracked.physical_key_hash();
-                    if parent_update.is_some()
-                        && let Some((table, _, _)) = &parent
-                    {
-                        shared_writes.entry((*table, hash)).or_default().push(*key);
-                    }
-                    if child_update.is_some() {
-                        shared_writes
-                            .entry((tracked.table_name, hash))
-                            .or_default()
-                            .push(*key);
-                    }
-                }
-                for (sql, params) in [parent_update, child_update].into_iter().flatten() {
-                    if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx)
-                    {
-                        return outcome;
-                    }
-                    let affected = match self.connection.execute(cx, &sql, &params).await {
-                        Outcome::Ok(affected) => affected,
-                        Outcome::Err(error) => return Outcome::Err(error),
-                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-                    };
-                    if affected == 0 && parent.is_some() && dialect != sqlmodel_core::Dialect::Mysql
-                    {
-                        return Outcome::Err(Error::Custom(
-                            "joined Session update did not affect the locked row".into(),
-                        ));
-                    }
-                    if affected == 0 && tracked.discriminator().is_some() {
-                        // MySQL counts changed rows. A matching row may already
-                        // contain the new values, so distinguish that case from a
-                        // missing/reclassified subtype with a current locking read.
-                        if dialect != sqlmodel_core::Dialect::Mysql {
-                            return Outcome::Err(tracked.missing_subtype());
-                        }
-                        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) =
-                            enforce_budget(cx)
-                        {
-                            return outcome;
-                        }
-                        let mut bindings = Vec::new();
-                        let predicate = tracked.write_predicate(dialect, &mut bindings);
-                        let lookup = format!(
-                            "SELECT 1 FROM {} WHERE {predicate} FOR UPDATE",
-                            dialect.quote_table(tracked.table_name)
-                        );
-                        match self.connection.query(cx, &lookup, &bindings).await {
-                            Outcome::Ok(rows) if rows.is_empty() => {
-                                return Outcome::Err(tracked.missing_subtype());
-                            }
-                            Outcome::Ok(_) => {}
-                            Outcome::Err(error) => return Outcome::Err(error),
-                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-                        }
-                    }
-                }
-                let previous = tracked.original_state.replace(current_state);
-                if self.in_transaction
-                    && !self.inserted_in_transaction.contains(key)
-                    && !self.deleted_in_transaction.contains_key(key)
-                    && let Some(snapshot) = previous
-                {
-                    self.rollback_snapshots.entry(*key).or_insert(snapshot);
-                }
-            }
-        }
-        self.pending_dirty.clear();
-
-        // Every queued edit has now used its own original snapshot. Expiring
-        // another view earlier could discard its pending child or parent edit.
-        if !shared_writes.is_empty() {
-            let stale: Vec<_> = self
-                .identity_map
-                .iter()
-                .filter_map(|(key, row)| {
-                    if !matches!(row.state, ObjectState::Persistent | ObjectState::Expired) {
-                        return None;
-                    }
-                    let base = row
-                        .inheritance
-                        .parent
-                        .filter(|_| row.inheritance.strategy.requires_join());
-                    let hash = row.physical_key_hash();
-                    let changed_by_another =
-                        std::iter::once(row.table_name).chain(base).any(|table| {
-                            shared_writes.get(&(table, hash)).is_some_and(|writers| {
-                                writers.iter().any(|writer| {
-                                    writer != key
-                                        && self
-                                            .identity_map
-                                            .get(writer)
-                                            .is_some_and(|source| source.same_primary_key(row))
-                                })
-                            })
-                        });
-                    changed_by_another.then_some(*key)
-                })
-                .collect();
-            for key in stale {
-                if let Some(row) = self.identity_map.get_mut(&key) {
-                    row.shared_row_stale = true;
-                    row.state = ObjectState::Expired;
-                    row.expired_attributes = None;
-                }
-            }
+        match self.flush_updates(cx, &dirty).await {
+            Outcome::Ok(()) => {}
+            failure => return failure,
         }
 
         // Fire after_flush event
@@ -7429,6 +7786,58 @@ mod tests {
             ["BEGIN", "INSERT", "ROLLBACK", "BEGIN", "INSERT", "COMMIT"]
         );
         assert_eq!(callbacks.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn dropped_flush_recovers_reference_moves_and_their_new_parent_chain() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for checkpoint in 1..=4 {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let parent = DependencyRow::<3> { id: 1, parent_id: None };
+            let mut child = DependencyRow::<3> { id: 2, parent_id: Some(1) };
+            let parent_key = session.add(&parent);
+            let child_key = session.add(&child);
+            runtime.block_on(async {
+                unwrap_outcome(session.commit(&cx).await);
+                unwrap_outcome(session.begin(&cx).await);
+            });
+            child.parent_id = Some(3);
+            session.mark_dirty(&child);
+            session.delete(&parent);
+            let destination = session.add(&DependencyRow::<3> { id: 3, parent_id: Some(4) });
+            let ancestor = session.add(&DependencyRow::<3> { id: 4, parent_id: None });
+            {
+                let mut recorded = state.lock().unwrap();
+                recorded.execute_calls = 0;
+                recorded.executed.clear();
+                recorded.stall_after_execute_at = Some(checkpoint);
+            }
+            drop_pending_flush(&mut session, &cx);
+            assert!(session.rollback_required);
+            let statements = state.lock().unwrap().executed.clone();
+            assert_eq!(statements.len(), checkpoint);
+            let operations: Vec<_> = statements.iter().map(|(sql, _)| sql.split_whitespace().next().unwrap()).collect();
+            assert_eq!(operations, ["INSERT", "INSERT", "UPDATE", "DELETE"][..checkpoint]);
+            assert_eq!(statements[0].1[0], Value::BigInt(4));
+            if checkpoint > 1 {
+                assert_eq!(statements[1].1[0], Value::BigInt(3));
+            }
+            state.lock().unwrap().stall_after_execute_at = None;
+            runtime.block_on(async {
+                assert_retry_recovery_error(&session.flush(&cx).await);
+                assert_retry_recovery_error(&session.commit(&cx).await);
+                unwrap_outcome(session.rollback(&cx).await);
+            });
+            assert!(session.tracked::<DependencyRow<3>>(&parent_key).is_some());
+            assert!(session.tracked::<DependencyRow<3>>(&child_key).is_some());
+            assert!(session.tracked::<DependencyRow<3>>(&destination).is_none());
+            assert!(session.tracked::<DependencyRow<3>>(&ancestor).is_none());
+            assert_eq!(session.pending_new_count(), 0);
+            assert_eq!(session.pending_dirty_count(), 0);
+            assert_eq!(session.pending_delete_count(), 0);
+        }
     }
 
     #[test]

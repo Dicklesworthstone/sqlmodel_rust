@@ -2474,6 +2474,50 @@ impl OwnedScenario for ForeignKeyOrdering {
             );
         }
 
+        // Dirty reference moves precede parent DELETEs. Destination rows
+        // queued in the same flush are prerequisites of those UPDATEs.
+        for new_parent in [false, true] {
+            let previous = OrderedRoot { id: 10 };
+            let destination = OrderedRoot { id: 11 };
+            let original = OrderedBranch { id: 20, root_id: 10 };
+            let moved = OrderedBranch { id: 20, root_id: 11 };
+            session.add(&previous);
+            session.add(&original);
+            if !new_parent {
+                session.add(&destination);
+            }
+            expect_outcome(session.commit(cx).await, d);
+            for commit in [false, true] {
+                if new_parent {
+                    session.add(&destination);
+                }
+                session.mark_dirty(&moved);
+                session.delete(&previous);
+                expect_outcome(session.flush(cx).await, &format!("{d}: move before parent DELETE"));
+                let stored = expect_outcome(
+                    session.connection().query(cx, &format!("SELECT root_id FROM {branches} WHERE id = 20"), &[]).await,
+                    d,
+                );
+                assert_eq!(stored[0].get_named::<i64>("root_id").unwrap(), 11, "{d}");
+                if commit {
+                    expect_outcome(session.commit(cx).await, d);
+                } else {
+                    expect_outcome(session.rollback(cx).await, d);
+                    let restored = expect_outcome(session.get::<OrderedBranch>(cx, 20_i64).await, d).unwrap();
+                    assert_eq!(restored.root_id, 10, "{d}: rolled-back move");
+                    assert!(expect_outcome(session.get::<OrderedRoot>(cx, 10_i64).await, d).is_some());
+                    assert_eq!(
+                        expect_outcome(session.get::<OrderedRoot>(cx, 11_i64).await, d).is_none(),
+                        new_parent,
+                        "{d}: prerequisite rollback",
+                    );
+                }
+            }
+            session.delete(&moved);
+            session.delete(&destination);
+            expect_outcome(session.commit(cx).await, d);
+        }
+
         // An orphan write proves that the scenario ran with real FK checking.
         let orphan = format!("INSERT INTO {branches} (id, root_id) VALUES (9, 999)");
         assert!(
