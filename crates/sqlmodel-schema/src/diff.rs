@@ -29,8 +29,7 @@ fn unique_effective_name(table: &str, constraint: &UniqueConstraintInfo) -> Stri
 
 /// A single schema modification operation.
 #[derive(Debug, Clone)]
-pub enum SchemaOperation {
-    // Tables
+pub enum SchemaOperation {    // Tables
     /// Create a new table.
     CreateTable(TableInfo),
     /// Drop an existing table.
@@ -105,6 +104,13 @@ pub enum SchemaOperation {
     // Foreign Keys
     /// This change to a named composite key requires an explicit migration.
     UnsupportedCompositeForeignKey { table: String, name: String },
+    /// Install one ordered, named foreign key. Replacing an existing key is
+    /// one ALTER on server databases and one table rebuild on SQLite.
+    SetCompositeForeignKey {
+        replaces: Option<String>,
+        members: Vec<ForeignKeyInfo>,
+        table_info: TableInfo,
+    },
     /// Add a foreign key constraint.
     AddForeignKey {
         table: String,
@@ -155,7 +161,8 @@ impl SchemaOperation {
     /// before the operation runs (SQLite recreation needs it).
     fn table_info_before(&self) -> Option<&TableInfo> {
         match self {
-            SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. } => Some(table_info),
+            SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
+            | SchemaOperation::SetCompositeForeignKey { table_info, .. } => Some(table_info),
             SchemaOperation::DropColumn { table_info, .. }
             | SchemaOperation::AlterColumnType { table_info, .. }
             | SchemaOperation::AlterColumnNullable { table_info, .. }
@@ -296,16 +303,36 @@ impl SchemaOperation {
                     .iter()
                     .filter(|fk| fk_effective_name(table, fk) == *name);
                 let fk = matches.next()?;
-                // Catalogs describe composite keys with multiple rows sharing
-                // a constraint name. AddForeignKey represents one column pair.
-                if matches.next().is_some() {
-                    return None;
+                if let Some(second) = matches.next() {
+                    let members = [fk, second].into_iter().chain(matches).cloned().collect();
+                    return Some(SchemaOperation::SetCompositeForeignKey {
+                        replaces: None,
+                        members,
+                        table_info: self.table_info_after()?,
+                    });
                 }
                 Some(SchemaOperation::AddForeignKey {
                     table: table.clone(),
                     fk: fk.clone(),
                     table_info: self.table_info_after(),
                 })
+            }
+            SchemaOperation::SetCompositeForeignKey { replaces, members, table_info } => {
+                let name = members.first()?.name.clone()?;
+                let after = self.table_info_after()?;
+                match replaces {
+                    None => Some(Self::DropForeignKey {
+                        table: table_info.name.clone(),
+                        name,
+                        table_info: Some(after),
+                    }),
+                    Some(previous) => Some(Self::SetCompositeForeignKey {
+                        replaces: Some(name),
+                        members: named_composite_keys(&table_info.foreign_keys)
+                            .get(previous.as_str())?.iter().map(|fk| (**fk).clone()).collect(),
+                        table_info: after,
+                    }),
+                }
             }
             SchemaOperation::AddUnique {
                 table, constraint, ..
@@ -339,7 +366,8 @@ impl SchemaOperation {
     /// Get the table this operation affects.
     pub fn table(&self) -> Option<&str> {
         match self {
-            SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. } => {
+            SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
+            | SchemaOperation::SetCompositeForeignKey { table_info, .. } => {
                 Some(&table_info.name)
             }
             SchemaOperation::CreateTable(t) => Some(&t.name),
@@ -398,7 +426,7 @@ impl SchemaOperation {
             | SchemaOperation::AddPrimaryKey { .. } => 13,
             SchemaOperation::AddUnique { .. } => 14,
             SchemaOperation::CreateIndex { .. } => 15,
-            SchemaOperation::AddForeignKey { .. } => 16,
+            SchemaOperation::AddForeignKey { .. } | SchemaOperation::SetCompositeForeignKey { .. } => 16,
             SchemaOperation::DropTable(_) => 17,
         }
     }
@@ -538,7 +566,8 @@ impl SchemaDiff {
             let before = state.get(&table).cloned();
 
             match op {
-                SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. } => {
+                SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
+                | SchemaOperation::SetCompositeForeignKey { table_info, .. } => {
                     if let Some(snapshot) = before {
                         *table_info = snapshot;
                     }
@@ -763,6 +792,12 @@ impl SchemaDiffer {
 
 fn sqlite_apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
     match op {
+        SchemaOperation::SetCompositeForeignKey { replaces, members, .. } => {
+            if let Some(name) = replaces {
+                table.foreign_keys.retain(|fk| fk.name.as_ref() != Some(name));
+            }
+            table.foreign_keys.extend_from_slice(members);
+        }
         SchemaOperation::AlterSqliteGeneratedColumn { to, .. } => {
             if let Some(col) = table.columns.iter_mut().find(|c| c.name == to.name) {
                 col.sqlite_generated.clone_from(&to.sqlite_generated);
@@ -1164,7 +1199,35 @@ fn diff_foreign_keys(
             matched_groups.insert(wanted_name);
             continue;
         }
-        if expected.iter().any(|fk| {
+        // A server exposes stable constraint names, so replace the complete
+        // group in one ALTER. SQLite catalog names are snapshot-local. Only
+        // pair a changed SQLite group when its local column tuple is unique
+        // on both sides; otherwise drop/add the unmatched complete groups.
+        let same_sources = |other: &[&ForeignKeyInfo]| {
+            members.iter().map(|fk| &fk.column).eq(other.iter().map(|fk| &fk.column))
+        };
+        let replacement = if dialect == Dialect::Sqlite {
+            let mut candidates = wanted_groups.iter().filter(|(_, group)| same_sources(group));
+            candidates.next().filter(|_| candidates.next().is_none()
+                && existing_groups.values().filter(|group| same_sources(group)).count() == 1)
+        } else {
+            wanted_groups.get_key_value(name)
+        };
+        if let Some((&wanted_name, wanted)) = replacement {
+            matched_groups.insert(wanted_name);
+            let mut members: Vec<_> = wanted.iter().map(|fk| (**fk).clone()).collect();
+            // Retain the current snapshot's group identifier on SQLite.
+            for member in &mut members {
+                member.name = Some(name.to_owned());
+            }
+            diff.add_op(SchemaOperation::SetCompositeForeignKey {
+                replaces: Some(name.to_owned()),
+                members,
+                table_info: current_table.clone(),
+            });
+            continue;
+        }
+        if expected.iter().filter(|fk| !fk.name.as_deref().is_some_and(|n| wanted_groups.contains_key(n))).any(|fk| {
             (dialect != Dialect::Sqlite && fk.name.as_deref() == Some(name))
                 || members.iter().any(|member| member.column == fk.column)
         }) {
@@ -1180,15 +1243,31 @@ fn diff_foreign_keys(
             table_info: Some(current_table.clone()),
         });
     }
-    if let Some(name) = wanted_groups
-        .keys()
-        .find(|name| !matched_groups.contains(**name))
-    {
-        diff.add_op(SchemaOperation::UnsupportedCompositeForeignKey {
-            table: table.to_owned(),
-            name: (*name).to_owned(),
+    for (name, wanted) in &wanted_groups {
+        if matched_groups.contains(*name) {
+            continue;
+        }
+        let mut members: Vec<_> = wanted.iter().map(|fk| (**fk).clone()).collect();
+        // Two SQLite snapshots can assign the same PRAGMA id to unrelated
+        // keys. Pick a group name absent from both before copying its members.
+        if dialect == Dialect::Sqlite && existing_groups.contains_key(name) {
+            let mut unique = format!("{name}_new");
+            while current
+                .iter()
+                .chain(expected)
+                .any(|fk| fk.name.as_ref() == Some(&unique))
+            {
+                unique.push('_');
+            }
+            for member in &mut members {
+                member.name = Some(unique.clone());
+            }
+        }
+        diff.add_op(SchemaOperation::SetCompositeForeignKey {
+            replaces: None,
+            members,
+            table_info: current_table.clone(),
         });
-        return;
     }
 
     // Compare scalar constraints separately: the name of a scalar constraint
@@ -1797,14 +1876,30 @@ mod tests {
             );
             let mut changed = children.clone();
             changed.foreign_keys[1].foreign_column = "other".into();
+            let mut installed = expected.clone();
+            installed.tables.insert("children".into(), children.clone());
+            let added = schema_diff(&expected, &installed);
+            let add = ddl.generate_all(&added.operations).join(" ");
+            assert!(add.contains(&format!("FOREIGN KEY ({}, {})", quote("y"), quote("x"))), "{add}");
+            assert_eq!(add.matches("FOREIGN KEY (").count(), 1, "{add}");
+            assert!(ddl.generate_rollback(&diff.operations).join(" ").contains(&format!(
+                "REFERENCES {}({}, {})", quote("parents"), quote("k1"), quote("k2")
+            )));
+            expected.tables.insert("children".into(), changed.clone());
+            let replaced = schema_diff(&current, &expected);
+            assert!(matches!(replaced.operations.as_slice(), [SchemaOperation::SetCompositeForeignKey { replaces: Some(previous), .. }] if previous == "pair_fk"));
+            for (sql, target) in [(ddl.generate_all(&replaced.operations), "other"), (ddl.generate_rollback(&replaced.operations), "k2")] {
+                if dialect != Dialect::Sqlite { assert_eq!(sql.len(), 1); }
+                assert!(sql.join(" ").contains(&format!("REFERENCES {}({}, {}) ON DELETE CASCADE", quote("parents"), quote("k1"), quote(target))));
+            }
             let mut partial = children.clone();
             partial.foreign_keys.pop();
+            // A malformed group and a transition that would leave just one
+            // member both fail before any earlier operation can be emitted.
+            changed.foreign_keys[1].foreign_table = "different_parent".into();
             for t in [changed, partial] {
                 expected.tables.insert("children".into(), t);
                 let mut diff = schema_diff(&current, &expected);
-                assert!(
-                    matches!(diff.operations.as_slice(), [SchemaOperation::UnsupportedCompositeForeignKey { name, .. }] if name == "pair_fk")
-                );
                 diff.operations
                     .insert(0, SchemaOperation::DropTable("must_survive".into()));
                 assert_eq!(
@@ -1816,7 +1911,7 @@ mod tests {
     }
 
     #[test]
-    fn composite_foreign_key_drop_has_no_single_column_inverse() {
+    fn composite_foreign_key_drop_restores_both_members_in_order() {
         let mut table = make_table("lines", vec![]);
         for column in ["order_id", "line_no"] {
             table.foreign_keys.push(ForeignKeyInfo {
@@ -1833,7 +1928,21 @@ mod tests {
             name: "line_fk".into(),
             table_info: Some(table),
         };
-        assert!(drop.inverse().is_none());
+        let Some(SchemaOperation::SetCompositeForeignKey {
+            members,
+            replaces: None,
+            ..
+        }) = drop.inverse()
+        else {
+            panic!("missing composite inverse");
+        };
+        assert_eq!(
+            members
+                .iter()
+                .map(|fk| fk.column.as_str())
+                .collect::<Vec<_>>(),
+            ["order_id", "line_no"]
+        );
     }
 
     #[test]

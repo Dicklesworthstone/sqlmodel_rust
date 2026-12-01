@@ -386,6 +386,61 @@ async fn check_sqlite_composite_rebuild<C: Connection>(cx: &Cx, conn: &C) {
         );
         assert_eq!(rows[0].get_as::<String>(0).unwrap(), "kept");
     }
+    let mut current = sqlmodel_schema::DatabaseSchema::new(Dialect::Sqlite);
+    let inspected = expect_outcome(
+        inspector.table_info(cx, conn, &child).await,
+        "inspect compound constraints",
+    );
+    current.tables.insert(child.clone(), inspected);
+    let mut expected = current.clone();
+    expected
+        .tables
+        .get_mut(&child)
+        .unwrap()
+        .foreign_keys
+        .retain(|fk| fk.column == "x" || fk.column == "y");
+    let diff = sqlmodel_schema::diff::schema_diff(&current, &expected);
+    assert!(matches!(
+        diff.operations.as_slice(),
+        [SchemaOperation::DropForeignKey { .. }]
+    ));
+    let migration = Migration::from_operations(&diff.operations, &*ddl, "remove explicit pair");
+    let pair_runner = MigrationRunner::new(vec![migration]).table_name(&history);
+    expect_outcome(pair_runner.migrate(cx, conn).await, "remove explicit pair");
+    let orphan = format!("UPDATE {child} SET a=2");
+    expect_outcome(
+        conn.execute(cx, &orphan, &[]).await,
+        "removed pair permits orphan",
+    );
+    let invalid = format!("UPDATE {child} SET x=1");
+    assert!(matches!(
+        conn.execute(cx, &invalid, &[]).await,
+        Outcome::Err(_)
+    ));
+    assert!(matches!(
+        pair_runner.rollback(cx, conn).await,
+        Outcome::Err(_)
+    ));
+    let repair = format!("UPDATE {child} SET a=1");
+    expect_outcome(
+        conn.execute(cx, &repair, &[]).await,
+        "repair existing orphan",
+    );
+    expect_outcome(
+        pair_runner.rollback(cx, conn).await,
+        "restore both foreign key members",
+    );
+    assert!(matches!(
+        conn.execute(cx, &orphan, &[]).await,
+        Outcome::Err(_)
+    ));
+    let actual = expect_outcome(
+        inspector.table_info(cx, conn, &child).await,
+        "inspect restored pair",
+    );
+    let mut restored = current.clone();
+    restored.tables.insert(child.clone(), actual);
+    assert!(sqlmodel_schema::diff::schema_diff(&restored, &current).is_empty());
     for table in [child, parent, history] {
         expect_outcome(
             conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,

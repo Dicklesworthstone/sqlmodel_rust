@@ -202,6 +202,59 @@ fn format_fk_columns(fk: &ForeignKeyInfo, dialect: Dialect, source: &str, target
     sql
 }
 
+fn composite_fk_clause(members: &[&ForeignKeyInfo], dialect: Dialect) -> Option<String> {
+    let [first, _, ..] = members else { return None };
+    let name = first.name.as_deref()?;
+    if members.iter().any(|fk| {
+        fk.name.as_deref() != Some(name)
+            || fk.references_implicit_primary_key() != first.references_implicit_primary_key()
+            || fk.foreign_table != first.foreign_table
+            || format_referential_action(fk.on_delete.as_ref())
+                != format_referential_action(first.on_delete.as_ref())
+            || format_referential_action(fk.on_update.as_ref())
+                != format_referential_action(first.on_update.as_ref())
+    }) {
+        return None;
+    }
+    let source: Vec<_> = members
+        .iter()
+        .map(|fk| quote_identifier(&fk.column, dialect))
+        .collect();
+    let target: Vec<_> = members
+        .iter()
+        .map(|fk| quote_identifier(&fk.foreign_column, dialect))
+        .collect();
+    let clause = format_fk_columns(first, dialect, &source.join(", "), &target.join(", "));
+    Some(format!(
+        "CONSTRAINT {} {clause}",
+        quote_identifier(name, dialect)
+    ))
+}
+
+fn alter_composite_fk(
+    table: &str,
+    replaces: Option<&str>,
+    members: &[ForeignKeyInfo],
+    dialect: Dialect,
+) -> Vec<String> {
+    let members: Vec<_> = members.iter().collect();
+    let Some(clause) = composite_fk_clause(&members, dialect) else {
+        return vec![UNSUPPORTED_COMPOSITE_FK.to_owned()];
+    };
+    let drop = replaces.map_or_else(String::new, |old| {
+        let kind = if dialect == Dialect::Mysql {
+            "FOREIGN KEY"
+        } else {
+            "CONSTRAINT"
+        };
+        format!("DROP {kind} {}, ", quote_identifier(old, dialect))
+    });
+    vec![format!(
+        "ALTER TABLE {} {drop}ADD {clause}",
+        quote_identifier(table, dialect)
+    )]
+}
+
 fn format_key_columns(
     columns: &[String],
     collations: &[Option<String>],
@@ -320,31 +373,11 @@ fn generate_create_table_with_if_not_exists(
             parts.push(format!("  {}", format_fk_constraint(fk, dialect)));
         }
     }
-    for (name, members) in groups {
-        let first = members[0];
-        if members.iter().any(|fk| {
-            fk.references_implicit_primary_key() != first.references_implicit_primary_key()
-                || fk.foreign_table != first.foreign_table
-                || format_referential_action(fk.on_delete.as_ref())
-                    != format_referential_action(first.on_delete.as_ref())
-                || format_referential_action(fk.on_update.as_ref())
-                    != format_referential_action(first.on_update.as_ref())
-        }) {
+    for members in groups.values() {
+        let Some(clause) = composite_fk_clause(members, dialect) else {
             return UNSUPPORTED_COMPOSITE_FK.to_owned();
-        }
-        let source: Vec<_> = members
-            .iter()
-            .map(|fk| quote_identifier(&fk.column, dialect))
-            .collect();
-        let target: Vec<_> = members
-            .iter()
-            .map(|fk| quote_identifier(&fk.foreign_column, dialect))
-            .collect();
-        let clause = format_fk_columns(first, dialect, &source.join(", "), &target.join(", "));
-        parts.push(format!(
-            "  CONSTRAINT {} {clause}",
-            quote_identifier(name, dialect)
-        ));
+        };
+        parts.push(format!("  {clause}"));
     }
 
     let table_name = quote_identifier(&table.name, dialect);

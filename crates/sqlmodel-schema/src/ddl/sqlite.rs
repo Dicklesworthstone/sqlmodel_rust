@@ -22,6 +22,18 @@ impl DdlGenerator for SqliteDdlGenerator {
         tracing::debug!(dialect = "sqlite", op = ?op, "Generating DDL");
 
         let statements = match op {
+            SchemaOperation::SetCompositeForeignKey { replaces, members, table_info } => {
+                let parts: Vec<_> = members.iter().collect();
+                if super::composite_fk_clause(&parts, Dialect::Sqlite).is_none()
+                    || replaces.as_ref().is_some_and(|name| !crate::diff::named_composite_keys(&table_info.foreign_keys).contains_key(name.as_str()))
+                    || table_info.foreign_keys.iter().any(|fk| fk.name == members[0].name && fk.name != *replaces)
+                {
+                    return vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()];
+                }
+                let updated = op.table_info_after().expect("composite key carries a snapshot");
+                let replacement = format!("__sqlmodel_new_{}_composite_fk", sanitize_temp_ident(&updated.name));
+                sqlite_recreate_with_cast(table_info, &updated, &replacement, None)
+            }
             SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
                 vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
             }
