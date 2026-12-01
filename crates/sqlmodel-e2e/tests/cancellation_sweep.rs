@@ -1349,19 +1349,19 @@ fn cancellation_sweep_session_ops_on_c_sqlite_memory() {
         let mut empty_alternate_family = family_fixture();
         empty_alternate_family.ddl[0] = alternate_family.ddl[0];
         empty_alternate_family.seed.clear();
-        sweep_session("session alternate unresolved pending collation", &empty_alternate_family, family_state, async |s, cx| {
+        sweep_session("session alternate native pending collation", &empty_alternate_family, family_state, async |s, cx| {
             s.add(&parent(90, "ann"));
             let unresolved = Lazy::<Parent>::from_fk_columns("ANN", &["name"]);
             let outcome = s.load_lazy(&unresolved, cx).await;
-            assert!(!unresolved.is_loaded());
             assert_eq!(s.tracked_count(), 1);
             assert_eq!(s.pending_new_count(), 1);
             match outcome {
-                Outcome::Err(Error::Custom(message)) => assert!(
-                    message.contains("flush pending changes before loading"), "{message}"
-                ),
-                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                other => panic!("an absent NOCASE representative must require flush: {other:?}"),
+                Outcome::Ok(true) => assert_eq!(unresolved.get().unwrap().id, 90),
+                Outcome::Cancelled(reason) => {
+                    assert!(!unresolved.is_loaded());
+                    return Outcome::Cancelled(reason);
+                }
+                other => panic!("native NOCASE comparison must resolve the pending row without flushing: {other:?}"),
             }
             let exact = Lazy::<Parent>::from_fk_columns("ann", &["name"]);
             let outcome = s.load_lazy(&exact, cx).await;

@@ -1935,6 +1935,10 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
+    let ran = run_owned_on_every_driver(&cx, &PendingNaturalKeys);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
     let ran = run_owned_on_every_driver(&cx, &StatementReuse);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
@@ -4449,6 +4453,122 @@ impl OwnedScenario for CollectionUnitOfWork {
                 d,
             );
         }
+    }
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_pending_natural_keys")]
+struct PendingNaturalTarget {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    tenant: i64,
+    code: String,
+}
+
+/// Resolve pending natural keys using native collation without writing rows.
+struct PendingNaturalKeys;
+
+impl OwnedScenario for PendingNaturalKeys {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let table = dialect.quote_table(PendingNaturalTarget::TABLE_NAME);
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await,
+            d,
+        );
+        let code_type = if dialect == Dialect::Mysql {
+            "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+        } else {
+            "VARCHAR(255)"
+        };
+        expect_outcome(
+            conn.execute(cx, &format!(
+                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, tenant BIGINT NOT NULL, code {code_type} NOT NULL, UNIQUE (tenant, code))"
+            ), &[]).await,
+            d,
+        );
+        let mut session = Session::new(conn);
+        for (id, tenant) in [(1, 7), (2, 8)] {
+            session.add(&PendingNaturalTarget {
+                id,
+                tenant,
+                code: "Alpha".into(),
+            });
+        }
+        for (tenant, code, expected) in [
+            (7, "Alpha", Some(1_i64)),
+            (8, "Alpha", Some(2)),
+            (
+                7,
+                "ALPHA",
+                if dialect == Dialect::Mysql {
+                    Some(1)
+                } else {
+                    None
+                },
+            ),
+            (9, "Alpha", None),
+            (7, "missing", None),
+        ] {
+            let related = Lazy::<PendingNaturalTarget>::from_fk_columns(
+                Value::Array(vec![Value::BigInt(tenant), Value::from(code)]),
+                &["tenant", "code"],
+            );
+            assert_eq!(
+                expect_outcome(session.load_lazy(&related, cx).await, d),
+                expected.is_some(),
+                "{d}: pending lookup ({tenant}, {code})",
+            );
+            assert!(
+                related.is_loaded(),
+                "{d}: missing keys also publish a complete cache"
+            );
+            assert_eq!(related.get().map(|target| target.id), expected, "{d}");
+        }
+        assert_eq!(session.pending_new_count(), 2, "{d}");
+        assert!(
+            !session.in_transaction(),
+            "{d}: reads must not start a write transaction"
+        );
+        let stored = expect_outcome(
+            session
+                .connection()
+                .query(cx, &format!("SELECT id FROM {table}"), &[])
+                .await,
+            d,
+        );
+        assert!(
+            stored.is_empty(),
+            "{d}: pending lookups must not flush inserts"
+        );
+
+        session.add(&PendingNaturalTarget {
+            id: 3,
+            tenant: 7,
+            code: "Alpha".into(),
+        });
+        let ambiguous = Lazy::<PendingNaturalTarget>::from_fk_columns(
+            Value::Array(vec![Value::BigInt(7), Value::from("Alpha")]),
+            &["tenant", "code"],
+        );
+        assert!(
+            matches!(session.load_lazy(&ambiguous, cx).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("ambiguous to-one relationship")),
+            "{d}"
+        );
+        assert!(!ambiguous.is_loaded(), "{d}");
+        assert_eq!(session.pending_new_count(), 3, "{d}");
+        expect_outcome(session.rollback(cx).await, d);
+        assert_eq!(session.pending_new_count(), 0, "{d}");
+        expect_outcome(
+            session
+                .connection()
+                .execute(cx, &format!("DROP TABLE {table}"), &[])
+                .await,
+            d,
+        );
     }
 }
 

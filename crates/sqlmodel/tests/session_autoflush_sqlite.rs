@@ -470,9 +470,10 @@ fn primary_key_batches_resolve_collated_aliases_without_losing_pending_changes()
         assert_eq!(session.pending_new_count(), 1);
 
         let unresolved = owners(&["ALPHA", "GAMMA"]);
-        assert!(matches!(session.load_many(&cx, &unresolved, |owner| &owner.record).await,
-            Outcome::Err(Error::Custom(message)) if message.contains("flush pending changes before loading")));
-        assert!(unresolved.iter().all(|owner| !owner.record.is_loaded()));
+        assert_eq!(ok(session.load_many(&cx, &unresolved, |owner| &owner.record).await), 2);
+        assert_eq!(unresolved[0].record.get(), Some(&alpha));
+        assert_eq!(unresolved[1].record.get(), Some(&gamma));
+        assert_eq!(session.pending_new_count(), 1, "native matching must not force a flush");
         assert_eq!(session.tracked_count(), 3);
         ok(session.commit(&cx).await);
         let stored = ok(session.connection().query(&cx, "SELECT id, name FROM collated_records ORDER BY id", &[]).await);
@@ -485,5 +486,113 @@ fn primary_key_batches_resolve_collated_aliases_without_losing_pending_changes()
         assert_eq!(durable[1].record.get(), Some(&gamma));
         assert_eq!(durable[2].record.get(), Some(&gamma));
         assert_eq!(session.tracked_count(), 2);
+    });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[sqlmodel(table = "tenant_targets")]
+struct TenantTarget {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    tenant: i64,
+    slug: String,
+    name: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "tenant_owners")]
+struct TenantOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    tenant: i64,
+    slug: String,
+    #[sqlmodel(relationship(model = "TenantTarget", local_keys = ["tenant", "slug"], remote_keys = ["tenant", "slug"]))]
+    target: Lazy<TenantTarget>,
+}
+
+fn tenant_owner(id: i64, tenant: i64, slug: &str) -> TenantOwner {
+    TenantOwner {
+        id,
+        tenant,
+        slug: slug.into(),
+        target: Lazy::from_fk_columns(
+            Value::Array(vec![Value::BigInt(tenant), Value::from(slug)]),
+            &["tenant", "slug"],
+        ),
+    }
+}
+
+#[test]
+fn pending_collated_tenant_keys_load_without_flush_across_bounded_batches() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE tenant_targets (id INTEGER PRIMARY KEY, tenant INTEGER NOT NULL, slug TEXT COLLATE NOCASE NOT NULL, name TEXT NOT NULL, UNIQUE(tenant, slug))",
+            "INSERT INTO tenant_targets VALUES (1, 7, 'stored', 'baseline')",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        let baseline = ok(session.get::<TenantTarget>(&cx, 1_i64).await).unwrap();
+        ok(session.begin(&cx).await);
+        ok(session.connection().execute(&cx, "UPDATE tenant_targets SET name='uncommitted' WHERE id=1", &[]).await);
+        let first = TenantTarget { id: 2, tenant: 7, slug: "Alpha".into(), name: "tenant seven".into() };
+        let second = TenantTarget { id: 3, tenant: 8, slug: "alpha".into(), name: "tenant eight".into() };
+        session.add(&first);
+        session.add(&second);
+        let owners = [
+            tenant_owner(0, 7, "stored"), tenant_owner(1, 7, "ALPHA"),
+            tenant_owner(2, 8, "ALPHA"), tenant_owner(3, 9, "ALPHA"),
+        ];
+        assert_eq!(ok(session.load_many(&cx, &owners, |owner| &owner.target).await), 3);
+        assert_eq!(owners[0].target.get().unwrap().name, "uncommitted");
+        assert_eq!(owners[1].target.get(), Some(&first));
+        assert_eq!(owners[2].target.get(), Some(&second));
+        assert!(owners[3].target.is_loaded() && owners[3].target.get().is_none());
+        assert_eq!(session.pending_new_count(), 2);
+        assert_eq!(ok(session.connection().query(&cx, "SELECT id FROM tenant_targets", &[]).await).len(), 1);
+
+        let mixed = Lazy::<TenantTarget>::from_fk_columns(
+            Value::Array(vec![Value::from("7"), Value::from("ALPHA")]), &["tenant", "slug"],
+        );
+        assert!(matches!(session.load_lazy(&mixed, &cx).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("mixed parameter domains")));
+        assert!(!mixed.is_loaded());
+        ok(session.rollback(&cx).await);
+        assert_eq!(ok(session.get::<TenantTarget>(&cx, 1_i64).await), Some(baseline.clone()));
+        assert_eq!(session.pending_new_count(), 0);
+
+        let mut moved = baseline.clone();
+        moved.slug = "Moved".into();
+        session.mark_dirty(&moved);
+        let moved_owner = tenant_owner(4, 7, "moved");
+        assert!(ok(session.load_lazy(&moved_owner.target, &cx).await));
+        assert_eq!(moved_owner.target.get(), Some(&moved));
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(ok(session.connection().query(&cx, "SELECT slug FROM tenant_targets", &[]).await)[0].get_named::<String>("slug").unwrap(), "stored");
+        ok(session.rollback(&cx).await);
+
+        let pending = TenantTarget { id: 4, tenant: 7, slug: "NewName".into(), name: "pending".into() };
+        session.add(&pending);
+        let owners: Vec<_> = (0..1001_i64).map(|index| {
+            tenant_owner(index, 7, &if index == 1000 { "NEWNAME".into() } else { format!("missing-{index}") })
+        }).collect();
+        assert_eq!(ok(session.load_many(&cx, &owners, |owner| &owner.target).await), 1);
+        assert!(owners[..1000].iter().all(|owner| owner.target.is_loaded() && owner.target.get().is_none()));
+        assert_eq!(owners[1000].target.get(), Some(&pending));
+        assert_eq!(session.pending_new_count(), 1);
+        assert!(!session.in_transaction(), "bounded reads must not flush or begin a write transaction");
+
+        session.add(&TenantTarget { id: 5, slug: "newname".into(), ..pending });
+        let ambiguous = [tenant_owner(0, 7, "stored"), tenant_owner(1, 7, "NEWNAME")];
+        let tracked = session.tracked_count();
+        assert!(matches!(session.load_many(&cx, &ambiguous, |owner| &owner.target).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("ambiguous to-one relationship")));
+        assert!(ambiguous.iter().all(|owner| !owner.target.is_loaded()));
+        assert_eq!(session.tracked_count(), tracked);
+        assert_eq!(session.pending_new_count(), 2);
+        assert_eq!(ok(session.connection().query(&cx, "SELECT id FROM tenant_targets", &[]).await).len(), 1);
     });
 }

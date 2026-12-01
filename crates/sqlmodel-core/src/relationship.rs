@@ -1716,10 +1716,11 @@ mod tests {
         const PRIMARY_KEY: &'static [&'static str] = &["id"];
 
         fn fields() -> &'static [FieldInfo] {
-            &[
+            static FIELDS: &[FieldInfo] = &[
                 FieldInfo::new("id", "id", crate::SqlType::BigInt).primary_key(true),
                 FieldInfo::new("name", "name", crate::SqlType::Text).unique(true),
-            ]
+            ];
+            FIELDS
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {
@@ -1753,11 +1754,12 @@ mod tests {
         const PRIMARY_KEY: &'static [&'static str] = &["tenant", "number"];
 
         fn fields() -> &'static [FieldInfo] {
-            &[
+            static FIELDS: &[FieldInfo] = &[
                 FieldInfo::new("tenant", "tenant", crate::SqlType::BigInt).primary_key(true),
                 FieldInfo::new("number", "number", crate::SqlType::BigInt).primary_key(true),
                 FieldInfo::new("external_id", "external_id", crate::SqlType::Text),
-            ]
+            ];
+            FIELDS
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {

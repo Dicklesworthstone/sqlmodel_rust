@@ -147,15 +147,20 @@ alternate keys; implement `get_by_lookup` to resolve them explicitly.
 Pending inserts, edits, key moves and deletes are reflected in these lookups
 without changing their unit-of-work state. Within one statement, stored rows
 establish whether local keys compare equal under the database's collation when
-their bound parameter types are compatible. When an unflushed key and a
-requested key have no stored representative, an exact value match still works;
-a distinct integer or UUID component can also rule out a tuple match. Other
-unproven comparisons return a flush-first error instead of guessing string
-collation or SQL value coercions. Comparisons that would require evidence from
-different batch statements also need a flush, because those statements can
-observe different versions of the same row. Flush the pending changes (or enable
-autoflush) before retrying that lookup. A failed batch leaves every unloaded
-relationship cache untouched and publishes no fetched identities.
+their bound parameter types are compatible. For declared TEXT/VARCHAR keys,
+optionally combined with integer columns, the Session can also compare pending
+text/integer values directly in bounded database reads. This supports lookups
+such as `(tenant_id, slug)`, including case-insensitive aliases, before the row
+is inserted or its key change is flushed. These reads preserve column collation,
+do not start a write transaction, and stage all results before updating caches.
+
+An exact value match still works without a stored representative; a distinct
+integer or UUID component can also rule out a tuple match. Mixed parameter
+domains, custom SQL type overrides, CHAR, floating-point, decimal and array
+keys retain the conservative path: when native equality cannot be established,
+flush the pending changes (or enable autoflush) before retrying. A failed or
+cancelled batch leaves every unloaded relationship cache untouched and
+publishes no fetched identities.
 
 The explicit `Session::load_many_to_many_pk` and `flush_related_many_pk`
 methods accept complete parent tuples for composite link-table operations.

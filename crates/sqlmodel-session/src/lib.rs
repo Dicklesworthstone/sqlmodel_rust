@@ -1032,6 +1032,194 @@ fn relationship_keys_share_parameter_domains(left: &Value, right: &Value) -> boo
     }
 }
 
+/// Typed derived tables preserve text collation, but do not reliably reproduce
+/// SQLite numeric affinity or arbitrary SQL casts. Only these concrete domains
+/// can compare pending values without a stored equality-class representative.
+fn relationship_pending_comparison_supported<M: Model>(columns: &[&str], keys: &[Value]) -> bool {
+    use sqlmodel_core::SqlType;
+
+    if keys.is_empty() {
+        return false;
+    }
+    let parent = M::inheritance()
+        .parent_fields_fn
+        .map_or(&[][..], |fields| fields());
+    let mut has_text = false;
+    for (index, column) in columns.iter().enumerate() {
+        let Some(field) = M::fields()
+            .iter()
+            .chain(parent)
+            .find(|field| field.column_name == *column)
+        else {
+            return false;
+        };
+        if field.sql_type_override.is_some() {
+            return false;
+        }
+        let text = matches!(field.sql_type, SqlType::Text | SqlType::VarChar(_));
+        let integer = matches!(
+            field.sql_type,
+            SqlType::TinyInt | SqlType::SmallInt | SqlType::Integer | SqlType::BigInt
+        );
+        if !text && !integer {
+            return false;
+        }
+        has_text |= text;
+        for key in keys {
+            let value = if columns.len() == 1 {
+                key
+            } else if let Value::Array(values) = key {
+                let Some(value) = values.get(index).filter(|_| values.len() == columns.len())
+                else {
+                    return false;
+                };
+                value
+            } else {
+                return false;
+            };
+            if !(text && matches!(value, Value::Text(_))
+                || integer
+                    && matches!(
+                        value,
+                        Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
+                    ))
+            {
+                return false;
+            }
+        }
+    }
+    has_text
+}
+
+/// Compare concrete text/integer tuples using the mapped column collations.
+/// Zero-row catalog projections establish each derived column's native type;
+/// unsupported coercion domains are excluded by the caller before dispatch.
+#[allow(clippy::result_large_err)]
+fn build_pending_relationship_comparison(
+    dialect: sqlmodel_core::Dialect,
+    table_name: &str,
+    columns: &[&str],
+    requests: &[(usize, &Value)],
+    probes: &[(usize, &Value)],
+    inherited: Option<&InheritedRelationshipSource>,
+) -> Result<(String, Vec<Value>), Error> {
+    if columns.is_empty()
+        || requests.is_empty()
+        || probes.is_empty()
+        || requests.len() > 499
+        || probes.len() > 499
+    {
+        return Err(Error::Custom(
+            "pending relationship comparison requires complete batches of at most 499 tuples"
+                .into(),
+        ));
+    }
+    let related = dialect.quote_identifier("__sqlmodel_related");
+    let (source, columns, source_params) = if let Some(source) = inherited {
+        (
+            source.from.clone(),
+            columns
+                .iter()
+                .map(|column| source.column(column))
+                .collect::<Result<Vec<_>, _>>()?,
+            source.params.clone(),
+        )
+    } else {
+        (
+            format!("{} AS {related}", dialect.quote_table(table_name)),
+            columns
+                .iter()
+                .map(|column| format!("{related}.{}", dialect.quote_identifier(column)))
+                .collect(),
+            Vec::new(),
+        )
+    };
+    let slot = dialect.quote_identifier("lookup_index");
+    let aliases: Vec<_> = (0..columns.len())
+        .map(|index| dialect.quote_identifier(&format!("lookup_key_{index}")))
+        .collect();
+    let mut params = Vec::new();
+    let mut relations = Vec::new();
+    for tuples in [probes, requests] {
+        if dialect == sqlmodel_core::Dialect::Mysql || params.is_empty() {
+            // Numbered source bindings can be reused; MySQL needs the second
+            // seed's bindings after the first relation's tuple parameters.
+            params.extend(source_params.iter().cloned());
+        }
+        let mut seed = vec![format!("-1 AS {slot}")];
+        seed.extend(
+            columns
+                .iter()
+                .zip(&aliases)
+                .map(|(column, alias)| format!("{column} AS {alias}")),
+        );
+        let mut arms = vec![format!(
+            "SELECT {} FROM {source} WHERE 1 = 0",
+            seed.join(", ")
+        )];
+        for (index, key) in tuples {
+            let index = i64::try_from(*index)
+                .map_err(|_| Error::Custom("relationship lookup index is out of range".into()))?;
+            let values = if columns.len() == 1 {
+                std::slice::from_ref(*key)
+            } else if let Value::Array(values) = key {
+                values.as_slice()
+            } else {
+                return Err(Error::Custom(
+                    "pending relationship comparison requires complete tuples".into(),
+                ));
+            };
+            if values.len() != columns.len()
+                || values
+                    .iter()
+                    .any(|value| matches!(value, Value::Null | Value::Default))
+            {
+                return Err(Error::Custom(
+                    "pending relationship comparison tuple has the wrong arity".into(),
+                ));
+            }
+            let mut projection = vec![format!("{index} AS {slot}")];
+            for (value, alias) in values.iter().zip(&aliases) {
+                params.push(value.clone());
+                projection.push(format!("{} AS {alias}", dialect.placeholder(params.len())));
+            }
+            arms.push(format!("SELECT {}", projection.join(", ")));
+        }
+        relations.push(arms.join(" UNION ALL "));
+    }
+    let local = dialect.quote_identifier("__sqlmodel_pending");
+    let requested = dialect.quote_identifier("__sqlmodel_requested");
+    let predicate = aliases
+        .iter()
+        .map(|column| format!("{local}.{column} = {requested}.{column}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    Ok((
+        format!(
+            "SELECT {requested}.{slot} AS {}, {local}.{slot} AS {} FROM ({}) AS {local} JOIN ({}) AS {requested} ON {predicate}",
+            dialect.quote_identifier("__sqlmodel_request_index"),
+            dialect.quote_identifier("__sqlmodel_probe_index"),
+            relations[0],
+            relations[1],
+        ),
+        params,
+    ))
+}
+
+#[derive(Default)]
+struct PendingRelationshipComparisons {
+    requested_count: usize,
+    probes: HashSet<usize>,
+    matching: HashMap<usize, usize>,
+}
+
+impl PendingRelationshipComparisons {
+    fn matches(&self, request: usize, probe: usize) -> Option<bool> {
+        (request < self.requested_count && self.probes.contains(&probe))
+            .then(|| self.matching.get(&request) == Some(&probe))
+    }
+}
+
 /// A differing integer/UUID component proves two complete tuples cannot alias.
 /// Other SQL domains may coerce, round, pad or collate unequal Rust values, so
 /// only the database can establish their equality when no exact match exists.
@@ -5503,6 +5691,7 @@ impl<C: Connection> Session<C> {
             keys: CollectionBatchKeys,
             requested_count: usize,
             statement_capacity: usize,
+            native_pending_comparison: bool,
         }
         let mut groups: Vec<Group> = Vec::new();
         let mut requests = Vec::with_capacity(lookups.len());
@@ -5516,6 +5705,7 @@ impl<C: Connection> Session<C> {
                         keys: CollectionBatchKeys::default(),
                         requested_count: 0,
                         statement_capacity: 0,
+                        native_pending_comparison: false,
                     });
                     groups.len() - 1
                 });
@@ -5597,6 +5787,10 @@ impl<C: Connection> Session<C> {
             }
             pending.insert(*key, (local.clone(), probes));
         }
+        for group in &mut groups {
+            group.native_pending_comparison =
+                relationship_pending_comparison_supported::<T>(group.columns, &group.keys.values);
+        }
 
         // A request and local probe can use a native equality witness only in
         // the same SQL statement and parameter domain. Across READ COMMITTED
@@ -5622,7 +5816,9 @@ impl<C: Connection> Session<C> {
                         &group.keys.values[probe],
                     ) {
                         Some("mixed parameter domains")
-                    } else if index / group.statement_capacity != probe / group.statement_capacity {
+                    } else if index / group.statement_capacity != probe / group.statement_capacity
+                        && !group.native_pending_comparison
+                    {
                         Some("separate database statements")
                     } else {
                         None
@@ -5714,6 +5910,54 @@ impl<C: Connection> Session<C> {
             }
         }
 
+        // Same-statement stored rows remain equality witnesses. Compare local
+        // text/integer tuples directly only when no representative exists or
+        // request/probe statements could have observed different row versions.
+        let mut comparisons: Vec<PendingRelationshipComparisons> = groups
+            .iter()
+            .map(|_| PendingRelationshipComparisons::default())
+            .collect();
+        for (index, group) in groups.iter().enumerate() {
+            if !group.native_pending_comparison {
+                continue;
+            }
+            let probes: HashSet<_> = pending
+                .values()
+                .filter_map(|(_, probes)| probes[index])
+                .collect();
+            let needs_comparison = probes.iter().any(|probe| {
+                (0..group.requested_count).any(|request| {
+                    request != *probe
+                        && !relationship_keys_provably_distinct::<T>(
+                            group.columns,
+                            &group.keys.values[request],
+                            &group.keys.values[*probe],
+                        )
+                        && (request / group.statement_capacity != probe / group.statement_capacity
+                            || database_matches[index][request].is_empty()
+                                && database_matches[index][*probe].is_empty())
+                })
+            });
+            if needs_comparison {
+                comparisons[index].requested_count = group.requested_count;
+                comparisons[index].probes = probes;
+                comparisons[index] = match self
+                    .compare_pending_relationship_keys(
+                        cx,
+                        T::TABLE_NAME,
+                        group.columns,
+                        &group.keys.values,
+                        inherited.as_ref(),
+                        std::mem::take(&mut comparisons[index]),
+                    )
+                    .await
+                {
+                    Outcome::Ok(comparison) => comparison,
+                    failure => return failure.map(|_| Vec::new()),
+                };
+            }
+        }
+
         let mut matches: Vec<Vec<Option<ObjectKey>>> = groups
             .iter()
             .map(|group| vec![None; group.requested_count])
@@ -5736,14 +5980,18 @@ impl<C: Connection> Session<C> {
                     continue;
                 };
                 let group = &groups[group_index];
-                if (probe != index
-                    && relationship_keys_provably_distinct::<T>(
-                        group.columns,
-                        &group.keys.values[index],
-                        &group.keys.values[probe],
-                    ))
-                    || !database_matches[group_index][probe].contains(&key)
-                {
+                let current_matches = comparisons[group_index]
+                    .matches(index, probe)
+                    .unwrap_or_else(|| {
+                        !(probe != index
+                            && relationship_keys_provably_distinct::<T>(
+                                group.columns,
+                                &group.keys.values[index],
+                                &group.keys.values[probe],
+                            ))
+                            && database_matches[group_index][probe].contains(&key)
+                    });
+                if !current_matches {
                     continue;
                 }
                 (local.clone(), false)
@@ -5781,7 +6029,14 @@ impl<C: Connection> Session<C> {
                         continue;
                     }
                     let requested_matches = &database_matches[group_index][index];
-                    if probe != index && requested_matches.is_disjoint(probe_matches) {
+                    let compared = comparisons[group_index].matches(index, probe);
+                    if compared == Some(false) {
+                        continue;
+                    }
+                    if compared.is_none()
+                        && probe != index
+                        && requested_matches.is_disjoint(probe_matches)
+                    {
                         if !requested_matches.is_empty() || !probe_matches.is_empty() {
                             continue;
                         }
@@ -5822,6 +6077,93 @@ impl<C: Connection> Session<C> {
             }
         }
         Outcome::Ok(results)
+    }
+
+    /// Stage every native comparison before the caller publishes row refreshes.
+    async fn compare_pending_relationship_keys(
+        &mut self,
+        cx: &Cx,
+        table: &str,
+        columns: &[&str],
+        keys: &[Value],
+        inherited: Option<&InheritedRelationshipSource>,
+        mut comparisons: PendingRelationshipComparisons,
+    ) -> Outcome<PendingRelationshipComparisons, Error> {
+        let dialect = self.connection.dialect();
+        let reserved = inherited.map_or(0, |source| source.params.len());
+        let reserved = if dialect == sqlmodel_core::Dialect::Mysql {
+            reserved.saturating_mul(2)
+        } else {
+            reserved
+        };
+        let capacity = match relationship_batch_capacity(
+            dialect,
+            columns.len().saturating_mul(2),
+            reserved,
+            499,
+        ) {
+            Ok(capacity) => capacity,
+            Err(error) => return Outcome::Err(error),
+        };
+        let mut probe_indices: Vec<_> = comparisons.probes.iter().copied().collect();
+        probe_indices.sort_unstable();
+        let requests: Vec<_> = (0..comparisons.requested_count)
+            .map(|index| (index, &keys[index]))
+            .collect();
+        let probes: Vec<_> = probe_indices
+            .iter()
+            .map(|index| (*index, &keys[*index]))
+            .collect();
+        for requests in requests.chunks(capacity) {
+            for probes in probes.chunks(capacity) {
+                let (sql, params) = match build_pending_relationship_comparison(
+                    dialect, table, columns, requests, probes, inherited,
+                ) {
+                    Ok(statement) => statement,
+                    Err(error) => return Outcome::Err(error),
+                };
+                let ready = enforce_budget(cx);
+                if !matches!(ready, Outcome::Ok(())) {
+                    return ready.map(|()| comparisons);
+                }
+                let rows = match self.connection.query(cx, &sql, &params).await {
+                    Outcome::Ok(rows) => rows,
+                    failure => return failure.map(|_| comparisons),
+                };
+                for row in rows {
+                    let request = match row.get_named::<i64>("__sqlmodel_request_index") {
+                        Ok(index) => match usize::try_from(index) {
+                            Ok(index) if requests.iter().any(|(request, _)| *request == index) => {
+                                index
+                            }
+                            _ => return Outcome::Err(Error::Custom(
+                                "pending relationship comparison returned an invalid request index"
+                                    .into(),
+                            )),
+                        },
+                        Err(error) => return Outcome::Err(error),
+                    };
+                    let probe = match row.get_named::<i64>("__sqlmodel_probe_index") {
+                        Ok(index) => match usize::try_from(index) {
+                            Ok(index) if probes.iter().any(|(probe, _)| *probe == index) => index,
+                            _ => return Outcome::Err(Error::Custom(
+                                "pending relationship comparison returned an invalid probe index"
+                                    .into(),
+                            )),
+                        },
+                        Err(error) => return Outcome::Err(error),
+                    };
+                    if let Some(previous) = comparisons.matching.insert(request, probe)
+                        && previous != probe
+                    {
+                        return Outcome::Err(Error::Custom(format!(
+                            "ambiguous to-one relationship to {table} through {columns:?}: multiple pending keys match the same lookup"
+                        )));
+                    }
+                }
+            }
+        }
+        Outcome::Ok(comparisons)
     }
 
     /// Publish a fully validated database child without losing its insertion
@@ -7415,12 +7757,13 @@ mod tests {
         const PRIMARY_KEY: &'static [&'static str] = &["id"];
 
         fn fields() -> &'static [sqlmodel_core::FieldInfo] {
-            &[
+            static FIELDS: &[sqlmodel_core::FieldInfo] = &[
                 sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
                     .primary_key(true),
                 sqlmodel_core::FieldInfo::new("name", "name", sqlmodel_core::SqlType::Text)
                     .unique(true),
-            ]
+            ];
+            FIELDS
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {
@@ -9756,10 +10099,11 @@ mod tests {
 
     fn inherited_batch_parent_fields() -> &'static [sqlmodel_core::FieldInfo] {
         use sqlmodel_core::{FieldInfo, SqlType};
-        &[
+        static FIELDS: &[FieldInfo] = &[
             FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
             FieldInfo::new("team_id", "team_id", SqlType::BigInt),
-        ]
+        ];
+        FIELDS
     }
 
     impl<const JOINED: bool> Model for InheritedBatchTarget<JOINED> {
@@ -9782,16 +10126,18 @@ mod tests {
         fn fields() -> &'static [sqlmodel_core::FieldInfo] {
             use sqlmodel_core::{FieldInfo, SqlType};
             if JOINED {
-                &[
+                static FIELDS: &[FieldInfo] = &[
                     FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
                     FieldInfo::new("detail", "detail", SqlType::Text),
-                ]
+                ];
+                FIELDS
             } else {
-                &[
+                static FIELDS: &[FieldInfo] = &[
                     FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
                     FieldInfo::new("team_id", "team_id", SqlType::BigInt),
                     FieldInfo::new("detail", "detail", SqlType::Text),
-                ]
+                ];
+                FIELDS
             }
         }
 
@@ -10490,6 +10836,16 @@ mod tests {
         )
     }
 
+    fn pending_relationship_comparison_row(request: i64, probe: i64) -> Row {
+        Row::new(
+            vec![
+                "__sqlmodel_request_index".into(),
+                "__sqlmodel_probe_index".into(),
+            ],
+            vec![Value::BigInt(request), Value::BigInt(probe)],
+        )
+    }
+
     fn alternate_composite_row(tenant: i64, id: i64, name: &str, index: i64) -> Row {
         Row::new(
             vec![
@@ -10786,23 +11142,30 @@ mod tests {
     }
 
     #[test]
-    fn pending_relationship_aliases_do_not_compare_versions_across_batch_statements() {
+    fn pending_relationship_aliases_compare_values_across_batch_statements() {
         let rt = RuntimeBuilder::current_thread().build().unwrap();
         let cx = Cx::for_testing();
         let state = Arc::new(Mutex::new(MockState::default()));
         let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
         rt.block_on(async {
-            state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![alternate_team_row(1, "before", 0)]));
+            state.lock().unwrap().query_outcome =
+                Some(Outcome::Ok(vec![alternate_team_row(1, "before", 0)]));
             let mut local = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
             local.name = "after".into();
             session.mark_dirty(&local);
-            let owners: Vec<_> = (0..500).map(|index| LazyBatchOwner {
-                id: index,
-                target: Lazy::<Team>::from_fk_columns(
-                    if index == 0 { "before".into() } else { format!("missing-{index}") },
-                    &["name"],
-                ),
-            }).collect();
+            let owners: Vec<_> = (0..500)
+                .map(|index| LazyBatchOwner {
+                    id: index,
+                    target: Lazy::<Team>::from_fk_columns(
+                        if index == 0 {
+                            "before".into()
+                        } else {
+                            format!("missing-{index}")
+                        },
+                        &["name"],
+                    ),
+                })
+                .collect();
             // The appended local probe is key 501, in a second statement.
             // A concurrent rename could return the same stored PK at "before"
             // in the first SELECT and "after" in the second. That must never
@@ -10810,13 +11173,27 @@ mod tests {
             state.lock().unwrap().query_outcomes.extend([
                 Outcome::Ok(vec![alternate_team_row(1, "before", 0)]),
                 Outcome::Ok(vec![alternate_team_row(1, "after", 500)]),
+                Outcome::Ok(Vec::new()),
+                Outcome::Ok(Vec::new()),
             ]);
-            assert!(matches!(session.load_many(&cx, &owners, |owner| &owner.target).await,
-                Outcome::Err(Error::Custom(message)) if message.contains("separate database statements")
-                    && message.contains("flush pending changes before loading")));
-            assert!(owners.iter().all(|owner| !owner.target.is_loaded()));
-            assert_eq!(state.lock().unwrap().query_calls, 1, "reject unprovable correlation before SELECTs");
-            assert_eq!(session.tracked::<Team>(&ObjectKey::from_model(&local)), Some(local));
+            assert_eq!(
+                unwrap_outcome(session.load_many(&cx, &owners, |owner| &owner.target).await),
+                0
+            );
+            assert!(
+                owners
+                    .iter()
+                    .all(|owner| owner.target.is_loaded() && owner.target.get().is_none())
+            );
+            assert_eq!(
+                state.lock().unwrap().query_calls,
+                5,
+                "compare the current tuple rather than correlate row versions"
+            );
+            assert_eq!(
+                session.tracked::<Team>(&ObjectKey::from_model(&local)),
+                Some(local)
+            );
             assert_eq!(session.tracked_count(), 1);
             assert_eq!(session.pending_dirty_count(), 1);
             assert!(session.rollback_snapshots.is_empty());
@@ -10970,7 +11347,7 @@ mod tests {
             "case_edit",
             "new_collision",
             "moved_collision",
-            "unproven",
+            "new_native_match",
             "exact_new",
             "probe_only",
         ] {
@@ -11011,14 +11388,15 @@ mod tests {
                     rows.push(alternate_team_row(23, "alpha", 2));
                 }
                 state.lock().unwrap().query_outcome = Some(Outcome::Ok(rows));
+                if case == "new_native_match" {
+                    state.lock().unwrap().query_outcomes.push_back(Outcome::Ok(vec![
+                        pending_relationship_comparison_row(1, 2),
+                    ]));
+                }
                 let before = session.tracked_count();
                 let outcome = session.load_many(&cx, &owners, |owner| &owner.target).await;
-                if matches!(case, "new_collision" | "moved_collision" | "unproven") {
-                    let expected = if case == "unproven" {
-                        "flush pending changes before loading"
-                    } else {
-                        "ambiguous to-one relationship"
-                    };
+                if matches!(case, "new_collision" | "moved_collision") {
+                    let expected = "ambiguous to-one relationship";
                     assert!(matches!(outcome, Outcome::Err(Error::Custom(message)) if message.contains(expected)), "{case}");
                     assert!(owners.iter().all(|owner| !owner.target.is_loaded()));
                     assert_eq!(session.tracked::<Team>(&ObjectKey::from_model(&baseline)), Some(baseline));
@@ -11061,6 +11439,346 @@ mod tests {
             &Value::from("alpha"),
             &Value::from("ALPHA"),
         ));
+    }
+
+    #[derive(Debug, Clone)]
+    struct PendingComparisonMetadata;
+
+    impl Model for PendingComparisonMetadata {
+        const TABLE_NAME: &'static str = "pending_comparison_metadata";
+        const PRIMARY_KEY: &'static [&'static str] = &["tenant"];
+
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            use sqlmodel_core::{FieldInfo, SqlType};
+            static FIELDS: std::sync::OnceLock<Vec<FieldInfo>> = std::sync::OnceLock::new();
+            FIELDS.get_or_init(|| {
+                vec![
+                    FieldInfo::new("tenant", "tenant", SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("code", "code", SqlType::VarChar(64)),
+                    FieldInfo::new("text", "text", SqlType::Text),
+                    FieldInfo::new("padded", "padded", SqlType::Char(64)),
+                    FieldInfo::new("floating", "floating", SqlType::Double),
+                    FieldInfo::new(
+                        "decimal",
+                        "decimal",
+                        SqlType::Decimal {
+                            precision: 20,
+                            scale: 2,
+                        },
+                    ),
+                    FieldInfo::new("array", "array", SqlType::Array(Box::new(SqlType::Text))),
+                    FieldInfo::new("custom", "custom", SqlType::Custom("CITEXT")),
+                    FieldInfo::new("override", "override", SqlType::Text)
+                        .sql_type_override("VARCHAR(64)"),
+                ]
+            })
+        }
+
+        fn to_row(&self) -> ModelRow {
+            Vec::new()
+        }
+        fn from_row(_row: &Row) -> Result<Self, Error> {
+            Ok(Self)
+        }
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![Value::BigInt(1)]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn pending_native_comparison_accepts_only_text_and_exact_integer_domains() {
+        assert!(relationship_pending_comparison_supported::<
+            PendingComparisonMetadata,
+        >(
+            &["text"], &[Value::from("alpha"), Value::from("ALPHA")],
+        ));
+        assert!(relationship_pending_comparison_supported::<
+            PendingComparisonMetadata,
+        >(
+            &["tenant", "code"],
+            &[
+                Value::Array(vec![Value::Int(7), Value::from("alpha")]),
+                Value::Array(vec![Value::BigInt(7), Value::from("ALPHA")]),
+            ],
+        ));
+        for column in [
+            "padded", "floating", "decimal", "array", "custom", "override", "missing",
+        ] {
+            assert!(
+                !relationship_pending_comparison_supported::<PendingComparisonMetadata>(
+                    &[column],
+                    &[Value::from("alpha")],
+                ),
+                "{column}"
+            );
+        }
+        for invalid in [
+            Value::from("7"),
+            Value::Double(7.0),
+            Value::Bool(true),
+            Value::Null,
+            Value::Default,
+        ] {
+            assert!(!relationship_pending_comparison_supported::<
+                PendingComparisonMetadata,
+            >(
+                &["tenant", "code"],
+                &[Value::Array(vec![invalid, Value::from("alpha")])],
+            ));
+        }
+        for invalid in [
+            Value::BigInt(7),
+            Value::Array(vec![Value::from("alpha")]),
+            Value::Null,
+        ] {
+            assert!(!relationship_pending_comparison_supported::<
+                PendingComparisonMetadata,
+            >(&["code"], &[invalid],));
+        }
+        assert!(!relationship_pending_comparison_supported::<
+            PendingComparisonMetadata,
+        >(&["code"], &[]));
+    }
+
+    #[test]
+    fn pending_native_comparison_sql_retains_typed_seeds_and_inherited_binding_order() {
+        let requested = Value::from("alpha");
+        let probe = Value::from("ALPHA");
+        for dialect in [
+            sqlmodel_core::Dialect::Sqlite,
+            sqlmodel_core::Dialect::Postgres,
+            sqlmodel_core::Dialect::Mysql,
+        ] {
+            let source =
+                InheritedRelationshipSource::for_model::<InheritedBatchTarget<false>>(dialect)
+                    .unwrap()
+                    .unwrap();
+            let (sql, params) = build_pending_relationship_comparison(
+                dialect,
+                "inherited_children",
+                &["detail"],
+                &[(3, &requested)],
+                &[(8, &probe)],
+                Some(&source),
+            )
+            .unwrap();
+            let expected = if dialect == sqlmodel_core::Dialect::Mysql {
+                vec![
+                    Value::from("wanted"),
+                    probe.clone(),
+                    Value::from("wanted"),
+                    requested.clone(),
+                ]
+            } else {
+                vec![Value::from("wanted"), probe.clone(), requested.clone()]
+            };
+            assert_eq!(params, expected, "{dialect:?}: {sql}");
+            assert_eq!(sql.matches("WHERE 1 = 0").count(), 2, "{sql}");
+            assert!(
+                sql.contains("SELECT 8 AS") && sql.contains("SELECT 3 AS"),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "{}.{} = {}.{}",
+                    dialect.quote_identifier("__sqlmodel_pending"),
+                    dialect.quote_identifier("lookup_key_0"),
+                    dialect.quote_identifier("__sqlmodel_requested"),
+                    dialect.quote_identifier("lookup_key_0"),
+                )),
+                "{sql}"
+            );
+            let source =
+                InheritedRelationshipSource::for_model::<InheritedBatchTarget<true>>(dialect)
+                    .unwrap()
+                    .unwrap();
+            let requested = Value::Array(vec![Value::Int(7), requested.clone()]);
+            let probe = Value::Array(vec![Value::BigInt(7), probe.clone()]);
+            let (sql, params) = build_pending_relationship_comparison(
+                dialect,
+                "inherited_children",
+                &["team_id", "detail"],
+                &[(3, &requested)],
+                &[(8, &probe)],
+                Some(&source),
+            )
+            .unwrap();
+            assert_eq!(
+                params,
+                [
+                    Value::BigInt(7),
+                    Value::from("ALPHA"),
+                    Value::Int(7),
+                    Value::from("alpha")
+                ]
+            );
+            assert!(
+                sql.contains(&dialect.quote_identifier("inherited_parents__team_id")),
+                "{sql}"
+            );
+            assert_eq!(sql.matches("INNER JOIN").count(), 2, "{sql}");
+        }
+        let dialect = sqlmodel_core::Dialect::Sqlite;
+        assert!(
+            build_pending_relationship_comparison(
+                dialect,
+                "teams",
+                &["name"],
+                &[],
+                &[(8, &probe)],
+                None
+            )
+            .is_err()
+        );
+        let too_many: Vec<_> = (0..500).map(|index| (index, &requested)).collect();
+        assert!(
+            build_pending_relationship_comparison(
+                dialect,
+                "teams",
+                &["name"],
+                &too_many,
+                &[(8, &probe)],
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pending_native_comparison_failures_preserve_every_cache_and_refresh_snapshot() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for terminal in [
+            RetryTerminal::Error,
+            RetryTerminal::Cancelled,
+            RetryTerminal::Panicked,
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                state.lock().unwrap().query_outcome =
+                    Some(Outcome::Ok(vec![alternate_team_row(70, "baseline", 0)]));
+                let baseline = unwrap_outcome(session.get::<Team>(&cx, 70_i64).await).unwrap();
+                unwrap_outcome(session.begin(&cx).await);
+                let local = Team {
+                    id: None,
+                    name: "ALPHA".into(),
+                };
+                session.add(&local);
+                let owners: Vec<_> = (0..1001_i64)
+                    .map(|index| LazyBatchOwner {
+                        id: index,
+                        target: Lazy::<Team>::from_fk_columns(
+                            if index == 0 {
+                                "prefix".into()
+                            } else if index == 1000 {
+                                "alpha".into()
+                            } else {
+                                format!("missing-{index}")
+                            },
+                            &["name"],
+                        ),
+                    })
+                    .collect();
+                state.lock().unwrap().query_outcomes.extend([
+                    Outcome::Ok(vec![alternate_team_row(70, "prefix", 0)]),
+                    Outcome::Ok(Vec::new()),
+                    Outcome::Ok(Vec::new()),
+                    Outcome::Ok(Vec::new()),
+                    retry_terminal(terminal, "pending comparison interrupted"),
+                ]);
+                assert_retry_terminal(
+                    session.load_many(&cx, &owners, |owner| &owner.target).await,
+                    terminal,
+                    "pending comparison interrupted",
+                );
+                assert!(owners.iter().all(|owner| !owner.target.is_loaded()));
+                assert_eq!(
+                    session.tracked::<Team>(&ObjectKey::from_model(&baseline)),
+                    Some(baseline.clone())
+                );
+                assert_eq!(session.tracked_count(), 2);
+                assert_eq!(session.pending_new_count(), 1);
+                assert!(session.rollback_snapshots.is_empty());
+                state.lock().unwrap().query_outcomes.extend([
+                    Outcome::Ok(vec![alternate_team_row(70, "prefix", 0)]),
+                    Outcome::Ok(Vec::new()),
+                    Outcome::Ok(Vec::new()),
+                    Outcome::Ok(Vec::new()),
+                    Outcome::Ok(Vec::new()),
+                    Outcome::Ok(vec![pending_relationship_comparison_row(1000, 1001)]),
+                ]);
+                assert_eq!(
+                    unwrap_outcome(session.load_many(&cx, &owners, |owner| &owner.target).await),
+                    2
+                );
+                assert_eq!(owners[1000].target.get(), Some(&local));
+                assert_eq!(session.pending_new_count(), 1);
+                assert_eq!(session.rollback_snapshots.len(), 1);
+                let guard = state.lock().unwrap();
+                let comparisons: Vec<_> = guard
+                    .queried
+                    .iter()
+                    .filter(|(sql, _)| sql.contains("__sqlmodel_probe_index"))
+                    .collect();
+                assert_eq!(comparisons.len(), 5);
+                assert!(
+                    comparisons.iter().all(|(sql, params)| params.len() <= 500
+                        && sql.matches("UNION ALL").count() <= 500)
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn pending_native_comparisons_reject_invalid_or_ambiguous_result_indices() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for rows in [
+            vec![pending_relationship_comparison_row(-1, 2)],
+            vec![pending_relationship_comparison_row(2, 2)],
+            vec![pending_relationship_comparison_row(0, -1)],
+            vec![pending_relationship_comparison_row(0, 4)],
+            vec![Row::new(
+                vec!["__sqlmodel_request_index".into()],
+                vec![Value::BigInt(0)],
+            )],
+            vec![
+                pending_relationship_comparison_row(1, 2),
+                pending_relationship_comparison_row(1, 3),
+            ],
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            session.add(&Team {
+                id: Some(8),
+                name: "Alpha".into(),
+            });
+            session.add(&Team {
+                id: Some(9),
+                name: "ALPHA".into(),
+            });
+            let owners = ["prefix", "alpha"].map(|name| LazyBatchOwner {
+                id: 1,
+                target: Lazy::<Team>::from_fk_columns(name, &["name"]),
+            });
+            state.lock().unwrap().query_outcomes.extend([
+                Outcome::Ok(vec![alternate_team_row(70, "prefix", 0)]),
+                Outcome::Ok(rows),
+            ]);
+            assert!(
+                !rt.block_on(session.load_many(&cx, &owners, |owner| &owner.target))
+                    .is_ok()
+            );
+            assert!(owners.iter().all(|owner| !owner.target.is_loaded()));
+            assert_eq!(session.tracked_count(), 2);
+            assert_eq!(session.pending_new_count(), 2);
+            assert!(session.rollback_snapshots.is_empty());
+        }
     }
 
     #[test]

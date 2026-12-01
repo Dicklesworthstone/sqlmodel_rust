@@ -1354,6 +1354,13 @@ impl Scenario for CompositeExpressions {
 
         let nullable_key = || Expr::tuple([Expr::col("tenant_id"), Expr::col("score")]);
         let null_candidate = || Expr::tuple([Expr::lit(1), Expr::null()]);
+        // PostgreSQL needs a type for the bound NULL, while MySQL requires
+        // SIGNED rather than INTEGER as the integer CAST target.
+        let integer_cast = if dialect == Dialect::Mysql {
+            "SIGNED"
+        } else {
+            "INTEGER"
+        };
         for (label, predicate, expected) in [
             (
                 "tuple IN preserves unknown",
@@ -1455,7 +1462,7 @@ impl Scenario for CompositeExpressions {
             ),
             (
                 "all-NULL row checks",
-                Expr::tuple([Expr::col("score"), Expr::null().cast("INTEGER")]).is_null(),
+                Expr::tuple([Expr::col("score"), Expr::null().cast(integer_cast)]).is_null(),
                 vec![
                     Some(false),
                     Some(true),
