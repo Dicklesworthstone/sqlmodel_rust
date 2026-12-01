@@ -1041,6 +1041,463 @@ impl Scenario for Expressions {
     }
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+#[sqlmodel(table = "e2e_expr_composite_records")]
+struct CompositeRecord {
+    #[sqlmodel(primary_key)]
+    tenant_id: i64,
+    #[sqlmodel(primary_key)]
+    record_id: i64,
+    label: String,
+    #[sqlmodel(nullable)]
+    score: Option<i32>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_expr_tuple_limits")]
+struct TupleLimit {
+    #[sqlmodel(primary_key)]
+    tenant_id: i64,
+    minimum: i32,
+}
+
+fn composite_key() -> Expr {
+    Expr::tuple([Expr::col("tenant_id"), Expr::col("record_id")])
+}
+
+fn key_value(tenant: i64, record: i64) -> Expr {
+    Expr::tuple([Expr::lit(tenant), Expr::lit(record)])
+}
+
+async fn composite_ids<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    query: Select<CompositeRecord>,
+    label: &str,
+) -> Vec<(i64, i64)> {
+    expect_outcome(
+        query
+            .order_by(Expr::col("tenant_id").asc())
+            .order_by(Expr::col("record_id").asc())
+            .all(cx, conn)
+            .await,
+        label,
+    )
+    .into_iter()
+    .map(|row| (row.tenant_id, row.record_id))
+    .collect()
+}
+
+struct CompositeExpressions;
+
+impl Scenario for CompositeExpressions {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let records = dialect.quote_table(CompositeRecord::TABLE_NAME);
+        let limits = dialect.quote_table(TupleLimit::TABLE_NAME);
+        for table in [&records, &limits] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                    .await,
+                "drop old tuple fixtures",
+            );
+        }
+        for statement in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<CompositeRecord>()
+            .create_table::<TupleLimit>()
+            .build()
+        {
+            expect_outcome(
+                conn.execute(cx, &statement, &[]).await,
+                "create tuple fixtures",
+            );
+        }
+        for (tenant_id, record_id, label, score) in [
+            (1, 1, "first", Some(10)),
+            (1, 2, "second", None),
+            (2, 1, "third", Some(20)),
+            (2, 2, "fourth", Some(30)),
+            (2, 3, "fifth", None),
+            (3, 1, "sixth", Some(40)),
+        ] {
+            let record = CompositeRecord {
+                tenant_id,
+                record_id,
+                label: label.into(),
+                score,
+            };
+            expect_outcome(
+                insert!(&record).execute(cx, conn).await,
+                "insert tuple record",
+            );
+        }
+        for (tenant_id, minimum) in [(1, 10), (2, 25), (3, 0)] {
+            let limit = TupleLimit { tenant_id, minimum };
+            expect_outcome(
+                insert!(&limit).execute(cx, conn).await,
+                "insert tuple limit",
+            );
+        }
+
+        let all = vec![(1, 1), (1, 2), (2, 1), (2, 2), (2, 3), (3, 1)];
+        for (label, predicate, expected) in [
+            (
+                "complete tuple membership without cross-products",
+                composite_key().in_list(vec![key_value(1, 1), key_value(2, 2), key_value(2, 2)]),
+                vec![(1, 1), (2, 2)],
+            ),
+            (
+                "complete tuple exclusion",
+                composite_key().not_in_list(vec![key_value(1, 1), key_value(2, 2)]),
+                vec![(1, 2), (2, 1), (2, 3), (3, 1)],
+            ),
+            (
+                "tuple equality",
+                composite_key().eq(key_value(2, 1)),
+                vec![(2, 1)],
+            ),
+            (
+                "tuple inequality",
+                composite_key().ne(key_value(2, 1)),
+                vec![(1, 1), (1, 2), (2, 2), (2, 3), (3, 1)],
+            ),
+            (
+                "lexicographic lower bound",
+                composite_key().lt(key_value(2, 2)),
+                vec![(1, 1), (1, 2), (2, 1)],
+            ),
+            (
+                "inclusive lexicographic lower bound",
+                composite_key().le(key_value(2, 2)),
+                vec![(1, 1), (1, 2), (2, 1), (2, 2)],
+            ),
+            (
+                "inclusive lexicographic upper bound",
+                composite_key().ge(key_value(2, 2)),
+                vec![(2, 2), (2, 3), (3, 1)],
+            ),
+            (
+                "empty tuple membership",
+                composite_key().in_list(Vec::<Expr>::new()),
+                vec![],
+            ),
+            (
+                "empty tuple exclusion",
+                composite_key().not_in_list(Vec::<Expr>::new()),
+                all.clone(),
+            ),
+            (
+                "empty membership followed by another comparison",
+                composite_key().in_list(Vec::<Expr>::new()).eq(false),
+                all.clone(),
+            ),
+            (
+                "heterogeneous tuple fields",
+                Expr::tuple([Expr::col("tenant_id"), Expr::col("label")])
+                    .in_list(vec![Expr::tuple([Expr::lit(2), Expr::lit("fourth")])]),
+                vec![(2, 2)],
+            ),
+            (
+                "three-column tuple membership",
+                Expr::tuple([
+                    Expr::col("tenant_id"),
+                    Expr::col("record_id"),
+                    Expr::col("label"),
+                ])
+                .in_list(vec![Expr::tuple([
+                    Expr::lit(2),
+                    Expr::lit(1),
+                    Expr::lit("third"),
+                ])]),
+                vec![(2, 1)],
+            ),
+        ] {
+            assert_eq!(
+                composite_ids(cx, conn, select!(CompositeRecord).filter(predicate), label).await,
+                expected,
+                "{d}: {label}"
+            );
+        }
+
+        // Repeated record IDs across tenants make a partial-key cursor skip
+        // or repeat rows at a page boundary. Seek over the complete key.
+        let mut cursor = None;
+        let mut pages = Vec::new();
+        loop {
+            let mut query = select!(CompositeRecord).limit(2);
+            if let Some((tenant, record)) = cursor {
+                query = query.filter(composite_key().gt(key_value(tenant, record)));
+            }
+            let page = composite_ids(cx, conn, query, "composite keyset page").await;
+            if page.is_empty() {
+                break;
+            }
+            assert!(pages.len() < 3, "{d}: keyset cursor did not advance");
+            cursor = page.last().copied();
+            pages.push(page);
+        }
+        assert_eq!(
+            pages,
+            vec![
+                vec![(1, 1), (1, 2)],
+                vec![(2, 1), (2, 2)],
+                vec![(2, 3), (3, 1)]
+            ],
+            "{d}: complete-key pages"
+        );
+
+        let projection = || Expr::tuple([Expr::col("tenant_id"), Expr::col("record_id").add(0)]);
+        for negated in [false, true] {
+            let query = select!(CompositeRecord).filter(Expr::col("score").ge(20));
+            let membership = if negated {
+                composite_key().not_in_select(query, projection())
+            } else {
+                composite_key().in_select(query, projection())
+            };
+            let expected = if negated {
+                vec![(1, 1), (1, 2), (2, 3)]
+            } else {
+                vec![(2, 1), (2, 2), (3, 1)]
+            };
+            assert_eq!(
+                composite_ids(
+                    cx,
+                    conn,
+                    select!(CompositeRecord)
+                        .filter(Expr::col("record_id").gt(0))
+                        .filter(membership),
+                    "tuple model membership with projection bindings",
+                )
+                .await,
+                expected,
+                "{d}: tuple model membership, negated={negated}"
+            );
+        }
+
+        let raw_projection = select!(CompositeRecord)
+            .columns(&["tenant_id", "record_id"])
+            .filter(Expr::col("score").ge(30))
+            .into_query();
+        assert_eq!(
+            composite_ids(
+                cx,
+                conn,
+                select!(CompositeRecord).filter(composite_key().in_query(raw_projection)),
+                "multi-column deferred SELECT membership",
+            )
+            .await,
+            [(2, 2), (3, 1)],
+            "{d}"
+        );
+
+        // The tuple source remains correlated with each outer tenant's
+        // threshold. The computed projection and both scopes bind values.
+        for negated in [false, true] {
+            let source = select!(CompositeRecord)
+                .filter(Expr::col("score").ge(Expr::qualified(TupleLimit::TABLE_NAME, "minimum")))
+                .filter(Expr::col("record_id").gt(0));
+            let key = Expr::tuple([
+                Expr::qualified(TupleLimit::TABLE_NAME, "tenant_id"),
+                Expr::lit(2),
+            ]);
+            let membership = if negated {
+                key.not_in_select(source, projection())
+            } else {
+                key.in_select(source, projection())
+            };
+            let rows = expect_outcome(
+                select!(TupleLimit)
+                    .filter(Expr::col("minimum").ge(0))
+                    .filter(membership)
+                    .order_by(Expr::col("tenant_id").asc())
+                    .all(cx, conn)
+                    .await,
+                "correlated tuple membership",
+            );
+            let actual: Vec<_> = rows.into_iter().map(|row| row.tenant_id).collect();
+            let expected = if negated { vec![1, 3] } else { vec![2] };
+            assert_eq!(actual, expected, "{d}: correlated tuple, negated={negated}");
+        }
+
+        let highest = select!(CompositeRecord)
+            .filter(Expr::col("score").is_not_null())
+            .order_by(Expr::col("score").desc())
+            .limit(1)
+            .into_scalar(projection());
+        assert_eq!(
+            composite_ids(
+                cx,
+                conn,
+                select!(CompositeRecord).filter(composite_key().eq(highest)),
+                "row-valued scalar subquery",
+            )
+            .await,
+            [(3, 1)],
+            "{d}"
+        );
+        let absent = select!(CompositeRecord)
+            .filter(Expr::col("tenant_id").eq(99))
+            .into_scalar(projection());
+        assert!(
+            composite_ids(
+                cx,
+                conn,
+                select!(CompositeRecord).filter(composite_key().eq(absent)),
+                "empty row-valued scalar subquery",
+            )
+            .await
+            .is_empty(),
+            "{d}: absent row comparison must be unknown"
+        );
+
+        let nullable_key = || Expr::tuple([Expr::col("tenant_id"), Expr::col("score")]);
+        let null_candidate = || Expr::tuple([Expr::lit(1), Expr::null()]);
+        for (label, predicate, expected) in [
+            (
+                "tuple IN preserves unknown",
+                nullable_key().in_list(vec![null_candidate()]),
+                vec![
+                    None,
+                    None,
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                ],
+            ),
+            (
+                "tuple NOT IN preserves unknown",
+                nullable_key().not_in_list(vec![null_candidate()]),
+                vec![None, None, Some(true), Some(true), Some(true), Some(true)],
+            ),
+            (
+                "true match dominates an unknown row",
+                nullable_key().in_list(vec![
+                    null_candidate(),
+                    Expr::tuple([Expr::lit(1), Expr::lit(10)]),
+                ]),
+                vec![
+                    Some(true),
+                    None,
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                ],
+            ),
+            (
+                "row equality can decide after a NULL field",
+                Expr::tuple([Expr::col("score"), Expr::col("tenant_id")])
+                    .eq(Expr::tuple([Expr::null(), Expr::lit(3)])),
+                vec![
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    None,
+                ],
+            ),
+            (
+                "row ordering stops at the first unequal field",
+                nullable_key().lt(Expr::tuple([Expr::lit(2), Expr::lit(0)])),
+                vec![
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    None,
+                    Some(false),
+                ],
+            ),
+            (
+                "row NULL-safe equality",
+                nullable_key().is_not_distinct_from(null_candidate()),
+                vec![
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                ],
+            ),
+            (
+                "row NULL-safe inequality",
+                nullable_key().is_distinct_from(null_candidate()),
+                vec![
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                    Some(true),
+                    Some(true),
+                    Some(true),
+                ],
+            ),
+            (
+                "partially NULL rows are not entirely NULL",
+                nullable_key().is_null(),
+                vec![Some(false); 6],
+            ),
+            (
+                "row IS NOT NULL checks every field",
+                nullable_key().is_not_null(),
+                vec![
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                ],
+            ),
+            (
+                "all-NULL row checks",
+                Expr::tuple([Expr::col("score"), Expr::null().cast("INTEGER")]).is_null(),
+                vec![
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                ],
+            ),
+        ] {
+            let rows = expect_outcome(
+                select!(CompositeRecord)
+                    .order_by(Expr::col("tenant_id").asc())
+                    .order_by(Expr::col("record_id").asc())
+                    .project("predicate", predicate)
+                    .all(cx, conn)
+                    .await,
+                label,
+            );
+            let actual: Vec<Option<bool>> = rows
+                .iter()
+                .map(|row| row.get_as::<Option<bool>>(0).unwrap())
+                .collect();
+            assert_eq!(actual, expected, "{d}: {label}");
+        }
+
+        for table in [&records, &limits] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                "drop tuple fixtures",
+            );
+        }
+    }
+}
+
+#[test]
+fn composite_row_expressions_agree_on_every_available_driver() {
+    let cx = Cx::for_testing();
+    let ran = run_on_every_driver(&cx, &CompositeExpressions);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+}
+
 #[test]
 fn every_expression_family_agrees_on_every_available_driver() {
     let cx = Cx::for_testing();

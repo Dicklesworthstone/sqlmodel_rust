@@ -27,6 +27,12 @@ pub enum Expr {
     /// Literal value
     Literal(Value),
 
+    /// A row value with at least two scalar fields, compared in field order.
+    ///
+    /// Use [`Expr::tuple`] to construct composite keys for comparisons and
+    /// membership predicates. Nested row values are not portable.
+    Tuple(Vec<Expr>),
+
     /// Explicit placeholder for bound parameters
     Placeholder(usize),
 
@@ -112,7 +118,7 @@ pub enum Expr {
         negated: bool,
     },
 
-    /// A one-column model SELECT rendered in the enclosing statement's dialect.
+    /// A scalar or row model SELECT rendered in the enclosing statement's dialect.
     ModelScalar(Box<ModelSubquery>),
 
     /// An eager model query tested for existence after deduplicating parent identities.
@@ -134,7 +140,7 @@ pub enum Expr {
         negated: bool,
     },
 
-    /// Membership in a one-column model projection, including relationship joins.
+    /// Membership in a scalar or tuple model projection, including relationship joins.
     InModelSelect {
         /// Left operand to test.
         expr: Box<Expr>,
@@ -598,6 +604,33 @@ impl Expr {
         Expr::Literal(value.into())
     }
 
+    /// Construct a row value for composite-key comparisons and membership.
+    ///
+    /// Comparisons such as `<` and `>` are lexicographic: the first unequal
+    /// field determines the result. SQL NULL semantics apply to each field.
+    /// Use the same field order in the corresponding ORDER BY for keyset
+    /// pagination. An IN list contains other tuples of the same width.
+    ///
+    /// ```ignore
+    /// let key = Expr::tuple([Expr::col("tenant_id"), Expr::col("id")]);
+    /// let after = key.clone().gt(Expr::tuple([Expr::lit(7), Expr::lit(42)]));
+    /// let selected = key.in_list(vec![
+    ///     Expr::tuple([Expr::lit(7), Expr::lit(42)]),
+    ///     Expr::tuple([Expr::lit(8), Expr::lit(10)]),
+    /// ]);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are fewer than two fields or a field is itself a row
+    /// value. Rendering a comparison or IN list with unequal widths also
+    /// panics; use a scalar expression for a one-column key.
+    pub fn tuple(fields: impl IntoIterator<Item = Expr>) -> Self {
+        let tuple = Self::Tuple(fields.into_iter().collect());
+        let _ = tuple.value_arity();
+        tuple
+    }
+
     /// Create a NULL literal.
     pub fn null() -> Self {
         Expr::Literal(Value::Null)
@@ -699,7 +732,9 @@ impl Expr {
 
     // ==================== Null Checks ====================
 
-    /// IS NULL
+    /// IS NULL. For a tuple, TRUE only when every field is NULL.
+    /// Rendering a multi-column scalar subquery's NULL test panics before
+    /// collecting parameters; that form is not portable across dialects.
     pub fn is_null(self) -> Self {
         Expr::IsNull {
             expr: Box::new(self),
@@ -707,7 +742,9 @@ impl Expr {
         }
     }
 
-    /// IS NOT NULL
+    /// IS NOT NULL. For a tuple, TRUE only when every field is non-NULL.
+    /// A tuple containing both NULL and non-NULL fields satisfies neither test.
+    /// Multi-column scalar subqueries have the same restriction as [`Self::is_null`].
     pub fn is_not_null(self) -> Self {
         Expr::IsNull {
             expr: Box::new(self),
@@ -883,11 +920,9 @@ impl Expr {
 
     // ==================== IN Expressions ====================
 
-    /// IN list of values
+    /// IN list of values. Composite keys use tuples of the same width;
+    /// SQLite renders their list as a VALUES subquery. An empty list is FALSE.
     pub fn in_list(self, values: Vec<impl Into<Expr>>) -> Self {
-        if values.is_empty() {
-            return Expr::raw("1 = 0");
-        }
         Expr::In {
             expr: Box::new(self),
             values: values.into_iter().map(Into::into).collect(),
@@ -895,11 +930,9 @@ impl Expr {
         }
     }
 
-    /// NOT IN list of values
+    /// NOT IN list of values. Composite keys use tuples of the same width.
+    /// SQL NULL semantics apply; an empty list is TRUE even for NULL fields.
     pub fn not_in_list(self, values: Vec<impl Into<Expr>>) -> Self {
-        if values.is_empty() {
-            return Expr::raw("1 = 1");
-        }
         Expr::In {
             expr: Box::new(self),
             values: values.into_iter().map(Into::into).collect(),
@@ -909,7 +942,10 @@ impl Expr {
 
     // ==================== BETWEEN ====================
 
-    /// BETWEEN low AND high
+    /// BETWEEN low AND high.
+    ///
+    /// Tuple bounds are supported on PostgreSQL and SQLite. Rendering row
+    /// BETWEEN on MySQL/MariaDB panics before collecting parameters.
     pub fn between(self, low: impl Into<Expr>, high: impl Into<Expr>) -> Self {
         Expr::Between {
             expr: Box::new(self),
@@ -919,7 +955,8 @@ impl Expr {
         }
     }
 
-    /// NOT BETWEEN low AND high
+    /// NOT BETWEEN low AND high. Tuple bounds have the same dialect
+    /// restrictions as [`Self::between`].
     pub fn not_between(self, low: impl Into<Expr>, high: impl Into<Expr>) -> Self {
         Expr::Between {
             expr: Box::new(self),
@@ -1582,11 +1619,13 @@ impl Expr {
 
     /// Test membership in the values projected by a model SELECT. The
     /// subquery can return any number of rows and use included relationships.
+    /// For composite keys, pass a tuple of projected expressions matching
+    /// the width and field order of this tuple.
     pub fn in_select<M: Model>(self, select: Select<M>, value: Expr) -> Self {
         self.model_membership(select, value, false)
     }
 
-    /// Test that this value is absent from the one-column SELECT.
+    /// Test that this value or tuple is absent from the projected SELECT.
     /// SQL's normal three-valued NOT IN semantics apply to NULLs.
     pub fn not_in_select<M: Model>(self, select: Select<M>, value: Expr) -> Self {
         self.model_membership(select, value, true)
@@ -1838,6 +1877,68 @@ impl Expr {
 
     // ==================== SQL Generation ====================
 
+    pub(crate) fn tuple_fields(&self) -> Option<&[Self]> {
+        match self {
+            Self::Tuple(fields) => Some(fields),
+            Self::Paren(expr) => expr.tuple_fields(),
+            _ => None,
+        }
+    }
+
+    /// Raw SQL may describe either a scalar or a row; its author owns the
+    /// shape. Builder-owned rows have a known, validated number of fields.
+    pub(crate) fn value_arity(&self) -> Option<usize> {
+        match self {
+            Self::Tuple(fields) => {
+                assert!(fields.len() >= 2, "row values require at least two fields");
+                assert!(
+                    fields
+                        .iter()
+                        .all(|field| field.value_arity().is_none_or(|width| width == 1)),
+                    "row values must contain scalar fields, not nested tuples"
+                );
+                Some(fields.len())
+            }
+            Self::Paren(expr) => expr.value_arity(),
+            Self::ModelScalar(query) => query.value_arity(),
+            Self::Raw(_) | Self::Subquery(_) => None,
+            _ => Some(1),
+        }
+    }
+
+    fn assert_same_arity(left: Option<usize>, right: Option<usize>) {
+        if let (Some(left), Some(right)) = (left, right) {
+            assert_eq!(
+                left, right,
+                "row-value operands must have the same number of fields"
+            );
+        }
+    }
+
+    fn assert_membership_arity(&self, values: &[Self]) -> bool {
+        let width = self.value_arity();
+        if let [Self::Subquery(_)] = values {
+            return false;
+        }
+        let rows = width.is_some_and(|width| width > 1)
+            || values.iter().any(|value| value.tuple_fields().is_some());
+        for value in values {
+            Self::assert_same_arity(width, value.value_arity());
+            if rows {
+                assert!(
+                    value.tuple_fields().is_some(),
+                    "row-value IN lists require tuples; use in_select or in_query for subqueries"
+                );
+            }
+        }
+        if let Some(first) = values.first() {
+            for value in &values[1..] {
+                Self::assert_same_arity(first.value_arity(), value.value_arity());
+            }
+        }
+        rows
+    }
+
     fn render_membership(
         &self,
         query: (String, Vec<Value>),
@@ -1869,6 +1970,11 @@ impl Expr {
                 ..
             } if dialect == Dialect::Postgres => 60,
             Expr::Unary { .. } => 100,
+            // Empty membership emits a constant comparison, whose precedence
+            // must still compose correctly with a later predicate.
+            Expr::In { values, .. } if values.is_empty() => {
+                BinaryOp::Eq.precedence_with_dialect(dialect)
+            }
             Expr::In { .. }
             | Expr::InQuery { .. }
             | Expr::InModelSelect { .. }
@@ -1955,6 +2061,15 @@ impl Expr {
                 }
             }
 
+            Expr::Tuple(fields) => {
+                let _ = self.value_arity();
+                let fields = fields
+                    .iter()
+                    .map(|field| field.build_with_dialect(dialect, params, offset))
+                    .collect::<Vec<_>>();
+                format!("({})", fields.join(", "))
+            }
+
             Expr::Placeholder(idx) => dialect.placeholder(*idx),
 
             Expr::Binary { left, op, right } => {
@@ -1984,6 +2099,9 @@ impl Expr {
                         | BinaryOp::Gt
                         | BinaryOp::Ge
                 );
+                if comparison {
+                    Self::assert_same_arity(left.value_arity(), right.value_arity());
+                }
                 let left_sql = left.build_operand(dialect, params, offset, precedence, !comparison);
                 // Even multiplication/addition cannot flatten a right child:
                 // `7 * (5 / 2)` differs from `7 * 5 / 2` for integers, and
@@ -2045,6 +2163,10 @@ impl Expr {
                 values,
                 negated,
             } => {
+                let rows = expr.assert_membership_arity(values);
+                if values.is_empty() {
+                    return if *negated { "1 = 1" } else { "1 = 0" }.to_owned();
+                }
                 let expr_sql = expr.build_operand(
                     dialect,
                     params,
@@ -2061,9 +2183,29 @@ impl Expr {
                 }
                 let value_sqls: Vec<_> = values
                     .iter()
-                    .map(|v| v.build_with_dialect(dialect, params, offset))
+                    .map(|value| {
+                        // VALUES expects one pair of parentheses per row,
+                        // even when the caller explicitly parenthesized it.
+                        if rows && dialect == Dialect::Sqlite {
+                            let fields = value
+                                .tuple_fields()
+                                .expect("row-value IN list was validated above");
+                            let fields = fields
+                                .iter()
+                                .map(|field| field.build_with_dialect(dialect, params, offset))
+                                .collect::<Vec<_>>();
+                            format!("({})", fields.join(", "))
+                        } else {
+                            value.build_with_dialect(dialect, params, offset)
+                        }
+                    })
                     .collect();
-                format!("{expr_sql} {not_str}IN ({})", value_sqls.join(", "))
+                let values = if rows && dialect == Dialect::Sqlite {
+                    "VALUES "
+                } else {
+                    ""
+                };
+                format!("{expr_sql} {not_str}IN ({values}{})", value_sqls.join(", "))
             }
 
             Expr::Between {
@@ -2072,6 +2214,14 @@ impl Expr {
                 high,
                 negated,
             } => {
+                let widths = [expr.value_arity(), low.value_arity(), high.value_arity()];
+                Self::assert_same_arity(widths[0], widths[1]);
+                Self::assert_same_arity(widths[0], widths[2]);
+                assert!(
+                    dialect != Dialect::Mysql
+                        || !widths.into_iter().flatten().any(|width| width > 1),
+                    "MySQL/MariaDB do not support row-value BETWEEN; use tuple comparisons"
+                );
                 let expr_sql = expr.build_operand(
                     dialect,
                     params,
@@ -2087,6 +2237,28 @@ impl Expr {
             }
 
             Expr::IsNull { expr, negated } => {
+                if let Some(fields) = expr.tuple_fields() {
+                    let _ = expr.value_arity();
+                    let not = if *negated { " NOT" } else { "" };
+                    let tests = fields
+                        .iter()
+                        .map(|field| {
+                            let sql = field.build_operand(
+                                dialect,
+                                params,
+                                offset,
+                                self.sql_precedence(dialect),
+                                false,
+                            );
+                            format!("{sql} IS{not} NULL")
+                        })
+                        .collect::<Vec<_>>();
+                    return format!("({})", tests.join(" AND "));
+                }
+                assert!(
+                    !expr.value_arity().is_some_and(|width| width > 1),
+                    "NULL tests of row-valued scalar subqueries are not portable; test their projected fields explicitly"
+                );
                 let expr_sql = expr.build_operand(
                     dialect,
                     params,
@@ -2103,13 +2275,24 @@ impl Expr {
                 right,
                 negated,
             } => {
+                Self::assert_same_arity(left.value_arity(), right.value_arity());
                 if dialect == Dialect::Mysql {
                     // MySQL's NULL-safe equality is <=>. Keep each operand
                     // intact and evaluate/bind it once, including expressions
                     // whose precedence is lower than the comparison.
                     let left_sql = left.build_with_dialect(dialect, params, offset);
                     let right_sql = right.build_with_dialect(dialect, params, offset);
-                    let equality = format!("(({left_sql}) <=> ({right_sql}))");
+                    let left_sql = if left.value_arity().is_some_and(|width| width > 1) {
+                        left_sql
+                    } else {
+                        format!("({left_sql})")
+                    };
+                    let right_sql = if right.value_arity().is_some_and(|width| width > 1) {
+                        right_sql
+                    } else {
+                        format!("({right_sql})")
+                    };
+                    let equality = format!("({left_sql} <=> {right_sql})");
                     return if *negated {
                         equality
                     } else {
@@ -2211,14 +2394,17 @@ impl Expr {
                 expr,
                 subquery,
                 negated,
-            } => expr.render_membership(
-                subquery.build(dialect),
-                *negated,
-                self.sql_precedence(dialect),
-                dialect,
-                params,
-                offset,
-            ),
+            } => {
+                Self::assert_same_arity(expr.value_arity(), subquery.value_arity());
+                expr.render_membership(
+                    subquery.build(dialect),
+                    *negated,
+                    self.sql_precedence(dialect),
+                    dialect,
+                    params,
+                    offset,
+                )
+            }
 
             Expr::Raw(sql) => sql.clone(),
 
@@ -2844,6 +3030,227 @@ mod tests {
         let sql = expr.build(&mut params, 0);
         assert_eq!(sql, "$1");
         assert_eq!(params[0], Value::Null);
+    }
+
+    // ==================== Tuple Tests ====================
+
+    #[test]
+    fn tuple_membership_uses_dialect_rows_and_dense_bindings() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for negated in [false, true] {
+                let key = Expr::tuple([Expr::qualified("scope", "tenant"), Expr::col("id").add(4)]);
+                let values = vec![
+                    Expr::tuple([Expr::lit(7), Expr::lit(42)]),
+                    Expr::tuple([Expr::lit(8), Expr::null()]),
+                ];
+                let expr = if negated {
+                    key.not_in_list(values)
+                } else {
+                    key.in_list(values)
+                };
+                let mut params = vec![Value::Text("earlier".into())];
+                let sql = expr.build_with_dialect(dialect, &mut params, 3);
+                let q = |name| dialect.quote_identifier(name);
+                let p = |index| dialect.placeholder(index);
+                let not = if negated { "NOT " } else { "" };
+                let values = if dialect == Dialect::Sqlite {
+                    "VALUES "
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    sql,
+                    format!(
+                        "({}.{}, {} + {}) {not}IN ({values}({}, {}), ({}, {}))",
+                        q("scope"),
+                        q("tenant"),
+                        q("id"),
+                        p(5),
+                        p(6),
+                        p(7),
+                        p(8),
+                        p(9)
+                    )
+                );
+                assert_eq!(
+                    params,
+                    vec![
+                        Value::Text("earlier".into()),
+                        Value::Int(4),
+                        Value::Int(7),
+                        Value::Int(42),
+                        Value::Int(8),
+                        Value::Null,
+                    ]
+                );
+            }
+        }
+        let mut params = Vec::new();
+        let expr = Expr::tuple([Expr::col("tenant"), Expr::col("id")])
+            .paren()
+            .in_list(vec![Expr::tuple([Expr::lit(1), Expr::lit(2)]).paren()]);
+        assert_eq!(
+            expr.build_with_dialect(Dialect::Sqlite, &mut params, 0),
+            "((\"tenant\", \"id\")) IN (VALUES (?1, ?2))"
+        );
+    }
+
+    #[test]
+    fn tuple_seek_and_null_checks_keep_their_expression_boundaries() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let q = |name| dialect.quote_identifier(name);
+            let p = |index| dialect.placeholder(index);
+            let key = Expr::tuple([Expr::col("tenant"), Expr::col("id")]);
+            let mut params = Vec::new();
+            let sql = key
+                .gt(Expr::tuple([Expr::lit(7), Expr::lit(40).add(2)]))
+                .and(Expr::col("active").eq(true))
+                .build_with_dialect(dialect, &mut params, 0);
+            assert_eq!(
+                sql,
+                format!(
+                    "({}, {}) > ({}, {} + {}) AND {} = {}",
+                    q("tenant"),
+                    q("id"),
+                    p(1),
+                    p(2),
+                    p(3),
+                    q("active"),
+                    p(4)
+                )
+            );
+            assert_eq!(
+                params,
+                vec![
+                    Value::Int(7),
+                    Value::Int(40),
+                    Value::Int(2),
+                    Value::Bool(true)
+                ]
+            );
+            for negated in [false, true] {
+                let fields = Expr::tuple([Expr::col("nullable"), Expr::null()]);
+                let check = if negated {
+                    fields.is_not_null()
+                } else {
+                    fields.is_null()
+                };
+                let mut params = Vec::new();
+                let not = if negated { " NOT" } else { "" };
+                assert_eq!(
+                    check.build_with_dialect(dialect, &mut params, 0),
+                    format!("({} IS{not} NULL AND {} IS{not} NULL)", q("nullable"), p(1))
+                );
+                assert_eq!(params, vec![Value::Null]);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_tuple_membership_composes_without_binding_its_fields() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for negated in [false, true] {
+                let key = Expr::tuple([Expr::lit(987), Expr::null()]);
+                let membership = if negated {
+                    key.not_in_list(Vec::<Expr>::new())
+                } else {
+                    key.in_list(Vec::<Expr>::new())
+                };
+                let mut params = Vec::new();
+                let equality = if negated { "1 = 1" } else { "1 = 0" };
+                assert_eq!(
+                    membership
+                        .eq(false)
+                        .build_with_dialect(dialect, &mut params, 0),
+                    format!("({equality}) = {}", dialect.placeholder(1))
+                );
+                assert_eq!(params, vec![Value::Bool(false)]);
+            }
+        }
+    }
+
+    #[test]
+    fn mysql_tuple_between_refuses_before_binding_operands() {
+        for negated in [false, true] {
+            let value = Expr::tuple([Expr::lit(7), Expr::lit(42)]);
+            let low = Expr::tuple([Expr::lit(7), Expr::lit(1)]);
+            let high = Expr::tuple([Expr::lit(8), Expr::lit(1)]);
+            let expression = if negated {
+                value.not_between(low, high)
+            } else {
+                value.between(low, high)
+            };
+            let mut params = vec![Value::Int(99)];
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                expression.build_with_dialect(Dialect::Mysql, &mut params, 0)
+            }));
+            assert!(failure.is_err());
+            assert_eq!(params, vec![Value::Int(99)]);
+            for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+                let mut params = Vec::new();
+                let sql = expression.build_with_dialect(dialect, &mut params, 0);
+                assert!(sql.contains(if negated { "NOT BETWEEN" } else { "BETWEEN" }));
+                assert_eq!(
+                    params,
+                    vec![
+                        Value::Int(7),
+                        Value::Int(42),
+                        Value::Int(7),
+                        Value::Int(1),
+                        Value::Int(8),
+                        Value::Int(1),
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tuple_arity_errors_precede_parameter_collection() {
+        let pair = || Expr::tuple([Expr::lit(1), Expr::lit(2)]);
+        let triple = || Expr::tuple([Expr::lit(1), Expr::lit(2), Expr::lit(3)]);
+        let invalid = [
+            Expr::Tuple(Vec::new()),
+            Expr::Tuple(vec![Expr::lit(1)]),
+            Expr::Tuple(vec![pair(), Expr::lit(3)]),
+            pair().eq(triple()),
+            pair().gt(Expr::lit(1)),
+            Expr::lit(1).le(pair()),
+            pair().is_distinct_from(triple()),
+            pair().between(pair(), triple()),
+            pair().in_list(vec![triple()]),
+            pair().not_in_list(vec![Expr::lit(1)]),
+            Expr::lit(1).in_list(vec![pair()]),
+            Expr::raw("(a, b)").in_list(vec![pair(), triple()]),
+        ];
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for expression in &invalid {
+                let mut params = vec![Value::Int(99)];
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    expression.build_with_dialect(dialect, &mut params, 0)
+                }));
+                assert!(result.is_err(), "{dialect:?}: {expression:?}");
+                assert_eq!(params, vec![Value::Int(99)]);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "row values require at least two fields")]
+    fn tuple_constructor_refuses_empty_rows() {
+        let _ = Expr::tuple([]);
+    }
+
+    #[test]
+    #[should_panic(expected = "row values require at least two fields")]
+    fn tuple_constructor_refuses_single_field_rows() {
+        let _ = Expr::tuple([Expr::lit(1)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "row values must contain scalar fields")]
+    fn tuple_constructor_refuses_nested_rows() {
+        let _ = Expr::tuple([Expr::tuple([Expr::lit(1), Expr::lit(2)]), Expr::lit(3)]);
     }
 
     // ==================== Comparison Tests ====================

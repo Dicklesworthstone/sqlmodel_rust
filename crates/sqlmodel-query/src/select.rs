@@ -202,6 +202,10 @@ pub struct ModelSubquery {
 }
 
 impl ModelSubquery {
+    pub(crate) fn value_arity(&self) -> Option<usize> {
+        self.value.as_ref().map_or(Some(1), Expr::value_arity)
+    }
+
     pub(crate) fn build(&self, dialect: Dialect) -> (String, Vec<Value>) {
         (self.render)(self, dialect).expect("invalid eager-loading metadata in model subquery")
     }
@@ -228,9 +232,25 @@ impl ModelSubquery {
             _marker: PhantomData,
         };
         if let Some(expr) = &self.value {
-            select
-                .project("__value", expr.clone())
+            let _ = expr.value_arity();
+            if let Some(fields) = expr.tuple_fields() {
+                // A row subquery projects separate columns. SELECT (a, b)
+                // creates one composite value on PostgreSQL and is invalid
+                // on SQLite/MySQL, so keep its fields in projection order.
+                ProjectedSelect {
+                    select,
+                    items: fields
+                        .iter()
+                        .enumerate()
+                        .map(|(index, field)| (format!("__value_{index}"), field.clone()))
+                        .collect(),
+                }
                 .build_with_dialect(dialect)
+            } else {
+                select
+                    .project("__value", expr.clone())
+                    .build_with_dialect(dialect)
+            }
         } else {
             select.eager_exists_sql(dialect)
         }
@@ -1413,10 +1433,12 @@ impl<M: Model> Select<M> {
         }
     }
 
-    /// Embed a one-column SELECT as a scalar expression. Use an aggregate
+    /// Embed a SELECT as a scalar or row expression. Use an aggregate
     /// or a unique predicate, or apply an ordered LIMIT 1, to select one row.
     /// An empty result is SQL NULL. Filters, included relationship joins and
     /// expression parameters use the dialect of the enclosing statement.
+    /// Passing [`Expr::tuple`] projects its fields as separate columns for
+    /// comparison with another tuple of the same width.
     ///
     /// # Panics
     ///
@@ -2740,6 +2762,143 @@ mod tests {
                 parent_fields_fn: None,
                 discriminator_column: Some("type_"),
                 discriminator_value: Some("manager"),
+            }
+        }
+    }
+
+    #[test]
+    fn tuple_model_membership_flattens_fields_and_rebases_inherited_bindings() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for negated in [false, true] {
+                let source = Select::<StiManager>::new().filter(Expr::col("name").eq("Ada"));
+                let values = Expr::tuple([Expr::col("id").add(1), Expr::col("name").concat("!")]);
+                let key = Expr::tuple([Expr::lit(3), Expr::lit("Ada!")]);
+                let expression = if negated {
+                    key.not_in_select(source, values)
+                } else {
+                    key.in_select(source, values)
+                };
+                let mut params = vec![Value::Int(99)];
+                let sql = expression.build_with_dialect(dialect, &mut params, 4);
+                let q = |name| dialect.quote_identifier(name);
+                let p = |index| dialect.placeholder(index);
+                let not = if negated { "NOT " } else { "" };
+                assert!(
+                    sql.starts_with(&format!("({}, {}) {not}IN (SELECT ", p(6), p(7))),
+                    "{sql}"
+                );
+                assert!(
+                    sql.contains(&format!("{} + {} AS {}", q("id"), p(8), q("__value_0"))),
+                    "{sql}"
+                );
+                let name = if dialect == Dialect::Mysql {
+                    format!("CONCAT({}, {})", q("name"), p(9))
+                } else {
+                    format!("{} || {}", q("name"), p(9))
+                };
+                assert!(
+                    sql.contains(&format!("{name} AS {}", q("__value_1"))),
+                    "{sql}"
+                );
+                assert!(
+                    sql.contains(&format!("{}.{} = {}", q("employees"), q("type_"), p(11))),
+                    "{sql}"
+                );
+                assert_eq!(
+                    params,
+                    vec![
+                        Value::Int(99),
+                        Value::Int(3),
+                        Value::Text("Ada!".into()),
+                        Value::Int(1),
+                        Value::Text("!".into()),
+                        Value::Text("Ada".into()),
+                        Value::Text("manager".into()),
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tuple_row_subqueries_keep_eager_joins_and_comparison_shape() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let source = Select::<EagerHero>::new().eager(EagerLoader::new().include("team"));
+            let team = source.eager_alias("team").unwrap();
+            let value = source
+                .filter(Expr::qualified(&team, "name").eq("Red"))
+                .limit(1)
+                .into_scalar(Expr::tuple([
+                    Expr::qualified("heroes", "id"),
+                    Expr::qualified(&team, "id"),
+                ]));
+            assert_eq!(value.value_arity(), Some(2));
+            let mut params = Vec::new();
+            let sql = Expr::tuple([Expr::lit(7), Expr::lit(9)])
+                .eq(value)
+                .build_with_dialect(dialect, &mut params, 0);
+            let q = |name| dialect.quote_identifier(name);
+            assert!(sql.contains(&format!("LEFT JOIN {}", q("teams"))), "{sql}");
+            assert!(
+                sql.contains(&format!(
+                    "SELECT {}.{} AS {}, {}.{} AS {}",
+                    q("heroes"),
+                    q("id"),
+                    q("__value_0"),
+                    q(&team),
+                    q("id"),
+                    q("__value_1")
+                )),
+                "{sql}"
+            );
+            assert!(sql.ends_with(" LIMIT 1)"), "{sql}");
+            assert_eq!(
+                params,
+                vec![Value::Int(7), Value::Int(9), Value::Text("Red".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn tuple_model_subqueries_refuse_mismatched_projection_widths() {
+        let pair = || Expr::tuple([Expr::col("tenant"), Expr::col("id")]);
+        let expressions = [
+            Expr::lit(1).in_select(Select::<Hero>::new(), pair()),
+            pair().not_in_select(Select::<Hero>::new(), Expr::col("id")),
+            Expr::tuple([Expr::lit(1), Expr::lit(2), Expr::lit(3)])
+                .eq(Select::<Hero>::new().into_scalar(pair())),
+        ];
+        for expression in expressions {
+            let mut params = vec![Value::Int(99)];
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                expression.build_with_dialect(Dialect::Sqlite, &mut params, 0)
+            }));
+            assert!(failure.is_err(), "{expression:?}");
+            assert_eq!(params, vec![Value::Int(99)]);
+        }
+    }
+
+    #[test]
+    fn tuple_row_subquery_null_checks_refuse_before_binding() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for parenthesized in [false, true] {
+                for negated in [false, true] {
+                    let value = Select::<Hero>::new()
+                        .filter(Expr::col("name").eq("held"))
+                        .into_scalar(Expr::tuple([Expr::col("tenant"), Expr::col("id").add(1)]));
+                    let value = if parenthesized { value.paren() } else { value };
+                    let expression = if negated {
+                        value.is_not_null()
+                    } else {
+                        value.is_null()
+                    };
+                    let mut params = vec![Value::Int(99)];
+                    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        expression.build_with_dialect(dialect, &mut params, 0)
+                    }));
+                    assert!(failure.is_err(), "{dialect:?}: {expression:?}");
+                    assert_eq!(params, vec![Value::Int(99)]);
+                }
             }
         }
     }
