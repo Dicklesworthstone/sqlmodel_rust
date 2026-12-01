@@ -72,6 +72,19 @@ pub struct QueryError {
     pub source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
+/// Numeric code from a MySQL or MariaDB ERR packet. Stored as the source of
+/// the query error alongside the original SQLSTATE and server message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MySqlServerErrorCode(pub u16);
+
+impl fmt::Display for MySqlServerErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MySQL server error {}", self.0)
+    }
+}
+
+impl std::error::Error for MySqlServerErrorCode {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryErrorKind {
     /// Syntax error in SQL
@@ -531,12 +544,20 @@ impl Error {
 impl QueryError {
     /// Is this a unique constraint violation?
     pub fn is_unique_violation(&self) -> bool {
-        self.sqlstate.as_deref() == Some("23505")
+        self.sqlstate.as_deref() == Some("23505") || self.mysql_server_code() == Some(1062)
+    }
+
+    fn mysql_server_code(&self) -> Option<u16> {
+        self.source
+            .as_deref()?
+            .downcast_ref::<MySqlServerErrorCode>()
+            .map(|e| e.0)
     }
 
     /// Is this a foreign key violation?
     pub fn is_foreign_key_violation(&self) -> bool {
         self.sqlstate.as_deref() == Some("23503")
+            || matches!(self.mysql_server_code(), Some(1451 | 1452))
     }
 }
 

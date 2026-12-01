@@ -334,6 +334,30 @@ impl ErrPacket {
     }
 }
 
+/// Preserve the numeric code as well as the SQLSTATE. For example, duplicate
+/// and foreign-key errors share SQLSTATE 23000.
+pub(crate) fn query_error(err: &ErrPacket) -> sqlmodel_core::Error {
+    use sqlmodel_core::error::{MySqlServerErrorCode, QueryError, QueryErrorKind};
+    let kind = if err.sql_state.starts_with("23")
+        || err.is_duplicate_key()
+        || err.is_foreign_key_violation()
+    {
+        QueryErrorKind::Constraint
+    } else {
+        QueryErrorKind::Syntax
+    };
+    sqlmodel_core::Error::Query(QueryError {
+        kind,
+        message: err.error_message.clone(),
+        sqlstate: Some(err.sql_state.clone()),
+        sql: None,
+        detail: None,
+        hint: None,
+        position: None,
+        source: Some(Box::new(MySqlServerErrorCode(err.error_code))),
+    })
+}
+
 /// Parsed EOF packet (deprecated in newer MySQL versions).
 #[derive(Debug, Clone, Copy)]
 pub struct EofPacket {
@@ -428,5 +452,26 @@ mod tests {
         };
         assert!(!fk.is_duplicate_key());
         assert!(fk.is_foreign_key_violation());
+    }
+
+    #[test]
+    fn query_errors_distinguish_wire_codes_with_the_same_sqlstate() {
+        for (code, unique, foreign_key) in [
+            (1062_u16, true, false),
+            (1452, false, true),
+            (1048, false, false),
+        ] {
+            let mut bytes = vec![0xff];
+            bytes.extend(code.to_le_bytes());
+            bytes.extend(b"#23000server message");
+            let parsed = PacketReader::new(&bytes).parse_err_packet().unwrap();
+            let sqlmodel_core::Error::Query(error) = query_error(&parsed) else {
+                panic!("query error")
+            };
+            assert_eq!(error.sqlstate.as_deref(), Some("23000"));
+            assert_eq!(error.kind, sqlmodel_core::error::QueryErrorKind::Constraint);
+            assert_eq!(error.is_unique_violation(), unique);
+            assert_eq!(error.is_foreign_key_violation(), foreign_key);
+        }
     }
 }

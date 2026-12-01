@@ -35,8 +35,8 @@ use crate::auth;
 use crate::config::MySqlConfig;
 use crate::connection::{ConnectionState, ServerCapabilities};
 use crate::protocol::{
-    Command, ErrPacket, MAX_PACKET_SIZE, PacketHeader, PacketReader, PacketType, PacketWriter,
-    RowPacket, capabilities, charset, parse_result_terminator, prepared,
+    Command, MAX_PACKET_SIZE, PacketHeader, PacketReader, PacketType, PacketWriter, RowPacket,
+    capabilities, charset, parse_result_terminator, prepared, query_error,
 };
 use crate::types::{
     ColumnDef, FieldType, decode_binary_value_with_len, decode_text_value, interpolate_params,
@@ -2528,25 +2528,6 @@ fn mysql_server_uses_oaep(server_version: &str) -> bool {
     let patch: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
 
     (major, minor, patch) >= (8, 0, 5)
-}
-
-fn query_error(err: &ErrPacket) -> Error {
-    let kind = if err.is_duplicate_key() || err.is_foreign_key_violation() {
-        QueryErrorKind::Constraint
-    } else {
-        QueryErrorKind::Syntax
-    };
-
-    Error::Query(QueryError {
-        kind,
-        message: err.error_message.clone(),
-        sqlstate: Some(err.sql_state.clone()),
-        sql: None,
-        detail: None,
-        hint: None,
-        position: None,
-        source: None,
-    })
 }
 
 fn query_error_msg(msg: impl Into<String>) -> Error {

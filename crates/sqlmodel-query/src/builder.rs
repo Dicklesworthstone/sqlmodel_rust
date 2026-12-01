@@ -771,14 +771,30 @@ impl MysqlReturningInsert {
         model: &M,
         conflict: Option<&OnConflict>,
     ) -> Result<Self, sqlmodel_core::Error> {
-        let dialect = Dialect::Mysql;
         let row = model.to_row();
-        let keys = M::PRIMARY_KEY;
+        let builder = InsertBuilder {
+            model,
+            returning: false,
+            on_conflict: conflict.cloned(),
+        };
+        let statement = builder.build_from_row(Dialect::Mysql, &row);
+        Self::for_table(M::TABLE_NAME, M::fields(), M::PRIMARY_KEY, &row, statement)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn for_table(
+        table: &str,
+        fields: &[FieldInfo],
+        keys: &[&str],
+        row: &[(&str, Value)],
+        (sql, params): (String, Vec<Value>),
+    ) -> Result<Self, sqlmodel_core::Error> {
+        let dialect = Dialect::Mysql;
         let mut explicit_key = Vec::with_capacity(keys.len());
         let mut terms = Vec::with_capacity(keys.len());
         let mut generated = false;
         for &key in keys {
-            let field = M::fields()
+            let field = fields
                 .iter()
                 .find(|f| f.column_name == key)
                 .ok_or_else(|| {
@@ -816,15 +832,9 @@ impl MysqlReturningInsert {
                 "MySQL INSERT RETURNING requires a primary key".into(),
             ));
         }
-        let builder = InsertBuilder {
-            model,
-            returning: false,
-            on_conflict: conflict.cloned(),
-        };
-        let (sql, params) = builder.build_from_row(dialect, &row);
         let lookup = format!(
             "SELECT * FROM {} WHERE {}",
-            dialect.quote_table(M::TABLE_NAME),
+            dialect.quote_table(table),
             terms.join(" AND ")
         );
         Ok(Self {
@@ -836,15 +846,16 @@ impl MysqlReturningInsert {
         })
     }
 
-    async fn run<Tx: TransactionOps>(
+    async fn run<Tx: DmlExecutor>(
         &self,
         cx: &Cx,
         tx: &Tx,
+        skip_duplicate: bool,
     ) -> Outcome<Option<Row>, sqlmodel_core::Error> {
         if self.generated {
             // A BEFORE INSERT trigger may assign a key without updating the
             // register. Clear it so a prior insert can never supply this ID.
-            match tx.query_one(cx, "SELECT LAST_INSERT_ID(0)", &[]).await {
+            match tx.query_one_dml(cx, "SELECT LAST_INSERT_ID(0)", &[]).await {
                 Outcome::Ok(Some(_)) => {}
                 Outcome::Ok(None) => {
                     return Outcome::Err(sqlmodel_core::Error::Custom(
@@ -867,14 +878,19 @@ impl MysqlReturningInsert {
             false
         } else {
             let check = format!("{lookup} FOR UPDATE");
-            match tx.query_one(cx, &check, params).await {
+            match tx.query_one_dml(cx, &check, params).await {
                 Outcome::Ok(row) => row.is_some(),
                 failure => return failure,
             }
         };
-        match tx.execute(cx, &self.sql, &self.params).await {
+        match tx.execute_dml(cx, &self.sql, &self.params).await {
             Outcome::Ok(0) => return Outcome::Ok(None),
             Outcome::Ok(_) => {}
+            Outcome::Err(sqlmodel_core::Error::Query(error))
+                if skip_duplicate && error.is_unique_violation() =>
+            {
+                return Outcome::Ok(None);
+            }
             Outcome::Err(error) => return Outcome::Err(error),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(info) => return Outcome::Panicked(info),
@@ -887,7 +903,7 @@ impl MysqlReturningInsert {
             ));
         }
         lookup.push_str(" FOR UPDATE");
-        match tx.query_one(cx, &lookup, params).await {
+        match tx.query_one_dml(cx, &lookup, params).await {
             Outcome::Ok(None) => Outcome::Err(sqlmodel_core::Error::Custom(
                 "MySQL INSERT RETURNING could not re-read the written row".into(),
             )),
@@ -932,7 +948,7 @@ async fn mysql_insert_returning<C: Connection, M: Model>(
     let result = async {
         let mut rows = Vec::with_capacity(models.len());
         for plan in plans {
-            match plan.run(cx, &tx).await {
+            match plan.run(cx, &tx, false).await {
                 Outcome::Ok(Some(row)) => rows.push(row),
                 Outcome::Ok(None) => {}
                 Outcome::Err(error) => return Outcome::Err(error),
@@ -1541,11 +1557,6 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
             "joined upsert requires a primary key".into(),
         ));
     }
-    if dialect == Dialect::Mysql && matches!(conflict, OnConflict::DoNothing) {
-        return Outcome::Err(sqlmodel_core::Error::Custom(
-            "MySQL joined bulk DO NOTHING cannot identify an ignored parent".into(),
-        ));
-    }
     let Some(parent) = model.joined_parent_row() else {
         return Outcome::Err(sqlmodel_core::Error::Custom(
             "joined-table inheritance child missing joined_parent_row() implementation".into(),
@@ -1588,6 +1599,38 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     };
     let mut mysql_parent = None;
     match conflict {
+        OnConflict::DoNothing if dialect == Dialect::Mysql => {
+            let plan = match MysqlReturningInsert::for_table(
+                parent_table,
+                parent_fields,
+                keys,
+                &parent,
+                (parent_sql.clone(), parent_params.clone()),
+            ) {
+                Ok(plan) => plan,
+                Err(e) => return Outcome::Err(e),
+            };
+            // Plain INSERT preserves truncation, FK and CHECK failures. A
+            // duplicate in the parent returns before touching the child.
+            mysql_parent = Some(match plan.run(cx, tx, true).await {
+                Outcome::Ok(Some(row)) => match keys
+                    .iter()
+                    .map(|key| row.get_by_name(key).filter(|v| !v.is_null()).cloned())
+                    .collect::<Option<Vec<_>>>()
+                {
+                    Some(key) => Outcome::Ok(key),
+                    None => {
+                        return Outcome::Err(sqlmodel_core::Error::Custom(
+                            "incomplete MySQL parent key".into(),
+                        ));
+                    }
+                },
+                Outcome::Ok(None) => return Outcome::Ok((0, None)),
+                Outcome::Err(e) => return Outcome::Err(e),
+                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+                Outcome::Panicked(p) => return Outcome::Panicked(p),
+            });
+        }
         OnConflict::DoNothing => parent_sql.push_str(" ON CONFLICT DO NOTHING"),
         OnConflict::DoUpdate { columns, target } => {
             for name in target {
@@ -2081,9 +2124,7 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
                 Ok(v) => v,
                 Err(e) => return Outcome::Err(e),
             };
-            if let Some(conflict) = &on_conflict
-                && (dialect != Dialect::Mysql || matches!(conflict, OnConflict::DoUpdate { .. }))
-            {
+            if let Some(conflict) = &on_conflict {
                 let start = if dialect == Dialect::Mysql {
                     conn.begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
                         .await
@@ -2646,10 +2687,7 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
     ) -> Outcome<Option<Row>, sqlmodel_core::Error> {
         self.returning = true;
         if is_joined_inheritance_child::<M>() {
-            if self.on_conflict.is_some()
-                && (conn.dialect() != Dialect::Mysql
-                    || matches!(self.on_conflict, Some(OnConflict::DoUpdate { .. })))
-            {
+            if self.on_conflict.is_some() {
                 return InsertManyBuilder {
                     models: std::slice::from_ref(self.model),
                     returning: true,
@@ -3415,7 +3453,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     /// parent key to its child. The executor must refer to an active transaction
     /// in the supplied dialect. This method never begins, commits, or rolls back
     /// that transaction. After an error or cancellation the owner must roll back
-    /// all statements, including those from earlier chunks. MySQL joined DO UPDATE
+    /// all statements, including those from earlier chunks. MySQL joined upserts
     /// requires a transaction at REPEATABLE READ or SERIALIZABLE so locking
     /// reads protect absent keys through the insert and its verification.
     pub async fn execute_in_transaction<E: DmlExecutor>(
@@ -3539,8 +3577,8 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     /// are published to the caller only after that transaction commits.
     /// MySQL single-table inserts and DO NOTHING re-read successful rows in
     /// input order. Joined DO UPDATE locks and writes each surviving child by
-    /// primary key. Single-table bulk DO UPDATE and joined bulk DO NOTHING
-    /// return an error when the surviving row cannot be identified.
+    /// primary key. Joined DO NOTHING skips duplicate parent keys. Single-table
+    /// bulk DO UPDATE returns an error when the surviving row cannot be identified.
     pub async fn execute_returning<C: Connection>(
         mut self,
         cx: &Cx,

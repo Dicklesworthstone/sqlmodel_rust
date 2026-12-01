@@ -2278,6 +2278,7 @@ struct JoinedMember {
     name: String,
     #[sqlmodel(unique)]
     email: String,
+    #[sqlmodel(sql_type = "VARCHAR(12)", column_constraints = ["category <> 'invalid'"])]
     category: String,
 }
 
@@ -2430,6 +2431,112 @@ impl Scenario for JoinedUpserts {
         assert_eq!(
             row.get_named::<i64>("e2e_joined_ratings__id").unwrap(),
             fresh_id
+        );
+        let ignored = joined_rating(None, "Alex", "unwritten");
+        assert!(
+            expect_outcome(
+                insert!(&ignored)
+                    .on_conflict_do_nothing()
+                    .execute_returning(cx, conn)
+                    .await,
+                "skip existing generated-key parent",
+            )
+            .is_none()
+        );
+        let new_and_duplicate = [
+            joined_rating(Some(42), "unused", "unchanged"),
+            joined_rating(None, "Newly added", "new rating"),
+            joined_rating(None, "Newly added", "same batch conflict"),
+        ];
+        let returned = expect_outcome(
+            insert_many!(&new_and_duplicate)
+                .on_conflict_do_nothing()
+                .execute_returning(cx, conn)
+                .await,
+            "return only the newly inserted joined row",
+        );
+        assert_eq!(returned.len(), 1);
+        assert_eq!(
+            returned[0]
+                .get_named::<String>("e2e_joined_ratings__rating")
+                .unwrap(),
+            "new rating"
+        );
+        assert_eq!(
+            expect_outcome(
+                insert_many!(&new_and_duplicate)
+                    .on_conflict_do_nothing()
+                    .execute(cx, conn)
+                    .await,
+                "count skipped parent conflicts"
+            ),
+            0
+        );
+        let mut invalid = joined_rating(None, "Bad check", "bad check");
+        invalid.member.category = "invalid".into();
+        let child_conflict = joined_rating(None, "Bad child", "D");
+        for bad in [invalid, child_conflict] {
+            let batch = [joined_rating(None, "Pending", "pending"), bad];
+            assert!(
+                matches!(
+                    insert_many!(&batch)
+                        .on_conflict_do_nothing()
+                        .execute(cx, conn)
+                        .await,
+                    Outcome::Err(_)
+                ),
+                "a parent CHECK or a duplicate in the child must fail the batch"
+            );
+        }
+        if dialect == Dialect::Mysql {
+            let mut truncated = joined_rating(None, "Bad width", "bad width");
+            truncated.member.category = "more than twelve characters".into();
+            expect_outcome(conn.execute(cx, "SET @joined_upsert_sql_mode = @@SESSION.sql_mode", &[]).await, "save session SQL mode");
+            expect_outcome(conn.execute(cx, "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@joined_upsert_sql_mode, ''), 'STRICT_ALL_TABLES')", &[]).await, "exercise strict-mode truncation");
+            assert!(
+                matches!(
+                    insert!(&truncated)
+                        .on_conflict_do_nothing()
+                        .execute(cx, conn)
+                        .await,
+                    Outcome::Err(_)
+                ),
+                "strict-mode data truncation must reach the caller"
+            );
+            expect_outcome(conn.execute(cx, "SET SESSION sql_mode = @joined_upsert_sql_mode", &[]).await, "restore session SQL mode");
+        }
+        let borrowed = expect_outcome(
+            conn.begin_with(cx, IsolationLevel::RepeatableRead).await,
+            "start caller transaction",
+        );
+        let borrowed_batch = [
+            joined_rating(None, "Newly added", "skip"),
+            joined_rating(None, "Borrowed", "borrowing"),
+        ];
+        assert_eq!(
+            expect_outcome(
+                insert_many!(&borrowed_batch)
+                    .on_conflict_do_nothing()
+                    .execute_in_transaction(cx, &borrowed, dialect)
+                    .await,
+                "run inside caller transaction"
+            ),
+            1
+        );
+        expect_outcome(
+            borrowed.rollback(cx).await,
+            "caller rolls back its own transaction",
+        );
+        let count = expect_outcome(
+            conn.query_one(cx, &format!("SELECT COUNT(*) FROM {parent}"), &[])
+                .await,
+            "count committed parents",
+        )
+        .unwrap();
+        assert_eq!(
+            count.get_as::<i64>(0).unwrap(),
+            4,
+            "no orphan or uncommitted parent may survive"
         );
         for table in [&child, &parent] {
             expect_outcome(
