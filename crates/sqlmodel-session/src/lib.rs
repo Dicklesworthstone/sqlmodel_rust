@@ -1023,19 +1023,14 @@ impl TrackedObject {
     fn flush_table_rows<'a>(
         &'a self,
         object: usize,
-        deleting: bool,
+        stored_values: Option<&[u8]>,
         rows: &mut Vec<FlushTableRow<'a>>,
     ) {
         // DELETE acts on stored FKs and alternate keys, even if a tracked
         // clone has since been edited. Joined snapshots store child values
         // first, followed by the embedded parent's to_row() order.
-        let mut snapshot: Option<Vec<Value>> = if deleting {
-            self.original_state
-                .as_deref()
-                .and_then(|bytes| serde_json::from_slice(bytes).ok())
-        } else {
-            None
-        };
+        let mut snapshot: Option<Vec<Value>> =
+            stored_values.and_then(|bytes| serde_json::from_slice(bytes).ok());
         if self.inheritance.strategy.requires_join()
             && let Some(table) = self.inheritance.parent
             && let Some(fields) = self.inheritance.parent_fields_fn
@@ -2902,7 +2897,7 @@ impl<C: Connection> Session<C> {
         &self,
         keys: &[ObjectKey],
         state: ObjectState,
-        children_first: bool,
+        locked_snapshots: &HashMap<ObjectKey, Vec<u8>>,
     ) -> Vec<ObjectKey> {
         use std::collections::HashSet;
 
@@ -2919,8 +2914,17 @@ impl<C: Connection> Session<C> {
             return objects.into_iter().map(|(key, _)| key).collect();
         }
         let mut rows = Vec::with_capacity(objects.len());
-        for (object, (_, tracked)) in objects.iter().enumerate() {
-            tracked.flush_table_rows(object, children_first, &mut rows);
+        let children_first = state == ObjectState::Deleted;
+        for (object, (key, tracked)) in objects.iter().enumerate() {
+            let stored_values = if children_first {
+                locked_snapshots
+                    .get(key)
+                    .map(Vec::as_slice)
+                    .or(tracked.original_state.as_deref())
+            } else {
+                None
+            };
+            tracked.flush_table_rows(object, stored_values, &mut rows);
         }
         let referenced_columns: HashSet<_> = rows
             .iter()
@@ -3155,8 +3159,7 @@ impl<C: Connection> Session<C> {
 
         // Plan both write groups before a cascading DELETE can detach rows.
         // Keep the original queues owned by the session across every await.
-        let deletes = self.ordered_pending(&self.pending_delete, ObjectState::Deleted, true);
-        let inserts = self.ordered_pending(&self.pending_new, ObjectState::New, false);
+        let inserts = self.ordered_pending(&self.pending_new, ObjectState::New, &HashMap::new());
         // Auto-begin transaction if configured
         if self.config.auto_begin && !self.in_transaction {
             match self.begin(cx).await {
@@ -3191,7 +3194,8 @@ impl<C: Connection> Session<C> {
 
         let mut base_aliases: HashMap<ObjectKey, Vec<ObjectKey>> = HashMap::new();
         let mut covered_base_deletes = std::collections::HashSet::new();
-        for key in &deletes {
+        let mut locked_snapshots = HashMap::new();
+        for key in &self.pending_delete {
             let Some(tracked) = self.identity_map.get(key) else {
                 continue;
             };
@@ -3217,6 +3221,16 @@ impl<C: Connection> Session<C> {
                     Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                     Outcome::Panicked(payload) => return Outcome::Panicked(payload),
                 };
+                // The base or child may have been updated through another
+                // tracked view or raw SQL. Plan from the row we just locked.
+                if self.pending_delete.len() > 1 {
+                    match (tracked.snapshot_row)(&row) {
+                        Ok(snapshot) => {
+                            locked_snapshots.insert(*key, snapshot);
+                        }
+                        Err(error) => return Outcome::Err(error),
+                    }
+                }
                 // A separately tracked base is the same database row. Remove
                 // its identity only after the two table DELETEs are acknowledged.
                 for (base_key, candidate) in &self.identity_map {
@@ -3346,6 +3360,21 @@ impl<C: Connection> Session<C> {
                 }
             }
         }
+
+        // A joined DELETE owns its base row. Exclude separately queued aliases
+        // before ranking so their cached FKs cannot introduce spurious edges.
+        let delete_keys: Cow<'_, [ObjectKey]> = if covered_base_deletes.is_empty() {
+            Cow::Borrowed(&self.pending_delete)
+        } else {
+            Cow::Owned(
+                self.pending_delete
+                    .iter()
+                    .copied()
+                    .filter(|key| !covered_base_deletes.contains(key))
+                    .collect(),
+            )
+        };
+        let deletes = self.ordered_pending(&delete_keys, ObjectState::Deleted, &locked_snapshots);
 
         let dedup_by_hash = |vals: &mut Vec<Value>| {
             let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
@@ -3553,9 +3582,6 @@ impl<C: Connection> Session<C> {
         }
 
         for key in &deletes {
-            if covered_base_deletes.contains(key) {
-                continue;
-            }
             if let Some(tracked) = self.identity_map.get(key) {
                 // Skip if object was un-deleted (state changed from Deleted)
                 if tracked.state != ObjectState::Deleted {
@@ -7471,7 +7497,7 @@ mod tests {
 
         rt.block_on(async {
             assert_eq!(
-                session.ordered_pending(&session.pending_new, ObjectState::New, false),
+                session.ordered_pending(&session.pending_new, ObjectState::New, &HashMap::new()),
                 keys
             );
             assert_eq!(session.pending_new, keys);
@@ -7490,7 +7516,11 @@ mod tests {
             session.delete(&independent);
             session.delete(&second);
             assert_eq!(
-                session.ordered_pending(&session.pending_delete, ObjectState::Deleted, true),
+                session.ordered_pending(
+                    &session.pending_delete,
+                    ObjectState::Deleted,
+                    &HashMap::new()
+                ),
                 keys
             );
             assert_eq!(session.pending_delete, keys);

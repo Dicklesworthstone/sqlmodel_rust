@@ -104,5 +104,33 @@ fn joined_base_columns_order_pending_inserts_and_deletes() {
         assert_eq!(restored.member.badge, seat.badge);
         assert_eq!(restored.member.office_id, office.id);
         assert!(ok(session.get::<Seat>(&cx, 3_i64).await).is_some());
+
+        let second_office = Office { id: 4 };
+        session.add(&second_office);
+        ok(session.commit(&cx).await);
+        for raw_update in [false, true] {
+            // The committed row belongs to office 1. Change its parent FK in
+            // this transaction without editing the tracked Staff itself.
+            let staff = ok(session.get::<Staff>(&cx, 2_i64).await).unwrap();
+            ok(session.begin(&cx).await);
+            if raw_update {
+                ok(session.connection().execute(&cx,
+                    "UPDATE members SET office_id = 4 WHERE id = 2", &[]
+                ).await);
+            } else {
+                let mut member = ok(session.get::<Member>(&cx, 2_i64).await).unwrap();
+                member.office_id = second_office.id;
+                session.mark_dirty(&member);
+                ok(session.flush(&cx).await);
+            }
+            session.delete(&second_office);
+            session.delete(&seat);
+            session.delete(&staff);
+            ok(session.flush(&cx).await);
+            ok(session.rollback(&cx).await);
+            let restored = ok(session.get::<Staff>(&cx, 2_i64).await).unwrap();
+            assert_eq!(restored.member.office_id, office.id);
+            assert!(ok(session.get::<Office>(&cx, 4_i64).await).is_some());
+        }
     });
 }
