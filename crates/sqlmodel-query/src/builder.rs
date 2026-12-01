@@ -1267,6 +1267,196 @@ fn extract_single_pk_i64(pk_vals: &[Value]) -> Option<i64> {
     }
 }
 
+/// Add a conflict action for one physical table. An empty selection for
+/// this half means preserve its values, even when the other half is updated.
+/// A no-op assignment on the parent lets RETURNING identify the survivor.
+fn append_joined_update(
+    sql: &mut String,
+    dialect: Dialect,
+    keys: &[&str],
+    target: &[String],
+    columns: &[&str],
+    parent_table: Option<&str>,
+) {
+    let target = if target.is_empty() {
+        quoted_list(dialect, keys)
+    } else {
+        quoted_list(
+            dialect,
+            &target.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    };
+    sql.push_str(&format!(" ON CONFLICT ({target})"));
+    if columns.is_empty() && parent_table.is_none() {
+        sql.push_str(" DO NOTHING");
+    } else {
+        sql.push_str(" DO UPDATE SET ");
+        if let Some(parent) = parent_table.filter(|_| columns.is_empty()) {
+            // The parent conflict target can differ from the key supplied by
+            // this model. Preserve the stored key, never copy EXCLUDED's key.
+            let col = dialect.quote_identifier(keys[0]);
+            sql.push_str(&format!("{col} = {}.{col}", dialect.quote_table(parent)));
+        } else {
+            sql.push_str(
+                &columns
+                    .iter()
+                    .map(|c| {
+                        let col = dialect.quote_identifier(c);
+                        format!("{col} = EXCLUDED.{col}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+    }
+}
+
+async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
+    tx: &Tx,
+    cx: &Cx,
+    dialect: Dialect,
+    model: &M,
+    parent_table: &'static str,
+    parent_fields: &'static [FieldInfo],
+    conflict: &OnConflict,
+) -> Outcome<(u64, Option<Vec<Value>>), sqlmodel_core::Error> {
+    let keys = M::PRIMARY_KEY;
+    if keys.is_empty() {
+        return Outcome::Err(sqlmodel_core::Error::Custom(
+            "joined upsert requires a primary key".into(),
+        ));
+    }
+    if dialect == Dialect::Mysql {
+        return Outcome::Err(sqlmodel_core::Error::Custom(
+            "MySQL joined bulk upsert cannot identify the surviving parent through RETURNING"
+                .into(),
+        ));
+    }
+    let Some(parent) = model.joined_parent_row() else {
+        return Outcome::Err(sqlmodel_core::Error::Custom(
+            "joined-table inheritance child missing joined_parent_row() implementation".into(),
+        ));
+    };
+    let (mut parent_sql, parent_params, parent_cols) = build_insert_sql_for_table_with_columns(
+        dialect,
+        parent_table,
+        parent_fields,
+        &parent,
+        None,
+    );
+    // SQLite rejects an UPSERT after DEFAULT VALUES. A NULL INTEGER PRIMARY
+    // KEY asks SQLite to generate exactly the same rowid.
+    if dialect == Dialect::Sqlite
+        && parent_cols.is_empty()
+        && keys.len() == 1
+        && parent_fields
+            .iter()
+            .any(|f| f.column_name == keys[0] && f.auto_increment)
+    {
+        parent_sql = format!(
+            "INSERT INTO {} ({}) VALUES (NULL)",
+            dialect.quote_table(parent_table),
+            dialect.quote_identifier(keys[0])
+        );
+    }
+    let select_columns = |fields: &[FieldInfo], included: &[&'static str], requested: &[String]| {
+        included
+            .iter()
+            .copied()
+            .filter(|name| {
+                !keys.contains(name)
+                    && fields
+                        .iter()
+                        .any(|f| f.column_name == *name && !f.skip_update)
+                    && (requested.is_empty() || requested.iter().any(|c| c == name))
+            })
+            .collect::<Vec<_>>()
+    };
+    match conflict {
+        OnConflict::DoNothing => parent_sql.push_str(" ON CONFLICT DO NOTHING"),
+        OnConflict::DoUpdate { columns, target } => {
+            for name in target {
+                if !parent_fields.iter().any(|f| f.column_name == name) {
+                    let reason = if M::fields().iter().any(|f| f.column_name == name) {
+                        format!(
+                            "'{name}' is a child-table column; child uniqueness cannot be resolved before the parent id is known"
+                        )
+                    } else {
+                        format!("unknown parent column '{name}'")
+                    };
+                    return Outcome::Err(sqlmodel_core::Error::Custom(format!(
+                        "invalid joined-table inheritance ON CONFLICT target: {reason}"
+                    )));
+                }
+            }
+            for name in columns {
+                if !parent_fields.iter().chain(M::fields()).any(|f| {
+                    f.column_name == name && !f.primary_key && !f.skip_insert && !f.skip_update
+                }) {
+                    return Outcome::Err(sqlmodel_core::Error::Custom(format!(
+                        "unknown or unwritable joined-table inheritance ON CONFLICT update column '{name}'"
+                    )));
+                }
+            }
+            let selected = select_columns(parent_fields, &parent_cols, columns);
+            append_joined_update(
+                &mut parent_sql,
+                dialect,
+                keys,
+                target,
+                &selected,
+                Some(parent_table),
+            );
+        }
+    }
+    parent_sql.push_str(" RETURNING ");
+    parent_sql.push_str(&quoted_list(dialect, keys));
+    let parent_key = match tx.query_one_dml(cx, &parent_sql, &parent_params).await {
+        Outcome::Ok(Some(row)) => {
+            let Some(values) = (0..keys.len())
+                .map(|i| row.get(i).filter(|v| !v.is_null()).cloned())
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Outcome::Err(sqlmodel_core::Error::Custom(
+                    "joined upsert returned an incomplete parent key".into(),
+                ));
+            };
+            values
+        }
+        Outcome::Ok(None) if matches!(conflict, OnConflict::DoNothing) => {
+            return Outcome::Ok((0, None));
+        }
+        Outcome::Ok(None) => {
+            return Outcome::Err(sqlmodel_core::Error::Custom(
+                "joined upsert returned no parent key".into(),
+            ));
+        }
+        Outcome::Err(e) => return Outcome::Err(e),
+        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+        Outcome::Panicked(p) => return Outcome::Panicked(p),
+    };
+
+    let mut child = model.to_row();
+    for (&key, stored) in keys.iter().zip(&parent_key) {
+        if let Some((_, value)) = child.iter_mut().find(|(name, _)| *name == key) {
+            *value = stored.clone();
+        } else {
+            child.push((key, stored.clone()));
+        }
+    }
+    let (mut child_sql, child_params, child_cols) =
+        build_insert_sql_for_table_with_columns(dialect, M::TABLE_NAME, M::fields(), &child, None);
+    if let OnConflict::DoUpdate { columns, .. } = conflict {
+        let selected = select_columns(M::fields(), &child_cols, columns);
+        append_joined_update(&mut child_sql, dialect, keys, &[], &selected, None);
+    }
+    // A conflict on an unrelated child UNIQUE constraint must fail the
+    // transaction rather than leave a newly inserted parent without its child.
+    tx.execute_dml(cx, &child_sql, &child_params)
+        .await
+        .map(|_| (1, Some(parent_key)))
+}
+
 async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     tx: &Tx,
     cx: &Cx,
@@ -1274,7 +1464,20 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     model: &M,
     parent_table: &'static str,
     parent_fields: &'static [FieldInfo],
-) -> Outcome<(u64, Vec<Value>), sqlmodel_core::Error> {
+    conflict: Option<&OnConflict>,
+) -> Outcome<(u64, Option<Vec<Value>>), sqlmodel_core::Error> {
+    if let Some(conflict) = conflict {
+        return upsert_joined_model_in_tx(
+            tx,
+            cx,
+            dialect,
+            model,
+            parent_table,
+            parent_fields,
+            conflict,
+        )
+        .await;
+    }
     let Some(parent_row) = model.joined_parent_row() else {
         return Outcome::Err(sqlmodel_core::Error::Custom(
             "joined-table inheritance child missing joined_parent_row() implementation".to_string(),
@@ -1410,7 +1613,7 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
         "joined DML statement"
     );
     match tx.execute_dml(cx, &child_sql, &child_params).await {
-        Outcome::Ok(count) => Outcome::Ok((count, effective_pk_vals)),
+        Outcome::Ok(count) => Outcome::Ok((count, Some(effective_pk_vals))),
         Outcome::Err(e) => Outcome::Err(e),
         Outcome::Cancelled(r) => Outcome::Cancelled(r),
         Outcome::Panicked(p) => Outcome::Panicked(p),
@@ -1623,6 +1826,31 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
                 Ok(v) => v,
                 Err(e) => return Outcome::Err(e),
             };
+            if dialect != Dialect::Mysql
+                && let Some(conflict) = &on_conflict
+            {
+                let tx = match conn.begin(cx).await {
+                    Outcome::Ok(tx) => tx,
+                    Outcome::Err(e) => return Outcome::Err(e),
+                    Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+                    Outcome::Panicked(p) => return Outcome::Panicked(p),
+                };
+                let result = upsert_joined_model_in_tx(
+                    &tx,
+                    cx,
+                    dialect,
+                    self.model,
+                    parent_table,
+                    parent_fields,
+                    conflict,
+                )
+                .await
+                .map(|(_, key)| {
+                    extract_single_pk_i64(&key.unwrap_or_else(|| self.model.primary_key_value()))
+                        .unwrap_or(0)
+                });
+                return finish_dml_transaction(tx, cx, result).await;
+            }
 
             let Some(parent_row) = self.model.joined_parent_row() else {
                 return Outcome::Err(sqlmodel_core::Error::Custom(
@@ -2157,6 +2385,16 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
     ) -> Outcome<Option<Row>, sqlmodel_core::Error> {
         self.returning = true;
         if is_joined_inheritance_child::<M>() {
+            if conn.dialect() != Dialect::Mysql && self.on_conflict.is_some() {
+                return InsertManyBuilder {
+                    models: std::slice::from_ref(self.model),
+                    returning: true,
+                    on_conflict: self.on_conflict,
+                }
+                .execute_returning(cx, conn)
+                .await
+                .map(|mut rows| rows.pop());
+            }
             // ON CONFLICT is supported: the upsert flow below runs both
             // halves in one transaction and then re-reads the surviving row
             // in the joined `parent__*`/`child__*` shape, so RETURNING works
@@ -2742,6 +2980,16 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         self
     }
 
+    /// Update matching rows using the specified unique key. For joined
+    /// models, the target belongs to the parent and updates may span both tables.
+    pub fn on_conflict_target_do_update(mut self, target: &[&str], columns: &[&str]) -> Self {
+        self.on_conflict = Some(OnConflict::DoUpdate {
+            columns: columns.iter().map(|s| s.to_string()).collect(),
+            target: target.iter().map(|s| s.to_string()).collect(),
+        });
+        self
+    }
+
     /// Build the bulk INSERT SQL and parameters with default dialect.
     pub fn build(&self) -> (String, Vec<Value>) {
         self.build_with_dialect(Dialect::default())
@@ -2916,12 +3164,6 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
 
         let mut total = 0_u64;
         if is_joined_inheritance_child::<M>() {
-            if self.on_conflict.is_some() {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance bulk insert does not support ON CONFLICT yet"
-                        .to_string(),
-                ));
-            }
             let (parent_table, parent_fields) = match joined_parent_meta::<M>() {
                 Ok(metadata) => metadata,
                 Err(error) => return Outcome::Err(error),
@@ -2934,6 +3176,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                     model,
                     parent_table,
                     parent_fields,
+                    self.on_conflict.as_ref(),
                 )
                 .await
                 {
@@ -2968,18 +3211,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         conn: &C,
     ) -> Outcome<u64, sqlmodel_core::Error> {
         if is_joined_inheritance_child::<M>() {
-            if self.on_conflict.is_some() {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance bulk insert does not support ON CONFLICT yet"
-                        .to_string(),
-                ));
-            }
-
             let dialect = conn.dialect();
-            let (parent_table, parent_fields) = match joined_parent_meta::<M>() {
-                Ok(v) => v,
-                Err(e) => return Outcome::Err(e),
-            };
             let tx_out = conn.begin(cx).await;
             let tx = match tx_out {
                 Outcome::Ok(t) => t,
@@ -2988,42 +3220,8 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
 
-            let mut total_inserted: u64 = 0;
-            for model in self.models {
-                match insert_joined_model_in_tx::<_, M>(
-                    &tx,
-                    cx,
-                    dialect,
-                    model,
-                    parent_table,
-                    parent_fields,
-                )
-                .await
-                {
-                    Outcome::Ok((count, _)) => {
-                        total_inserted = total_inserted.saturating_add(count);
-                    }
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-            }
-
-            return match tx.commit(cx).await {
-                Outcome::Ok(()) => Outcome::Ok(total_inserted),
-                Outcome::Err(e) => Outcome::Err(e),
-                Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                Outcome::Panicked(p) => Outcome::Panicked(p),
-            };
+            let result = self.execute_in_transaction(cx, &tx, dialect).await;
+            return finish_dml_transaction(tx, cx, result).await;
         }
 
         let batches = self.build_batches_with_dialect(conn.dialect());
@@ -3078,13 +3276,6 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     ) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
         self.returning = true;
         if is_joined_inheritance_child::<M>() {
-            if self.on_conflict.is_some() {
-                return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance bulk insert does not support ON CONFLICT yet"
-                        .to_string(),
-                ));
-            }
-
             let dialect = conn.dialect();
             let (parent_table, parent_fields) = match joined_parent_meta::<M>() {
                 Ok(v) => v,
@@ -3105,7 +3296,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
 
-            let mut inserted_pk_values: Vec<Vec<Value>> = Vec::with_capacity(self.models.len());
+            let mut rows = Vec::with_capacity(self.models.len());
             for model in self.models {
                 match insert_joined_model_in_tx::<_, M>(
                     &tx,
@@ -3114,10 +3305,12 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                     model,
                     parent_table,
                     parent_fields,
+                    self.on_conflict.as_ref(),
                 )
                 .await
                 {
-                    Outcome::Ok((_count, pk_vals)) => {
+                    Outcome::Ok((_, None)) => continue,
+                    Outcome::Ok((_, Some(pk_vals))) => {
                         if pk_vals.len() != pk_cols.len() || pk_vals.iter().any(Value::is_null) {
                             tx_rollback_best_effort(tx, cx).await;
                             return Outcome::Err(sqlmodel_core::Error::Custom(
@@ -3125,7 +3318,40 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                                     .to_string(),
                             ));
                         }
-                        inserted_pk_values.push(pk_vals);
+                        // Capture this input's post-image before a later
+                        // input can upsert the same key again.
+                        let (sql, params) = match build_joined_child_select_sql_by_pk_in::<M>(
+                            dialect,
+                            pk_cols,
+                            std::slice::from_ref(&pk_vals),
+                        ) {
+                            Ok(statement) => statement,
+                            Err(error) => {
+                                tx_rollback_best_effort(tx, cx).await;
+                                return Outcome::Err(error);
+                            }
+                        };
+                        match tx.query_one(cx, &sql, &params).await {
+                            Outcome::Ok(Some(row)) => rows.push(row),
+                            Outcome::Ok(None) => {
+                                tx_rollback_best_effort(tx, cx).await;
+                                return Outcome::Err(sqlmodel_core::Error::Custom(
+                                    "could not re-read joined insert".into(),
+                                ));
+                            }
+                            Outcome::Err(e) => {
+                                tx_rollback_best_effort(tx, cx).await;
+                                return Outcome::Err(e);
+                            }
+                            Outcome::Cancelled(r) => {
+                                tx_rollback_best_effort(tx, cx).await;
+                                return Outcome::Cancelled(r);
+                            }
+                            Outcome::Panicked(p) => {
+                                tx_rollback_best_effort(tx, cx).await;
+                                return Outcome::Panicked(p);
+                            }
+                        }
                     }
                     Outcome::Err(e) => {
                         tx_rollback_best_effort(tx, cx).await;
@@ -3142,8 +3368,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 }
             }
 
-            let result = read_joined_rows::<_, M>(&tx, cx, dialect, &inserted_pk_values).await;
-            return finish_dml_transaction(tx, cx, result).await;
+            return tx.commit(cx).await.map(|()| rows);
         }
 
         if conn.dialect() == Dialect::Mysql {
