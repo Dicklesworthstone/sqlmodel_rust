@@ -3324,3 +3324,182 @@ fn nondefault_native_checks_refuse_automatic_schema_planning() {
         &NondefaultNativeCheckAttributes,
     );
 }
+
+struct PostgresCheckCatalogFixpoint;
+
+impl Scenario for PostgresCheckCatalogFixpoint {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        use sqlmodel_schema::introspect::CheckConstraintInfo;
+
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let table = unique_table("e2e_pg_check_inventory");
+        let history = unique_table("e2e_pg_check_history");
+        let quoted = dialect.quote_identifier(&table);
+        let quoted_history = dialect.quote_identifier(&history);
+        for sql in [
+            format!("CREATE TABLE {quoted} (qty INTEGER NOT NULL, label VARCHAR(40))"),
+            format!("INSERT INTO {quoted} VALUES (7, 'Archived')"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let original = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        let mut desired = original.clone();
+        desired.tables.get_mut(&table).unwrap().check_constraints = vec![
+            CheckConstraintInfo {
+                name: Some("valid_inventory".into()),
+                expression: "(qty >= 0 AND (label IN ('Active', 'Archived', 'O''Reilly') OR label IS NULL)) AND NOT (label = 'Archived' AND qty > 10)".into(),
+            },
+            CheckConstraintInfo {
+                name: Some("unreserved_label".into()),
+                expression: "label != 'Reserved'".into(),
+            },
+            CheckConstraintInfo {
+                name: Some("unblocked_label".into()),
+                expression: "label NOT IN ('Blocked', 'Forbidden')".into(),
+            },
+        ];
+        let ddl = generator_for_dialect(dialect);
+        let changes = schema_diff(&original, &desired);
+        let mut addition =
+            Migration::from_operations(&changes.operations, &*ddl, "validate inventory labels");
+        addition.id = "0001_inventory_checks".into();
+        let first = MigrationRunner::new(vec![addition.clone()]).table_name(&history);
+        expect_outcome(first.migrate(cx, conn).await, d);
+        let applied = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        let repeat = schema_diff(&applied, &desired);
+        assert!(
+            repeat.is_empty(),
+            "{d}: native VARCHAR casts and compound parentheses must reach a fixpoint: {:?}",
+            repeat.operations,
+        );
+        expect_outcome(first.migrate(cx, conn).await, d);
+        let again = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        assert!(
+            schema_diff(&again, &desired).is_empty(),
+            "{d}: repeated introspection must not generate another CHECK migration",
+        );
+        assert_eq!(count(cx, conn, &quoted_history, d).await, 1);
+        for values in [
+            "(-1, 'Active')",
+            "(11, 'Archived')",
+            "(2, 'Reserved')",
+            "(2, 'Blocked')",
+        ] {
+            let sql = format!("INSERT INTO {quoted} VALUES {values}");
+            assert!(
+                matches!(conn.execute(cx, &sql, &[]).await, Outcome::Err(_)),
+                "{d}: {sql}",
+            );
+        }
+        expect_outcome(
+            conn.execute(cx, &format!("INSERT INTO {quoted} VALUES (8, NULL)"), &[])
+                .await,
+            d,
+        );
+
+        let mut stricter = desired.clone();
+        stricter.tables.get_mut(&table).unwrap().check_constraints[0].expression =
+            "qty >= 0 AND ((label IN ('Active', 'Archived', 'O''Reilly') OR label IS NULL) AND NOT (label = 'Archived' AND qty > 5))".into();
+        let change = schema_diff(&again, &stricter);
+        assert!(
+            matches!(
+                change.operations.as_slice(),
+                [SchemaOperation::AlterCheckConstraints { remove, add, .. }]
+                    if remove.len() == 1 && add.len() == 1
+                        && remove[0].name.as_deref() == Some("valid_inventory")
+                        && add[0].name.as_deref() == Some("valid_inventory")
+            ),
+            "{d}: a real change must still replace precisely its named check: {:?}",
+            change.operations,
+        );
+        let mut replacement =
+            Migration::from_operations(&change.operations, &*ddl, "lower archived quantity limit");
+        replacement.id = "0002_archived_limit".into();
+        let runner = MigrationRunner::new(vec![addition, replacement]).table_name(&history);
+        assert!(
+            matches!(runner.migrate(cx, conn).await, Outcome::Err(_)),
+            "{d}: the new compound rule must validate the existing Archived row",
+        );
+        assert_eq!(count(cx, conn, &quoted_history, d).await, 1);
+        let after_error = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        assert!(
+            schema_diff(&after_error, &desired).is_empty(),
+            "{d}: failed replacement must preserve the original rule",
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("UPDATE {quoted} SET qty=4 WHERE label='Archived'"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        let changed = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        assert!(
+            schema_diff(&changed, &stricter).is_empty(),
+            "{d}: stricter compound rule must also reach its source fixpoint",
+        );
+        assert!(
+            matches!(
+                conn.execute(
+                    cx,
+                    &format!("UPDATE {quoted} SET qty=6 WHERE label='Archived'"),
+                    &[],
+                )
+                .await,
+                Outcome::Err(_)
+            ),
+            "{d}: the stricter rule must reject Archived quantities above five",
+        );
+
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored_checks = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        assert!(schema_diff(&restored_checks, &desired).is_empty(), "{d}");
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("UPDATE {quoted} SET qty=7 WHERE label='Archived'"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        assert!(schema_diff(&restored, &original).is_empty(), "{d}");
+        assert_eq!(count(cx, conn, &quoted, d).await, 2);
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("UPDATE {quoted} SET qty=-1 WHERE label='Archived'"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        for name in [quoted, quoted_history] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {name}"), &[]).await,
+                d,
+            );
+        }
+    }
+}
+
+#[test]
+fn postgres_varchar_and_compound_check_migrations_reach_catalog_fixpoints() {
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() == Dialect::Postgres)
+        .collect();
+    if drivers.is_empty() {
+        eprintln!(
+            "sqlmodel-e2e: PostgreSQL CHECK catalog scenario requires SQLMODEL_TEST_POSTGRES_URL"
+        );
+        return;
+    }
+    run_on_drivers(&Cx::for_testing(), &drivers, &PostgresCheckCatalogFixpoint);
+}

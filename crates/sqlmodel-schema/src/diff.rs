@@ -1443,7 +1443,7 @@ fn check_boolean_signature(
         }
     }
     let operand = if dialect == Dialect::Postgres {
-        normalize_postgres_text_check(tokens, columns).unwrap_or_else(|| tokens.to_vec())
+        normalize_postgres_check(tokens, columns, 0).unwrap_or_else(|| tokens.to_vec())
     } else {
         tokens.to_vec()
     };
@@ -1452,66 +1452,312 @@ fn check_boolean_signature(
         .collect()
 }
 
-/// PostgreSQL deparses a text literal with an explicit ::text cast and an IN
-/// list as = ANY(ARRAY[...]). Restrict this normalization to a known text/varchar
-/// column and plain literal values, leaving arbitrary casts and expressions intact.
-fn normalize_postgres_text_check(tokens: &[String], columns: &[ColumnInfo]) -> Option<Vec<String>> {
-    let column = tokens.first()?.strip_prefix("column:")?;
-    if !columns.iter().any(|field| {
-        field.name == column
-            && matches!(
-                field.parsed_type.base_type.as_str(),
-                "TEXT" | "VARCHAR" | "CHARACTER VARYING"
-            )
-    }) {
+/// Recognize a deliberately small boolean grammar before discarding catalog
+/// parentheses. Unsupported expressions retain their complete token signature;
+/// in particular, BETWEEN/CASE, function calls and arbitrary casts are not
+/// guessed at. OR, AND and NOT retain PostgreSQL's precedence and operand order.
+fn normalize_postgres_check(
+    tokens: &[String],
+    columns: &[ColumnInfo],
+    depth: usize,
+) -> Option<Vec<String>> {
+    if depth >= 64 {
         return None;
     }
-    let literal = |value: &[String]| -> Option<String> {
-        let token = value.first()?;
-        if !token.starts_with('\'') || !token.ends_with('\'') {
-            return None;
+    let tokens = check_without_parentheses(tokens);
+    let top_level = check_top_level_tokens(tokens)?;
+    for operator in ["or", "and"] {
+        let separators: Vec<_> = top_level
+            .iter()
+            .copied()
+            .filter(|&index| tokens[index] == operator)
+            .collect();
+        if !separators.is_empty() {
+            let mut normalized = vec!["(".to_owned()];
+            let mut start = 0;
+            for end in separators.into_iter().chain(std::iter::once(tokens.len())) {
+                if start > 0 {
+                    normalized.push(operator.to_owned());
+                }
+                let operand = normalize_postgres_check(&tokens[start..end], columns, depth + 1)?;
+                let nested = check_without_parentheses(&operand);
+                let same_operator = check_top_level_tokens(nested)?
+                    .into_iter()
+                    .any(|index| nested[index] == operator);
+                // PostgreSQL flattens associative BoolExpr nodes. Preserve
+                // operand order and every mixed-operator/NOT boundary.
+                if same_operator {
+                    normalized.extend_from_slice(nested);
+                } else {
+                    normalized.extend(operand);
+                }
+                start = end + 1;
+            }
+            normalized.push(")".to_owned());
+            return Some(normalized);
         }
-        if value.len() == 1
-            || (value.len() == 4 && value[1] == ":" && value[2] == ":" && value[3] == "text")
+    }
+    if tokens.first().is_some_and(|token| token == "not") {
+        let mut normalized = vec!["not".to_owned(), "(".to_owned()];
+        normalized.extend(normalize_postgres_check(&tokens[1..], columns, depth + 1)?);
+        normalized.push(")".to_owned());
+        return Some(normalized);
+    }
+    normalize_postgres_check_predicate(tokens, &top_level, columns)
+}
+
+fn check_without_parentheses(mut tokens: &[String]) -> &[String] {
+    while tokens.first().is_some_and(|token| token == "(")
+        && tokens.last().is_some_and(|token| token == ")")
+    {
+        let mut depth = 0_isize;
+        let wraps_all = tokens.iter().enumerate().all(|(index, token)| {
+            match token.as_str() {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+            depth > 0 || (depth == 0 && index + 1 == tokens.len())
+        });
+        if !wraps_all {
+            break;
+        }
+        tokens = &tokens[1..tokens.len() - 1];
+    }
+    tokens
+}
+
+/// Parentheses and array constructors hide their internal operators/commas.
+/// Reject mismatched delimiters rather than partially normalizing a clause.
+fn check_top_level_tokens(tokens: &[String]) -> Option<Vec<usize>> {
+    let mut delimiters = Vec::new();
+    let mut positions = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        match token.as_str() {
+            "(" => delimiters.push(")"),
+            "[" => delimiters.push("]"),
+            ")" | "]" => {
+                if delimiters.pop() != Some(token.as_str()) {
+                    return None;
+                }
+            }
+            _ if delimiters.is_empty() => positions.push(index),
+            _ => {}
+        }
+    }
+    delimiters.is_empty().then_some(positions)
+}
+
+/// Only unbounded string casts are redundant in a comparison already known to
+/// use TEXT/VARCHAR. Length-limited VARCHAR truncates; CHAR trims trailing spaces.
+fn check_without_text_casts(mut tokens: &[String], array: bool) -> &[String] {
+    loop {
+        tokens = check_without_parentheses(tokens);
+        let suffixes: &[&[&str]] = if array {
+            &[
+                &[":", ":", "text", "[", "]"],
+                &[":", ":", "varchar", "[", "]"],
+                &[":", ":", "character", "varying", "[", "]"],
+            ]
+        } else {
+            &[
+                &[":", ":", "text"],
+                &[":", ":", "varchar"],
+                &[":", ":", "character", "varying"],
+            ]
+        };
+        let Some(suffix) = suffixes.iter().find(|suffix| {
+            tokens.len() >= suffix.len()
+                && tokens[tokens.len() - suffix.len()..]
+                    .iter()
+                    .map(String::as_str)
+                    .eq(suffix.iter().copied())
+        }) else {
+            return tokens;
+        };
+        tokens = &tokens[..tokens.len() - suffix.len()];
+    }
+}
+
+fn postgres_check_text_column<'a>(tokens: &'a [String], columns: &[ColumnInfo]) -> Option<&'a str> {
+    let [token] = check_without_text_casts(tokens, false) else {
+        return None;
+    };
+    let column = token.strip_prefix("column:")?;
+    columns
+        .iter()
+        .any(|field| {
+            field.name == column
+                && !field.parsed_type.array
+                && matches!(
+                    field.parsed_type.base_type.as_str(),
+                    "TEXT" | "VARCHAR" | "CHARACTER VARYING"
+                )
+        })
+        .then_some(token.as_str())
+}
+
+fn postgres_check_scalar(tokens: &[String], columns: &[ColumnInfo], text: bool) -> Option<String> {
+    let tokens = if text {
+        check_without_text_casts(tokens, false)
+    } else {
+        check_without_parentheses(tokens)
+    };
+    match tokens {
+        [token] if token.starts_with('\'') && token.ends_with('\'') => Some(token.clone()),
+        [token] if token == "null" => Some(token.clone()),
+        [token] if token.starts_with("column:") => {
+            (!text || postgres_check_text_column(tokens, columns).is_some()).then(|| token.clone())
+        }
+        [token]
+            if !text
+                && (token == "true"
+                    || token == "false"
+                    || (!token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit()))) =>
         {
             Some(token.clone())
-        } else {
-            None
         }
-    };
-    let mut end = 1;
-    while tokens
+        [sign, number]
+            if !text
+                && matches!(sign.as_str(), "+" | "-")
+                && !number.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            Some(format!("{sign}{number}"))
+        }
+        _ => None,
+    }
+}
+
+fn postgres_check_text_values(tokens: &[String], columns: &[ColumnInfo]) -> Option<Vec<String>> {
+    let separators = check_top_level_tokens(tokens)?;
+    let mut values = Vec::new();
+    let mut start = 0;
+    for end in separators
+        .into_iter()
+        .filter(|&index| tokens[index] == ",")
+        .chain(std::iter::once(tokens.len()))
+    {
+        let value = postgres_check_scalar(&tokens[start..end], columns, true)?;
+        if value != "null" && !value.starts_with('\'') {
+            return None;
+        }
+        values.push(value);
+        start = end + 1;
+    }
+    Some(values)
+}
+
+fn postgres_check_membership(column: &str, values: Vec<String>, negated: bool) -> Vec<String> {
+    if values.len() == 1 {
+        return vec![
+            column.to_owned(),
+            if negated { "<>" } else { "=" }.to_owned(),
+            values[0].clone(),
+        ];
+    }
+    let mut normalized = vec![
+        column.to_owned(),
+        if negated { "not in" } else { "in" }.to_owned(),
+        "(".to_owned(),
+    ];
+    for value in values {
+        if normalized.len() > 3 {
+            normalized.push(",".to_owned());
+        }
+        normalized.push(value);
+    }
+    normalized.push(")".to_owned());
+    normalized
+}
+
+fn normalize_postgres_check_predicate(
+    tokens: &[String],
+    top_level: &[usize],
+    columns: &[ColumnInfo],
+) -> Option<Vec<String>> {
+    if let [token] = tokens
+        && (matches!(token.as_str(), "true" | "false")
+            || columns.iter().any(|column| {
+                token == &format!("column:{}", column.name)
+                    && !column.parsed_type.array
+                    && matches!(column.parsed_type.base_type.as_str(), "BOOL" | "BOOLEAN")
+            }))
+    {
+        return Some(tokens.to_vec());
+    }
+    let operator = top_level
+        .iter()
+        .copied()
+        .find(|&index| matches!(tokens[index].as_str(), "=" | "<" | ">" | "!" | "in" | "is"))?;
+    if tokens[operator] == "in" {
+        let negated = operator > 0 && tokens[operator - 1] == "not";
+        let column =
+            postgres_check_text_column(&tokens[..operator - usize::from(negated)], columns)?;
+        let list = &tokens[operator + 1..];
+        if list.first()?.as_str() != "(" || list.last()?.as_str() != ")" {
+            return None;
+        }
+        return Some(postgres_check_membership(
+            column,
+            postgres_check_text_values(&list[1..list.len() - 1], columns)?,
+            negated,
+        ));
+    }
+    let left = &tokens[..operator];
+    if tokens[operator] == "is" {
+        let right = &tokens[operator + 1..];
+        if right != ["null"] && right != ["not", "null"] {
+            return None;
+        }
+        let mut normalized = vec![
+            postgres_check_scalar(
+                left,
+                columns,
+                postgres_check_text_column(left, columns).is_some(),
+            )?,
+            "is".to_owned(),
+        ];
+        normalized.extend_from_slice(right);
+        return Some(normalized);
+    }
+    let mut end = operator + 1;
+    if tokens
         .get(end)
-        .is_some_and(|token| matches!(token.as_str(), "=" | "<" | ">" | "!"))
+        .is_some_and(|token| matches!(token.as_str(), "=" | ">"))
     {
         end += 1;
     }
-    if end == 1 || end > 3 {
+    let operator = tokens[operator..end].concat();
+    if !matches!(
+        operator.as_str(),
+        "=" | "<>" | "!=" | "<" | ">" | "<=" | ">="
+    ) {
         return None;
     }
-    if let Some(value) = literal(&tokens[end..]) {
-        let mut normalized = tokens[..end].to_vec();
-        normalized.push(value);
-        return Some(normalized);
-    }
-    if end != 2
-        || tokens[1] != "="
-        || tokens.get(2..6)? != ["any", "(", "array", "["]
-        || tokens.get(tokens.len().checked_sub(2)?..)? != ["]", ")"]
+    let operator = if operator == "!=" { "<>" } else { &operator };
+    let right = check_without_parentheses(&tokens[end..]);
+    if let Some(column) = postgres_check_text_column(left, columns)
+        && ((operator == "=" && right.first().is_some_and(|token| token == "any"))
+            || (operator == "<>" && right.first().is_some_and(|token| token == "all")))
     {
-        return None;
-    }
-    let mut values = Vec::new();
-    for item in tokens[6..tokens.len() - 2].split(|token| token == ",") {
-        if !values.is_empty() {
-            values.push(",".to_owned());
+        if right.get(1)?.as_str() != "(" || right.last()?.as_str() != ")" {
+            return None;
         }
-        values.push(literal(item)?);
+        let array = check_without_text_casts(&right[2..right.len() - 1], true);
+        if array.get(..2)? != ["array", "["] || array.last()?.as_str() != "]" {
+            return None;
+        }
+        let values = postgres_check_text_values(&array[2..array.len() - 1], columns)?;
+        return Some(postgres_check_membership(column, values, operator == "<>"));
     }
-    let mut normalized = vec![tokens[0].clone(), "in".to_owned(), "(".to_owned()];
-    normalized.extend(values);
-    normalized.push(")".to_owned());
-    Some(normalized)
+    let text = postgres_check_text_column(left, columns).is_some()
+        || postgres_check_text_column(right, columns).is_some();
+    Some(vec![
+        postgres_check_scalar(left, columns, text)?,
+        operator.to_owned(),
+        postgres_check_scalar(right, columns, text)?,
+    ])
 }
 
 fn diff_check_constraints(
@@ -2962,6 +3208,208 @@ mod tests {
             check_expression_signature("label = 'A'", &columns, Dialect::Postgres),
             check_expression_signature("label = 'A'::text", &columns, Dialect::Postgres),
         );
+    }
+
+    #[test]
+    fn postgres_varchar_check_casts_and_literal_arrays_do_not_repeat_migrations() {
+        let columns = vec![make_column("label", "VARCHAR(40)", true)];
+        for (source, catalog) in [
+            ("label = 'Active'", "((label)::text = 'Active'::text)"),
+            ("label != 'Inactive'", "((label)::text <> 'Inactive'::text)"),
+            ("'Active' = label", "('Active'::text = (label)::text)"),
+            (
+                "label IN ('Active', 'Inactive')",
+                "((label)::text = ANY ((ARRAY['Active'::character varying, 'Inactive'::character varying])::text[]))",
+            ),
+            (
+                "label IN ('A,B', 'O''Reilly')",
+                "(label)::text = ANY (ARRAY['A,B'::character varying::text, 'O''Reilly'::character varying::text])",
+            ),
+            (
+                "label NOT IN ('Active', 'Inactive')",
+                "((label)::text <> ALL ((ARRAY['Active'::character varying, 'Inactive'::character varying])::text[]))",
+            ),
+            ("label IN ('Active')", "(label)::text = 'Active'::text"),
+            ("label NOT IN ('Active')", "(label)::text <> 'Active'::text"),
+            (
+                "label IN ('Active', NULL)",
+                "(label)::text = ANY ((ARRAY['Active'::varchar, NULL::varchar])::text[])",
+            ),
+            ("label IS NULL", "((label) IS NULL)"),
+            ("label IS NOT NULL", "((label)::text IS NOT NULL)"),
+        ] {
+            let mut table = make_table("inventory", columns.clone());
+            table.check_constraints = vec![CheckConstraintInfo {
+                name: Some("valid_label".into()),
+                expression: catalog.into(),
+            }];
+            let mut current = DatabaseSchema::new(Dialect::Postgres);
+            current.tables.insert(table.name.clone(), table);
+            let mut expected = current.clone();
+            expected
+                .tables
+                .get_mut("inventory")
+                .unwrap()
+                .check_constraints[0]
+                .expression = source.into();
+            let changes = schema_diff(&current, &expected);
+            assert!(
+                changes.is_empty(),
+                "{source} must match {catalog}: {:?}",
+                changes.operations,
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_compound_checks_preserve_boolean_precedence_and_column_references() {
+        let columns = vec![
+            make_column("qty", "INTEGER", false),
+            make_column("label", "VARCHAR(40)", true),
+            make_column("active", "BOOLEAN", false),
+        ];
+        for (source, catalog) in [
+            ("qty >= 0 AND qty <= 100", "((qty >= 0) AND (qty <= 100))"),
+            (
+                "(qty >= 0 AND qty <= 100) AND label = 'Active'",
+                "((qty >= 0) AND ((qty <= 100) AND ((label)::text = 'Active'::text)))",
+            ),
+            (
+                "qty >= 0 AND qty <= 100 AND label = 'Active'",
+                "((qty >= 0) AND ((qty <= 100) AND ((label)::text = 'Active'::text)))",
+            ),
+            (
+                "(qty < 0 OR qty > 100) OR label = 'Active'",
+                "((qty < 0) OR ((qty > 100) OR ((label)::text = 'Active'::text)))",
+            ),
+            (
+                "qty < 0 OR qty > 100 OR label = 'Active'",
+                "((qty < 0) OR ((qty > 100) OR ((label)::text = 'Active'::text)))",
+            ),
+            (
+                "NOT ((qty >= 0 AND qty <= 100) AND label = 'Active')",
+                "(NOT ((qty >= 0) AND ((qty <= 100) AND ((label)::text = 'Active'::text))))",
+            ),
+            (
+                "qty >= 0 AND (label = 'Active' OR label = 'Archived')",
+                "((qty >= 0) AND (((label)::text = 'Active'::text) OR ((label)::text = 'Archived'::text)))",
+            ),
+            (
+                "qty >= 0 AND label = 'Active' OR qty > 100 AND label = 'Overflow'",
+                "(((qty >= 0) AND ((label)::text = 'Active'::text)) OR ((qty > 100) AND ((label)::text = 'Overflow'::text)))",
+            ),
+            (
+                "NOT (qty > 0 OR label = 'Reserved')",
+                "(NOT ((qty > 0) OR ((label)::text = 'Reserved'::text)))",
+            ),
+            (
+                "NOT label = 'Reserved' AND qty >= 0",
+                "((NOT ((label)::text = 'Reserved'::text)) AND (qty >= 0))",
+            ),
+            (
+                "qty >= 0 AND (label IN ('Active', 'Archived') OR label IS NULL) AND NOT (label = 'Archived' AND qty > 10)",
+                "((qty >= 0) AND (((label)::text = ANY ((ARRAY['Active'::character varying, 'Archived'::character varying])::text[])) OR (label IS NULL)) AND (NOT (((label)::text = 'Archived'::text) AND (qty > 10))))",
+            ),
+            (
+                "active AND NOT (label = 'Reserved' OR qty > 10)",
+                "((active) AND (NOT (((label)::text = 'Reserved'::text) OR (qty > 10))))",
+            ),
+        ] {
+            let source_signature = check_expression_signature(source, &columns, Dialect::Postgres);
+            assert_eq!(
+                source_signature,
+                check_expression_signature(catalog, &columns, Dialect::Postgres),
+                "{source} must match {catalog}",
+            );
+            assert!(
+                source_signature.contains(&"column:qty".to_owned()),
+                "checked-column migration suspension must retain references: {source}",
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_check_normalization_does_not_hide_meaningful_changes() {
+        let columns = vec![
+            make_column("qty", "INTEGER", false),
+            make_column("label", "VARCHAR(40)", true),
+            make_column("padded", "CHAR(5)", true),
+            make_column("tags", "TEXT[]", true),
+            make_column("active", "BOOLEAN", false),
+        ];
+        for (before, after) in [
+            (
+                "(qty > 0 OR qty < 10) AND label = 'Active'",
+                "qty > 0 OR (qty < 10 AND label = 'Active')",
+            ),
+            (
+                "qty > 0 AND (qty < 10 OR label = 'Active')",
+                "(qty > 0 AND qty < 10) OR label = 'Active'",
+            ),
+            (
+                "NOT (qty > 0 AND label = 'Active')",
+                "NOT qty > 0 AND label = 'Active'",
+            ),
+            (
+                "active AND label = 'Active'",
+                "NOT active AND label = 'Active'",
+            ),
+            (
+                "label IN ('Active', 'Archived')",
+                "label IN ('active', 'Archived')",
+            ),
+            (
+                "label IN ('Active', 'Archived')",
+                "label NOT IN ('Active', 'Archived')",
+            ),
+            (
+                "label IN ('Active', 'Archived')",
+                "label = ALL (ARRAY['Active'::text, 'Archived'::text])",
+            ),
+            (
+                "label IN ('Active', 'Archived')",
+                "label <> ANY (ARRAY['Active'::text, 'Archived'::text])",
+            ),
+            ("label IN ('Active', NULL)", "label IN ('Active', 'NULL')"),
+            ("label = 'AB'", "label = 'AB'::varchar(1)"),
+            ("label = 'A'", "label::varchar(1) = 'A'"),
+            (
+                "label IN ('AB', 'CD')",
+                "(label)::text = ANY ((ARRAY['AB', 'CD'])::varchar(1)[])",
+            ),
+            ("padded = 'A '", "padded::text = 'A '::text"),
+            ("padded = 'A '", "padded = 'A '::text"),
+            ("tags = '{A,B}'", "tags::text = '{A,B}'::text"),
+            ("label = 'Active'", "label COLLATE \"C\" = 'Active'"),
+            ("label = 'Active'", "lower(label) = 'Active'"),
+            ("qty + 1 * 2 > 0", "(qty + 1) * 2 > 0"),
+            ("qty BETWEEN 0 AND 10", "qty BETWEEN 0 AND 11"),
+        ] {
+            let mut table = make_table("inventory", columns.clone());
+            table.check_constraints = vec![CheckConstraintInfo {
+                name: Some("valid_inventory".into()),
+                expression: before.into(),
+            }];
+            let mut current = DatabaseSchema::new(Dialect::Postgres);
+            current.tables.insert(table.name.clone(), table);
+            let mut expected = current.clone();
+            expected
+                .tables
+                .get_mut("inventory")
+                .unwrap()
+                .check_constraints[0]
+                .expression = after.into();
+            let changes = schema_diff(&current, &expected);
+            assert!(
+                matches!(
+                    changes.operations.as_slice(),
+                    [SchemaOperation::AlterCheckConstraints { remove, add, .. }]
+                        if remove.len() == 1 && add.len() == 1
+                ),
+                "{before} must remain distinct from {after}: {:?}",
+                changes.operations,
+            );
+        }
     }
 
     #[test]
