@@ -524,6 +524,8 @@ struct TrackedObject {
     /// Read this concrete model by primary key, including any inherited
     /// projections or subtype predicate used by ordinary Session lookups.
     snapshot_query: fn(sqlmodel_core::Dialect, &[Value]) -> (String, Cow<'_, [Value]>),
+    /// Subtype identity used by writes after the concrete model is erased.
+    inheritance: sqlmodel_core::InheritanceInfo,
     /// Current object state.
     state: ObjectState,
     /// Table name for this object.
@@ -820,12 +822,65 @@ struct SessionInsert {
 }
 
 impl TrackedObject {
+    fn discriminator(&self) -> Option<(&'static str, &'static str)> {
+        self.inheritance
+            .discriminator_column
+            .zip(self.inheritance.discriminator_value)
+    }
+
+    fn write_predicate(&self, dialect: sqlmodel_core::Dialect, params: &mut Vec<Value>) -> String {
+        let mut parts = Vec::with_capacity(self.pk_columns.len() + 1);
+        for (column, value) in self.pk_columns.iter().zip(&self.pk_values) {
+            params.push(value.clone());
+            parts.push(format!(
+                "{} = {}",
+                dialect.quote_identifier(column),
+                dialect.placeholder(params.len())
+            ));
+        }
+        if let Some((column, value)) = self.discriminator() {
+            params.push(Value::from(value));
+            parts.push(format!(
+                "{} = {}",
+                dialect.quote_identifier(column),
+                dialect.placeholder(params.len())
+            ));
+        }
+        parts.join(" AND ")
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn validate_discriminator(&self) -> Result<(), Error> {
+        if let Some((column, expected)) = self.discriminator()
+            && let Some(index) = self.column_names.iter().position(|name| *name == column)
+            && self.values[index] != Value::from(expected)
+        {
+            return Err(Error::Custom(format!(
+                "tracked subtype of {} requires {} = {expected:?}",
+                self.table_name, column
+            )));
+        }
+        Ok(())
+    }
+
+    fn missing_subtype(&self) -> Error {
+        Error::Custom(format!(
+            "tracked subtype row in {} no longer matches its primary key and discriminator",
+            self.table_name
+        ))
+    }
+
     #[allow(clippy::result_large_err)]
     fn insert_statement(&self, dialect: sqlmodel_core::Dialect) -> Result<SessionInsert, Error> {
+        self.validate_discriminator()?;
+        let discriminator = self.discriminator();
         let mut generated_column = None;
         let mut columns = Vec::new();
         let mut values = Vec::new();
         for (column, value) in self.column_names.iter().zip(&self.values) {
+            if discriminator.is_some_and(|(tag, _)| *column == tag) {
+                continue; // Written once from the concrete model's metadata below.
+            }
             let field = self
                 .fields
                 .iter()
@@ -849,6 +904,11 @@ impl TrackedObject {
             }
             columns.push(dialect.quote_identifier(column));
             values.push(value.clone());
+        }
+
+        if let Some((column, value)) = discriminator {
+            columns.push(dialect.quote_identifier(column));
+            values.push(Value::from(value));
         }
 
         let table = dialect.quote_table(self.table_name);
@@ -1130,6 +1190,7 @@ impl<C: Connection> Session<C> {
             original_state: None, // New objects have no original state
             snapshot_row: snapshot_model_row::<M>,
             snapshot_query: model_lookup_query::<M>,
+            inheritance: M::inheritance(),
             state: ObjectState::New,
             table_name: M::TABLE_NAME,
             column_names,
@@ -1498,6 +1559,7 @@ impl<C: Connection> Session<C> {
             original_state: serialized,
             snapshot_row: snapshot_model_row::<M>,
             snapshot_query: model_lookup_query::<M>,
+            inheritance: M::inheritance(),
             state: ObjectState::Persistent,
             table_name: M::TABLE_NAME,
             column_names,
@@ -2008,7 +2070,9 @@ impl<C: Connection> Session<C> {
                     .map(|index| parent.pk_values[index].clone())
             })
             .collect();
-        if let Some(values) = primary_values {
+        if parent.discriminator().is_none()
+            && let Some(values) = primary_values
+        {
             return Outcome::Ok(Some(values));
         }
         if !in_transaction {
@@ -2022,19 +2086,8 @@ impl<C: Connection> Session<C> {
             .map(|column| format!("{table}.{}", dialect.quote_identifier(column)))
             .collect::<Vec<_>>()
             .join(", ");
-        let predicate = parent
-            .pk_columns
-            .iter()
-            .enumerate()
-            .map(|(index, column)| {
-                format!(
-                    "{table}.{} = {}",
-                    dialect.quote_identifier(column),
-                    dialect.placeholder(index + 1)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" AND ");
+        let mut params = Vec::new();
+        let predicate = parent.write_predicate(dialect, &mut params);
         // SQLite protects the read snapshot on upgrade to a writer; a stale
         // snapshot fails its write instead of applying a stale cascade.
         let lock = if dialect == sqlmodel_core::Dialect::Sqlite {
@@ -2043,13 +2096,16 @@ impl<C: Connection> Session<C> {
             " FOR UPDATE"
         };
         let sql = format!("SELECT {projection} FROM {table} WHERE {predicate}{lock}");
-        let rows = match connection.query(cx, &sql, &parent.pk_values).await {
+        let rows = match connection.query(cx, &sql, &params).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(error) => return Outcome::Err(error),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(payload) => return Outcome::Panicked(payload),
         };
         let Some(row) = rows.first() else {
+            if parent.discriminator().is_some() {
+                return Outcome::Err(parent.missing_subtype());
+            }
             return Outcome::Ok(None);
         };
         let mut values = Vec::with_capacity(local.len());
@@ -2585,7 +2641,8 @@ impl<C: Connection> Session<C> {
         // Cascade planning: use relationship metadata on each deleted parent to proactively
         // delete dependent rows (and clean up link tables) when `passive_deletes` is not set.
         //
-        // Only relationships sourced from non-PK columns need a parent lookup.
+        // Lock the typed parent before cascading from a subtype, including PK-only
+        // relationships. Other parents only need a lookup for non-PK source columns.
         let mut cascade_child_deletes_single: HashMap<(&'static str, &'static str), Vec<Value>> =
             HashMap::new();
         let mut cascade_child_deletes_composite: HashMap<CascadeChildDeleteKey, Vec<Vec<Value>>> =
@@ -2921,29 +2978,15 @@ impl<C: Connection> Session<C> {
                     );
                     continue;
                 }
+                if tracked.pk_columns.len() != tracked.pk_values.len() {
+                    return Outcome::Err(Error::Custom("incomplete DELETE primary key".into()));
+                }
 
-                // Copy needed metadata so we can mutate the identity map after the DB op.
-                let pk_columns = tracked.pk_columns.clone();
-                let pk_values = tracked.pk_values.clone();
-                let table_name = tracked.table_name;
-
-                // Build WHERE clause from primary key columns and values
-                let where_parts: Vec<String> = pk_columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, col)| {
-                        format!(
-                            "{} = {}",
-                            dialect.quote_identifier(col),
-                            dialect.placeholder(i + 1)
-                        )
-                    })
-                    .collect();
-
+                let mut params = Vec::new();
+                let predicate = tracked.write_predicate(dialect, &mut params);
                 let sql = format!(
-                    "DELETE FROM {} WHERE {}",
-                    dialect.quote_table(table_name),
-                    where_parts.join(" AND ")
+                    "DELETE FROM {} WHERE {predicate}",
+                    dialect.quote_table(tracked.table_name),
                 );
 
                 if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
@@ -2954,7 +2997,10 @@ impl<C: Connection> Session<C> {
                 {
                     return Outcome::Err(error);
                 }
-                match self.connection.execute(cx, &sql, &pk_values).await {
+                match self.connection.execute(cx, &sql, &params).await {
+                    Outcome::Ok(0) if tracked.discriminator().is_some() => {
+                        return Outcome::Err(tracked.missing_subtype());
+                    }
                     Outcome::Ok(_) => {
                         // Record acknowledged progress before any later work
                         // can suspend or unwind. A resumed flush must not issue
@@ -3091,12 +3137,20 @@ impl<C: Connection> Session<C> {
                     continue;
                 }
 
+                if tracked.pk_columns.len() != tracked.pk_values.len() {
+                    return Outcome::Err(Error::Custom("incomplete UPDATE primary key".into()));
+                }
+
                 // Check if actually dirty by comparing serialized state
                 let current_state = serde_json::to_vec(&tracked.values).unwrap_or_default();
                 let is_dirty = tracked.original_state.as_ref() != Some(&current_state);
 
                 if !is_dirty {
                     continue;
+                }
+
+                if let Err(error) = tracked.validate_discriminator() {
+                    return Outcome::Err(error);
                 }
 
                 // Build the UPDATE from the columns that changed since the
@@ -3133,33 +3187,15 @@ impl<C: Connection> Session<C> {
                     }
                 }
 
-                // Add WHERE clause for primary key
-                let where_parts: Vec<String> = tracked
-                    .pk_columns
-                    .iter()
-                    .map(|col| {
-                        let clause = format!(
-                            "{} = {}",
-                            dialect.quote_identifier(col),
-                            dialect.placeholder(param_idx)
-                        );
-                        param_idx += 1;
-                        clause
-                    })
-                    .collect();
-
-                // Add PK values to params
-                params.extend(tracked.pk_values.clone());
-
                 if set_parts.is_empty() {
                     continue; // No non-PK columns to update
                 }
 
+                let predicate = tracked.write_predicate(dialect, &mut params);
                 let sql = format!(
-                    "UPDATE {} SET {} WHERE {}",
-                    dialect.quote_identifier(tracked.table_name),
+                    "UPDATE {} SET {} WHERE {predicate}",
+                    dialect.quote_table(tracked.table_name),
                     set_parts.join(", "),
-                    where_parts.join(" AND ")
                 );
 
                 if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
@@ -3172,7 +3208,35 @@ impl<C: Connection> Session<C> {
                     return Outcome::Err(error);
                 }
                 match self.connection.execute(cx, &sql, &params).await {
-                    Outcome::Ok(_) => {
+                    Outcome::Ok(affected) => {
+                        if affected == 0 && tracked.discriminator().is_some() {
+                            // MySQL counts changed rows. A matching row may already
+                            // contain the new values, so distinguish that case from a
+                            // missing/reclassified subtype with a current locking read.
+                            if dialect != sqlmodel_core::Dialect::Mysql {
+                                return Outcome::Err(tracked.missing_subtype());
+                            }
+                            if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) =
+                                enforce_budget(cx)
+                            {
+                                return outcome;
+                            }
+                            let mut bindings = Vec::new();
+                            let predicate = tracked.write_predicate(dialect, &mut bindings);
+                            let lookup = format!(
+                                "SELECT 1 FROM {} WHERE {predicate} FOR UPDATE",
+                                dialect.quote_table(tracked.table_name)
+                            );
+                            match self.connection.query(cx, &lookup, &bindings).await {
+                                Outcome::Ok(rows) if rows.is_empty() => {
+                                    return Outcome::Err(tracked.missing_subtype());
+                                }
+                                Outcome::Ok(_) => {}
+                                Outcome::Err(error) => return Outcome::Err(error),
+                                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                            }
+                        }
                         let previous = tracked.original_state.replace(current_state);
                         if self.in_transaction
                             && !self.inserted_in_transaction.contains(key)
@@ -3845,6 +3909,7 @@ impl<C: Connection> Session<C> {
                 original_state: serialized,
                 snapshot_row: snapshot_model_row::<T>,
                 snapshot_query: model_lookup_query::<T>,
+                inheritance: T::inheritance(),
                 state: ObjectState::Persistent,
                 table_name: T::TABLE_NAME,
                 column_names,
@@ -4325,6 +4390,7 @@ impl<C: Connection> Session<C> {
                     original_state: serialized,
                     snapshot_row: snapshot_model_row::<Child>,
                     snapshot_query: model_lookup_query::<Child>,
+                    inheritance: Child::inheritance(),
                     state: ObjectState::Persistent,
                     table_name: Child::TABLE_NAME,
                     column_names,
@@ -8958,6 +9024,7 @@ mod tests {
                 table_name: TeamComposite::TABLE_NAME,
                 snapshot_row: snapshot_model_row::<TeamComposite>,
                 snapshot_query: model_lookup_query::<TeamComposite>,
+                inheritance: TeamComposite::inheritance(),
                 column_names: vec!["id1", "id2"],
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id1", "id2"],
@@ -8992,6 +9059,7 @@ mod tests {
                     table_name: HeroCompositeChild::TABLE_NAME,
                     snapshot_row: snapshot_model_row::<HeroCompositeChild>,
                     snapshot_query: model_lookup_query::<HeroCompositeChild>,
+                    inheritance: HeroCompositeChild::inheritance(),
                     column_names: vec!["id", "team_id1", "team_id2"],
                     values: vec![Value::BigInt(child_id), Value::BigInt(1), Value::BigInt(2)],
                     pk_columns: vec!["id"],
@@ -9065,6 +9133,7 @@ mod tests {
                 table_name: TeamCompositePassive::TABLE_NAME,
                 snapshot_row: snapshot_model_row::<TeamCompositePassive>,
                 snapshot_query: model_lookup_query::<TeamCompositePassive>,
+                inheritance: TeamCompositePassive::inheritance(),
                 column_names: vec!["id1", "id2"],
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id1", "id2"],
@@ -9090,6 +9159,7 @@ mod tests {
                 table_name: HeroCompositeChild::TABLE_NAME,
                 snapshot_row: snapshot_model_row::<HeroCompositeChild>,
                 snapshot_query: model_lookup_query::<HeroCompositeChild>,
+                inheritance: HeroCompositeChild::inheritance(),
                 column_names: vec!["id", "team_id1", "team_id2"],
                 values: vec![Value::BigInt(10), Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id"],
@@ -9264,6 +9334,7 @@ mod tests {
                 table_name: MmParentComposite::TABLE_NAME,
                 snapshot_row: snapshot_model_row::<MmParentComposite>,
                 snapshot_query: model_lookup_query::<MmParentComposite>,
+                inheritance: MmParentComposite::inheritance(),
                 column_names: vec!["id1", "id2"],
                 values: vec![Value::BigInt(1), Value::BigInt(2)],
                 pk_columns: vec!["id1", "id2"],

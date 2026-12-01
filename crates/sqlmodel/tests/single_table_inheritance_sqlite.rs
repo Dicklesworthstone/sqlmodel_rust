@@ -289,3 +289,129 @@ fn sti_models_share_one_table_and_children_are_discriminated() {
         assert_eq!(count_where(&cx, &conn, "1 = 1").await, 0);
     });
 }
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(inherits = "Employee", discriminator_value = "lead")]
+struct Lead {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    name: String,
+    kind: String,
+    #[sqlmodel(relationship(model = "Assignment", remote_key = "owner_id", cascade_delete))]
+    assignments: RelatedMany<Assignment>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "assignments")]
+struct Assignment {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_id: i64,
+}
+
+#[test]
+fn session_subtype_writes_preserve_reclassified_rows_and_their_dependents() {
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().expect("SQLite");
+        for sql in [
+            "CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL)",
+            "CREATE TABLE assignments (id INTEGER PRIMARY KEY, owner_id INTEGER REFERENCES employees(id))",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let mut lead = Lead {
+            id: 4,
+            name: "Lee".into(),
+            kind: "lead".into(),
+            assignments: RelatedMany::new("owner_id"),
+        };
+        session.add(&lead);
+        unwrap_outcome(session.commit(&cx).await);
+        unwrap_outcome(
+            session.connection()
+                .execute(&cx, "INSERT INTO assignments VALUES (9, 4)", &[])
+                .await,
+        );
+
+        // Another writer can reclassify a shared-table row while a Session
+        // still holds the original concrete model.
+        unwrap_outcome(
+            session.connection()
+                .execute(&cx, "UPDATE employees SET kind = 'engineer' WHERE id = 4", &[])
+                .await,
+        );
+        lead.name = "stale edit".into();
+        session.mark_dirty(&lead);
+        assert!(matches!(
+            session.flush(&cx).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("discriminator")
+        ));
+        assert_eq!(
+            count_where(&cx, session.connection(), "kind = 'engineer' AND name = 'Lee'").await,
+            1
+        );
+        unwrap_outcome(session.rollback(&cx).await);
+
+        // Reload a live typed identity after rollback expired the old snapshot.
+        unwrap_outcome(
+            session.connection()
+                .execute(&cx, "UPDATE employees SET kind = 'lead' WHERE id = 4", &[])
+                .await,
+        );
+        let lead = unwrap_outcome(session.get::<Lead>(&cx, 4_i64).await).unwrap();
+        unwrap_outcome(
+            session.connection()
+                .execute(&cx, "UPDATE employees SET kind = 'engineer' WHERE id = 4", &[])
+                .await,
+        );
+        session.delete(&lead);
+        assert!(matches!(
+            session.flush(&cx).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("discriminator")
+        ));
+        // Check before rollback: even the dependency cleanup must have skipped this row.
+        let survivors = unwrap_outcome(
+            session.connection()
+                .query(&cx, "SELECT id FROM assignments WHERE owner_id = 4", &[])
+                .await,
+        );
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(
+            count_where(&cx, session.connection(), "kind = 'engineer' AND id = 4").await,
+            1
+        );
+        unwrap_outcome(session.rollback(&cx).await);
+
+        // Restore the tag and exercise legitimate typed edits and cascades.
+        unwrap_outcome(
+            session.connection()
+                .execute(&cx, "UPDATE employees SET kind = 'lead' WHERE id = 4", &[])
+                .await,
+        );
+        let mut current = unwrap_outcome(session.get::<Lead>(&cx, 4_i64).await).unwrap();
+        current.name = "Lee updated".into();
+        session.mark_dirty(&current);
+        unwrap_outcome(session.commit(&cx).await);
+        assert_eq!(
+            count_where(&cx, session.connection(), "kind = 'lead' AND name = 'Lee updated'").await,
+            1
+        );
+        current.kind = "engineer".into();
+        session.mark_dirty(&current);
+        assert!(matches!(
+            session.flush(&cx).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("requires kind")
+        ));
+        unwrap_outcome(session.rollback(&cx).await);
+        session.delete(&current);
+        unwrap_outcome(session.commit(&cx).await);
+        assert_eq!(count_where(&cx, session.connection(), "id = 4").await, 0);
+        let assignments = unwrap_outcome(
+            session.connection().query(&cx, "SELECT id FROM assignments", &[]).await,
+        );
+        assert!(assignments.is_empty());
+    });
+}
