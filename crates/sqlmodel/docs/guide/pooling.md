@@ -291,6 +291,51 @@ async fn build_replica_cluster<C: Connection>(
 }
 ```
 
+Every replica acquisition factory receives a `ReplicaTarget`: `Primary` for
+writes, explicit primary reads, and read fallback when no replicas exist;
+`Replica(index)` for a selected replica. Map that target to its database
+configuration. The factory runs only when the selected pool needs a new
+connection; warm connections stay in their original pool.
+
+```rust,ignore
+use sqlmodel::ReplicaTarget;
+
+let open = |target| {
+    let config = match target {
+        ReplicaTarget::Primary => primary_config.clone(),
+        ReplicaTarget::Replica(index) => replica_configs[index].clone(),
+    };
+    SharedPgConnection::connect(&cx, config)
+};
+let read = cluster.acquire_read(&cx, &open).await;
+let write = cluster.acquire_write(&cx, &open).await;
+```
+
+## Shard Routing (`ShardedPool`)
+
+`acquire_for_model`, `acquire_from_shard`, and `acquire_for_query` pass the
+selected shard name to the factory. Select or clone an owned configuration
+before returning the future; the future cannot borrow the temporary name.
+
+```rust,ignore
+let open_shard = |name: &str| {
+    let config = shard_configs[name].clone();
+    SharedPgConnection::connect(&cx, config)
+};
+let leases = shards.acquire_for_query(&cx, &hints, &open_shard).await;
+```
+
+Scatter acquisition returns `Outcome<HashMap<String, PooledConnection<C>>, Error>`.
+Success includes every selected shard. An error, cancellation, or panic outcome
+propagates unchanged and releases earlier leases; dropping a pending acquisition
+also returns them. It never silently returns partial results. This guarantees
+complete connection acquisition, not a distributed transaction.
+
+All targets are validated before opening connections. Duplicate shard names are
+acquired once in sorted order, and an empty selection is a configuration error.
+For `ModuloShardChooser`, explicit targets take precedence, then an explicit
+scatter request, then a shard key; absent hints select every configured shard.
+
 ---
 
 ## Differences from Python SQLModel

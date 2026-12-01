@@ -37,6 +37,19 @@ connections migrate cleanly and reuse their original backend across
 current-thread runtime exits while retaining bounded checkout validation and
 retirement safeguards.
 
+## Routing factories and complete shard acquisition
+
+`ReplicaPool` passes `ReplicaTarget::Primary` or `ReplicaTarget::Replica(index)`
+to each acquisition factory. `ShardedPool` passes the selected shard name.
+Choose the corresponding owned connection configuration before returning the
+factory's future. Each pool then reuses only its own connections.
+
+`ShardedPool::acquire_for_query` returns an `Outcome` containing a lease for every
+selected shard. A failure, cancellation, or panic outcome stops acquisition,
+releases earlier leases, and propagates unchanged. Duplicate targets are acquired
+once in sorted order; unknown or empty targets fail before any connections open.
+This is complete acquisition, not a distributed transaction across shards.
+
 ## Links
 - Repository: https://github.com/Dicklesworthstone/sqlmodel_rust
 - Documentation: https://docs.rs/sqlmodel-pool

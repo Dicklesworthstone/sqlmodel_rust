@@ -69,7 +69,7 @@
 //! ```
 
 pub mod replica;
-pub use replica::{ReplicaPool, ReplicaStrategy};
+pub use replica::{ReplicaPool, ReplicaStrategy, ReplicaTarget};
 
 pub mod sharding;
 pub use sharding::{ModuloShardChooser, QueryHints, ShardChooser, ShardedPool, ShardedPoolStats};
@@ -3164,6 +3164,235 @@ mod tests {
 
         // Age is measured from creation and survives the touch
         assert!(meta.age() >= Duration::from_millis(10));
+    }
+
+    fn poll_routing_ready<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(outcome) => outcome,
+            Poll::Pending => panic!("routing to available test connections must complete"),
+        }
+    }
+
+    fn routing_shards() -> ShardedPool<MockConnection, ModuloShardChooser> {
+        let mut shards = ShardedPool::new(ModuloShardChooser::new(3));
+        for name in ["shard_0", "shard_1", "shard_2"] {
+            shards.add_shard(name, Pool::new(PoolConfig::new(1).min_connections(0)));
+        }
+        shards
+    }
+
+    #[test]
+    fn routed_shards_open_the_selected_database_and_reuse_its_connection() {
+        let shards = routing_shards();
+        let cx = Cx::for_testing();
+        let calls = Mutex::new(Vec::new());
+        let factory = |name: &str| {
+            calls.lock().unwrap().push(name.to_string());
+            let id = match name {
+                "shard_0" => 10,
+                "shard_1" => 20,
+                "shard_2" => 30,
+                other => panic!("unexpected database: {other}"),
+            };
+            std::future::ready(Outcome::Ok(MockConnection::new(id)))
+        };
+        let hints = QueryHints::new().target(vec![
+            "shard_2".into(),
+            "shard_0".into(),
+            "shard_1".into(),
+            "shard_2".into(),
+        ]);
+        for _ in 0..2 {
+            let leases = match poll_routing_ready(shards.acquire_for_query(&cx, &hints, &factory)) {
+                Outcome::Ok(leases) => leases,
+                other => panic!("complete shard acquisition failed: {other:?}"),
+            };
+            assert_eq!(leases.len(), 3, "duplicate targets require only one lease");
+            assert_eq!(leases["shard_0"].id, 10);
+            assert_eq!(leases["shard_1"].id, 20);
+            assert_eq!(leases["shard_2"].id, 30);
+            assert_eq!(shards.stats().active_connections, 3);
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["shard_0", "shard_1", "shard_2"],
+            "cold acquisitions have stable ordering; warm acquisitions reuse each database"
+        );
+        assert_eq!(shards.stats().active_connections, 0);
+        assert_eq!(shards.stats().idle_connections, 3);
+    }
+
+    #[test]
+    fn routed_shards_validate_the_complete_plan_before_opening_connections() {
+        for targets in [vec![], vec!["shard_0".into(), "unknown".into()]] {
+            let shards = routing_shards();
+            let cx = Cx::for_testing();
+            let calls = AtomicUsize::new(0);
+            let outcome = poll_routing_ready(shards.acquire_for_query(
+                &cx,
+                &QueryHints::new().target(targets),
+                |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    std::future::ready(Outcome::Ok(MockConnection::new(1)))
+                },
+            ));
+            match outcome {
+                Outcome::Err(Error::Pool(error)) => assert_eq!(error.kind, PoolErrorKind::Config),
+                other => panic!("invalid routing must fail before acquisition: {other:?}"),
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert_eq!(shards.stats().total_connections, 0);
+        }
+    }
+
+    #[test]
+    fn routed_shards_propagate_failures_and_release_earlier_leases() {
+        for failure in ["error", "cancel", "panic"] {
+            let shards = routing_shards();
+            let cx = Cx::for_testing();
+            let calls = Mutex::new(Vec::new());
+            let outcome =
+                poll_routing_ready(shards.acquire_for_query(&cx, &QueryHints::new(), |name| {
+                    calls.lock().unwrap().push(name.to_string());
+                    std::future::ready(match name {
+                        "shard_0" => Outcome::Ok(MockConnection::new(1)),
+                        "shard_1" => match failure {
+                            "error" => Outcome::Err(Error::Pool(PoolError {
+                                kind: PoolErrorKind::Config,
+                                message: "selected database unavailable".into(),
+                                source: None,
+                            })),
+                            "cancel" => Outcome::Cancelled(CancelReason::user(
+                                "selected database cancelled",
+                            )),
+                            "panic" => Outcome::Panicked(asupersync::types::PanicPayload::new(
+                                "selected database panicked",
+                            )),
+                            _ => unreachable!(),
+                        },
+                        _ => panic!("later shards must not be acquired after a failure"),
+                    })
+                }));
+            match (failure, outcome) {
+                ("error", Outcome::Err(Error::Pool(error))) => {
+                    assert_eq!(error.message, "selected database unavailable");
+                }
+                ("cancel", Outcome::Cancelled(reason)) => {
+                    assert_eq!(reason, CancelReason::user("selected database cancelled"));
+                }
+                ("panic", Outcome::Panicked(payload)) => {
+                    assert_eq!(payload.message(), "selected database panicked");
+                }
+                (_, other) => panic!("{failure} must propagate unchanged: {other:?}"),
+            }
+            assert_eq!(*calls.lock().unwrap(), ["shard_0", "shard_1"]);
+            assert_eq!(shards.stats().active_connections, 0);
+            assert_eq!(shards.stats().idle_connections, 1);
+            assert_eq!(shards.stats().pending_requests, 0);
+        }
+    }
+
+    #[test]
+    fn routed_shards_release_leases_on_cancel_or_dropped_acquisition() {
+        for cancel in [false, true] {
+            let shards = routing_shards();
+            let cx = Cx::for_testing();
+            let held = match poll_routing_ready(shards.acquire_from_shard(&cx, "shard_1", |_| {
+                std::future::ready(Outcome::Ok(MockConnection::new(2)))
+            })) {
+                Outcome::Ok(lease) => lease,
+                other => panic!("seed second shard: {other:?}"),
+            };
+            let hints = QueryHints::new();
+            let mut acquisition = Box::pin(shards.acquire_for_query(&cx, &hints, |_| {
+                std::future::ready(Outcome::Ok(MockConnection::new(1)))
+            }));
+            let mut task_cx = Context::from_waker(Waker::noop());
+            assert!(acquisition.as_mut().poll(&mut task_cx).is_pending());
+            assert_eq!(shards.stats().active_connections, 2);
+            assert_eq!(shards.stats().pending_requests, 1);
+            if cancel {
+                cx.set_cancel_requested(true);
+                assert!(matches!(
+                    acquisition.as_mut().poll(&mut task_cx),
+                    Poll::Ready(Outcome::Cancelled(_))
+                ));
+            }
+            drop(acquisition);
+            assert_eq!(shards.stats().active_connections, 1);
+            assert_eq!(shards.stats().pending_requests, 0);
+            assert_eq!(shards.get_shard("shard_2").unwrap().total_count(), 0);
+            drop(held);
+            assert_eq!(shards.stats().active_connections, 0);
+        }
+    }
+
+    #[test]
+    fn routed_replicas_keep_primary_and_each_replica_in_separate_pools() {
+        let cluster = ReplicaPool::new(
+            Pool::new(PoolConfig::new(1)),
+            vec![Pool::new(PoolConfig::new(1)), Pool::new(PoolConfig::new(1))],
+        );
+        let cx = Cx::for_testing();
+        let calls = Mutex::new(Vec::new());
+        let factory = |target| {
+            calls.lock().unwrap().push(target);
+            let id = match target {
+                ReplicaTarget::Primary => 10,
+                ReplicaTarget::Replica(0) => 20,
+                ReplicaTarget::Replica(1) => 30,
+                other => panic!("unexpected target: {other:?}"),
+            };
+            std::future::ready(Outcome::Ok(MockConnection::new(id)))
+        };
+        for expected in [20, 30, 20, 30] {
+            match poll_routing_ready(cluster.acquire_read(&cx, &factory)) {
+                Outcome::Ok(lease) => assert_eq!(lease.id, expected),
+                other => panic!("replica read failed: {other:?}"),
+            }
+        }
+        match poll_routing_ready(cluster.acquire_write(&cx, &factory)) {
+            Outcome::Ok(lease) => assert_eq!(lease.id, 10),
+            other => panic!("primary write failed: {other:?}"),
+        }
+        match poll_routing_ready(cluster.acquire_primary(&cx, &factory)) {
+            Outcome::Ok(lease) => assert_eq!(lease.id, 10),
+            other => panic!("primary read failed: {other:?}"),
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                ReplicaTarget::Replica(0),
+                ReplicaTarget::Replica(1),
+                ReplicaTarget::Primary
+            ]
+        );
+        let primary_only = ReplicaPool::new(Pool::new(PoolConfig::new(1)), vec![]);
+        match poll_routing_ready(primary_only.acquire_read(&cx, &factory)) {
+            Outcome::Ok(lease) => assert_eq!(lease.id, 10),
+            other => panic!("fallback read failed: {other:?}"),
+        }
+        assert_eq!(calls.lock().unwrap().last(), Some(&ReplicaTarget::Primary));
+    }
+
+    #[test]
+    fn routed_shards_do_not_open_connections_for_a_cancelled_request() {
+        let shards = routing_shards();
+        let cx = Cx::for_testing();
+        cx.set_cancel_requested(true);
+        let outcome = poll_routing_ready(shards.acquire_for_query(
+            &cx,
+            &QueryHints::new(),
+            |_| -> std::future::Ready<Outcome<MockConnection, Error>> {
+                panic!("a cancelled request must not call the factory")
+            },
+        ));
+        assert!(matches!(outcome, Outcome::Cancelled(_)));
+        assert_eq!(shards.stats().total_connections, 0);
     }
 
     #[test]

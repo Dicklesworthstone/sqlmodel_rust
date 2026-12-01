@@ -52,7 +52,7 @@
 //! let shard = sharded_pool.choose_for_model(&order);
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -275,6 +275,11 @@ impl ShardChooser for ModuloShardChooser {
             return targets.clone();
         }
 
+        // An explicit scatter request overrides an inferred point key.
+        if hints.scatter_gather {
+            return self.all_shards();
+        }
+
         // If shard key is available, route to specific shard
         if let Some(ref value) = hints.shard_key_value {
             return vec![self.choose_for_model(value)];
@@ -396,7 +401,11 @@ impl<C: Connection, S: ShardChooser> ShardedPool<C, S> {
     ///
     /// * `cx` - The async context
     /// * `model` - The model instance (must have a shard key)
-    /// * `factory` - Connection factory function
+    /// * `factory` - Opens a connection for the selected shard name. The same
+    ///   factory may serve every shard; it is called only when that shard's
+    ///   pool needs a new connection. Select or clone an owned configuration
+    ///   before constructing an async future; that future cannot borrow the
+    ///   temporary shard-name argument.
     ///
     /// # Errors
     ///
@@ -412,7 +421,7 @@ impl<C: Connection, S: ShardChooser> ShardedPool<C, S> {
     ) -> Outcome<PooledConnection<C>, Error>
     where
         M: Model,
-        F: Fn() -> Fut,
+        F: Fn(&str) -> Fut,
         Fut: Future<Output = Outcome<C, Error>>,
     {
         let shard_name = match self.choose_for_model(model) {
@@ -429,7 +438,8 @@ impl<C: Connection, S: ShardChooser> ShardedPool<C, S> {
     ///
     /// * `cx` - The async context
     /// * `shard_name` - The name of the shard to acquire from
-    /// * `factory` - Connection factory function
+    /// * `factory` - Opens a connection for the supplied shard name. Select or
+    ///   clone its configuration before constructing an async future.
     ///
     /// # Errors
     ///
@@ -443,7 +453,7 @@ impl<C: Connection, S: ShardChooser> ShardedPool<C, S> {
         factory: F,
     ) -> Outcome<PooledConnection<C>, Error>
     where
-        F: Fn() -> Fut,
+        F: Fn(&str) -> Fut,
         Fut: Future<Output = Outcome<C, Error>>,
     {
         let Some(pool) = self.shards.get(shard_name) else {
@@ -458,63 +468,73 @@ impl<C: Connection, S: ShardChooser> ShardedPool<C, S> {
             }));
         };
 
-        pool.acquire(cx, factory).await
+        pool.acquire(cx, || factory(shard_name)).await
     }
 
     /// Acquire connections from multiple shards for scatter-gather queries.
     ///
-    /// Returns a map of shard name to pooled connection for each successfully
-    /// acquired connection. Failed acquisitions are logged but don't fail the
-    /// entire operation.
+    /// Returns a lease for every selected shard, or the first failure unchanged.
+    /// An error, cancellation, panic outcome, or dropped future releases all
+    /// leases acquired by this call. A successful result never silently omits
+    /// a shard, so callers cannot mistake a partial result for a complete query.
+    /// This guarantees complete acquisition, not a distributed transaction.
+    ///
+    /// All shard names are validated before any acquisition. Duplicate targets
+    /// are acquired once, in sorted order, avoiding duplicate-lease waits and
+    /// lock-order inversions between overlapping scatter-gather requests.
     ///
     /// # Arguments
     ///
     /// * `cx` - The async context
     /// * `hints` - Query routing hints
-    /// * `factory` - Connection factory function
-    #[allow(clippy::result_large_err)] // Error is the workspace's rich public error type.
+    /// * `factory` - Opens a connection for the supplied shard name. Select or
+    ///   clone its configuration before constructing an async future.
     pub async fn acquire_for_query<F, Fut>(
         &self,
         cx: &Cx,
         hints: &QueryHints,
         factory: F,
-    ) -> Result<HashMap<String, PooledConnection<C>>, Error>
+    ) -> Outcome<HashMap<String, PooledConnection<C>>, Error>
     where
-        F: Fn() -> Fut + Clone,
+        F: Fn(&str) -> Fut,
         Fut: Future<Output = Outcome<C, Error>>,
     {
-        let target_shards = self.choose_for_query(hints);
-        let mut connections = HashMap::new();
-
-        for shard_name in target_shards {
-            match self
-                .acquire_from_shard(cx, &shard_name, factory.clone())
-                .await
-            {
-                Outcome::Ok(conn) => {
-                    connections.insert(shard_name, conn);
-                }
-                Outcome::Err(e) => {
-                    tracing::warn!(shard = %shard_name, error = %e, "Failed to acquire connection from shard");
-                }
-                Outcome::Cancelled(reason) => {
-                    tracing::debug!(shard = %shard_name, reason = ?reason, "Cancelled while acquiring from shard");
-                }
-                Outcome::Panicked(info) => {
-                    tracing::error!(shard = %shard_name, panic = ?info, "Panic while acquiring from shard");
-                }
-            }
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
         }
-
-        if connections.is_empty() {
-            return Err(Error::Pool(PoolError {
-                kind: PoolErrorKind::Exhausted,
-                message: "failed to acquire connection from any shard".to_string(),
+        let target_shards: BTreeSet<_> = self.choose_for_query(hints).into_iter().collect();
+        if target_shards.is_empty() {
+            return Outcome::Err(Error::Pool(PoolError {
+                kind: PoolErrorKind::Config,
+                message: "query routing selected no shards".to_string(),
                 source: None,
             }));
         }
+        for shard_name in &target_shards {
+            if !self.shards.contains_key(shard_name) {
+                return Outcome::Err(Error::Pool(PoolError {
+                    kind: PoolErrorKind::Config,
+                    message: format!("query routing selected unknown shard '{shard_name}'"),
+                    source: None,
+                }));
+            }
+        }
 
-        Ok(connections)
+        let mut connections = HashMap::with_capacity(target_shards.len());
+        for shard_name in target_shards {
+            match self.acquire_from_shard(cx, &shard_name, &factory).await {
+                Outcome::Ok(conn) => {
+                    connections.insert(shard_name, conn);
+                }
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            }
+        }
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        Outcome::Ok(connections)
     }
 
     /// Close all shards.
@@ -695,6 +715,19 @@ mod tests {
 
         let shards = chooser.choose_for_query(&hints);
         assert_eq!(shards, vec!["shard_1"]);
+    }
+
+    #[test]
+    fn test_modulo_shard_chooser_scatter_overrides_key_but_not_explicit_targets() {
+        let chooser = ModuloShardChooser::new(3);
+        let hints = QueryHints::new()
+            .with_shard_key(Value::BigInt(5))
+            .scatter_gather();
+        assert_eq!(chooser.choose_for_query(&hints), chooser.all_shards());
+        assert_eq!(
+            chooser.choose_for_query(&hints.target(vec!["shard_1".into()])),
+            vec!["shard_1"]
+        );
     }
 
     #[test]

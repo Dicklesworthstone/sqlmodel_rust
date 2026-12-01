@@ -195,7 +195,8 @@ pub use sqlmodel_schema::{
 };
 
 pub use sqlmodel_pool::{
-    Pool, PoolConfig, PoolStats, PooledConnection, ReplicaPool, ReplicaStrategy,
+    ModuloShardChooser, Pool, PoolConfig, PoolStats, PooledConnection, QueryHints, ReplicaPool,
+    ReplicaStrategy, ReplicaTarget, ShardChooser, ShardedPool, ShardedPoolStats,
 };
 
 pub use sqlmodel_session::{

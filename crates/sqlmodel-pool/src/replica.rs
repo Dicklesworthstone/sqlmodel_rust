@@ -20,6 +20,19 @@ pub enum ReplicaStrategy {
     Random,
 }
 
+/// The database whose pool needs a new connection.
+///
+/// Replica indices refer to the order supplied to [`ReplicaPool::new`] or
+/// [`ReplicaPool::with_strategy`]. Factories must open the selected endpoint;
+/// this keeps a pool's idle inventory bound to the same database on reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplicaTarget {
+    /// The primary database, including reads when no replicas are configured.
+    Primary,
+    /// A replica's zero-based index in [`ReplicaPool::replicas`].
+    Replica(usize),
+}
+
 /// A pool that routes reads to replicas and writes to a primary.
 ///
 /// # Example
@@ -31,11 +44,12 @@ pub enum ReplicaStrategy {
 ///
 /// let pool = ReplicaPool::new(primary, vec![replica1, replica2]);
 ///
-/// // Reads go to replicas (factory provided at acquire time)
-/// let conn = pool.acquire_read(&cx, || connect_replica()).await?;
+/// // One factory maps the selected target to its database configuration.
+/// let factory = |target| connect_to_target(target);
+/// let conn = pool.acquire_read(&cx, &factory).await?;
 ///
 /// // Writes go to primary
-/// let conn = pool.acquire_write(&cx, || connect_primary()).await?;
+/// let conn = pool.acquire_write(&cx, &factory).await?;
 /// ```
 pub struct ReplicaPool<C: Connection> {
     /// Primary pool (for writes and explicit primary reads).
@@ -76,22 +90,29 @@ impl<C: Connection> ReplicaPool<C> {
     /// Acquire a connection for read operations.
     ///
     /// If replicas are available, selects one based on the configured strategy.
-    /// Falls back to the primary if no replicas are configured.
+    /// Falls back to the primary if no replicas are configured. The factory
+    /// receives the selected [`ReplicaTarget`] whenever a new connection is
+    /// needed. Reusing an idle connection does not call the factory.
     pub async fn acquire_read<F, Fut>(
         &self,
         cx: &Cx,
         factory: F,
     ) -> Outcome<PooledConnection<C>, Error>
     where
-        F: Fn() -> Fut,
+        F: Fn(ReplicaTarget) -> Fut,
         Fut: Future<Output = Outcome<C, Error>>,
     {
         if self.replicas.is_empty() {
-            return self.primary.acquire(cx, factory).await;
+            return self
+                .primary
+                .acquire(cx, || factory(ReplicaTarget::Primary))
+                .await;
         }
 
         let idx = self.select_replica();
-        self.replicas[idx].acquire(cx, factory).await
+        self.replicas[idx]
+            .acquire(cx, || factory(ReplicaTarget::Replica(idx)))
+            .await
     }
 
     /// Acquire a connection for write operations (always uses primary).
@@ -101,10 +122,12 @@ impl<C: Connection> ReplicaPool<C> {
         factory: F,
     ) -> Outcome<PooledConnection<C>, Error>
     where
-        F: Fn() -> Fut,
+        F: Fn(ReplicaTarget) -> Fut,
         Fut: Future<Output = Outcome<C, Error>>,
     {
-        self.primary.acquire(cx, factory).await
+        self.primary
+            .acquire(cx, || factory(ReplicaTarget::Primary))
+            .await
     }
 
     /// Acquire a connection from the primary (for read-after-write consistency).
@@ -114,10 +137,12 @@ impl<C: Connection> ReplicaPool<C> {
         factory: F,
     ) -> Outcome<PooledConnection<C>, Error>
     where
-        F: Fn() -> Fut,
+        F: Fn(ReplicaTarget) -> Fut,
         Fut: Future<Output = Outcome<C, Error>>,
     {
-        self.primary.acquire(cx, factory).await
+        self.primary
+            .acquire(cx, || factory(ReplicaTarget::Primary))
+            .await
     }
 
     /// Get a reference to the primary pool.

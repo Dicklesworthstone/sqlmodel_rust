@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use asupersync::{Budget, Cx, Outcome};
 use sqlmodel::prelude::*;
-use sqlmodel::{Pool, PoolConfig};
+use sqlmodel::{
+    ModuloShardChooser, Pool, PoolConfig, QueryHints, ReplicaPool, ReplicaTarget, ShardedPool,
+};
 use sqlmodel_core::error::PoolErrorKind;
 use sqlmodel_e2e::{DriverUnderTest, expect_outcome, parse_postgres_url};
 use sqlmodel_frankensqlite::FrankenConnection;
@@ -33,6 +35,163 @@ use sqlmodel_sqlite::SqliteConnection;
 
 const MAX: usize = 3;
 const ACQUIRE_TIMEOUT_MS: u64 = 250;
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "routed_items", shard_key = "tenant_id")]
+struct RoutedItem {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    tenant_id: i64,
+}
+
+async fn open_routed_database(cx: &Cx, name: String) -> Outcome<SqliteConnection, Error> {
+    let conn = SqliteConnection::open_memory().expect("open routed database");
+    expect_outcome(
+        conn.execute(cx, "CREATE TABLE route (name TEXT NOT NULL)", &[])
+            .await,
+        "create database marker",
+    );
+    expect_outcome(
+        conn.execute(cx, "INSERT INTO route VALUES (?1)", &[Value::Text(name)])
+            .await,
+        "insert database marker",
+    );
+    expect_outcome(
+        conn.execute(
+            cx,
+            "CREATE TABLE routed_items (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL)",
+            &[],
+        )
+        .await,
+        "create routed data",
+    );
+    Outcome::Ok(conn)
+}
+
+async fn database_route(cx: &Cx, conn: &impl Connection) -> String {
+    expect_outcome(
+        conn.query_one(cx, "SELECT name FROM route", &[]).await,
+        "read database marker",
+    )
+    .expect("database marker")
+    .get_named("name")
+    .expect("text marker")
+}
+
+#[test]
+fn routed_pools_preserve_actual_database_identity_and_complete_results() {
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let mut shards = ShardedPool::new(ModuloShardChooser::new(3));
+        for name in ["shard_0", "shard_1", "shard_2"] {
+            shards.add_shard(name, Pool::new(PoolConfig::new(1)));
+        }
+        let opens = std::sync::atomic::AtomicUsize::new(0);
+        let open_shard = |name: &str| {
+            opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Own the selected configuration before returning its future.
+            open_routed_database(&cx, name.to_string())
+        };
+        for tenant_id in 0..6 {
+            let item = RoutedItem {
+                id: tenant_id + 1,
+                tenant_id,
+            };
+            let lease = expect_outcome(
+                shards.acquire_for_model(&cx, &item, &open_shard).await,
+                "route model insert",
+            );
+            assert_eq!(
+                database_route(&cx, &*lease).await,
+                format!("shard_{}", tenant_id % 3)
+            );
+            expect_outcome(
+                sqlmodel::insert!(item).execute(&cx, &*lease).await,
+                "insert into selected database",
+            );
+        }
+        let hints = QueryHints::new().target(vec![
+            "shard_2".into(),
+            "shard_0".into(),
+            "shard_1".into(),
+            "shard_2".into(),
+        ]);
+        let leases = expect_outcome(
+            shards.acquire_for_query(&cx, &hints, &open_shard).await,
+            "complete scatter acquisition",
+        );
+        assert_eq!(leases.len(), 3);
+        let mut seen = Vec::new();
+        for (name, lease) in &leases {
+            assert_eq!(database_route(&cx, &**lease).await, *name);
+            let rows = expect_outcome(
+                lease
+                    .query(&cx, "SELECT tenant_id FROM routed_items", &[])
+                    .await,
+                "read routed rows",
+            );
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                let tenant: i64 = row.get_named("tenant_id").expect("tenant id");
+                assert_eq!(*name, format!("shard_{}", tenant % 3));
+                seen.push(tenant);
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 3);
+        drop(leases);
+        shards.get_shard("shard_1").expect("known shard").close();
+        assert!(
+            matches!(
+                shards
+                    .acquire_for_query(&cx, &QueryHints::new(), &open_shard)
+                    .await,
+                Outcome::Err(_)
+            ),
+            "a closed shard must not produce a successful partial result"
+        );
+        assert_eq!(shards.stats().active_connections, 0);
+
+        let replicas = ReplicaPool::new(
+            Pool::new(PoolConfig::new(1)),
+            vec![Pool::new(PoolConfig::new(1)), Pool::new(PoolConfig::new(1))],
+        );
+        let open_replica = |target| {
+            let name = match target {
+                ReplicaTarget::Primary => "primary".to_string(),
+                ReplicaTarget::Replica(index) => format!("replica_{index}"),
+            };
+            open_routed_database(&cx, name)
+        };
+        for expected in ["replica_0", "replica_1", "replica_0", "replica_1"] {
+            let lease = expect_outcome(
+                replicas.acquire_read(&cx, &open_replica).await,
+                "replica route",
+            );
+            assert_eq!(database_route(&cx, &*lease).await, expected);
+        }
+        let write = expect_outcome(
+            replicas.acquire_write(&cx, &open_replica).await,
+            "primary route",
+        );
+        assert_eq!(database_route(&cx, &*write).await, "primary");
+        drop(write);
+        let read = expect_outcome(
+            replicas.acquire_primary(&cx, &open_replica).await,
+            "consistent primary read",
+        );
+        assert_eq!(database_route(&cx, &*read).await, "primary");
+        drop(read);
+        let primary_only = ReplicaPool::new(Pool::new(PoolConfig::new(1)), vec![]);
+        let fallback = expect_outcome(
+            primary_only.acquire_read(&cx, &open_replica).await,
+            "primary fallback",
+        );
+        assert_eq!(database_route(&cx, &*fallback).await, "primary");
+    });
+}
 
 fn pool_error_kind(e: &Error) -> Option<PoolErrorKind> {
     match e {
