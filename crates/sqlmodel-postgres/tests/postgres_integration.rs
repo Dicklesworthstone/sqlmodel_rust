@@ -1236,8 +1236,46 @@ fn postgres_parameterized_queries_are_prepared_once_and_cached() {
             sqlmodel_postgres::STATEMENT_CACHE_CAPACITY
         );
 
+        assert_eq!(
+            count_sqlmodel_stmts().await,
+            sqlmodel_postgres::STATEMENT_CACHE_CAPACITY as i64,
+            "LRU eviction must bound the server's allocation as well as the local map"
+        );
+
         // 6. Invalidation on DISCARD ALL:
         unwrap_outcome(conn.execute(&cx, "DISCARD ALL", &[]).await);
         assert_eq!(conn.statement_cache_len(&cx).await, 0);
+
+        let explicit = unwrap_outcome(conn.prepare(&cx, "SELECT $1::int + 1").await);
+        for _ in 0..8 {
+            unwrap_outcome(conn.query(&cx, "SELECT $1::int", &[Value::Int(1)]).await);
+            conn.clear_statement_cache(&cx).await;
+            assert_eq!(conn.statement_cache_len(&cx).await, 0);
+            assert_eq!(count_sqlmodel_stmts().await, 1, "only explicit handle remains");
+        }
+        let rows = unwrap_outcome(
+            conn.query_prepared(&cx, &explicit, &[Value::Int(41)]).await,
+        );
+        assert_eq!(rows[0].get_as::<i32>(0).unwrap(), 42);
+
+        // A successful Parse still allocates a name when execution fails.
+        for _ in 0..(sqlmodel_postgres::STATEMENT_CACHE_CAPACITY + 8) {
+            assert!(matches!(
+                conn.query(&cx, "SELECT 1 / $1::int", &[Value::Int(0)]).await,
+                Outcome::Err(Error::Query(error)) if error.sqlstate.as_deref() == Some("22012")
+            ));
+            assert_eq!(count_sqlmodel_stmts().await, 1, "failed queries must release their names");
+        }
+
+        // Cleanup must also work while a failed transaction awaits ROLLBACK.
+        unwrap_outcome(conn.execute(&cx, "BEGIN", &[]).await);
+        assert!(matches!(
+            conn.query(&cx, "SELECT 1 / $1::int", &[Value::Int(0)]).await,
+            Outcome::Err(Error::Query(error)) if error.sqlstate.as_deref() == Some("22012")
+        ));
+        unwrap_outcome(conn.execute(&cx, "ROLLBACK", &[]).await);
+        assert_eq!(count_sqlmodel_stmts().await, 1);
+        unwrap_outcome(conn.close_prepared(&cx, &explicit).await);
+        assert_eq!(count_sqlmodel_stmts().await, 0);
     });
 }

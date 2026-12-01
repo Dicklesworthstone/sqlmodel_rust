@@ -313,6 +313,7 @@ pub struct PgAsyncConnection {
     prepared: HashMap<u64, PgPreparedMeta>,
     statement_cache: HashMap<StatementCacheKey, String>,
     statement_order: VecDeque<StatementCacheKey>,
+    pending_statement_closes: VecDeque<String>,
     next_cached_statement_id: u64,
     config: PgConfig,
     reader: MessageReader,
@@ -515,6 +516,7 @@ impl PgAsyncConnection {
             prepared: HashMap::new(),
             statement_cache: HashMap::new(),
             statement_order: VecDeque::new(),
+            pending_statement_closes: VecDeque::new(),
             next_cached_statement_id: 1,
             config,
             reader: MessageReader::new(),
@@ -677,10 +679,22 @@ impl PgAsyncConnection {
         self.statement_cache.len()
     }
 
-    /// Clear the local statement cache (e.g. after connection reset or DISCARD ALL).
+    /// Clear the local cache and schedule its server-side statements for release.
+    /// The next query or preparation sends the pending closes before executing SQL.
     pub fn clear_statement_cache(&mut self) {
-        self.statement_cache.clear();
+        self.pending_statement_closes
+            .extend(self.statement_cache.drain().map(|(_, name)| name));
         self.statement_order.clear();
+    }
+
+    /// Release forgotten statements before the next query or preparation. Keeping
+    /// each name until CloseComplete preserves ownership if cleanup is interrupted.
+    async fn close_pending_statements(&mut self, cx: &Cx) -> Outcome<(), Error> {
+        let names: Vec<_> = self.pending_statement_closes.iter().cloned().collect();
+        if names.is_empty() {
+            return Outcome::Ok(());
+        }
+        self.close_statements_exchange(cx, &names).await
     }
 
     /// Release an explicitly prepared handle and its server-side statement.
@@ -707,28 +721,33 @@ impl PgAsyncConnection {
             Ok(guard) => guard,
             Err(error) => return Outcome::Err(error),
         };
+        let names = [name.to_owned()];
         await_cancellable(
             cx,
-            Box::pin(guard.connection.close_statement_exchange(cx, name)),
+            Box::pin(guard.connection.close_statements_exchange(cx, &names)),
         )
         .await
     }
 
-    async fn close_statement_exchange(&mut self, cx: &Cx, name: &str) -> Outcome<(), Error> {
-        match self
-            .send_message(
-                cx,
-                &FrontendMessage::Close {
-                    kind: DescribeKind::Statement,
-                    name: name.to_string(),
-                },
-            )
-            .await
-        {
-            Outcome::Ok(()) => {}
-            Outcome::Err(error) => return Outcome::Err(error),
-            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-            Outcome::Panicked(info) => return Outcome::Panicked(info),
+    async fn close_statements_exchange(&mut self, cx: &Cx, names: &[String]) -> Outcome<(), Error> {
+        // Pipeline all closes under one Sync so clearing a full cache needs one
+        // network round trip. The queue still owns the names while writes await.
+        for name in names {
+            match self
+                .send_message(
+                    cx,
+                    &FrontendMessage::Close {
+                        kind: DescribeKind::Statement,
+                        name: name.clone(),
+                    },
+                )
+                .await
+            {
+                Outcome::Ok(()) => {}
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            }
         }
         match self.send_message(cx, &FrontendMessage::Sync).await {
             Outcome::Ok(()) => {}
@@ -737,7 +756,7 @@ impl PgAsyncConnection {
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         }
 
-        let mut acknowledged = false;
+        let mut acknowledged = 0;
         let mut failure = None;
         loop {
             let msg = match self.receive_message(cx).await {
@@ -747,20 +766,25 @@ impl PgAsyncConnection {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
             match msg {
-                BackendMessage::CloseComplete => acknowledged = true,
+                BackendMessage::CloseComplete => {
+                    let Some(name) = names.get(acknowledged) else {
+                        return Outcome::Err(protocol_error("Unexpected PostgreSQL CloseComplete"));
+                    };
+                    acknowledged += 1;
+                    self.prepared.retain(|_, meta| meta.name != *name);
+                    self.statement_cache.retain(|_, cached| cached != name);
+                    self.statement_order
+                        .retain(|key| self.statement_cache.contains_key(key));
+                    self.pending_statement_closes.retain(|pending| pending != name);
+                }
                 BackendMessage::ReadyForQuery(status) => {
-                    if failure.is_none() && !acknowledged {
+                    if failure.is_none() && acknowledged != names.len() {
                         return Outcome::Err(protocol_error("Missing PostgreSQL CloseComplete"));
                     }
                     self.state = ConnectionState::Ready(TransactionStatusState::from(status));
                     if let Some(error) = failure {
                         return Outcome::Err(error);
                     }
-                    self.prepared.retain(|_, meta| meta.name != name);
-                    self.statement_cache
-                        .retain(|_, cached_name| cached_name != name);
-                    self.statement_order
-                        .retain(|key| self.statement_cache.contains_key(key));
                     return Outcome::Ok(());
                 }
                 BackendMessage::ErrorResponse(fields) => {
@@ -802,6 +826,7 @@ impl PgAsyncConnection {
         self.reader = MessageReader::new();
         self.prepared.clear();
         self.clear_statement_cache();
+        self.pending_statement_closes.clear();
         // Publish only after the socket and buffered state are gone. Shared
         // close must remain idempotent if a later guard drop poisons its mutex.
         self.physically_closed.store(true, Ordering::Release);
@@ -819,6 +844,12 @@ impl PgAsyncConnection {
     }
 
     async fn prepare_exchange(&mut self, cx: &Cx, sql: &str) -> Outcome<PreparedStatement, Error> {
+        match self.close_pending_statements(cx).await {
+            Outcome::Ok(()) => {}
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
         let stmt_id = self.next_prepared_id;
         self.next_prepared_id = self.next_prepared_id.saturating_add(1);
         let stmt_name = format!("sqlmodel_stmt_{stmt_id}");
@@ -867,6 +898,7 @@ impl PgAsyncConnection {
 
         let mut param_type_oids: Option<Vec<u32>> = None;
         let mut columns: Option<Vec<String>> = None;
+        let mut parsed = false;
         // After an ErrorResponse the server discards everything up to our Sync and
         // then sends ReadyForQuery. Keep reading until then, or the next request
         // would consume this stale ReadyForQuery and return an empty result.
@@ -881,8 +913,8 @@ impl PgAsyncConnection {
             };
 
             match msg {
-                BackendMessage::ParseComplete
-                | BackendMessage::BindComplete
+                BackendMessage::ParseComplete => parsed = true,
+                BackendMessage::BindComplete
                 | BackendMessage::CloseComplete
                 | BackendMessage::NoData
                 | BackendMessage::EmptyQueryResponse => {}
@@ -912,6 +944,9 @@ impl PgAsyncConnection {
         }
 
         if let Some(e) = failure {
+            if parsed {
+                self.pending_statement_closes.push_back(stmt_name);
+            }
             return Outcome::Err(e);
         }
 
@@ -1018,8 +1053,13 @@ impl PgAsyncConnection {
 
     // ==================== Protocol: extended query ====================
 
-    async fn read_extended_result(&mut self, cx: &Cx) -> Outcome<PgQueryResult, Error> {
+    async fn read_extended_result(
+        &mut self,
+        cx: &Cx,
+        created_statement: Option<&str>,
+    ) -> Outcome<PgQueryResult, Error> {
         // Read responses until ReadyForQuery
+        let mut parsed = false;
         let mut field_descs: Option<Vec<crate::protocol::FieldDescription>> = None;
         let mut columns: Option<Arc<ColumnInfo>> = None;
         let mut rows: Vec<Row> = Vec::new();
@@ -1040,8 +1080,8 @@ impl PgAsyncConnection {
             };
 
             match msg {
-                BackendMessage::ParseComplete
-                | BackendMessage::BindComplete
+                BackendMessage::ParseComplete => parsed = true,
+                BackendMessage::BindComplete
                 | BackendMessage::CloseComplete
                 | BackendMessage::ParameterDescription(_)
                 | BackendMessage::NoData
@@ -1100,6 +1140,7 @@ impl PgAsyncConnection {
                     if matches!(tag.as_str(), "DEALLOCATE ALL" | "DISCARD ALL") {
                         self.prepared.clear();
                         self.clear_statement_cache();
+                        self.pending_statement_closes.clear();
                         deallocated_all_statements = true;
                     }
                     command_tag = Some(tag);
@@ -1110,6 +1151,13 @@ impl PgAsyncConnection {
         }
 
         if let Some(e) = failure {
+            if parsed && !deallocated_all_statements
+                && let Some(name) = created_statement
+            {
+                // Parse succeeded even when Bind or Execute failed. The server
+                // retains that named statement until it is explicitly closed.
+                self.pending_statement_closes.push_back(name.to_owned());
+            }
             return Outcome::Err(e);
         }
         Outcome::Ok(PgQueryResult {
@@ -1151,6 +1199,12 @@ impl PgAsyncConnection {
         sql: &str,
         params: &[Value],
     ) -> Outcome<PgQueryResult, Error> {
+        match self.close_pending_statements(cx).await {
+            Outcome::Ok(()) => {}
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
         // When parameters are empty, run through the unnamed statement without caching.
         if params.is_empty() {
             match self
@@ -1227,7 +1281,7 @@ impl PgAsyncConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             }
-            return self.read_extended_result(cx).await;
+            return self.read_extended_result(cx, None).await;
         }
 
         // Encode parameters
@@ -1321,7 +1375,7 @@ impl PgAsyncConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             }
-            return self.read_extended_result(cx).await;
+            return self.read_extended_result(cx, None).await;
         }
 
         // Cache miss: evict oldest entry if at or above capacity
@@ -1330,6 +1384,7 @@ impl PgAsyncConnection {
                 break;
             };
             if let Some(evicted_name) = self.statement_cache.remove(&oldest_key) {
+                self.pending_statement_closes.push_back(evicted_name.clone());
                 match self.close_statement_async(cx, &evicted_name).await {
                     Outcome::Ok(()) => {}
                     Outcome::Err(error) => return Outcome::Err(error),
@@ -1420,7 +1475,7 @@ impl PgAsyncConnection {
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         }
 
-        let outcome = self.read_extended_result(cx).await;
+        let outcome = self.read_extended_result(cx, Some(&stmt_name)).await;
         // A command can discard the named statement that was just parsed for it.
         if matches!(&outcome, Outcome::Ok(result) if !result.deallocated_all_statements) {
             self.statement_cache.insert(cache_key.clone(), stmt_name);
@@ -1452,6 +1507,12 @@ impl PgAsyncConnection {
         meta: &PgPreparedMeta,
         params: &[Value],
     ) -> Outcome<PgQueryResult, Error> {
+        match self.close_pending_statements(cx).await {
+            Outcome::Ok(()) => {}
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
         let mut param_values = Vec::with_capacity(params.len());
 
         for v in params {
@@ -1536,7 +1597,7 @@ impl PgAsyncConnection {
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         }
 
-        self.read_extended_result(cx).await
+        self.read_extended_result(cx, None).await
     }
 
     // ==================== Startup + auth ====================
@@ -2037,7 +2098,8 @@ impl SharedPgConnection {
         guard.statement_cache_len()
     }
 
-    /// Clear the local statement cache.
+    /// Clear the local cache. Server statements are released before the next query
+    /// or preparation, while explicitly prepared handles retain their ownership.
     pub async fn clear_statement_cache(&self, cx: &Cx) {
         if let Outcome::Ok(mut guard) = lock_owned(Arc::clone(&self.inner), cx).await {
             guard.clear_statement_cache();
@@ -3585,6 +3647,128 @@ mod tests {
             assert_eq!(affected, 1);
             assert!(tx.commit(&cx).await.is_ok());
             conn.close(&cx).await.unwrap();
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cached_statement_cleanup_retains_names_until_acknowledged() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let config = PgConfig::new("127.0.0.1", "test", "test")
+            .port(listener.local_addr().unwrap().port())
+            .ssl_mode(SslMode::Disable);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            read_server_frame(&mut stream, false);
+            stream.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").unwrap();
+            for (requests, response, status) in [
+                ("PDS", "prepare", b'I'),
+                ("PBDES", "SELECT 1", b'I'),
+                ("PBDES", "SELECT 1", b'I'),
+                ("CCS", "partial close", b'I'),
+                ("CS", "close", b'I'),
+                ("BDES", "SELECT 1", b'I'),
+                ("PBDES", "BEGIN", b'T'),
+                ("PBDES", "division", b'E'),
+                ("CS", "close", b'E'),
+                ("PBDES", "ROLLBACK", b'I'),
+                ("PBDES", "parse error", b'I'),
+                ("PDS", "describe error", b'I'),
+                ("CS", "close", b'I'),
+                ("PDS", "prepare", b'I'),
+            ] {
+                for request in requests.bytes() {
+                    let (tag, payload) = read_server_frame(&mut stream, true);
+                    assert_eq!(tag, Some(request));
+                    if request == b'C' {
+                        assert_eq!(payload.first(), Some(&b'S'));
+                        assert_eq!(payload.last(), Some(&0));
+                    }
+                }
+                match response {
+                    "close" => send_frame(&mut stream, b'3', &[]),
+                    "partial close" => {
+                        send_frame(&mut stream, b'3', &[]);
+                        send_frame(&mut stream, b'E', b"SERROR\0CXX000\0Mclose failed\0\0");
+                    }
+                    "prepare" => {
+                        send_frame(&mut stream, b'1', &[]);
+                        send_frame(&mut stream, b't', b"\0\0");
+                        send_frame(&mut stream, b'n', &[]);
+                    }
+                    "parse error" => {
+                        send_frame(&mut stream, b'E', b"SERROR\0C42601\0Msyntax error\0\0");
+                    }
+                    "describe error" => {
+                        send_frame(&mut stream, b'1', &[]);
+                        send_frame(&mut stream, b'E', b"SERROR\0C0A000\0Mdescribe failed\0\0");
+                    }
+                    "division" => {
+                        send_frame(&mut stream, b'1', &[]);
+                        send_frame(&mut stream, b'2', &[]);
+                        send_frame(&mut stream, b'E', b"SERROR\0C22012\0Mdivision by zero\0\0");
+                    }
+                    tag => {
+                        if requests.starts_with('P') {
+                            send_frame(&mut stream, b'1', &[]);
+                        }
+                        send_frame(&mut stream, b'2', &[]);
+                        send_frame(&mut stream, b'n', &[]);
+                        let mut body = tag.as_bytes().to_vec();
+                        body.push(0);
+                        send_frame(&mut stream, b'C', &body);
+                    }
+                }
+                send_frame(&mut stream, b'Z', &[status]);
+            }
+            assert_eq!(read_server_frame(&mut stream, true).0, Some(b'X'));
+        });
+
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        runtime.block_on(async {
+            let mut conn = PgAsyncConnection::connect(&cx, config).await.into_result().unwrap();
+            let handle = conn.prepare_async(&cx, "SELECT 7").await.into_result().unwrap();
+            for sql in ["SELECT $1::int", "SELECT $1::int + 1"] {
+                assert!(conn.execute_async(&cx, sql, &[Value::Int(1)]).await.is_ok());
+            }
+            conn.clear_statement_cache();
+            assert_eq!(conn.statement_cache_len(), 0);
+            assert_eq!(conn.pending_statement_closes.len(), 2);
+            assert!(matches!(
+                conn.execute_prepared_async(&cx, &handle, &[]).await,
+                Outcome::Err(Error::Query(error)) if error.sqlstate.as_deref() == Some("XX000")
+            ));
+            assert_eq!(conn.pending_statement_closes.len(), 1);
+            assert!(conn.execute_prepared_async(&cx, &handle, &[]).await.is_ok());
+            assert!(conn.pending_statement_closes.is_empty());
+            assert_eq!(conn.prepared.len(), 1);
+
+            assert!(conn.execute_async(&cx, "BEGIN", &[]).await.is_ok());
+            assert!(matches!(
+                conn.execute_async(&cx, "SELECT 1 / $1", &[Value::Int(0)]).await,
+                Outcome::Err(Error::Query(error)) if error.sqlstate.as_deref() == Some("22012")
+            ));
+            assert_eq!(conn.pending_statement_closes.len(), 1);
+            assert!(conn.execute_async(&cx, "ROLLBACK", &[]).await.is_ok());
+            assert!(conn.pending_statement_closes.is_empty());
+
+            assert!(matches!(
+                conn.execute_async(&cx, "SELECT FROM $1", &[Value::Int(1)]).await,
+                Outcome::Err(Error::Query(error)) if error.sqlstate.as_deref() == Some("42601")
+            ));
+            assert!(conn.pending_statement_closes.is_empty());
+            assert!(matches!(
+                conn.prepare_async(&cx, "SELECT unstable_result()").await,
+                Outcome::Err(Error::Query(error)) if error.sqlstate.as_deref() == Some("0A000")
+            ));
+            assert_eq!(conn.pending_statement_closes.len(), 1);
+            assert!(conn.prepare_async(&cx, "SELECT 2").await.is_ok());
+            assert!(conn.pending_statement_closes.is_empty());
+            assert_eq!(conn.prepared.len(), 2);
+            assert!(conn.close_async(&cx).await.is_ok());
         });
         server.join().unwrap();
     }
