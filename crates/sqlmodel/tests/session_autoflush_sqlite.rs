@@ -33,7 +33,7 @@ fn ok<T>(outcome: Outcome<T, Error>) -> T {
 }
 
 #[test]
-fn collection_query_sees_autoflushed_inserts_and_rollback_removes_them() {
+fn collection_sees_pending_children_while_autoflush_controls_database_visibility() {
     let rt = RuntimeBuilder::current_thread().build().expect("runtime");
     let cx = Cx::for_testing();
     for auto_flush in [false, true] {
@@ -67,12 +67,12 @@ fn collection_query_sees_autoflushed_inserts_and_rollback_removes_them() {
                     |p| Value::BigInt(p.id),
                 )
                 .await);
-            assert_eq!(count, usize::from(auto_flush));
-            let children = parent.children.get().expect("loaded collection");
-            if auto_flush {
-                assert_eq!(children, std::slice::from_ref(&child));
-            } else {
-                assert!(children.is_empty());
+            assert_eq!(count, 1);
+            assert_eq!(parent.children.get().expect("loaded collection"), std::slice::from_ref(&child));
+            let stored = ok(session.connection().query(&cx, "SELECT id FROM children", &[]).await);
+            assert_eq!(stored.len(), usize::from(auto_flush));
+            if let Some(row) = stored.first() {
+                assert_eq!(row.get_as::<i64>(0).unwrap(), child.id);
             }
             assert_eq!(session.in_transaction(), auto_flush);
             assert_eq!(session.pending_new_count(), usize::from(!auto_flush));
@@ -84,6 +84,13 @@ fn collection_query_sees_autoflushed_inserts_and_rollback_removes_them() {
                     .await)
                 .is_empty()
             );
+            let mut refreshed = ok(session.get::<Parent>(&cx, 1_i64).await).expect("parent after rollback");
+            let count = ok(session.load_one_to_many(
+                &cx, std::slice::from_mut(&mut refreshed),
+                |parent| &mut parent.children, |parent| Value::BigInt(parent.id),
+            ).await);
+            assert_eq!(count, 0);
+            assert!(refreshed.children.get().expect("reloaded collection").is_empty());
         });
     }
 }
