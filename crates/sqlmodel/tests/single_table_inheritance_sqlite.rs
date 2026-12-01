@@ -193,6 +193,29 @@ fn sti_models_share_one_table_and_children_are_discriminated() {
         assert_eq!(named.len(), 1);
         assert_eq!(named[0].id, 4);
 
+        // A raw disjunction is one predicate. Its first branch matches a sibling.
+        let mixed = || select!(Manager).filter(Expr::raw("id = 3 OR id = 2"));
+        assert_eq!(
+            unwrap_outcome(mixed().all(&cx, &conn).await),
+            vec![managers[0].clone()]
+        );
+        assert_eq!(unwrap_outcome(mixed().count(&cx, &conn).await), 1);
+        let sibling_only = || select!(Manager).filter(Expr::raw("id = 3 OR id = 99"));
+        assert!(!unwrap_outcome(sibling_only().exists(&cx, &conn).await));
+        let embedded =
+            select!(Employee).filter(Expr::col("id").in_query(mixed().columns(&["id"]).into_query()));
+        let matches = unwrap_outcome(embedded.all(&cx, &conn).await);
+        assert_eq!(matches.iter().map(|row| row.id).collect::<Vec<_>>(), [2]);
+        assert!(
+            unwrap_outcome(
+                select!(Employee)
+                    .filter(sibling_only().into_exists())
+                    .all(&cx, &conn)
+                    .await
+            )
+            .is_empty()
+        );
+
         // SELECT on the base model sees every row, with the discriminator column populated.
         let everyone: Vec<Employee> = unwrap_outcome(
             select!(Employee)

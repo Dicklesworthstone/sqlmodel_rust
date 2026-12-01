@@ -700,13 +700,17 @@ impl<M: Model> Select<M> {
     }
 
     fn model_joins_and_filter(&self) -> (Vec<Join>, Option<Where>) {
-        let mut where_clause = self.where_clause.clone();
-        let mut joins = self.joins.clone();
+        Self::model_scope(self.joins.clone(), self.where_clause.clone())
+    }
 
+    fn model_scope(
+        mut joins: Vec<Join>,
+        mut where_clause: Option<Where>,
+    ) -> (Vec<Join>, Option<Where>) {
         // Single-table inheritance child models should be implicitly filtered by their discriminator.
         if let Some(expr) = sti_discriminator_filter::<M>() {
             where_clause = Some(match where_clause {
-                Some(existing) => existing.and(expr),
+                Some(existing) => existing.and_guard(expr),
                 None => Where::new(expr),
             });
         }
@@ -1410,18 +1414,7 @@ impl<M: Model> Select<M> {
             _marker: _,
         } = self;
 
-        let mut where_clause = where_clause;
-        if let Some(expr) = sti_discriminator_filter::<M>() {
-            where_clause = Some(match where_clause {
-                Some(existing) => existing.and(expr),
-                None => Where::new(expr),
-            });
-        }
-
-        let mut joins = joins;
-        if let Some(join) = joined_inheritance_join::<M>() {
-            joins.insert(0, join);
-        }
+        let (joins, where_clause) = Self::model_scope(joins, where_clause);
 
         SelectQuery {
             table: M::TABLE_NAME.to_string(),
