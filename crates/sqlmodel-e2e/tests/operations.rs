@@ -2268,3 +2268,182 @@ fn mutations_return_the_exact_written_or_deleted_composite_identities() {
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
 }
+
+#[derive(sqlmodel::Model, Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[sqlmodel(table = "e2e_joined_members", inheritance = "joined")]
+struct JoinedMember {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(unique)]
+    name: String,
+    #[sqlmodel(unique)]
+    email: String,
+    category: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[sqlmodel(table = "e2e_joined_ratings", inherits = "JoinedMember")]
+struct JoinedRating {
+    #[sqlmodel(parent)]
+    member: JoinedMember,
+    #[sqlmodel(primary_key)]
+    id: Option<i64>,
+    #[sqlmodel(unique)]
+    rating: String,
+}
+
+fn joined_rating(id: Option<i64>, name: &str, rating: &str) -> JoinedRating {
+    JoinedRating {
+        member: JoinedMember {
+            id,
+            name: name.into(),
+            email: format!("{name}@example.test"),
+            category: "member".into(),
+        },
+        id,
+        rating: rating.into(),
+    }
+}
+
+struct JoinedUpserts;
+
+impl Scenario for JoinedUpserts {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let dialect = driver.dialect();
+        let parent = dialect.quote_table(JoinedMember::TABLE_NAME);
+        let child = dialect.quote_table(JoinedRating::TABLE_NAME);
+        for table in [&child, &parent] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                    .await,
+                "reset joined upsert fixture",
+            );
+        }
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<JoinedMember>()
+            .create_table::<JoinedRating>()
+            .build()
+        {
+            expect_outcome(
+                conn.execute(cx, &sql, &[]).await,
+                "create joined upsert fixture",
+            );
+        }
+        let seed = [
+            joined_rating(Some(42), "Alex", "A"),
+            joined_rating(Some(2), "Sam", "C"),
+        ];
+        expect_outcome(
+            insert_many!(&seed).execute(cx, conn).await,
+            "seed distinct joined identities",
+        );
+        let rows = [
+            joined_rating(None, "Alex", "B"),
+            joined_rating(Some(999), "Alex", "D"),
+        ];
+        let returned = expect_outcome(
+            insert_many!(&rows)
+                .on_conflict_target_do_update(&["name"], &["rating"])
+                .execute_returning(cx, conn)
+                .await,
+            "resolve generated and explicit candidates through the actual parent identity",
+        );
+        let ids = returned
+            .iter()
+            .map(|r| r.get_named::<i64>("e2e_joined_members__id").unwrap())
+            .collect::<Vec<_>>();
+        let grades = returned
+            .iter()
+            .map(|r| r.get_named::<String>("e2e_joined_ratings__rating").unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [42, 42], "{}", driver.name());
+        assert_eq!(grades, ["B", "D"], "{}", driver.name());
+
+        let redirect = joined_rating(Some(2), "Alex", "C");
+        assert!(
+            matches!(
+                insert!(&redirect)
+                    .on_conflict_target_do_update(&["name"], &["rating"])
+                    .execute(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ),
+            "a collision on a different child's unique index must roll back"
+        );
+
+        let mut other_unique = joined_rating(None, "New", "unrelated");
+        other_unique.member.email = "Sam@example.test".into();
+        let mixed = [joined_rating(None, "Alex", "provisional"), other_unique];
+        assert!(
+            matches!(
+                insert_many!(&mixed)
+                    .on_conflict_target_do_update(&["name"], &["rating"])
+                    .execute_returning(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ),
+            "a generated ID must not allow an unrelated parent unique index to redirect the write"
+        );
+        let invalid_target = joined_rating(None, "Unexpected", "unexpected");
+        assert!(
+            matches!(
+                insert!(&invalid_target)
+                    .on_conflict_target_do_update(&["category"], &["rating"])
+                    .execute(cx, conn)
+                    .await,
+                Outcome::Err(_)
+            ),
+            "a generated ID must not bypass conflict-target validation"
+        );
+        let state = expect_outcome(conn.query(cx, &format!(
+            "SELECT p.id, p.name, c.rating FROM {parent} p JOIN {child} c ON p.id = c.id ORDER BY p.id"
+        ), &[]).await, "read committed joined identities");
+        let actual = state
+            .iter()
+            .map(|r| {
+                (
+                    r.get_as::<i64>(0).unwrap(),
+                    r.get_as::<String>(1).unwrap(),
+                    r.get_as::<String>(2).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [
+                (2, "Sam".into(), "C".into()),
+                (42, "Alex".into(), "D".into())
+            ]
+        );
+        let fresh = joined_rating(None, "Fresh", "F");
+        let row = expect_outcome(
+            insert!(&fresh)
+                .on_conflict_target_do_update(&["name"], &["rating"])
+                .execute_returning(cx, conn)
+                .await,
+            "read newly generated parent and child",
+        )
+        .unwrap();
+        let fresh_id: i64 = row.get_named("e2e_joined_members__id").unwrap();
+        assert!(fresh_id > 0 && fresh_id != 42 && fresh_id != 2);
+        assert_eq!(
+            row.get_named::<i64>("e2e_joined_ratings__id").unwrap(),
+            fresh_id
+        );
+        for table in [&child, &parent] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                "cleanup joined upsert fixture",
+            );
+        }
+    }
+}
+
+#[test]
+fn joined_upserts_write_only_the_surviving_parent_and_child() {
+    let cx = Cx::for_testing();
+    let ran = run_on_every_driver(&cx, &JoinedUpserts);
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+}
