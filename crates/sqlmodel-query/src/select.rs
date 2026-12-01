@@ -699,6 +699,25 @@ impl<M: Model> Select<M> {
         self.limit.is_some() || self.offset.is_some()
     }
 
+    fn model_joins_and_filter(&self) -> (Vec<Join>, Option<Where>) {
+        let mut where_clause = self.where_clause.clone();
+        let mut joins = self.joins.clone();
+
+        // Single-table inheritance child models should be implicitly filtered by their discriminator.
+        if let Some(expr) = sti_discriminator_filter::<M>() {
+            where_clause = Some(match where_clause {
+                Some(existing) => existing.and(expr),
+                None => Where::new(expr),
+            });
+        }
+
+        if let Some(join) = joined_inheritance_join::<M>() {
+            joins.insert(0, join);
+        }
+
+        (joins, where_clause)
+    }
+
     /// The filtering scope is shared by ordinary eager queries and the
     /// candidate rows of a paginated eager query. In the latter, these joins
     /// qualify parents; a second set of joins loads their complete collections.
@@ -931,20 +950,7 @@ impl<M: Model> Select<M> {
         let mut sql = String::new();
         let mut params = Vec::new();
         let join_info = self.plan_eager_joins()?;
-        let mut where_clause = self.where_clause.clone();
-        let mut joins = self.joins.clone();
-
-        // Single-table inheritance child models should be implicitly filtered by their discriminator.
-        if let Some(expr) = sti_discriminator_filter::<M>() {
-            where_clause = Some(match where_clause {
-                Some(existing) => existing.and(expr),
-                None => Where::new(expr),
-            });
-        }
-
-        if let Some(join) = joined_inheritance_join::<M>() {
-            joins.insert(0, join);
-        }
+        let (joins, where_clause) = self.model_joins_and_filter();
 
         // Collect parent table columns (database column names).
         let parent_cols: Vec<&str> = M::fields().iter().map(|f| f.column_name).collect();
@@ -1158,20 +1164,7 @@ impl<M: Model> Select<M> {
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
         let mut sql = String::new();
         let mut params = Vec::new();
-        let mut where_clause = self.where_clause.clone();
-        let mut joins = self.joins.clone();
-
-        // Single-table inheritance child models should be implicitly filtered by their discriminator.
-        if let Some(expr) = sti_discriminator_filter::<M>() {
-            where_clause = Some(match where_clause {
-                Some(existing) => existing.and(expr),
-                None => Where::new(expr),
-            });
-        }
-
-        if let Some(join) = joined_inheritance_join::<M>() {
-            joins.insert(0, join);
-        }
+        let (joins, where_clause) = self.model_joins_and_filter();
 
         // SELECT
         sql.push_str("SELECT ");
@@ -1514,8 +1507,67 @@ impl<M: Model> Select<M> {
         })
     }
 
+    // Count the same distinct root identities as the eager model decoder.
+    // Sorting cannot change how many identities survive LIMIT and OFFSET.
+    #[allow(clippy::result_large_err)]
+    fn eager_identity_select(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        let keyless = M::PRIMARY_KEY.is_empty();
+        if keyless && self.has_eager_pagination() {
+            return Err(sqlmodel_core::Error::Custom(
+                "paginated eager loading requires a model primary key".to_string(),
+            ));
+        }
+
+        if self.for_update || keyless {
+            // Keep row locks on the original ordered page. Keyless hydration
+            // groups by mapped values and skips all-NULL root projections.
+            let (query, params, _) = self.build_eager_with_dialect(dialect)?;
+            let keys = if keyless {
+                M::fields().iter().map(|field| field.column_name).collect()
+            } else {
+                M::PRIMARY_KEY.to_vec()
+            };
+            let columns: Vec<_> = keys
+                .iter()
+                .map(|key| dialect.quote_identifier(&format!("{}__{key}", M::TABLE_NAME)))
+                .collect();
+            let mut sql = format!(
+                "SELECT DISTINCT {} FROM ({query}) AS eager_rows",
+                columns.join(", ")
+            );
+            if keyless {
+                let present = columns
+                    .iter()
+                    .map(|column| format!("{column} IS NOT NULL"))
+                    .collect::<Vec<_>>();
+                sql.push_str(" WHERE ");
+                sql.push_str(&present.join(" OR "));
+            }
+            return Ok((sql, params));
+        }
+
+        let plan = self.plan_eager_joins()?;
+        let (joins, filter) = self.model_joins_and_filter();
+        let mut params = Vec::new();
+        let table = dialect.quote_table(M::TABLE_NAME);
+        let columns = M::PRIMARY_KEY
+            .iter()
+            .map(|key| format!("{table}.{}", dialect.quote_identifier(key)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let scope =
+            self.build_eager_selection(dialect, &plan, &joins, filter.as_ref(), &mut params)?;
+        let mut sql = format!("SELECT DISTINCT {columns}{scope}");
+        append_pagination(&mut sql, dialect, self.limit, self.offset);
+        Ok((sql, params))
+    }
+
     /// Count result rows before LIMIT and OFFSET, including the effects of
-    /// DISTINCT, grouping, and aggregate projections.
+    /// DISTINCT, grouping, and aggregate projections. With eager includes,
+    /// counts distinct parent models matching the relationship joins and filters.
     pub async fn count<C: Connection>(
         mut self,
         cx: &Cx,
@@ -1533,7 +1585,14 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<u64, sqlmodel_core::Error> {
-        let (select, params) = self.build_with_dialect(conn.dialect());
+        let (select, params) = if self.has_eager_includes() {
+            match self.eager_identity_select(conn.dialect()) {
+                Ok(query) => query,
+                Err(error) => return Outcome::Err(error),
+            }
+        } else {
+            self.build_with_dialect(conn.dialect())
+        };
         let sql = format!("SELECT COUNT(*) FROM ({select}) AS counted_rows");
         let row = conn.query_one(cx, &sql, &params).await;
         row.and_then(|row| match row {
@@ -1551,9 +1610,15 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<bool, sqlmodel_core::Error> {
-        let (select, params) = self
-            .into_query()
-            .build_exists_subquery_with_dialect(conn.dialect());
+        let (select, params) = if self.has_eager_includes() {
+            match self.eager_identity_select(conn.dialect()) {
+                Ok(query) => query,
+                Err(error) => return Outcome::Err(error),
+            }
+        } else {
+            self.into_query()
+                .build_exists_subquery_with_dialect(conn.dialect())
+        };
         let sql = format!("SELECT EXISTS ({select})");
         let row = conn.query_one(cx, &sql, &params).await;
         row.and_then(|row| match row {

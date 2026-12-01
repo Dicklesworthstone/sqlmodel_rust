@@ -532,6 +532,23 @@ impl Scenario for Operations {
             );
         }
 
+        let qualifying_teams = || {
+            let query = eager_teams();
+            let players = query.eager_alias("players").unwrap();
+            query.filter(Expr::qualified(players, "id").le(9))
+        };
+        assert_eq!(
+            expect_outcome(qualifying_teams().limit(0).offset(8).count(cx, conn).await, d),
+            3
+        );
+        assert_eq!(
+            expect_outcome(qualifying_teams().offset(2).limit(5).count_page(cx, conn).await, d),
+            1
+        );
+        assert!(expect_outcome(qualifying_teams().offset(2).exists(cx, conn).await, d));
+        assert!(!expect_outcome(qualifying_teams().offset(3).exists(cx, conn).await, d));
+        assert!(!expect_outcome(qualifying_teams().limit(0).exists(cx, conn).await, d));
+
         // Both the eager join and an explicit to-many join qualify parents.
         // Neither may truncate hydration or multiply the number of parents
         // consumed by OFFSET. Order by the explicit joined row stays in scope.
