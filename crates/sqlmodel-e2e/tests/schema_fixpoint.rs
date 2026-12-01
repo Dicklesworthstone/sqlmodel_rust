@@ -2917,3 +2917,58 @@ fn sqlite_key_reorder_refuses_before_changing_rows_or_constraint_declarations() 
         &RefusedSqlitePrimaryKeyReorder,
     );
 }
+
+#[test]
+fn sqlite_legacy_primary_keys_require_an_explicit_generator_migration() {
+    let cx = Cx::for_testing();
+    let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        for (create, seed) in [
+            ("CREATE TABLE e2e_fix_teams (id BIGINT NOT NULL, name TEXT NOT NULL, motto TEXT, CONSTRAINT original_key PRIMARY KEY(id) ON CONFLICT REPLACE, CONSTRAINT original_fk FOREIGN KEY(motto) REFERENCES owners(code) DEFERRABLE INITIALLY DEFERRED)",
+             "INSERT INTO e2e_fix_teams(rowid,id,name) VALUES (7,41,'saved')"),
+            ("CREATE TABLE e2e_fix_teams (id INTEGER PRIMARY KEY DESC, name TEXT NOT NULL, motto TEXT)",
+             "INSERT INTO e2e_fix_teams(rowid,id,name) VALUES (7,41,'saved')"),
+            ("CREATE TABLE e2e_fix_teams (id INTEGER PRIMARY KEY, name TEXT NOT NULL, motto TEXT) WITHOUT ROWID",
+             "INSERT INTO e2e_fix_teams(id,name) VALUES (41,'saved')"),
+        ] {
+            let conn = sqlmodel_sqlite::SqliteConnection::open_memory().unwrap();
+            for sql in ["CREATE TABLE owners(code TEXT PRIMARY KEY)", create, seed, "CREATE TABLE keep_me(id INTEGER)"] {
+                expect_outcome(conn.execute(&cx, sql, &[]).await, sql);
+            }
+            let expected = <(Team,) as ModelTuple>::database_schema(Dialect::Sqlite);
+            let current = introspect_ours(&cx, &conn, Dialect::Sqlite, &["e2e_fix_teams"], "read legacy table").await;
+            let diff = schema_diff(&current, &expected);
+            assert!(matches!(diff.operations.as_slice(), [SchemaOperation::UnsupportedSqliteGeneratedKey { table, column }] if table == "e2e_fix_teams" && column == "id"), "{create}: {:?}", diff.operations);
+
+            // A refused change must disable other DDL in the same migration
+            // both for exported SQL and for the in-process runner.
+            let mut ops = vec![SchemaOperation::DropTable("keep_me".into())];
+            ops.extend(diff.operations);
+            let ddl = generator_for_dialect(Dialect::Sqlite);
+            let sql = ddl.generate_all(&ops);
+            assert_eq!(sql.len(), 1);
+            assert!(!sql[0].contains("DROP TABLE"));
+            let mut migration = Migration::from_operations(&ops, &*ddl, "repair old generated IDs");
+            // Even an edited/exported script must preflight before its first statement.
+            migration.up.insert_str(0, "DROP TABLE keep_me;\n");
+            let runner = MigrationRunner::new(vec![migration]).table_name("history");
+            match runner.migrate(&cx, &conn).await {
+                Outcome::Err(error) => assert!(error.to_string().contains("explicit SQLite migration"), "{error}"),
+                other => panic!("expected generated-key drift error: {other:?}"),
+            }
+            assert_eq!(count(&cx, &conn, "history", "no history").await, 0);
+            assert_eq!(count(&cx, &conn, "keep_me", "unrelated table remains").await, 0);
+            let rows = expect_outcome(conn.query(&cx, "SELECT id,name FROM e2e_fix_teams", &[]).await, "verify legacy keys");
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 41);
+            assert_eq!(rows[0].get_as::<String>(1).unwrap(), "saved");
+            if !create.ends_with("WITHOUT ROWID") {
+                let rowids = expect_outcome(conn.query(&cx, "SELECT rowid FROM e2e_fix_teams", &[]).await, "verify independent rowid");
+                assert_eq!(rowids[0].get_as::<i64>(0).unwrap(), 7);
+            }
+            let ddl_row = expect_outcome(conn.query(&cx, "SELECT sql FROM main.sqlite_master WHERE name='e2e_fix_teams'", &[]).await, "retain original declaration");
+            assert_eq!(ddl_row[0].get_as::<String>(0).unwrap(), create);
+        }
+    });
+}

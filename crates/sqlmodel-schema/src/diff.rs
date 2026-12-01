@@ -34,6 +34,8 @@ pub enum SchemaOperation {
     /// Namespace metadata is missing, duplicated or malformed; automatic
     /// migration must stop before exposing potentially destructive SQL.
     UnsupportedTableIdentity { name: String },
+    /// The existing SQLite primary key cannot supply the model's generated ID.
+    UnsupportedSqliteGeneratedKey { table: String, column: String },
     /// Create a new table.
     CreateTable(TableInfo),
     /// Drop an existing table.
@@ -213,6 +215,7 @@ impl SchemaOperation {
                 Some(SchemaOperation::DropTable(table.name.clone()))
             }
             SchemaOperation::DropTable(_)
+            | SchemaOperation::UnsupportedSqliteGeneratedKey { .. }
             | SchemaOperation::UnsupportedTableIdentity { .. }
             | SchemaOperation::UnsupportedCompositeForeignKey { .. } => None,
             SchemaOperation::RenameTable { from, to } => {
@@ -433,6 +436,7 @@ impl SchemaOperation {
             | SchemaOperation::SetCompositeForeignKey { table_info, .. } => Some(&table_info.name),
             SchemaOperation::CreateTable(t) => Some(&t.name),
             SchemaOperation::UnsupportedTableIdentity { name } => Some(name),
+            SchemaOperation::UnsupportedSqliteGeneratedKey { table, .. } => Some(table),
             SchemaOperation::DropTable(name) => Some(name),
             SchemaOperation::RenameTable { from, .. } => Some(from),
             SchemaOperation::UnsupportedCompositeForeignKey { table, .. }
@@ -471,7 +475,8 @@ impl SchemaOperation {
         // 13. Drop tables (last, after FK removal)
         match self {
             SchemaOperation::UnsupportedCompositeForeignKey { .. }
-            | SchemaOperation::UnsupportedTableIdentity { .. } => 0,
+            | SchemaOperation::UnsupportedTableIdentity { .. }
+            | SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => 0,
             SchemaOperation::DropForeignKey { .. } => 1,
             SchemaOperation::DropIndex { .. } => 2,
             SchemaOperation::DropUnique { .. } => 3,
@@ -1129,6 +1134,7 @@ fn sqlite_apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
         SchemaOperation::CreateTable(_)
         | SchemaOperation::DropTable(_)
         | SchemaOperation::RenameTable { .. }
+        | SchemaOperation::UnsupportedSqliteGeneratedKey { .. }
         | SchemaOperation::UnsupportedTableIdentity { .. }
         | SchemaOperation::UnsupportedCompositeForeignKey { .. } => {}
     }
@@ -1137,6 +1143,23 @@ fn sqlite_apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
 /// Compare two tables.
 fn diff_table(current: &TableInfo, expected: &TableInfo, dialect: Dialect, diff: &mut SchemaDiff) {
     let table = &current.name;
+
+    // SQLite's INTEGER affinity alone does not make a key a rowid alias.
+    // Automatically merging a separate PK and rowid could change identities;
+    // the snapshot also cannot reproduce every clause of a custom table.
+    if dialect == Dialect::Sqlite
+        && current.primary_key == expected.primary_key
+        && expected.has_auto_pk()
+        && let Some(key) = expected.sqlite_rowid_alias()
+        && current.sqlite_rowid_alias() != Some(key)
+    {
+        diff.add_destructive_op(
+            SchemaOperation::UnsupportedSqliteGeneratedKey { table: table.clone(), column: key.to_owned() },
+            WarningSeverity::Warning,
+            format!("SQLite key '{table}.{key}' cannot generate the model's IDs; an explicit migration must reconcile its stored primary keys and rowids"),
+        );
+        return;
+    }
 
     // Diff columns
     diff_columns(current, expected, dialect, diff);

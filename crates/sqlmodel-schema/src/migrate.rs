@@ -8,7 +8,7 @@
 
 use crate::ddl::{
     DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN, UNSUPPORTED_COMPOSITE_FK,
-    UNSUPPORTED_PK_REORDER, UNSUPPORTED_TABLE_IDENTITY,
+    UNSUPPORTED_PK_REORDER, UNSUPPORTED_SQLITE_GENERATED_KEY, UNSUPPORTED_TABLE_IDENTITY,
 };
 use crate::diff::SchemaOperation;
 use asupersync::{Cx, Outcome};
@@ -1353,6 +1353,13 @@ impl MigrationRunner {
         {
             return Outcome::Err(Error::Custom(format!(
                 "migration `{id}` {direction} has ambiguous, duplicated or invalid table identities; supply the default namespace and unique table names"
+            )));
+        }
+        if statements.iter().any(|s| {
+            without_leading_comments(s, dialect).trim() == UNSUPPORTED_SQLITE_GENERATED_KEY
+        }) {
+            return Outcome::Err(Error::Custom(format!(
+                "migration `{id}` {direction} requires an explicit SQLite migration: an existing primary key is not the INTEGER PRIMARY KEY rowid alias requested for generated IDs"
             )));
         }
         if statements

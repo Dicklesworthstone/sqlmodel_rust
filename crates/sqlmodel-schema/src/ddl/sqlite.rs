@@ -22,6 +22,9 @@ impl DdlGenerator for SqliteDdlGenerator {
         tracing::debug!(dialect = "sqlite", op = ?op, "Generating DDL");
 
         let statements = match op {
+            SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => {
+                vec![super::UNSUPPORTED_SQLITE_GENERATED_KEY.to_owned()]
+            }
             SchemaOperation::UnsupportedTableIdentity { .. } => {
                 vec![super::UNSUPPORTED_TABLE_IDENTITY.to_owned()]
             }
