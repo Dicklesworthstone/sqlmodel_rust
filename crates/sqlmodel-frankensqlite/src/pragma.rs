@@ -26,54 +26,11 @@ fn identifier(input: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Table used for star expansion. Keep schema and table separate: either may
-/// contain a literal dot, and another database may contain the same table.
-pub(super) struct TableSource {
-    pub(super) name: String,
-    schema: Option<String>,
-}
-
-impl TableSource {
-    pub(super) fn parse(sql: &str) -> Option<(Self, &str)> {
-        fn part(sql: &str) -> Option<(String, &str)> {
-            let (name, rest) = identifier(sql)?;
-            let decoded = match sql.trim_start().as_bytes().first()? {
-                b'"' => name.replace(r#""""#, "\""),
-                b'`' => name.replace("``", "`"),
-                b'\'' => name.replace("''", "'"),
-                _ => name.to_string(),
-            };
-            Some((decoded, rest))
-        }
-        let (first, rest) = part(sql)?;
-        if let Some(qualified) = rest.trim_start().strip_prefix('.') {
-            let (name, rest) = part(qualified)?;
-            Some((
-                Self {
-                    name,
-                    schema: Some(first),
-                },
-                rest,
-            ))
-        } else {
-            Some((
-                Self {
-                    name: first,
-                    schema: None,
-                },
-                rest,
-            ))
-        }
-    }
-
-    pub(super) fn column_pragma(&self) -> String {
-        let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-        let schema = self
-            .schema
-            .as_deref()
-            .map_or_else(String::new, |s| format!("{}.", quote(s)));
-        format!("PRAGMA {schema}table_xinfo({})", quote(&self.name))
-    }
+/// Quote each catalog identifier independently, including literal dots and quotes.
+pub(super) fn column_pragma(table: &fsqlite_ast::QualifiedName) -> String {
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let schema = table.schema.as_deref().map_or_else(String::new, |s| format!("{}.", quote(s)));
+    format!("PRAGMA {schema}table_xinfo({})", quote(&table.name))
 }
 
 pub(super) fn infer_pragma_columns(upper_sql: &str) -> Vec<String> {
