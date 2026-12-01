@@ -1447,6 +1447,83 @@ async fn mysql_upsert_joined_parent<Tx: DmlExecutor>(
     }
 }
 
+#[allow(clippy::result_large_err)]
+fn joined_write_input<M: Model>(
+    model: &M,
+    inserting: bool,
+) -> sqlmodel_core::Result<(JoinedSetPairs, Vec<Value>)> {
+    let Some(mut parent_row) = model.joined_parent_row() else {
+        return Err(sqlmodel_core::Error::Custom(
+            "joined-table inheritance child missing joined_parent_row() implementation".to_string(),
+        ));
+    };
+
+    let keys = M::PRIMARY_KEY;
+    let mut identity = model.primary_key_value();
+    if keys.is_empty() || keys.len() != identity.len() {
+        return Err(sqlmodel_core::Error::Custom(
+            "joined write requires complete primary key metadata".into(),
+        ));
+    }
+    if inserting
+        && keys.iter().any(|key| {
+            !M::fields()
+                .iter()
+                .any(|f| f.column_name == *key && !f.skip_insert)
+        })
+    {
+        return Err(sqlmodel_core::Error::Custom(
+            "joined insert requires writable child key columns".into(),
+        ));
+    }
+    // The embedded parent and its child represent the same physical identity.
+    for (&key, child_key) in keys.iter().zip(&mut identity) {
+        let parent_key = parent_row.iter_mut().find(|(name, _)| *name == key);
+        let child_missing = matches!(child_key, Value::Null | Value::Default);
+        match parent_key {
+            Some((_, value)) if matches!(value, Value::Null | Value::Default) => {
+                if !child_missing {
+                    *value = child_key.clone();
+                }
+            }
+            Some((_, value)) if child_missing => *child_key = value.clone(),
+            Some((_, value)) if value != child_key => {
+                // The two model fields can use different integer widths.
+                if value.as_i64().is_none() || value.as_i64() != child_key.as_i64() {
+                    return Err(sqlmodel_core::Error::Custom(format!(
+                        "joined write has conflicting parent and child values for key '{key}'"
+                    )));
+                }
+            }
+            None if !child_missing => parent_row.push((key, child_key.clone())),
+            _ => {}
+        }
+    }
+
+    if !inserting
+        && identity
+            .iter()
+            .any(|value| matches!(value, Value::Null | Value::Default))
+    {
+        return Err(sqlmodel_core::Error::Custom(
+            "joined-table mutation requires complete primary key values".into(),
+        ));
+    }
+    Ok((parent_row, identity))
+}
+
+fn joined_identity_filter<M: Model>(
+    dialect: Dialect,
+    key: Vec<Value>,
+    filter: Option<Where>,
+) -> Where {
+    let identity = model_key_predicate(M::PRIMARY_KEY, key, Some((M::TABLE_NAME, dialect)));
+    match filter {
+        Some(filter) => filter.and(identity),
+        None => Where::new(identity),
+    }
+}
+
 async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     tx: &Tx,
     cx: &Cx,
@@ -1457,15 +1534,9 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     conflict: &OnConflict,
 ) -> Outcome<(u64, Option<Vec<Value>>), sqlmodel_core::Error> {
     let keys = M::PRIMARY_KEY;
-    if keys.is_empty() {
-        return Outcome::Err(sqlmodel_core::Error::Custom(
-            "joined upsert requires a primary key".into(),
-        ));
-    }
-    let Some(parent) = model.joined_parent_row() else {
-        return Outcome::Err(sqlmodel_core::Error::Custom(
-            "joined-table inheritance child missing joined_parent_row() implementation".into(),
-        ));
+    let (parent, _) = match joined_write_input(model, true) {
+        Ok(input) => input,
+        Err(error) => return Outcome::Err(error),
     };
     let (mut parent_sql, parent_params, parent_cols) = build_insert_sql_for_table_with_columns(
         dialect,
@@ -1681,53 +1752,11 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
         )
         .await;
     }
-    let Some(parent_row) = model.joined_parent_row() else {
-        return Outcome::Err(sqlmodel_core::Error::Custom(
-            "joined-table inheritance child missing joined_parent_row() implementation".to_string(),
-        ));
-    };
-
     let keys = M::PRIMARY_KEY;
-    let mut identity = model.primary_key_value();
-    if keys.is_empty() || keys.len() != identity.len() {
-        return Outcome::Err(sqlmodel_core::Error::Custom(
-            "joined insert requires complete primary key metadata".into(),
-        ));
-    }
-    if keys.iter().any(|key| {
-        !M::fields()
-            .iter()
-            .any(|f| f.column_name == *key && !f.skip_insert)
-    }) {
-        return Outcome::Err(sqlmodel_core::Error::Custom(
-            "joined insert requires writable child key columns".into(),
-        ));
-    }
-    // A joined model stores the same identity in two structs. Reconcile
-    // input values before either INSERT, including partially supplied tuples.
-    let mut parent_row = parent_row;
-    for (&key, child_key) in keys.iter().zip(&mut identity) {
-        let parent_key = parent_row.iter_mut().find(|(name, _)| *name == key);
-        let child_missing = matches!(child_key, Value::Null | Value::Default);
-        match parent_key {
-            Some((_, value)) if matches!(value, Value::Null | Value::Default) => {
-                if !child_missing {
-                    *value = child_key.clone();
-                }
-            }
-            Some((_, value)) if child_missing => *child_key = value.clone(),
-            Some((_, value)) if value != child_key => {
-                // The two model fields can use different integer widths.
-                if value.as_i64().is_none() || value.as_i64() != child_key.as_i64() {
-                    return Outcome::Err(sqlmodel_core::Error::Custom(format!(
-                        "joined insert has conflicting parent and child values for key '{key}'"
-                    )));
-                }
-            }
-            None if !child_missing => parent_row.push((key, child_key.clone())),
-            _ => {}
-        }
-    }
+    let (parent_row, mut identity) = match joined_write_input(model, true) {
+        Ok(input) => input,
+        Err(error) => return Outcome::Err(error),
+    };
 
     if dialect == Dialect::Mysql {
         if identity
@@ -3079,9 +3108,9 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         &self,
         dialect: Dialect,
     ) -> Result<JoinedModelUpdate, sqlmodel_core::Error> {
-        if self.where_clause.is_some() || !self.explicit_sets.is_empty() {
+        if !self.explicit_sets.is_empty() {
             return Err(sqlmodel_core::Error::Custom(
-                "joined-table inheritance update with a model supports model-based updates only; use UpdateBuilder::empty().set(...).filter(...) for explicit WHERE/SET"
+                "joined-table inheritance update with a model supports model-based updates only; use UpdateBuilder::empty().set(...).filter(...) for explicit assignments"
                     .to_string(),
             ));
         }
@@ -3091,25 +3120,8 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             )
         })?;
         let (parent_table, parent_fields) = joined_parent_meta::<M>()?;
-        let parent_row = model.joined_parent_row().ok_or_else(|| {
-            sqlmodel_core::Error::Custom(
-                "joined-table inheritance child missing joined_parent_row() implementation"
-                    .to_string(),
-            )
-        })?;
+        let (parent_row, pk_vals) = joined_write_input(model, false)?;
         let pk_cols = M::PRIMARY_KEY;
-        let pk_vals = model.primary_key_value();
-        if pk_cols.is_empty()
-            || pk_cols.len() != pk_vals.len()
-            || pk_vals
-                .iter()
-                .any(|value| matches!(value, Value::Null | Value::Default))
-        {
-            return Err(sqlmodel_core::Error::Custom(
-                "joined-table inheritance update requires complete primary key values".to_string(),
-            ));
-        }
-
         let writable = |fields: &[FieldInfo], column: &'static str| {
             !pk_cols.contains(&column)
                 && fields.iter().any(|field| {
@@ -3141,11 +3153,8 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 statements.push((sql, params));
             }
         }
-        let filter = Where::new(model_key_predicate(
-            pk_cols,
-            pk_vals.clone(),
-            Some((M::TABLE_NAME, dialect)),
-        ));
+        let filter =
+            joined_identity_filter::<M>(dialect, pk_vals.clone(), self.where_clause.clone());
         Ok(JoinedModelUpdate {
             target: build_joined_pk_select_sql::<M>(dialect, Some(&filter), 0)?,
             statements,
@@ -3574,15 +3583,19 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
     ) -> Outcome<Vec<Vec<Value>>, sqlmodel_core::Error> {
         // A parent can outlive a child, or belong to another subtype. Even a
         // supplied model ID must still exist in this child table.
-        let filter = self.where_clause.clone().or_else(|| {
-            self.model.map(|m| {
-                Where::new(model_key_predicate(
-                    M::PRIMARY_KEY,
-                    m.primary_key_value(),
-                    Some((M::TABLE_NAME, dialect)),
-                ))
-            })
-        });
+        let filter = if let Some(model) = self.model {
+            let (_, key) = match joined_write_input(model, false) {
+                Ok(input) => input,
+                Err(error) => return Outcome::Err(error),
+            };
+            Some(joined_identity_filter::<M>(
+                dialect,
+                key,
+                self.where_clause.clone(),
+            ))
+        } else {
+            self.where_clause.clone()
+        };
         select_joined_pk_values_in_tx::<_, M>(tx, cx, dialect, filter.as_ref()).await
     }
 

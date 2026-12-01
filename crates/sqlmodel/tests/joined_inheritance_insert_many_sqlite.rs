@@ -218,3 +218,137 @@ fn sqlite_joined_inheritance_insert_many_inserts_base_and_child_rows() {
         }));
     });
 }
+
+#[test]
+fn joined_writes_reconcile_shared_keys_and_reject_contradictory_identities() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in SchemaBuilder::new()
+            .create_table::<Person>()
+            .create_table::<Student>()
+            .build()
+        {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        let parent = sqlmodel_core::quote_ident(Person::TABLE_NAME);
+        let child = sqlmodel_core::quote_ident(Student::TABLE_NAME);
+        unwrap_outcome(
+            conn.execute(
+                &cx,
+                &format!("INSERT INTO {parent} (id, name) VALUES (40, 'Existing')"),
+                &[],
+            )
+            .await,
+        );
+
+        // Without validation the first INSERT creates parent 41, while the
+        // child INSERT attaches to the unrelated parent already at key 40.
+        let mut invalid = student(Some(40), "Contradictory", "Wrong");
+        invalid.person.id = Some(41);
+        assert!(matches!(
+            insert!(&invalid).execute(&cx, &conn).await,
+            Outcome::Err(_)
+        ));
+        let batch = [student(Some(42), "Earlier", "First"), invalid.clone()];
+        assert!(matches!(
+            insert_many!(&batch).execute_returning(&cx, &conn).await,
+            Outcome::Err(_)
+        ));
+        assert!(matches!(
+            insert!(&invalid)
+                .on_conflict_do_update(&["grade"])
+                .execute_returning(&cx, &conn)
+                .await,
+            Outcome::Err(_)
+        ));
+        let rows = unwrap_outcome(
+            conn.query(
+                &cx,
+                &format!("SELECT (SELECT COUNT(*) FROM {parent}), (SELECT COUNT(*) FROM {child})"),
+                &[],
+            )
+            .await,
+        );
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 1);
+        assert_eq!(rows[0].get_as::<i64>(1).unwrap(), 0);
+
+        let mut from_child = student(Some(60), "Child supplied", "A");
+        from_child.person.id = None;
+        assert_eq!(
+            unwrap_outcome(insert!(&from_child).execute(&cx, &conn).await),
+            60
+        );
+        let mut from_parent = student(None, "Parent supplied", "B");
+        from_parent.person.id = Some(70);
+        let result = unwrap_outcome(
+            insert_many!(&[from_parent])
+                .execute_returning(&cx, &conn)
+                .await,
+        );
+        assert_eq!(
+            result[0]
+                .get_named::<i64>(&format!("{}__id", Student::TABLE_NAME))
+                .unwrap(),
+            70
+        );
+        let rows = unwrap_outcome(
+            conn.query(
+                &cx,
+                &format!(
+                    "SELECT s.id, p.name FROM {child} s JOIN {parent} p ON p.id=s.id ORDER BY s.id"
+                ),
+                &[],
+            )
+            .await,
+        );
+        assert_eq!(rows[0].get_as::<String>(1).unwrap(), "Child supplied");
+        assert_eq!(rows[1].get_as::<String>(1).unwrap(), "Parent supplied");
+
+        let mut wrong_edit = from_child;
+        wrong_edit.person.id = Some(70);
+        assert!(matches!(
+            update!(&wrong_edit).execute(&cx, &conn).await,
+            Outcome::Err(_)
+        ));
+        assert!(matches!(
+            sqlmodel_query::DeleteBuilder::from_model(&wrong_edit)
+                .execute_returning(&cx, &conn)
+                .await,
+            Outcome::Err(_)
+        ));
+
+        // A caller-supplied condition guards an instance write; it cannot
+        // transfer that write to a different student matching the condition.
+        wrong_edit.person.id = wrong_edit.id;
+        let other = Expr::qualified(Student::TABLE_NAME, "id").eq(70_i64);
+        assert_eq!(
+            unwrap_outcome(
+                update!(&wrong_edit)
+                    .filter(other.clone())
+                    .execute(&cx, &conn)
+                    .await
+            ),
+            0
+        );
+        assert!(
+            unwrap_outcome(
+                sqlmodel_query::DeleteBuilder::from_model(&wrong_edit)
+                    .filter(other)
+                    .execute_returning(&cx, &conn)
+                    .await
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            unwrap_outcome(
+                conn.query(&cx, &format!("SELECT COUNT(*) FROM {child}"), &[])
+                    .await
+            )[0]
+            .get_as::<i64>(0)
+            .unwrap(),
+            2
+        );
+    });
+}
