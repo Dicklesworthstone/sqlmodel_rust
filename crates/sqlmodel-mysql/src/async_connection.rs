@@ -13,7 +13,7 @@ use std::future::{Future, poll_fn};
 use std::io::{self, Read as StdRead, Write as StdWrite};
 use std::net::TcpStream as StdTcpStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::task::Poll;
 
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -26,7 +26,7 @@ use sqlmodel_core::error::{
     ConnectionError, ConnectionErrorKind, ProtocolError, QueryError, QueryErrorKind,
     TransactionError, TransactionErrorKind,
 };
-use sqlmodel_core::{Error, Row, Value};
+use sqlmodel_core::{Error, MigrationLease, Row, Value};
 
 #[cfg(feature = "console")]
 use sqlmodel_console::{ConsoleAware, SqlModelConsole};
@@ -79,6 +79,7 @@ pub struct MySqlAsyncConnection {
     statement_order: VecDeque<String>,
     /// Published after synchronous socket disposal, including during unwind.
     physically_closed: Arc<AtomicBool>,
+    migration_state: Arc<AtomicU8>,
     /// Optional console for rich output
     #[cfg(feature = "console")]
     console: Option<Arc<SqlModelConsole>>,
@@ -114,6 +115,45 @@ enum ConnectionStream {
     Tls(AsyncTlsStream),
 }
 
+const MIGRATION_IDLE: u8 = 0;
+const MIGRATION_HELD: u8 = 1;
+const MIGRATION_ABANDONED: u8 = 2;
+
+fn clone_shutdown_socket(stream: &TcpStream) -> io::Result<StdTcpStream> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        stream.as_fd().try_clone_to_owned().map(StdTcpStream::from)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsSocket;
+        stream
+            .as_socket()
+            .try_clone_to_owned()
+            .map(StdTcpStream::from)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = stream;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "migration cleanup requires a duplicable native socket",
+        ))
+    }
+}
+
+impl ConnectionStream {
+    fn shutdown_socket(&self) -> io::Result<StdTcpStream> {
+        match self {
+            Self::Sync(stream) => stream.try_clone(),
+            Self::Async(stream) => clone_shutdown_socket(stream),
+            #[cfg(feature = "tls")]
+            Self::Tls(stream) => clone_shutdown_socket(&stream.tcp),
+        }
+    }
+}
+
 /// A protocol exchange owns cleanup until its reply is drained.
 /// Raw prepare operations do not always change `state` before awaiting I/O, so
 /// an explicit completion marker also protects their partially read replies.
@@ -124,6 +164,10 @@ struct MySqlExchangeGuard<'a> {
 
 impl<'a> MySqlExchangeGuard<'a> {
     fn new(connection: &'a mut MySqlAsyncConnection) -> Result<Self, Error> {
+        if connection.migration_state.load(Ordering::Acquire) == MIGRATION_ABANDONED {
+            connection.close_stream();
+            return Err(disconnected_error("MySQL migration session was abandoned"));
+        }
         if !matches!(
             connection.state,
             ConnectionState::Ready | ConnectionState::InTransaction
@@ -140,6 +184,15 @@ impl<'a> MySqlExchangeGuard<'a> {
     }
 
     fn finish<T>(&mut self, outcome: Outcome<T, Error>) -> Outcome<T, Error> {
+        if self.connection.migration_state.load(Ordering::Acquire) == MIGRATION_ABANDONED {
+            self.connection.close_stream();
+            return match outcome {
+                Outcome::Ok(_) => {
+                    Outcome::Err(disconnected_error("MySQL migration session was abandoned"))
+                }
+                other => other,
+            };
+        }
         let terminal = matches!(
             self.connection.state,
             ConnectionState::Ready | ConnectionState::InTransaction
@@ -172,7 +225,9 @@ impl<'a> MySqlExchangeGuard<'a> {
 
 impl Drop for MySqlExchangeGuard<'_> {
     fn drop(&mut self) {
-        if !self.completed {
+        if !self.completed
+            || self.connection.migration_state.load(Ordering::Acquire) == MIGRATION_ABANDONED
+        {
             self.connection.close_stream();
         }
     }
@@ -515,6 +570,7 @@ impl MySqlAsyncConnection {
             statement_cache: HashMap::new(),
             statement_order: VecDeque::new(),
             physically_closed: Arc::new(AtomicBool::new(false)),
+            migration_state: Arc::new(AtomicU8::new(MIGRATION_IDLE)),
             #[cfg(feature = "console")]
             console: None,
         };
@@ -562,6 +618,7 @@ impl MySqlAsyncConnection {
         // transaction on the next borrower's first write.
         self.stream.is_some()
             && self.state == ConnectionState::Ready
+            && self.migration_state.load(Ordering::Acquire) == MIGRATION_IDLE
             && self.status_flags & (SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_IN_TRANS)
                 == SERVER_STATUS_AUTOCOMMIT
     }
@@ -2942,6 +2999,87 @@ impl Connection for SharedMySqlConnection {
         sqlmodel_core::Dialect::Mysql
     }
 
+    async fn acquire_migration_lease(&self, cx: &Cx) -> Outcome<MigrationLease, Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        let inner = Arc::clone(&self.inner);
+        let mut connection = match lock_owned(Arc::clone(&inner), cx).await {
+            Outcome::Ok(connection) => connection,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        };
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        match connection.migration_state.load(Ordering::Acquire) {
+            MIGRATION_ABANDONED => {
+                connection.close_stream();
+                return Outcome::Err(disconnected_error("MySQL migration session was abandoned"));
+            }
+            MIGRATION_HELD => {
+                return Outcome::Err(connection_error(
+                    "MySQL connection already has a migration lease",
+                ));
+            }
+            _ => {}
+        }
+        if connection.status_refresh_needed {
+            match connection.ping_async(cx).await {
+                Outcome::Ok(()) => {}
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            }
+        }
+        if !connection.pool_session_is_idle() {
+            return Outcome::Err(connection_error(
+                "MySQL migrations require an idle connection with autocommit enabled",
+            ));
+        }
+        let socket = match connection
+            .stream
+            .as_ref()
+            .expect("idle connection has a stream")
+            .shutdown_socket()
+        {
+            Ok(socket) => socket,
+            Err(error) => {
+                return Outcome::Err(connection_error(format!(
+                    "cannot arm MySQL migration cleanup: {error}"
+                )));
+            }
+        };
+        let state = Arc::clone(&connection.migration_state);
+        if state
+            .compare_exchange(
+                MIGRATION_IDLE,
+                MIGRATION_HELD,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Outcome::Err(connection_error(
+                "MySQL connection already has a migration lease",
+            ));
+        }
+        // No suspension after reservation: this owner always reaches the
+        // caller or runs its synchronous abandonment callback during unwind.
+        Outcome::Ok(MigrationLease::new(move |released| {
+            if released {
+                state.store(MIGRATION_IDLE, Ordering::Release);
+            } else {
+                state.store(MIGRATION_ABANDONED, Ordering::Release);
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+                if let Ok(mut connection) = inner.try_lock() {
+                    connection.close_stream();
+                }
+            }
+        }))
+    }
+
     fn query(
         &self,
         cx: &Cx,
@@ -3202,6 +3340,12 @@ impl Connection for SharedMySqlConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
+            if conn.migration_state.load(Ordering::Acquire) != MIGRATION_IDLE {
+                conn.close_stream();
+                return Outcome::Err(disconnected_error(
+                    "MySQL pool checkout cannot reuse a migration session",
+                ));
+            }
             if conn.status_refresh_needed || (check_connection && conn.pool_session_is_idle()) {
                 match conn.ping_async(cx).await {
                     Outcome::Ok(()) => {}
@@ -3994,6 +4138,7 @@ mod tests {
                 statement_cache: HashMap::new(),
                 statement_order: VecDeque::new(),
                 physically_closed: Arc::new(AtomicBool::new(false)),
+                migration_state: Arc::new(AtomicU8::new(MIGRATION_IDLE)),
                 #[cfg(feature = "console")]
                 console: None,
             }
@@ -4096,6 +4241,86 @@ mod tests {
         "cached",
         "ping",
     ];
+
+    #[test]
+    fn migration_lease_cleans_idle_shared_sessions_and_cancelled_acquisition() {
+        for hold_mutex_on_drop in [false, true] {
+            let server = ScriptServer::start(vec![]);
+            run(async {
+                let cx = Cx::for_testing();
+                let conn = server.connect().await;
+                let shared = conn.clone();
+                let blocker = ok(lock_owned(Arc::clone(&conn.inner), &cx).await);
+                let pending_cx = Cx::for_testing();
+                let mut acquiring = Box::pin(shared.acquire_migration_lease(&pending_cx));
+                poll_fn(|task_cx| {
+                    assert!(acquiring.as_mut().poll(task_cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                drop(acquiring);
+                let mut acquiring = Box::pin(shared.acquire_migration_lease(&pending_cx));
+                poll_fn(|task_cx| {
+                    assert!(acquiring.as_mut().poll(task_cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                pending_cx.set_cancel_requested(true);
+                assert!(matches!(acquiring.await, Outcome::Cancelled(_)));
+                assert_eq!(
+                    blocker.migration_state.load(Ordering::Acquire),
+                    MIGRATION_IDLE
+                );
+                drop(blocker);
+
+                let lease = ok(conn.acquire_migration_lease(&cx).await);
+                assert!(matches!(
+                    shared.acquire_migration_lease(&cx).await,
+                    Outcome::Err(_)
+                ));
+                lease.release();
+                assert!(shared.validate_for_pool(&cx, false).await.is_ok());
+                let lease = ok(shared.acquire_migration_lease(&cx).await);
+                let blocker = if hold_mutex_on_drop {
+                    Some(ok(lock_owned(Arc::clone(&conn.inner), &cx).await))
+                } else {
+                    None
+                };
+                cx.set_cancel_requested(true);
+                drop(lease);
+                server.finish();
+                drop(blocker);
+                let fresh = Cx::for_testing();
+                assert!(matches!(
+                    conn.query(&fresh, "SELECT forbidden", &[]).await,
+                    Outcome::Err(_)
+                ));
+                assert!(matches!(
+                    shared.validate_for_pool(&fresh, false).await,
+                    Outcome::Err(_)
+                ));
+                assert!(matches!(
+                    shared.acquire_migration_lease(&fresh).await,
+                    Outcome::Err(_)
+                ));
+                assert_closed(&conn).await;
+            });
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn migration_lease_disconnects_the_underlying_tls_socket() {
+        let server = ScriptServer::start_tls(vec![]);
+        run(async {
+            let cx = Cx::for_testing();
+            let conn = server.connect_tls().await;
+            let lease = ok(conn.acquire_migration_lease(&cx).await);
+            drop(lease);
+            server.finish();
+            assert_closed(&conn).await;
+        });
+    }
 
     fn raw_action_command(action: &str) -> &'static str {
         match action {

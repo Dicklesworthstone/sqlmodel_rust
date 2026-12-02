@@ -16,7 +16,7 @@ use crate::diff::SchemaOperation;
 use asupersync::{Cx, Outcome};
 use sqlmodel_core::Dialect;
 use sqlmodel_core::{
-    Connection, Error, TransactionMode, TransactionOps, TransactionOptions, Value,
+    Connection, Error, MigrationLease, TransactionMode, TransactionOps, TransactionOptions, Value,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1265,6 +1265,49 @@ fn sanitize_table_name(name: &str) -> String {
         .collect()
 }
 
+fn lock_acknowledgement(
+    rows: &[sqlmodel_core::Row],
+    dialect: Dialect,
+    operation: &str,
+) -> Result<bool, Error> {
+    let invalid = || {
+        Error::Custom(format!(
+            "invalid migration lock {operation} acknowledgement; connection abandoned"
+        ))
+    };
+    if rows.len() != 1 || rows[0].len() != 1 {
+        return Err(invalid());
+    }
+    let value = rows[0].get(0).ok_or_else(invalid)?;
+    match dialect {
+        Dialect::Postgres => match value {
+            Value::Bool(granted) => Ok(*granted),
+            _ => Err(invalid()),
+        },
+        Dialect::Mysql => match value {
+            Value::TinyInt(0) | Value::SmallInt(0) | Value::Int(0) | Value::BigInt(0) => Ok(false),
+            Value::TinyInt(1) | Value::SmallInt(1) | Value::Int(1) | Value::BigInt(1) => Ok(true),
+            _ => Err(invalid()),
+        },
+        Dialect::Sqlite => Err(invalid()),
+    }
+}
+
+fn finish_migration_lock<T>(
+    result: Outcome<T, Error>,
+    release: Outcome<(), Error>,
+) -> Outcome<T, Error> {
+    match result {
+        Outcome::Ok(value) => release.map(|()| value),
+        primary => {
+            if !release.is_ok() {
+                tracing::warn!(outcome = ?release, "migration lock cleanup failed; connection abandoned");
+            }
+            primary
+        }
+    }
+}
+
 impl MigrationRunner {
     /// Create a new migration runner with the given migrations.
     pub fn new(migrations: Vec<Migration>) -> Self {
@@ -1800,10 +1843,20 @@ impl MigrationRunner {
         }
     }
 
-    async fn acquire_lock<C: Connection>(&self, cx: &Cx, conn: &C) -> Outcome<(), Error> {
+    async fn acquire_lock<C: Connection>(
+        &self,
+        cx: &Cx,
+        conn: &C,
+    ) -> Outcome<MigrationLease, Error> {
+        let lease = match conn.acquire_migration_lease(cx).await {
+            Outcome::Ok(lease) => lease,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        };
         let dialect = conn.dialect();
         let Some((sql, params)) = self.lock_statement(dialect) else {
-            return Outcome::Ok(());
+            return Outcome::Ok(lease);
         };
         let deadline = Instant::now() + self.lock_timeout;
         loop {
@@ -1813,13 +1866,12 @@ impl MigrationRunner {
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-            // `pg_try_advisory_lock` returns a boolean, `GET_LOCK` 1/0/NULL.
-            let granted = rows
-                .first()
-                .and_then(|r| r.get(0))
-                .is_some_and(|v| matches!(v, Value::Bool(true)) || v.as_i64() == Some(1));
+            let granted = match lock_acknowledgement(&rows, dialect, "acquire") {
+                Ok(granted) => granted,
+                Err(error) => return Outcome::Err(error),
+            };
             if granted {
-                return Outcome::Ok(());
+                return Outcome::Ok(lease);
             }
             // MySQL already waited inside GET_LOCK; PostgreSQL's try-lock
             // returns at once, so poll until the deadline.
@@ -1837,24 +1889,47 @@ impl MigrationRunner {
         }
     }
 
-    /// Release the lock taken by [`Self::acquire_lock`]. Best effort: a
-    /// session-level lock also goes away with the connection.
-    async fn release_lock<C: Connection>(&self, cx: &Cx, conn: &C) {
-        match conn.dialect() {
+    /// Keep the driver owner armed until the server confirms release. If the
+    /// query cannot run (including an already-cancelled Cx), dropping the owner
+    /// disconnects the physical session and prevents pooled/shared reuse.
+    async fn release_lock<C: Connection>(
+        &self,
+        cx: &Cx,
+        conn: &C,
+        lease: MigrationLease,
+    ) -> Outcome<(), Error> {
+        let dialect = conn.dialect();
+        let (sql, params) = match dialect {
             sqlmodel_core::Dialect::Postgres => {
                 #[allow(clippy::cast_possible_wrap)]
                 let key = self.lock_key() as i64;
-                let _ = conn
-                    .execute(cx, "SELECT pg_advisory_unlock($1)", &[Value::BigInt(key)])
-                    .await;
+                ("SELECT pg_advisory_unlock($1)", vec![Value::BigInt(key)])
             }
             sqlmodel_core::Dialect::Mysql => {
                 let name = format!("sqlmodel_migrate_{:016x}", self.lock_key());
-                let _ = conn
-                    .query(cx, "SELECT RELEASE_LOCK(?)", &[Value::Text(name)])
-                    .await;
+                ("SELECT RELEASE_LOCK(?)", vec![Value::Text(name)])
             }
-            sqlmodel_core::Dialect::Sqlite => {}
+            sqlmodel_core::Dialect::Sqlite => {
+                lease.release();
+                return Outcome::Ok(());
+            }
+        };
+        let rows = match conn.query(cx, sql, &params).await {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        };
+        match lock_acknowledgement(&rows, dialect, "release") {
+            Ok(true) => {
+                lease.release();
+                Outcome::Ok(())
+            }
+            Ok(false) => Outcome::Err(Error::Custom(format!(
+                "server did not acknowledge migration lock release for `{}`; connection abandoned",
+                self.table_name
+            ))),
+            Err(error) => Outcome::Err(error),
         }
     }
 
@@ -1868,6 +1943,10 @@ impl MigrationRunner {
     /// server to hold such a lock; a second runner there fails on the database
     /// file lock or the tracking table's primary key instead of waiting, and
     /// can simply be run again. Either way no migration is applied twice.
+    /// A driver-owned lease is armed before lock acquisition. Cancellation,
+    /// dropped futures, or an unacknowledged unlock disconnect the physical
+    /// native session; that connection must be replaced before further use.
+    /// Overlapping runners on shared handles to one session are rejected.
     ///
     /// Each migration's statements are split on top-level semicolons (see
     /// [`split_statements`]) and run one at a time: the PostgreSQL extended
@@ -1899,15 +1978,15 @@ impl MigrationRunner {
         if let Err(error) = self.validate_definitions() {
             return Outcome::Err(error);
         }
-        match self.acquire_lock(cx, conn).await {
-            Outcome::Ok(()) => {}
+        let lease = match self.acquire_lock(cx, conn).await {
+            Outcome::Ok(lease) => lease,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
-        }
+        };
         let result = self.migrate_locked(cx, conn).await;
-        self.release_lock(cx, conn).await;
-        result
+        let release = self.release_lock(cx, conn, lease).await;
+        finish_migration_lock(result, release)
     }
 
     /// [`Self::migrate`] with the lock already held.
@@ -2010,15 +2089,15 @@ impl MigrationRunner {
         if let Err(error) = self.validate_definitions() {
             return Outcome::Err(error);
         }
-        match self.acquire_lock(cx, conn).await {
-            Outcome::Ok(()) => {}
+        let lease = match self.acquire_lock(cx, conn).await {
+            Outcome::Ok(lease) => lease,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
-        }
+        };
         let result = self.rollback_locked(cx, conn).await;
-        self.release_lock(cx, conn).await;
-        result
+        let release = self.release_lock(cx, conn, lease).await;
+        finish_migration_lock(result, release)
     }
 
     /// [`Self::rollback`] with the lock already held.
@@ -2600,6 +2679,63 @@ mod tests {
         assert!(matches!(
             applied,
             MigrationStatus::Applied { at } if at == 1_234_567_890
+        ));
+    }
+
+    #[test]
+    fn migration_lock_requires_complete_native_acknowledgements() {
+        let row = |value| sqlmodel_core::Row::new(vec!["lock".into()], vec![value]);
+        for operation in ["acquire", "release"] {
+            for (dialect, yes, no) in [
+                (Dialect::Postgres, Value::Bool(true), Value::Bool(false)),
+                (Dialect::Mysql, Value::BigInt(1), Value::BigInt(0)),
+            ] {
+                assert!(lock_acknowledgement(&[row(yes.clone())], dialect, operation).unwrap());
+                assert!(!lock_acknowledgement(&[row(no)], dialect, operation).unwrap());
+                for rows in [
+                    vec![],
+                    vec![row(Value::Null)],
+                    vec![row(Value::Text("1".into()))],
+                    vec![row(Value::BigInt(2))],
+                    vec![row(yes.clone()), row(yes.clone())],
+                    vec![sqlmodel_core::Row::new(vec![], vec![])],
+                    vec![sqlmodel_core::Row::new(
+                        vec!["lock".into(), "extra".into()],
+                        vec![yes.clone(), Value::Null],
+                    )],
+                ] {
+                    assert!(lock_acknowledgement(&rows, dialect, operation).is_err());
+                }
+            }
+            for (dialect, value) in [
+                (Dialect::Postgres, Value::BigInt(1)),
+                (Dialect::Postgres, Value::Int(0)),
+                (Dialect::Mysql, Value::Bool(true)),
+                (Dialect::Mysql, Value::Bool(false)),
+            ] {
+                assert!(lock_acknowledgement(&[row(value)], dialect, operation).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn migration_unlock_failure_is_visible_without_replacing_the_primary_failure() {
+        let cleanup_error = || Outcome::Err(Error::Custom("unlock was not acknowledged".into()));
+        let failed_success = finish_migration_lock(Outcome::Ok(vec!["applied"]), cleanup_error());
+        assert!(
+            matches!(failed_success, Outcome::Err(error) if error.to_string().contains("unlock"))
+        );
+
+        let failed_migration: Outcome<(), Error> =
+            Outcome::Err(Error::Custom("migration failed".into()));
+        assert!(matches!(
+            finish_migration_lock(failed_migration, cleanup_error()),
+            Outcome::Err(error) if error.to_string() == "migration failed"
+        ));
+        let reason = asupersync::CancelReason::user("migration cancelled");
+        assert!(matches!(
+            finish_migration_lock(Outcome::<(), Error>::Cancelled(reason.clone()), cleanup_error()),
+            Outcome::Cancelled(actual) if actual == reason
         ));
     }
 

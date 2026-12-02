@@ -51,6 +51,13 @@ impl Connection for SleepingConnection {
         self.inner.dialect()
     }
 
+    async fn acquire_migration_lease(
+        &self,
+        cx: &Cx,
+    ) -> Outcome<sqlmodel_core::MigrationLease, Error> {
+        self.inner.acquire_migration_lease(cx).await
+    }
+
     async fn query(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<Vec<Row>, Error> {
         std::thread::sleep(Duration::from_millis(STMT_MS));
         self.inner.query(cx, sql, params).await

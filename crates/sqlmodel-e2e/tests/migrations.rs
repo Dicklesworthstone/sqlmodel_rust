@@ -1066,6 +1066,317 @@ fn two_runners_apply_each_migration_exactly_once() {
     assert!(ran.contains(&"c-sqlite(file)"), "{ran:?}");
 }
 
+#[derive(Clone, Copy)]
+enum LockInterruption {
+    AcquireAcknowledged,
+    ReleaseAcknowledged,
+    FalseRelease,
+    NullRelease,
+    MissingRelease,
+}
+
+/// Suspend only after the real driver has consumed a complete lock reply.
+/// Its exchange guard is already gone, so cleanup must belong to the runner.
+struct InterruptLockReply<C> {
+    inner: C,
+    interruption: LockInterruption,
+    reached: std::sync::atomic::AtomicBool,
+}
+
+impl<C: Connection> Connection for InterruptLockReply<C> {
+    type Tx<'conn>
+        = C::Tx<'conn>
+    where
+        Self: 'conn;
+
+    fn dialect(&self) -> Dialect {
+        self.inner.dialect()
+    }
+
+    async fn acquire_migration_lease(
+        &self,
+        cx: &Cx,
+    ) -> Outcome<sqlmodel_core::MigrationLease, Error> {
+        self.inner.acquire_migration_lease(cx).await
+    }
+
+    async fn query(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<Vec<Row>, Error> {
+        let result = self.inner.query(cx, sql, params).await;
+        let acquire = sql.contains("pg_try_advisory_lock") || sql.contains("GET_LOCK(");
+        let release = sql.contains("pg_advisory_unlock") || sql.contains("RELEASE_LOCK(");
+        if result.is_ok() {
+            match self.interruption {
+                LockInterruption::AcquireAcknowledged if acquire => {
+                    self.reached
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return std::future::pending().await;
+                }
+                LockInterruption::ReleaseAcknowledged if release => {
+                    self.reached
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return std::future::pending().await;
+                }
+                LockInterruption::FalseRelease if release => {
+                    let value = if self.dialect() == Dialect::Postgres {
+                        Value::Bool(false)
+                    } else {
+                        Value::BigInt(0)
+                    };
+                    return Outcome::Ok(vec![Row::new(vec!["released".into()], vec![value])]);
+                }
+                LockInterruption::NullRelease if release => {
+                    return Outcome::Ok(vec![Row::new(vec!["released".into()], vec![Value::Null])]);
+                }
+                LockInterruption::MissingRelease if release => return Outcome::Ok(vec![]),
+                _ => {}
+            }
+        }
+        result
+    }
+
+    async fn query_one(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<Option<Row>, Error> {
+        self.query(cx, sql, params)
+            .await
+            .map(|rows| rows.into_iter().next())
+    }
+    async fn execute(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<u64, Error> {
+        self.inner.execute(cx, sql, params).await
+    }
+    async fn insert(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<i64, Error> {
+        self.inner.insert(cx, sql, params).await
+    }
+    async fn batch(
+        &self,
+        cx: &Cx,
+        statements: &[(String, Vec<Value>)],
+    ) -> Outcome<Vec<u64>, Error> {
+        self.inner.batch(cx, statements).await
+    }
+    async fn begin(&self, cx: &Cx) -> Outcome<Self::Tx<'_>, Error> {
+        self.inner.begin(cx).await
+    }
+    async fn begin_with(
+        &self,
+        cx: &Cx,
+        isolation: sqlmodel_core::IsolationLevel,
+    ) -> Outcome<Self::Tx<'_>, Error> {
+        self.inner.begin_with(cx, isolation).await
+    }
+    async fn begin_schema_change(&self, cx: &Cx) -> Outcome<Self::Tx<'_>, Error> {
+        self.inner.begin_schema_change(cx).await
+    }
+    async fn prepare(
+        &self,
+        cx: &Cx,
+        sql: &str,
+    ) -> Outcome<sqlmodel_core::PreparedStatement, Error> {
+        self.inner.prepare(cx, sql).await
+    }
+    async fn query_prepared(
+        &self,
+        cx: &Cx,
+        statement: &sqlmodel_core::PreparedStatement,
+        params: &[Value],
+    ) -> Outcome<Vec<Row>, Error> {
+        self.inner.query_prepared(cx, statement, params).await
+    }
+    async fn execute_prepared(
+        &self,
+        cx: &Cx,
+        statement: &sqlmodel_core::PreparedStatement,
+        params: &[Value],
+    ) -> Outcome<u64, Error> {
+        self.inner.execute_prepared(cx, statement, params).await
+    }
+    async fn ping(&self, cx: &Cx) -> Outcome<(), Error> {
+        self.inner.ping(cx).await
+    }
+    async fn close(self, cx: &Cx) -> sqlmodel_core::Result<()> {
+        self.inner.close(cx).await
+    }
+}
+
+async fn interrupted_native_migration<C: Connection + Clone + 'static>(
+    first: &C,
+    second: &C,
+    rollback: bool,
+    interruption: LockInterruption,
+) {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let cx = Cx::for_testing();
+    let history = unique_table("e2e_lease_history");
+    let runner = MigrationRunner::new(vec![])
+        .table_name(&history)
+        .lock_timeout(std::time::Duration::from_secs(2));
+    let probe = InterruptLockReply {
+        inner: first.clone(),
+        interruption,
+        reached: std::sync::atomic::AtomicBool::new(false),
+    };
+    let mut operation = Box::pin(async {
+        if rollback {
+            runner.rollback(&cx, &probe).await.map(|_| ())
+        } else {
+            runner.migrate(&cx, &probe).await.map(|_| ())
+        }
+    });
+    if matches!(
+        interruption,
+        LockInterruption::AcquireAcknowledged | LockInterruption::ReleaseAcknowledged
+    ) {
+        poll_fn(|task_cx| {
+            assert!(operation.as_mut().poll(task_cx).is_pending());
+            if probe.reached.load(std::sync::atomic::Ordering::Acquire) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        drop(operation);
+    } else {
+        let outcome = operation.await;
+        assert!(
+            matches!(outcome, Outcome::Err(error) if error.to_string().contains("lock")),
+            "invalid unlock must be visible"
+        );
+    }
+    assert!(matches!(
+        first.query(&cx, "SELECT 1", &[]).await,
+        Outcome::Err(_)
+    ));
+    assert!(matches!(
+        first.validate_for_pool(&cx, false).await,
+        Outcome::Err(_)
+    ));
+    // A distinct server session must be able to take the same real advisory
+    // lock. Retaining the first connection and its clone rules out cleanup by
+    // their final drop as an accidental explanation.
+    expect_outcome(
+        runner.migrate(&cx, second).await,
+        "reacquire abandoned migration lock",
+    );
+    expect_outcome(
+        second
+            .execute(&cx, &format!("DROP TABLE {history}"), &[])
+            .await,
+        "drop lease history",
+    );
+}
+
+async fn cancelled_native_migration<C: Connection + Clone + 'static>(
+    first: &C,
+    second: &C,
+    rollback: bool,
+    before_unlock: bool,
+) where
+    for<'conn> C::Tx<'conn>: Sync,
+{
+    use sqlmodel_core::test_support::CancelAt;
+    let fresh = Cx::for_testing();
+    let history = unique_table("e2e_cancel_lease_history");
+    let runner = MigrationRunner::new(vec![])
+        .table_name(&history)
+        .lock_timeout(std::time::Duration::from_secs(2));
+    let baseline = CancelAt::new(second.clone(), 0);
+    expect_outcome(
+        runner.migrate(&fresh, &baseline).await,
+        "discover lock checkpoints",
+    );
+    let log = baseline.log();
+    let checkpoint = if before_unlock {
+        log.iter()
+            .position(|call| {
+                call.sql.as_deref().is_some_and(|sql| {
+                    sql.contains("pg_advisory_unlock") || sql.contains("RELEASE_LOCK(")
+                })
+            })
+            .unwrap()
+            + 1
+    } else {
+        log.iter()
+            .position(|call| {
+                call.sql
+                    .as_deref()
+                    .is_some_and(|sql| sql.starts_with("CREATE TABLE"))
+            })
+            .unwrap()
+            + 1
+    };
+    let probe = CancelAt::new(first.clone(), u64::try_from(checkpoint).unwrap());
+    let cancelled = Cx::for_testing();
+    let outcome = if rollback {
+        runner.rollback(&cancelled, &probe).await.map(|_| ())
+    } else {
+        runner.migrate(&cancelled, &probe).await.map(|_| ())
+    };
+    assert!(probe.cancellation_injected());
+    assert!(matches!(outcome, Outcome::Cancelled(_)));
+    assert!(matches!(
+        first.query(&fresh, "SELECT 1", &[]).await,
+        Outcome::Err(_)
+    ));
+    assert!(matches!(
+        first.validate_for_pool(&fresh, false).await,
+        Outcome::Err(_)
+    ));
+    expect_outcome(
+        runner.migrate(&fresh, second).await,
+        "reacquire cancelled migration lock",
+    );
+    expect_outcome(
+        second
+            .execute(&fresh, &format!("DROP TABLE {history}"), &[])
+            .await,
+        "drop cancelled lease history",
+    );
+}
+
+#[test]
+fn native_migration_locks_release_after_cancellation_drop_and_untrusted_unlock_replies() {
+    let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    let cx = Cx::for_testing();
+    for driver in DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() != Dialect::Sqlite)
+    {
+        for rollback in [false, true] {
+            for interruption in [
+                LockInterruption::AcquireAcknowledged,
+                LockInterruption::ReleaseAcknowledged,
+                LockInterruption::FalseRelease,
+                LockInterruption::NullRelease,
+                LockInterruption::MissingRelease,
+            ] {
+                match open_connection_pair(&cx, &rt, &driver).unwrap() {
+                    ConnectionPair::Postgres(first, second) => rt.block_on(
+                        interrupted_native_migration(&first, &second, rollback, interruption),
+                    ),
+                    ConnectionPair::MySql(first, second) => rt.block_on(
+                        interrupted_native_migration(&first, &second, rollback, interruption),
+                    ),
+                    _ => unreachable!("native drivers selected"),
+                }
+            }
+            for before_unlock in [false, true] {
+                match open_connection_pair(&cx, &rt, &driver).unwrap() {
+                    ConnectionPair::Postgres(first, second) => rt.block_on(
+                        cancelled_native_migration(&first, &second, rollback, before_unlock),
+                    ),
+                    ConnectionPair::MySql(first, second) => rt.block_on(
+                        cancelled_native_migration(&first, &second, rollback, before_unlock),
+                    ),
+                    _ => unreachable!("native drivers selected"),
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn migration_runner_works_on_every_available_driver() {
     let cx = Cx::for_testing();

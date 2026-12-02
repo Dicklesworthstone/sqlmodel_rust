@@ -96,8 +96,8 @@
 
 // Re-export all public types from sub-crates
 pub use sqlmodel_core::connection::{
-    ConnectionConfig, IsolationLevel, SslMode, Transaction, TransactionMode, TransactionOps,
-    TransactionOptions,
+    ConnectionConfig, IsolationLevel, MigrationLease, SslMode, Transaction, TransactionMode,
+    TransactionOps, TransactionOptions,
 };
 pub use sqlmodel_core::{
     // asupersync re-exports

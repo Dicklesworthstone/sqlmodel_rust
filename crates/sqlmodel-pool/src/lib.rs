@@ -6712,6 +6712,13 @@ mod tests {
             self.inner.dialect()
         }
 
+        async fn acquire_migration_lease(
+            &self,
+            cx: &Cx,
+        ) -> Outcome<sqlmodel_core::MigrationLease, Error> {
+            self.inner.acquire_migration_lease(cx).await
+        }
+
         async fn begin_with(
             &self,
             cx: &Cx,

@@ -351,6 +351,13 @@ impl<C: Connection> Connection for CapturingConnection<C> {
         self.inner.dialect()
     }
 
+    async fn acquire_migration_lease(
+        &self,
+        cx: &Cx,
+    ) -> Outcome<sqlmodel_core::MigrationLease, Error> {
+        self.inner.acquire_migration_lease(cx).await
+    }
+
     async fn query(
         &self,
         cx: &Cx,

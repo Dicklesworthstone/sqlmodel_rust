@@ -134,6 +134,12 @@ where
         self.inner.dialect()
     }
 
+    async fn acquire_migration_lease(&self, cx: &Cx) -> Outcome<crate::MigrationLease, Error> {
+        self.state
+            .arm(cx, "acquire_migration_lease", None, self.cancel_from_call);
+        self.inner.acquire_migration_lease(cx).await
+    }
+
     async fn query(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<Vec<Row>, Error> {
         self.state
             .arm(cx, "query", Some(sql), self.cancel_from_call);

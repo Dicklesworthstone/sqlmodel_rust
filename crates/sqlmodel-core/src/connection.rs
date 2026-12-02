@@ -15,6 +15,54 @@ use crate::row::Row;
 use crate::value::Value;
 use asupersync::{Cx, Outcome};
 
+/// Owns a connection's migration-lock cleanup until release is acknowledged.
+///
+/// Drivers reserve one lease per physical session before any advisory-lock SQL.
+/// Dropping an armed lease must synchronously make that session unusable and
+/// disconnect it, releasing any server lock even when cancellation prevents
+/// another query. No asynchronous cleanup may be detached from this owner.
+#[must_use = "dropping an unreleased migration lease abandons its connection"]
+pub struct MigrationLease {
+    finish: Option<Box<dyn FnOnce(bool) + Send>>,
+}
+
+impl MigrationLease {
+    /// Construct a driver-owned lease. The callback receives `true` only when
+    /// [`Self::release`] confirms that the server acknowledged lock release;
+    /// otherwise it receives `false` during drop, including unwinding.
+    ///
+    /// The callback must not panic or wait for an asynchronous lock. It owns
+    /// both reservation release and, on abandonment, physical-session cleanup.
+    pub fn new(finish: impl FnOnce(bool) + Send + 'static) -> Self {
+        Self {
+            finish: Some(Box::new(finish)),
+        }
+    }
+
+    /// Disarm cleanup after validating the server's unlock acknowledgement.
+    pub fn release(mut self) {
+        if let Some(finish) = self.finish.take() {
+            finish(true);
+        }
+    }
+}
+
+impl std::fmt::Debug for MigrationLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MigrationLease")
+            .field("armed", &self.finish.is_some())
+            .finish()
+    }
+}
+
+impl Drop for MigrationLease {
+    fn drop(&mut self) {
+        if let Some(finish) = self.finish.take() {
+            finish(false);
+        }
+    }
+}
+
 /// Transaction isolation level.
 ///
 /// Defines the degree to which one transaction must be isolated from
@@ -387,6 +435,36 @@ pub trait Connection: Send + Sync {
     /// Defaults to Postgres for backwards compatibility.
     fn dialect(&self) -> Dialect {
         Dialect::Postgres
+    }
+
+    /// Reserve this physical session for one migration runner and arm its
+    /// advisory-lock cleanup before the first lock-acquisition query.
+    ///
+    /// Native drivers must reject overlapping migration leases on shared
+    /// handles, and return an owner that disconnects and quarantines the session
+    /// if dropped before acknowledged unlock. Acquisition itself must not leave
+    /// a reservation behind when its future is cancelled or dropped. Wrappers
+    /// must forward this hook to the actual driver.
+    ///
+    /// SQLite uses transaction/file locking and needs no session-level lease.
+    /// Other dialects refuse by default rather than silently leaking locks from
+    /// a driver that has no synchronous abandonment mechanism.
+    fn acquire_migration_lease(
+        &self,
+        cx: &Cx,
+    ) -> impl Future<Output = Outcome<MigrationLease, crate::Error>> + Send {
+        async move {
+            if let Some(reason) = crate::cancel_requested(cx) {
+                return Outcome::Cancelled(reason);
+            }
+            if self.dialect() == Dialect::Sqlite {
+                Outcome::Ok(MigrationLease::new(|_| {}))
+            } else {
+                Outcome::Err(crate::Error::Custom(
+                    "native migrations require a driver-owned migration lease".to_string(),
+                ))
+            }
+        }
     }
 
     /// Execute a query and return all rows.

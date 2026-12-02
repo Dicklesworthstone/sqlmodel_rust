@@ -20,7 +20,7 @@ use std::future::{Future, poll_fn};
 #[cfg(feature = "tls")]
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::task::Poll;
 
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -34,7 +34,7 @@ use sqlmodel_core::error::{
     TransactionError, TransactionErrorKind,
 };
 use sqlmodel_core::row::ColumnInfo;
-use sqlmodel_core::{Error, Row, Value};
+use sqlmodel_core::{Error, MigrationLease, Row, Value};
 
 use crate::auth::ScramClient;
 use crate::config::{PgConfig, SslMode};
@@ -58,7 +58,50 @@ enum PgAsyncStream {
     Closed,
 }
 
+const MIGRATION_IDLE: u8 = 0;
+const MIGRATION_HELD: u8 = 1;
+const MIGRATION_ABANDONED: u8 = 2;
+
+fn clone_shutdown_socket(stream: &TcpStream) -> std::io::Result<std::net::TcpStream> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        stream
+            .as_fd()
+            .try_clone_to_owned()
+            .map(std::net::TcpStream::from)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsSocket;
+        stream
+            .as_socket()
+            .try_clone_to_owned()
+            .map(std::net::TcpStream::from)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = stream;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "migration cleanup requires a duplicable native socket",
+        ))
+    }
+}
+
 impl PgAsyncStream {
+    fn shutdown_socket(&self) -> std::io::Result<std::net::TcpStream> {
+        match self {
+            Self::Plain(stream) => clone_shutdown_socket(stream),
+            #[cfg(feature = "tls")]
+            Self::Tls(stream) => clone_shutdown_socket(&stream.tcp),
+            Self::Closed => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "connection closed",
+            )),
+        }
+    }
+
     #[cfg(feature = "tls")]
     async fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         match self {
@@ -305,6 +348,7 @@ struct StatementCacheKey {
 pub struct PgAsyncConnection {
     stream: PgAsyncStream,
     physically_closed: Arc<AtomicBool>,
+    migration_state: Arc<AtomicU8>,
     state: ConnectionState,
     process_id: i32,
     secret_key: i32,
@@ -349,6 +393,12 @@ struct PgExchangeGuard<'a> {
 
 impl<'a> PgExchangeGuard<'a> {
     fn new(connection: &'a mut PgAsyncConnection) -> Result<Self, Error> {
+        if connection.migration_state.load(Ordering::Acquire) == MIGRATION_ABANDONED {
+            connection.close_stream();
+            return Err(disconnected_error(
+                "PostgreSQL migration session was abandoned",
+            ));
+        }
         if !matches!(connection.state, ConnectionState::Ready(_)) {
             return Err(disconnected_error(
                 "PostgreSQL connection is closed or has an unfinished protocol exchange",
@@ -360,7 +410,9 @@ impl<'a> PgExchangeGuard<'a> {
 
 impl Drop for PgExchangeGuard<'_> {
     fn drop(&mut self) {
-        if !matches!(self.connection.state, ConnectionState::Ready(_)) {
+        if self.connection.migration_state.load(Ordering::Acquire) == MIGRATION_ABANDONED
+            || !matches!(self.connection.state, ConnectionState::Ready(_))
+        {
             // Do not attempt async resynchronization in Drop. Closing the
             // socket also protects other SharedPgConnection clones from
             // consuming this exchange's buffered response as their own.
@@ -508,6 +560,7 @@ impl PgAsyncConnection {
         let mut conn = Self {
             stream: PgAsyncStream::Plain(stream),
             physically_closed: Arc::new(AtomicBool::new(false)),
+            migration_state: Arc::new(AtomicU8::new(MIGRATION_IDLE)),
             state: ConnectionState::Connecting,
             process_id: 0,
             secret_key: 0,
@@ -775,7 +828,8 @@ impl PgAsyncConnection {
                     self.statement_cache.retain(|_, cached| cached != name);
                     self.statement_order
                         .retain(|key| self.statement_cache.contains_key(key));
-                    self.pending_statement_closes.retain(|pending| pending != name);
+                    self.pending_statement_closes
+                        .retain(|pending| pending != name);
                 }
                 BackendMessage::ReadyForQuery(status) => {
                     if failure.is_none() && acknowledged != names.len() {
@@ -1151,7 +1205,8 @@ impl PgAsyncConnection {
         }
 
         if let Some(e) = failure {
-            if parsed && !deallocated_all_statements
+            if parsed
+                && !deallocated_all_statements
                 && let Some(name) = created_statement
             {
                 // Parse succeeded even when Bind or Execute failed. The server
@@ -1384,7 +1439,8 @@ impl PgAsyncConnection {
                 break;
             };
             if let Some(evicted_name) = self.statement_cache.remove(&oldest_key) {
-                self.pending_statement_closes.push_back(evicted_name.clone());
+                self.pending_statement_closes
+                    .push_back(evicted_name.clone());
                 match self.close_statement_async(cx, &evicted_name).await {
                     Outcome::Ok(()) => {}
                     Outcome::Err(error) => return Outcome::Err(error),
@@ -2227,6 +2283,73 @@ impl Connection for SharedPgConnection {
         sqlmodel_core::Dialect::Postgres
     }
 
+    async fn acquire_migration_lease(&self, cx: &Cx) -> Outcome<MigrationLease, Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        let inner = Arc::clone(&self.inner);
+        let mut connection = match lock_owned(Arc::clone(&inner), cx).await {
+            Outcome::Ok(connection) => connection,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        };
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        if connection.migration_state.load(Ordering::Acquire) == MIGRATION_ABANDONED {
+            connection.close_stream();
+            return Outcome::Err(disconnected_error(
+                "PostgreSQL migration session was abandoned",
+            ));
+        }
+        if !matches!(
+            connection.state,
+            ConnectionState::Ready(TransactionStatusState::Idle)
+        ) {
+            return Outcome::Err(connection_error(
+                "PostgreSQL migrations require an idle connection",
+            ));
+        }
+        let socket = match connection.stream.shutdown_socket() {
+            Ok(socket) => socket,
+            Err(error) => {
+                return Outcome::Err(connection_error(format!(
+                    "cannot arm PostgreSQL migration cleanup: {error}"
+                )));
+            }
+        };
+        let state = Arc::clone(&connection.migration_state);
+        if state
+            .compare_exchange(
+                MIGRATION_IDLE,
+                MIGRATION_HELD,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Outcome::Err(connection_error(
+                "PostgreSQL connection already has a migration lease",
+            ));
+        }
+        // There is no await between reserving the session and returning its
+        // armed owner. Before reservation, cancellation only drops local data.
+        Outcome::Ok(MigrationLease::new(move |released| {
+            if released {
+                state.store(MIGRATION_IDLE, Ordering::Release);
+            } else {
+                state.store(MIGRATION_ABANDONED, Ordering::Release);
+                // The duplicate owns its descriptor: shutdown cannot target a
+                // reused fd, and works even while another shared handle is in I/O.
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+                if let Ok(mut connection) = inner.try_lock() {
+                    connection.close_stream();
+                }
+            }
+        }))
+    }
+
     fn query(
         &self,
         cx: &Cx,
@@ -2506,7 +2629,8 @@ impl Connection for SharedPgConnection {
             if !matches!(
                 guard.state,
                 ConnectionState::Ready(TransactionStatusState::Idle)
-            ) {
+            ) || guard.migration_state.load(Ordering::Acquire) != MIGRATION_IDLE
+            {
                 // Session and raw SQL can leave a transaction open without a
                 // SharedPgTransaction owner. Retire it before reporting failure,
                 // even when an escaped shared handle keeps the allocation alive.
@@ -3279,6 +3403,106 @@ mod tests {
     }
 
     #[test]
+    fn migration_lease_cleans_idle_shared_sessions_and_cancelled_acquisition() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        for hold_mutex_on_drop in [false, true] {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let config = PgConfig::new("127.0.0.1", "test", "test")
+                .port(listener.local_addr().unwrap().port())
+                .ssl_mode(SslMode::Disable);
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                read_server_frame(&mut stream, false);
+                stream
+                    .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                    .unwrap();
+                // No exchange is outstanding: only the migration owner can
+                // close this otherwise healthy session, even with a held mutex.
+                assert_peer_closed(&mut stream);
+            });
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            runtime.block_on(async {
+                let Outcome::Ok(conn) = SharedPgConnection::connect(&cx, config).await else {
+                    panic!("connect migration lease peer");
+                };
+                let shared = conn.clone();
+
+                let Outcome::Ok(blocker) = lock_owned(Arc::clone(&conn.inner), &cx).await else {
+                    panic!("hold connection for acquisition cancellation");
+                };
+                let pending_cx = runtime.request_cx_with_budget(Budget::INFINITE);
+                let mut acquiring = Box::pin(shared.acquire_migration_lease(&pending_cx));
+                poll_fn(|task_cx| {
+                    assert!(acquiring.as_mut().poll(task_cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                drop(acquiring);
+                let mut acquiring = Box::pin(shared.acquire_migration_lease(&pending_cx));
+                poll_fn(|task_cx| {
+                    assert!(acquiring.as_mut().poll(task_cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                pending_cx.set_cancel_requested(true);
+                assert!(matches!(acquiring.await, Outcome::Cancelled(_)));
+                assert_eq!(
+                    blocker.migration_state.load(Ordering::Acquire),
+                    MIGRATION_IDLE
+                );
+                drop(blocker);
+
+                let Outcome::Ok(lease) = conn.acquire_migration_lease(&cx).await else {
+                    panic!("cancelled acquisition must leave the reservation available");
+                };
+                assert!(matches!(
+                    shared.acquire_migration_lease(&cx).await,
+                    Outcome::Err(_)
+                ));
+                lease.release();
+                assert!(shared.validate_for_pool(&cx, false).await.is_ok());
+                let Outcome::Ok(lease) = shared.acquire_migration_lease(&cx).await else {
+                    panic!("acknowledged release must allow another lease");
+                };
+                let blocker = if hold_mutex_on_drop {
+                    let Outcome::Ok(blocker) = lock_owned(Arc::clone(&conn.inner), &cx).await
+                    else {
+                        panic!("hold connection during abandoned migration cleanup");
+                    };
+                    Some(blocker)
+                } else {
+                    None
+                };
+                cx.set_cancel_requested(true);
+                drop(lease);
+                // The duplicated socket must close the peer before the mutex
+                // becomes available; a deferred try_lock-only cleanup fails here.
+                server
+                    .join()
+                    .expect("peer observed synchronous migration disconnect");
+                drop(blocker);
+                let fresh = runtime.request_cx_with_budget(Budget::INFINITE);
+                assert!(matches!(
+                    conn.query(&fresh, "SELECT forbidden", &[]).await,
+                    Outcome::Err(_)
+                ));
+                assert!(matches!(
+                    shared.validate_for_pool(&fresh, false).await,
+                    Outcome::Err(_)
+                ));
+                assert!(matches!(
+                    shared.acquire_migration_lease(&fresh).await,
+                    Outcome::Err(_)
+                ));
+                assert!(conn.physically_closed.load(Ordering::Acquire));
+            });
+        }
+    }
+
+    #[test]
     fn prepared_text_bindings_follow_server_types_and_preserve_server_errors() {
         const SQL: &str =
             "INSERT INTO bound_values (label, number) VALUES ($1, $2) RETURNING number";
@@ -3659,10 +3883,16 @@ mod tests {
             .ssl_mode(SslMode::Disable);
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
             read_server_frame(&mut stream, false);
-            stream.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").unwrap();
+            stream
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .unwrap();
             for (requests, response, status) in [
                 ("PDS", "prepare", b'I'),
                 ("PBDES", "SELECT 1", b'I'),
@@ -3729,8 +3959,15 @@ mod tests {
         let runtime = RuntimeBuilder::current_thread().build().unwrap();
         let cx = runtime.request_cx_with_budget(Budget::INFINITE);
         runtime.block_on(async {
-            let mut conn = PgAsyncConnection::connect(&cx, config).await.into_result().unwrap();
-            let handle = conn.prepare_async(&cx, "SELECT 7").await.into_result().unwrap();
+            let mut conn = PgAsyncConnection::connect(&cx, config)
+                .await
+                .into_result()
+                .unwrap();
+            let handle = conn
+                .prepare_async(&cx, "SELECT 7")
+                .await
+                .into_result()
+                .unwrap();
             for sql in ["SELECT $1::int", "SELECT $1::int + 1"] {
                 assert!(conn.execute_async(&cx, sql, &[Value::Int(1)]).await.is_ok());
             }

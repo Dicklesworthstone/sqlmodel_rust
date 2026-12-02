@@ -56,8 +56,8 @@ pub mod test_support;
 pub mod external_types;
 
 pub use connection::{
-    Connection, Dialect, IsolationLevel, PreparedStatement, Transaction, TransactionInternal,
-    TransactionMode, TransactionOps, TransactionOptions,
+    Connection, Dialect, IsolationLevel, MigrationLease, PreparedStatement, Transaction,
+    TransactionInternal, TransactionMode, TransactionOps, TransactionOptions,
 };
 pub use error::{
     Error, FieldValidationError, Result, TransactionErrorKind, TypeError, ValidationError,

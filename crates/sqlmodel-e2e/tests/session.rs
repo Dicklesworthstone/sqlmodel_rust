@@ -2736,6 +2736,13 @@ impl<C: Connection> Connection for LoseBoundaryAck<C> {
         self.inner.dialect()
     }
 
+    async fn acquire_migration_lease(
+        &self,
+        cx: &Cx,
+    ) -> Outcome<sqlmodel_core::MigrationLease, Error> {
+        self.inner.acquire_migration_lease(cx).await
+    }
+
     async fn query(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<Vec<Row>, Error> {
         self.inner.query(cx, sql, params).await
     }
