@@ -1483,6 +1483,19 @@ fn generate_collection_constructor(
 ) -> proc_macro2::TokenStream {
     if let Some(link) = &rel.link_table {
         let link = generate_link_table(link, core);
+        let local: Vec<_> = match &rel.local_keys {
+            Some(columns) => columns.iter().map(String::as_str).collect(),
+            None => rel.foreign_key.as_deref().into_iter().collect(),
+        };
+        let remote: Vec<_> = match &rel.remote_keys {
+            Some(columns) => columns.iter().map(String::as_str).collect(),
+            None => rel.remote_key.as_deref().into_iter().collect(),
+        };
+        if !local.is_empty() || !remote.is_empty() {
+            return quote::quote! {
+                <#field_ty>::with_link_table_keys(#link, &[#(#local),*], &[#(#remote),*])
+            };
+        }
         return quote::quote! { <#field_ty>::with_link_table(#link) };
     }
     let scalar_fk = rel.remote_key.as_deref().or(rel.foreign_key.as_deref());
@@ -2230,6 +2243,44 @@ mod crate_path_tests {
         assert!(plain.contains(&link), "{plain}");
         syn::parse2::<syn::File>(generate_model_impl(&model))
             .expect("existing scalar derive expansion is valid Rust syntax");
+    }
+
+    #[test]
+    fn association_codegen_retains_model_key_columns_in_every_hydration_path() {
+        let input: syn::DeriveInput = parse_quote! {
+            #[sqlmodel(crate = "custom_facade")]
+            struct Owner {
+                #[sqlmodel(primary_key)] id: i64,
+                tenant: i64,
+                code: String,
+                #[sqlmodel(relationship(
+                    model = "Tag", many_to_many,
+                    local_keys = ["code", "tenant"], remote_keys = ["slug", "tenant"],
+                    link_table(table = "links", local_columns = ["owner", "tenant"], remote_columns = ["tag", "tenant"])
+                ))]
+                tags: RelatedMany<Tag>,
+            }
+        };
+        let model = parse_model(&input).unwrap();
+        let core = quote::quote!(custom_facade::__private::core);
+        let mapping = quote::quote!(with_link_table_keys(
+            custom_facade::__private::core::LinkTableInfo::composite(
+                "links",
+                &["owner", "tenant"],
+                &["tag", "tenant"]
+            ),
+            &["code", "tenant"],
+            &["slug", "tenant"]
+        ))
+        .to_string();
+        for expansion in [
+            generate_from_row(&model, &core),
+            generate_hydrate_relationship(&model, &core, false),
+            generate_hydrate_relationship(&model, &core, true),
+        ] {
+            assert!(expansion.to_string().contains(&mapping), "{expansion}");
+        }
+        syn::parse2::<syn::File>(generate_model_impl(&model)).unwrap();
     }
 
     #[test]

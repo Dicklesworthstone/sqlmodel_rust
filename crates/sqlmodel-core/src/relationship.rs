@@ -993,6 +993,157 @@ pub enum LinkAction {
     Unlink,
 }
 
+/// Read an ordered relationship key from a model's physical rows.
+///
+/// Joined children may store key components in either their own or their
+/// parent's table. A name shared by both tables is only unambiguous for the
+/// shared primary key. NULL and DEFAULT are retained so the caller can apply
+/// the appropriate read or write semantics.
+#[allow(clippy::result_large_err)]
+pub fn relationship_key_values<M: Model>(
+    model: &M,
+    columns: &[&str],
+    dialect: crate::Dialect,
+) -> crate::Result<Vec<Value>> {
+    relationship_snapshot_values::<M>(
+        &model.primary_key_value(),
+        &model.to_row(),
+        model.joined_parent_row().as_deref().unwrap_or_default(),
+        columns,
+        dialect,
+    )
+}
+
+#[allow(clippy::result_large_err)]
+fn relationship_snapshot_values<M: Model>(
+    primary_key: &[Value],
+    row: &[(&str, Value)],
+    parent_row: &[(&str, Value)],
+    columns: &[&str],
+    dialect: crate::Dialect,
+) -> crate::Result<Vec<Value>> {
+    relationship_key_sources::<M>(columns, dialect)?
+        .into_iter()
+        .map(|source| {
+            let (column, value) = match source {
+                RelationshipKeySource::Primary(index, column) => (column, primary_key.get(index)),
+                RelationshipKeySource::Own(column) => (
+                    column,
+                    row.iter()
+                        .find(|(name, _)| *name == column)
+                        .map(|(_, value)| value),
+                ),
+                RelationshipKeySource::Parent(column) => (
+                    column,
+                    parent_row
+                        .iter()
+                        .find(|(name, _)| *name == column)
+                        .map(|(_, value)| value),
+                ),
+            };
+            value.cloned().ok_or_else(|| {
+                Error::Custom(format!(
+                    "relationship key on {} omitted column {column}",
+                    M::TABLE_NAME,
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Validate model-side relationship columns and return their canonical names.
+/// This performs the same physical-column resolution used for queued links.
+#[allow(clippy::result_large_err)]
+pub fn relationship_key_columns<M: Model>(
+    columns: &[&str],
+    dialect: crate::Dialect,
+) -> crate::Result<Vec<&'static str>> {
+    Ok(relationship_key_sources::<M>(columns, dialect)?
+        .into_iter()
+        .map(|source| match source {
+            RelationshipKeySource::Primary(_, column)
+            | RelationshipKeySource::Own(column)
+            | RelationshipKeySource::Parent(column) => column,
+        })
+        .collect())
+}
+
+enum RelationshipKeySource {
+    Primary(usize, &'static str),
+    Own(&'static str),
+    Parent(&'static str),
+}
+
+#[allow(clippy::result_large_err)]
+fn relationship_key_sources<M: Model>(
+    columns: &[&str],
+    dialect: crate::Dialect,
+) -> crate::Result<Vec<RelationshipKeySource>> {
+    let same = |left: &str, right: &str| match dialect {
+        crate::Dialect::Postgres => left == right,
+        crate::Dialect::Sqlite | crate::Dialect::Mysql => left.eq_ignore_ascii_case(right),
+    };
+    let invalid = |detail: String| {
+        Error::Custom(format!(
+            "invalid relationship key on {}: {detail}",
+            M::TABLE_NAME
+        ))
+    };
+    if columns.is_empty() {
+        return Err(invalid("mapped columns must not be empty".into()));
+    }
+    let inheritance = M::inheritance();
+    let parent_fields = if inheritance.strategy.requires_join() {
+        inheritance
+            .parent_fields_fn
+            .map_or(&[][..], |fields| fields())
+    } else {
+        &[]
+    };
+    let mut sources = Vec::with_capacity(columns.len());
+    for (index, column) in columns.iter().enumerate() {
+        if column.is_empty() || columns[..index].iter().any(|other| same(other, column)) {
+            return Err(invalid(
+                "mapped columns must be nonempty and distinct".into(),
+            ));
+        }
+        let own = M::fields()
+            .iter()
+            .find(|field| same(field.column_name, column));
+        let parent = parent_fields
+            .iter()
+            .find(|field| same(field.column_name, column));
+        let pk_index = M::PRIMARY_KEY.iter().position(|name| same(name, column));
+        if own.is_some_and(|field| field.computed) || parent.is_some_and(|field| field.computed) {
+            return Err(invalid(format!("computed column {column} is not stored")));
+        }
+        if own.is_some() && parent.is_some() && pk_index.is_none() {
+            return Err(invalid(format!(
+                "column {column} is ambiguous between child and parent"
+            )));
+        }
+        let source = if let Some(index) = pk_index {
+            RelationshipKeySource::Primary(index, M::PRIMARY_KEY[index])
+        } else if let Some(field) = own {
+            RelationshipKeySource::Own(field.column_name)
+        } else if let Some(field) = parent {
+            RelationshipKeySource::Parent(field.column_name)
+        } else {
+            return Err(invalid(format!("unknown mapped column {column}")));
+        };
+        sources.push(source);
+    }
+    Ok(sources)
+}
+
+#[derive(Clone)]
+struct PendingLinkChange {
+    action: LinkAction,
+    primary_key: Vec<Value>,
+    row: Vec<(&'static str, Value)>,
+    parent_row: Vec<(&'static str, Value)>,
+}
+
 /// A collection of related objects (one-to-many or many-to-many).
 ///
 /// This wrapper can be in one of two states:
@@ -1013,7 +1164,7 @@ pub struct RelatedMany<T: Model> {
     /// Link table info for many-to-many relationships.
     link_table: Option<LinkTableInfo>,
     /// A single queue retains the order of reversals, including on composite keys.
-    pending: std::sync::Mutex<Vec<(LinkAction, Vec<Value>)>>,
+    pending: std::sync::Mutex<Vec<PendingLinkChange>>,
 }
 
 impl<T: Model> RelatedMany<T> {
@@ -1066,6 +1217,24 @@ impl<T: Model> RelatedMany<T> {
             parent_pk: None,
             link_table: Some(link_table),
             pending: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Construct a link-table collection with ordered model-side key columns.
+    ///
+    /// Each local column corresponds to a link-table local column, and each
+    /// remote column corresponds to a link-table remote column. Empty mappings
+    /// retain the default parent-key callback and related primary-key order.
+    #[must_use]
+    pub fn with_link_table_keys(
+        link_table: LinkTableInfo,
+        local: &'static [&'static str],
+        remote: &'static [&'static str],
+    ) -> Self {
+        Self {
+            local_columns: local,
+            fk_columns: remote,
+            ..Self::with_link_table(link_table)
         }
     }
 
@@ -1145,6 +1314,17 @@ impl<T: Model> RelatedMany<T> {
         self.local_columns
     }
 
+    /// Explicit related-model lookup columns for a many-to-many collection.
+    /// An empty mapping uses the related model's primary-key order.
+    #[must_use]
+    pub fn link_remote_columns(&self) -> &'static [&'static str] {
+        if self.is_many_to_many() {
+            self.fk_columns
+        } else {
+            &[]
+        }
+    }
+
     /// Get the parent PK value (if set).
     #[must_use]
     pub fn parent_pk(&self) -> Option<&Value> {
@@ -1173,7 +1353,9 @@ impl<T: Model> RelatedMany<T> {
     /// The object should already exist in the database. This method
     /// records the relationship to be persisted when flush() is called.
     ///
-    /// Repeated links to the same object are ignored until an intervening unlink.
+    /// Key values are snapshotted when this method is called. Later model edits
+    /// do not change an already queued association. Repeating a link for the
+    /// same identity refreshes its snapshot until an intervening unlink.
     ///
     /// # Example
     ///
@@ -1182,7 +1364,7 @@ impl<T: Model> RelatedMany<T> {
     /// session.flush().await?; // Inserts into hero_powers table
     /// ```
     pub fn link(&self, obj: &T) {
-        self.record_change(LinkAction::Link, obj.primary_key_value());
+        self.record_change(LinkAction::Link, obj);
     }
 
     /// Track an unlink operation (will DELETE from link table on flush).
@@ -1190,7 +1372,8 @@ impl<T: Model> RelatedMany<T> {
     /// This method records the relationship removal to be persisted
     /// when flush() is called.
     ///
-    /// Repeated unlinks to the same object are ignored until an intervening link.
+    /// Like [`Self::link`], this snapshots the object's current column values.
+    /// Repeating an unlink refreshes its snapshot until an intervening link.
     ///
     /// # Example
     ///
@@ -1199,29 +1382,83 @@ impl<T: Model> RelatedMany<T> {
     /// session.flush().await?; // Deletes from hero_powers table
     /// ```
     pub fn unlink(&self, obj: &T) {
-        self.record_change(LinkAction::Unlink, obj.primary_key_value());
+        self.record_change(LinkAction::Unlink, obj);
     }
 
-    fn record_change(&self, action: LinkAction, key: Vec<Value>) {
+    fn record_change(&self, action: LinkAction, obj: &T) {
+        let change = PendingLinkChange {
+            action,
+            primary_key: obj.primary_key_value(),
+            row: obj.to_row(),
+            parent_row: obj.joined_parent_row().unwrap_or_default(),
+        };
+        let complete = !change.primary_key.is_empty()
+            && !change
+                .primary_key
+                .iter()
+                .any(|value| matches!(value, Value::Null | Value::Default));
         let mut changes = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if changes
-            .iter()
+        if let Some(previous) = changes
+            .iter_mut()
             .rev()
-            .find(|(_, pk)| *pk == key)
-            .is_some_and(|(last, _)| *last == action)
+            .find(|previous| complete && previous.primary_key == change.primary_key)
+            && previous.action == action
         {
+            *previous = change;
             return;
         }
-        changes.push((action, key));
+        changes.push(change);
     }
 
-    /// Snapshot all pending changes in the order they were requested.
+    /// Snapshot pending changes in request order, using complete entity primary keys.
+    /// These identities remain independent of the columns used by a link table.
     #[must_use]
     pub fn pending_changes(&self) -> Vec<(LinkAction, Vec<Value>)> {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .iter()
+            .map(|change| (change.action, change.primary_key.clone()))
+            .collect()
+    }
+
+    /// Resolve queued association values in declared remote-column order.
+    ///
+    /// This reads the model snapshots captured by link/unlink without consuming
+    /// any intent. Incomplete generated identities and malformed mappings fail
+    /// before a Session can write any prefix of the batch.
+    #[allow(clippy::result_large_err)]
+    pub fn pending_changes_for_columns(
+        &self,
+        columns: &[&str],
+        dialect: crate::Dialect,
+    ) -> crate::Result<Vec<(LinkAction, Vec<Value>)>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|change| {
+                if change.primary_key.len() != T::PRIMARY_KEY.len()
+                    || change.primary_key.is_empty()
+                    || change
+                        .primary_key
+                        .iter()
+                        .any(|value| matches!(value, Value::Null | Value::Default))
+                {
+                    return Err(Error::Custom(
+                        "relationship flush requires a complete child primary key".into(),
+                    ));
+                }
+                let values = relationship_snapshot_values::<T>(
+                    &change.primary_key,
+                    &change.row,
+                    &change.parent_row,
+                    columns,
+                    dialect,
+                )?;
+                Ok((change.action, values))
+            })
+            .collect()
     }
 
     fn pending_for(&self, action: LinkAction) -> Vec<Vec<Value>> {
@@ -1229,8 +1466,8 @@ impl<T: Model> RelatedMany<T> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|(kind, _)| *kind == action)
-            .map(|(_, pk)| pk.clone())
+            .filter(|change| change.action == action)
+            .map(|change| change.primary_key.clone())
             .collect()
     }
 
@@ -1238,8 +1475,8 @@ impl<T: Model> RelatedMany<T> {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .extract_if(.., |(kind, _)| *kind == action)
-            .map(|(_, pk)| pk)
+            .extract_if(.., |change| change.action == action)
+            .map(|change| change.primary_key)
             .collect()
     }
 
@@ -1299,7 +1536,12 @@ impl<T: Model + Clone> Clone for RelatedMany<T> {
             local_columns: self.local_columns,
             parent_pk: self.parent_pk.clone(),
             link_table: self.link_table,
-            pending: std::sync::Mutex::new(self.pending_changes()),
+            pending: std::sync::Mutex::new(
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
         };
 
         if let Some(vec) = self.loaded.get() {
@@ -1315,7 +1557,7 @@ impl<T: Model + fmt::Debug> fmt::Debug for RelatedMany<T> {
         let changes = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let pending_links_count = changes
             .iter()
-            .filter(|(action, _)| *action == LinkAction::Link)
+            .filter(|change| change.action == LinkAction::Link)
             .count();
         let pending_unlinks_count = changes.len() - pending_links_count;
         drop(changes);
@@ -1748,7 +1990,10 @@ mod tests {
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {
-            vec![]
+            vec![
+                ("id", self.id.map_or(Value::Null, Value::BigInt)),
+                ("name", self.name.clone().into()),
+            ]
         }
 
         fn from_row(_row: &Row) -> Result<Self> {
@@ -2293,6 +2538,94 @@ mod tests {
         assert_eq!(rel.link_table().unwrap().table_name, "hero_powers");
         assert_eq!(rel.link_table().unwrap().local_column, "hero_id");
         assert_eq!(rel.link_table().unwrap().remote_column, "power_id");
+    }
+
+    #[test]
+    fn association_snapshots_keep_entity_identity_and_refresh_repeated_actions() {
+        let mut related = RelatedMany::with_link_table_keys(
+            LinkTableInfo::new("team_links", "owner_code", "team_name"),
+            &["code"],
+            &["name"],
+        );
+        let mut team = Team {
+            id: Some(7),
+            name: "original".into(),
+        };
+        related.link(&team);
+        team.name = "updated".into();
+        // Mutating the caller's model alone cannot change a queued write.
+        let keys = |collection: &RelatedMany<Team>| {
+            collection
+                .pending_changes_for_columns(&["name"], crate::Dialect::Sqlite)
+                .unwrap()
+        };
+        assert_eq!(
+            keys(&related),
+            [(LinkAction::Link, vec![Value::from("original")])]
+        );
+        related.link(&team);
+        assert_eq!(
+            keys(&related),
+            [(LinkAction::Link, vec![Value::from("updated")])]
+        );
+        related.unlink(&team);
+        team.name = "later".into();
+        related.link(&team);
+        assert_eq!(
+            related.pending_changes(),
+            [
+                (LinkAction::Link, vec![Value::BigInt(7)]),
+                (LinkAction::Unlink, vec![Value::BigInt(7)]),
+                (LinkAction::Link, vec![Value::BigInt(7)]),
+            ]
+        );
+        assert_eq!(
+            keys(&related),
+            [
+                (LinkAction::Link, vec![Value::from("updated")]),
+                (LinkAction::Unlink, vec![Value::from("updated")]),
+                (LinkAction::Link, vec![Value::from("later")]),
+            ]
+        );
+        related.set_loaded(vec![team]).unwrap();
+        related.reset();
+        assert_eq!(related.local_columns(), &["code"]);
+        assert_eq!(related.link_remote_columns(), &["name"]);
+        assert_eq!(keys(&related.clone()), keys(&related));
+        assert!(
+            related
+                .pending_changes_for_columns(&["missing"], crate::Dialect::Sqlite)
+                .is_err()
+        );
+        assert_eq!(
+            related.pending_changes().len(),
+            3,
+            "failed mapping must not consume intent"
+        );
+    }
+
+    #[test]
+    fn generated_association_identities_are_retained_and_rejected_until_assigned() {
+        let related = RelatedMany::with_link_table_keys(
+            LinkTableInfo::new("team_links", "owner", "team_name"),
+            &[],
+            &["name"],
+        );
+        related.link(&Team {
+            id: None,
+            name: "first".into(),
+        });
+        related.link(&Team {
+            id: None,
+            name: "second".into(),
+        });
+        assert_eq!(related.pending_changes().len(), 2);
+        assert!(
+            related
+                .pending_changes_for_columns(&["name"], crate::Dialect::Sqlite)
+                .is_err()
+        );
+        assert_eq!(related.pending_changes().len(), 2);
     }
 
     #[test]

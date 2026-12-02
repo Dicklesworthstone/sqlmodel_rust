@@ -55,7 +55,9 @@ pub use unit_of_work::{PendingCounts, UnitOfWork, UowError};
 
 use asupersync::{CancelReason, Cx, Outcome};
 use serde::{Deserialize, Serialize};
-use sqlmodel_core::relationship::RelationshipLookup;
+use sqlmodel_core::relationship::{
+    RelationshipLookup, relationship_key_columns, relationship_key_values,
+};
 use sqlmodel_core::{
     Connection, Error, Lazy, LazyLoader, Model, RetryDecision, RetryPolicy, TransactionErrorKind,
     TransactionMode, Value,
@@ -1025,6 +1027,112 @@ fn model_relationship_value<M: Model>(model: &M, columns: &[&str]) -> Result<Opt
     } else {
         Value::Array(values)
     }))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ManyToManyMapping {
+    /// Empty retains the caller-supplied parent key for the legacy APIs.
+    local: Vec<&'static str>,
+    remote: Vec<&'static str>,
+}
+
+#[allow(clippy::result_large_err)]
+fn many_to_many_mapping<P: Model, Child: Model>(
+    related: &sqlmodel_core::RelatedMany<Child>,
+    link: &sqlmodel_core::LinkTableInfo,
+    dialect: sqlmodel_core::Dialect,
+) -> Result<ManyToManyMapping, Error> {
+    if Child::PRIMARY_KEY.is_empty() {
+        return Err(Error::Custom(
+            "many-to-many targets require a primary-key identity".into(),
+        ));
+    }
+    if link.table_name.is_empty() {
+        return Err(Error::Custom(
+            "many-to-many link table must have a name".into(),
+        ));
+    }
+    for columns in [link.local_cols(), link.remote_cols()] {
+        if columns.is_empty()
+            || columns.iter().enumerate().any(|(index, column)| {
+                column.is_empty()
+                    || columns[..index].iter().any(|previous| {
+                        if dialect == sqlmodel_core::Dialect::Postgres {
+                            previous == column
+                        } else {
+                            previous.eq_ignore_ascii_case(column)
+                        }
+                    })
+            })
+        {
+            return Err(Error::Custom(
+                "link-table key columns must be nonempty and distinct".into(),
+            ));
+        }
+    }
+    if related
+        .link_table()
+        .is_some_and(|configured| configured != link)
+    {
+        return Err(Error::Custom(
+            "collection and supplied link-table mappings disagree".into(),
+        ));
+    }
+
+    let make_mapping = |local: &[&str], remote: &[&str]| -> Result<ManyToManyMapping, Error> {
+        let local = if local.is_empty() {
+            Vec::new()
+        } else {
+            relationship_key_columns::<P>(local, dialect)?
+        };
+        let remote = relationship_key_columns::<Child>(
+            if remote.is_empty() {
+                Child::PRIMARY_KEY
+            } else {
+                remote
+            },
+            dialect,
+        )?;
+        if (!local.is_empty() && local.len() != link.local_cols().len())
+            || remote.len() != link.remote_cols().len()
+        {
+            return Err(Error::Custom(
+                "model-side and link-table key columns must have matching arity".into(),
+            ));
+        }
+        Ok(ManyToManyMapping { local, remote })
+    };
+
+    // Derived rows carry their field's mapping. For manually constructed or
+    // deserialized collections, use matching static metadata only if it names
+    // one unambiguous mapping; an accessor alone cannot identify a field name.
+    if !related.local_columns().is_empty() || !related.link_remote_columns().is_empty() {
+        return make_mapping(related.local_columns(), related.link_remote_columns());
+    }
+    let mut mapping = None;
+    for relationship in P::RELATIONSHIPS.iter().filter(|relationship| {
+        relationship.kind == sqlmodel_core::RelationshipKind::ManyToMany
+            && relationship.related_table == Child::TABLE_NAME
+            && relationship.link_table.as_ref() == Some(link)
+    }) {
+        let candidate = make_mapping(
+            relationship.local_key_cols(),
+            relationship.remote_key_cols(),
+        )?;
+        if mapping
+            .as_ref()
+            .is_some_and(|previous| previous != &candidate)
+        {
+            return Err(Error::Custom(
+                "ambiguous many-to-many mapping; construct the collection with explicit link-table keys".into(),
+            ));
+        }
+        mapping = Some(candidate);
+    }
+    match mapping {
+        Some(mapping) => Ok(mapping),
+        None => make_mapping(&[], &[]),
+    }
 }
 
 /// Update only a known-complete inverse view. An unloaded collection must stay
@@ -6395,9 +6503,15 @@ impl<C: Connection> Session<C> {
 
     /// Batch load many-to-many relationships for multiple parent objects using composite keys.
     ///
-    /// This is the generalized form of `load_many_to_many` that supports composite parent and/or
-    /// child primary keys via `LinkTableInfo::composite(...)`.
-    /// Parent tuples must match the link table's local-column count. Invalid tuples,
+    /// This is the generalized form of `load_many_to_many` that supports composite
+    /// keys via `LinkTableInfo::composite(...)`. Explicit relationship mappings
+    /// can reference alternate columns, including joined-parent fields. Their
+    /// declared order pairs model columns with the corresponding link columns.
+    /// Without an explicit local mapping, the parent callback supplies that tuple.
+    /// With explicit local columns, return the parent's primary-key tuple for
+    /// cached identity metadata; legacy callbacks in link-local order remain
+    /// accepted. Empty tuples and widths matching neither shape are rejected.
+    /// Parent lookup tuples must match the link table's local-column count. Invalid tuples,
     /// missing parent aliases, and child decoding failures return an error before
     /// any collection or parent-key metadata is updated. Loaded collections are skipped.
     /// A NULL component has no matching links and resolves to an empty collection.
@@ -6431,21 +6545,47 @@ impl<C: Connection> Session<C> {
                 "link_table must specify local/remote columns".into(),
             ));
         }
-        if remote_cols.len() != Child::PRIMARY_KEY.len() {
-            return Outcome::Err(Error::Custom(format!(
-                "link_table remote cols count ({}) must match child PRIMARY_KEY len ({})",
-                remote_cols.len(),
-                Child::PRIMARY_KEY.len()
-            )));
-        }
-
         let mut keys = CollectionBatchKeys::default();
         let mut pending = Vec::new();
+        let mut mapping: Option<ManyToManyMapping> = None;
         for (index, obj) in objects.iter_mut().enumerate() {
             if accessor(obj).is_loaded() {
                 continue;
             }
-            let mut tuple = parent_pk(obj);
+            let current = match many_to_many_mapping::<P, Child>(accessor(obj), link_table, dialect)
+            {
+                Ok(mapping) => mapping,
+                Err(error) => return Outcome::Err(error),
+            };
+            if mapping
+                .as_ref()
+                .is_some_and(|previous| previous != &current)
+            {
+                return Outcome::Err(Error::Custom(
+                    "load_many_to_many requires the same ordered column mapping for every parent"
+                        .into(),
+                ));
+            }
+            let pk = parent_pk(obj);
+            if !current.local.is_empty()
+                && (pk.is_empty()
+                    || (pk.len() != P::PRIMARY_KEY.len() && pk.len() != local_cols.len()))
+            {
+                return Outcome::Err(Error::Custom(format!(
+                    "mapped many-to-many parent identity must contain {} primary-key values or {} legacy link-local values",
+                    P::PRIMARY_KEY.len(),
+                    local_cols.len(),
+                )));
+            }
+            let mut tuple = if current.local.is_empty() {
+                pk.clone()
+            } else {
+                match relationship_key_values(obj, &current.local, dialect) {
+                    Ok(values) => values,
+                    Err(error) => return Outcome::Err(error),
+                }
+            };
+            mapping = Some(current);
             if tuple.len() != local_cols.len() {
                 return Outcome::Err(Error::Custom(format!(
                     "parent_pk len ({}) must match link_table local cols len ({})",
@@ -6453,12 +6593,16 @@ impl<C: Connection> Session<C> {
                     local_cols.len()
                 )));
             }
-            if tuple.iter().any(|value| matches!(value, Value::Default)) {
+            if tuple
+                .iter()
+                .chain(&pk)
+                .any(|value| matches!(value, Value::Default))
+            {
                 return Outcome::Err(Error::Custom(
                     "link-table lookup requires concrete key values".into(),
                 ));
             }
-            let missing = tuple.iter().any(Value::is_null);
+            let missing = tuple.iter().any(Value::is_null) || pk.iter().any(Value::is_null);
             let key = if tuple.len() == 1 {
                 tuple.remove(0)
             } else {
@@ -6469,7 +6613,12 @@ impl<C: Connection> Session<C> {
             } else {
                 Some(keys.insert_relationship_lookup(key.clone()))
             };
-            pending.push((index, key, group));
+            let identity = if pk.len() == 1 {
+                pk[0].clone()
+            } else {
+                Value::Array(pk)
+            };
+            pending.push((index, identity, group));
         }
 
         let result_alias = collection_parent_alias::<Child>("__sqlmodel_parent_index".into());
@@ -6507,13 +6656,17 @@ impl<C: Connection> Session<C> {
                 .map(|name| format!("{link}.{}", dialect.quote_identifier(name)))
                 .collect();
             let mut join = Vec::with_capacity(remote_cols.len());
-            for (link_col, pk_col) in remote_cols.iter().zip(Child::PRIMARY_KEY) {
+            let remote_keys = &mapping
+                .as_ref()
+                .expect("requested keys have a mapping")
+                .remote;
+            for (link_col, key_col) in remote_cols.iter().zip(remote_keys) {
                 let column = match &inherited {
-                    Some(source) => match source.column(pk_col) {
+                    Some(source) => match source.column(key_col) {
                         Ok(column) => column,
                         Err(error) => return Outcome::Err(error),
                     },
-                    None => format!("{child}.{}", dialect.quote_identifier(pk_col)),
+                    None => format!("{child}.{}", dialect.quote_identifier(key_col)),
                 };
                 join.push(format!(
                     "{column} = {link}.{}",
@@ -7078,6 +7231,12 @@ impl<C: Connection> Session<C> {
     }
 
     /// Flush pending link/unlink operations for many-to-many relationships (composite keys).
+    ///
+    /// Explicit model-side mappings use current parent values and the child
+    /// values snapshotted by `link`/`unlink`. The entity primary keys remain
+    /// separate from these association values. Missing generated identities,
+    /// ambiguous columns and inconsistent shared link columns reject the whole
+    /// batch before any write, leaving every queued operation available.
     #[tracing::instrument(level = "debug", skip(self, cx, objects, accessor, parent_pk))]
     pub async fn flush_related_many_pk<P, Child, FA, FP>(
         &mut self,
@@ -7101,6 +7260,8 @@ impl<C: Connection> Session<C> {
         }
         let mut ops = Vec::new();
         let mut collections = Vec::with_capacity(objects.len());
+        let dialect = self.connection.dialect();
+        let mut mapping: Option<ManyToManyMapping> = None;
         let local_cols = link_table.local_cols();
         let remote_cols = link_table.remote_cols();
         if local_cols.is_empty() || remote_cols.is_empty() {
@@ -7118,41 +7279,110 @@ impl<C: Connection> Session<C> {
         // or dropping this future cannot lose either the prefix or the suffix.
         for obj in objects.iter_mut() {
             let parent_pk_values = parent_pk(obj);
-            let related = accessor(obj);
-            let pending = related.pending_changes();
-            if pending.is_empty() {
-                continue;
+            let (current, pending) = {
+                let related = accessor(obj);
+                if !related.has_pending_ops() {
+                    continue;
+                }
+                let current = match many_to_many_mapping::<P, Child>(related, link_table, dialect) {
+                    Ok(mapping) => mapping,
+                    Err(error) => return Outcome::Err(error),
+                };
+                let pending = match related.pending_changes_for_columns(&current.remote, dialect) {
+                    Ok(changes) => changes,
+                    Err(error) => return Outcome::Err(error),
+                };
+                (current, pending)
+            };
+            if mapping
+                .as_ref()
+                .is_some_and(|previous| previous != &current)
+            {
+                return Outcome::Err(Error::Custom(
+                    "relationship flush requires the same ordered column mapping for every parent"
+                        .into(),
+                ));
             }
-            if parent_pk_values.len() != local_cols.len() {
-                return Outcome::Err(Error::Custom(format!(
-                    "parent_pk len ({}) must match link_table local cols len ({})",
-                    parent_pk_values.len(),
-                    local_cols.len()
-                )));
-            }
-            if parent_pk_values
-                .iter()
-                .any(|value| matches!(value, Value::Null | Value::Default))
+            if parent_pk_values.is_empty()
+                || parent_pk_values
+                    .iter()
+                    .any(|value| matches!(value, Value::Null | Value::Default))
             {
                 return Outcome::Err(Error::Custom(
                     "relationship flush requires a complete parent primary key".to_string(),
                 ));
             }
-            for (action, child_pk_values) in pending {
-                if child_pk_values.len() != remote_cols.len() {
+            let parent_values = if current.local.is_empty() {
+                parent_pk_values
+            } else {
+                let identity = obj.primary_key_value();
+                if identity.is_empty()
+                    || identity.len() != P::PRIMARY_KEY.len()
+                    || identity
+                        .iter()
+                        .any(|value| matches!(value, Value::Null | Value::Default))
+                {
+                    return Outcome::Err(Error::Custom(
+                        "relationship flush requires a complete parent primary key".into(),
+                    ));
+                }
+                match relationship_key_values(obj, &current.local, dialect) {
+                    Ok(values) => values,
+                    Err(error) => return Outcome::Err(error),
+                }
+            };
+            if parent_values.len() != local_cols.len() {
+                return Outcome::Err(Error::Custom(format!(
+                    "parent lookup len ({}) must match link_table local cols len ({})",
+                    parent_values.len(),
+                    local_cols.len(),
+                )));
+            }
+            if parent_values
+                .iter()
+                .any(|value| matches!(value, Value::Null | Value::Default))
+            {
+                return Outcome::Err(Error::Custom(
+                    "relationship flush requires complete parent association values".into(),
+                ));
+            }
+            mapping = Some(current);
+            for (action, child_values) in pending {
+                if child_values.len() != remote_cols.len() {
                     return Outcome::Err(Error::Custom(format!(
                         "child pk len ({}) must match link_table remote cols len ({})",
-                        child_pk_values.len(),
+                        child_values.len(),
                         remote_cols.len()
                     )));
                 }
-                if child_pk_values
+                if child_values
                     .iter()
                     .any(|value| matches!(value, Value::Null | Value::Default))
                 {
                     return Outcome::Err(Error::Custom(
-                        "relationship flush requires a complete child primary key".to_string(),
+                        "relationship flush requires complete child association values".to_string(),
                     ));
+                }
+                let mut remote_columns = Vec::new();
+                let mut remote_values = Vec::new();
+                for (column, value) in remote_cols.iter().zip(child_values) {
+                    let shared = local_cols.iter().position(|local| {
+                        if dialect == sqlmodel_core::Dialect::Postgres {
+                            local == column
+                        } else {
+                            local.eq_ignore_ascii_case(column)
+                        }
+                    });
+                    if let Some(index) = shared {
+                        if !CollectionBatchKeys::equivalent(&parent_values[index], &value) {
+                            return Outcome::Err(Error::Custom(format!(
+                                "shared link-table column {column} has conflicting association values"
+                            )));
+                        }
+                    } else {
+                        remote_columns.push((*column).to_string());
+                        remote_values.push(value);
+                    }
                 }
                 let build_op = match action {
                     sqlmodel_core::relationship::LinkAction::Link => LinkTableOp::link_multi,
@@ -7161,12 +7391,12 @@ impl<C: Connection> Session<C> {
                 ops.push(build_op(
                     link_table.table_name,
                     local_cols.iter().map(|c| (*c).to_string()).collect(),
-                    parent_pk_values.clone(),
-                    remote_cols.iter().map(|c| (*c).to_string()).collect(),
-                    child_pk_values,
+                    parent_values.clone(),
+                    remote_columns,
+                    remote_values,
                 ));
             }
-            collections.push(related);
+            collections.push(accessor(obj));
         }
 
         if ops.is_empty() {
@@ -14939,6 +15169,12 @@ mod tests {
     }
 
     fn pending_relationship_batch() -> (sqlmodel_core::LinkTableInfo, Vec<MmParentComposite>) {
+        pending_relationship_batch_with_mapping(false)
+    }
+
+    fn pending_relationship_batch_with_mapping(
+        mapped: bool,
+    ) -> (sqlmodel_core::LinkTableInfo, Vec<MmParentComposite>) {
         let link = sqlmodel_core::LinkTableInfo::composite(
             "mm_link",
             &["parent_id1", "parent_id2"],
@@ -14949,7 +15185,15 @@ mod tests {
             .map(|(id1, id2)| MmParentComposite {
                 id1,
                 id2,
-                children: sqlmodel_core::RelatedMany::with_link_table(link),
+                children: if mapped {
+                    sqlmodel_core::RelatedMany::with_link_table_keys(
+                        link,
+                        &["id2", "id1"],
+                        &["id2", "id1"],
+                    )
+                } else {
+                    sqlmodel_core::RelatedMany::with_link_table(link)
+                },
             })
             .collect();
         for parent in &parents {
@@ -15073,10 +15317,13 @@ mod tests {
     fn interrupted_relationship_flush_keeps_the_whole_batch_until_rollback() {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
-        for completed in 0..4 {
+        for (mapped, completed) in [false, true]
+            .into_iter()
+            .flat_map(|mapped| (0..4).map(move |completed| (mapped, completed)))
+        {
             let state = Arc::new(Mutex::new(MockState::default()));
             let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
-            let (link, mut parents) = pending_relationship_batch();
+            let (link, mut parents) = pending_relationship_batch_with_mapping(mapped);
             rt.block_on(async { unwrap_outcome(session.begin(&cx).await) });
             suspend_execute_after(&state, completed);
             let mut flush = Box::pin(flush_composite_links(
@@ -15092,6 +15339,17 @@ mod tests {
             assert_relationship_batch_pending(&parents);
             assert!(session.rollback_required);
             assert_eq!(state.lock().unwrap().executed.len(), completed);
+            if mapped && completed > 0 {
+                assert_eq!(
+                    state.lock().unwrap().executed[0].1,
+                    [
+                        Value::BigInt(2),
+                        Value::BigInt(1),
+                        Value::BigInt(9),
+                        Value::BigInt(7)
+                    ]
+                );
+            }
             state.lock().unwrap().stall_execute_at = None;
             rt.block_on(async {
                 assert_retry_recovery_error(
@@ -15119,14 +15377,18 @@ mod tests {
     fn relationship_flush_retains_links_and_unlinks_on_every_failure_outcome() {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
-        for failure in [
-            RetryTerminal::Error,
-            RetryTerminal::Cancelled,
-            RetryTerminal::Panicked,
-        ] {
+        for (mapped, failure) in [false, true].into_iter().flat_map(|mapped| {
+            [
+                RetryTerminal::Error,
+                RetryTerminal::Cancelled,
+                RetryTerminal::Panicked,
+            ]
+            .into_iter()
+            .map(move |failure| (mapped, failure))
+        }) {
             let state = Arc::new(Mutex::new(MockState::default()));
             let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
-            let (link, mut parents) = pending_relationship_batch();
+            let (link, mut parents) = pending_relationship_batch_with_mapping(mapped);
             rt.block_on(async {
                 unwrap_outcome(session.begin(&cx).await);
                 state.lock().unwrap().execute_outcomes = [

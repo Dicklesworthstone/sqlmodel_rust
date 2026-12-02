@@ -1046,3 +1046,367 @@ fn computed_collection_fields_survive_native_batches_with_unflushed_children() {
         ok(session.rollback(&cx).await);
     });
 }
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "mapped_owner_bases", inheritance = "joined")]
+struct MappedOwnerBase {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    owner_code: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "mapped_owners", inherits = "MappedOwnerBase")]
+struct MappedOwner {
+    #[sqlmodel(parent)]
+    base: MappedOwnerBase,
+    #[sqlmodel(primary_key)]
+    id: Option<i64>,
+    tenant: i64,
+    #[sqlmodel(relationship(
+        model = "MappedTag", many_to_many,
+        local_keys = ["owner_code", "tenant"], remote_keys = ["tag_code", "tenant"],
+        link_table(table = "main.mapped_associations", local_columns = ["owner_code", "tenant"], remote_columns = ["tag_code", "tenant"])
+    ))]
+    tags: RelatedMany<MappedTag>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "mapped_tag_bases", inheritance = "joined")]
+struct MappedTagBase {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    tag_code: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "mapped_tags", inherits = "MappedTagBase")]
+struct MappedTag {
+    #[sqlmodel(parent)]
+    base: MappedTagBase,
+    #[sqlmodel(primary_key)]
+    id: Option<i64>,
+    tenant: i64,
+    label: String,
+}
+
+const MAPPED_ASSOCIATIONS: LinkTableInfo = LinkTableInfo::composite(
+    "main.mapped_associations",
+    &["owner_code", "tenant"],
+    &["tag_code", "tenant"],
+);
+
+async fn mapped_association_fixture(
+    cx: &Cx,
+) -> (Session<SqliteConnection>, Vec<MappedOwner>, Vec<MappedTag>) {
+    let connection = SqliteConnection::open_memory().unwrap();
+    for sql in [
+        "CREATE TABLE mapped_owner_bases (id INTEGER PRIMARY KEY, owner_code TEXT COLLATE NOCASE NOT NULL)",
+        "CREATE TABLE mapped_owners (id INTEGER PRIMARY KEY REFERENCES mapped_owner_bases(id), tenant INTEGER NOT NULL)",
+        "CREATE TABLE mapped_tag_bases (id INTEGER PRIMARY KEY, tag_code TEXT COLLATE NOCASE NOT NULL)",
+        "CREATE TABLE mapped_tags (id INTEGER PRIMARY KEY REFERENCES mapped_tag_bases(id), tenant INTEGER NOT NULL, label TEXT NOT NULL)",
+        "CREATE TABLE main.mapped_associations (owner_code TEXT COLLATE NOCASE NOT NULL, tenant INTEGER NOT NULL, tag_code TEXT COLLATE NOCASE NOT NULL, PRIMARY KEY (owner_code, tenant, tag_code))",
+        "INSERT INTO mapped_owner_bases VALUES (1, 'Alpha'), (2, 'ALPHA'), (3, 'empty')",
+        "INSERT INTO mapped_owners VALUES (1, 10), (2, 20), (3, 10)",
+        "INSERT INTO mapped_tag_bases VALUES (11, 'red'), (12, 'RED'), (13, 'blue')",
+        "INSERT INTO mapped_tags VALUES (11, 10, 'first tenant'), (12, 20, 'second tenant'), (13, 10, 'extra')",
+        "INSERT INTO main.mapped_associations VALUES ('alpha', 10, 'RED'), ('aLpHa', 20, 'red')",
+    ] {
+        ok(connection.execute(cx, sql, &[]).await);
+    }
+    let owners = ok(sqlmodel::select!(MappedOwner)
+        .order_by(OrderBy::asc(Expr::qualified(MappedOwner::TABLE_NAME, "id")))
+        .all(cx, &connection)
+        .await);
+    let tags = ok(sqlmodel::select!(MappedTag)
+        .order_by(OrderBy::asc(Expr::qualified(MappedTag::TABLE_NAME, "id")))
+        .all(cx, &connection)
+        .await);
+    (Session::new(connection), owners, tags)
+}
+
+#[test]
+fn inherited_alternate_associations_load_reset_and_write_the_declared_keys() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let (mut session, mut owners, tags) = mapped_association_fixture(&cx).await;
+        assert_eq!(owners[0].tags.local_columns(), &["owner_code", "tenant"]);
+        assert_eq!(owners[0].tags.link_remote_columns(), &["tag_code", "tenant"]);
+        assert_eq!(ok(session.load_many_to_many_pk(
+            &cx, &mut owners, |owner| &mut owner.tags, Model::primary_key_value, &MAPPED_ASSOCIATIONS,
+        ).await), 2);
+        assert_eq!(owners[0].tags.get().unwrap()[0].id, Some(11));
+        assert_eq!(owners[1].tags.get().unwrap()[0].id, Some(12));
+        assert!(owners[2].tags.is_loaded() && owners[2].tags.is_empty());
+        assert_eq!(owners[0].tags.parent_pk(), Some(&Value::BigInt(1)));
+        assert_eq!(session.tracked_count(), 2, "track actual IDs, not alternate lookup tuples");
+
+        let eager = ok(sqlmodel::select!(MappedOwner)
+            .eager(EagerLoader::new().include("tags"))
+            .order_by(OrderBy::asc(Expr::qualified(MappedOwner::TABLE_NAME, "id")))
+            .limit(3).all_eager(&cx, session.connection()).await);
+        assert_eq!(eager.iter().map(|owner| owner.tags.get().unwrap().iter().map(|tag| tag.id).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            vec![vec![Some(11)], vec![Some(12)], vec![]]);
+        owners = eager;
+        for owner in &mut owners {
+            owner.tags.reset();
+            assert_eq!(owner.tags.link_remote_columns(), &["tag_code", "tenant"]);
+        }
+        assert_eq!(ok(session.load_many_to_many_pk(
+            &cx, &mut owners, |owner| &mut owner.tags, Model::primary_key_value, &MAPPED_ASSOCIATIONS,
+        ).await), 2);
+
+        // Manually created collections recover unambiguous derive metadata too.
+        owners[0].tags = RelatedMany::with_link_table(MAPPED_ASSOCIATIONS);
+        let mut blue = tags[2].clone();
+        owners[0].tags.link(&blue);
+        blue.base.tag_code = "edited after queueing".into();
+        assert_ne!(owners[0].tags.pending_changes_for_columns(&["tag_code", "tenant"], Dialect::Sqlite).unwrap()[0].1[0], Value::from(blue.base.tag_code.clone()));
+        assert_eq!(owners[0].tags.pending_links(), [vec![Value::BigInt(13)]]);
+        assert_eq!(ok(session.flush_related_many_pk(
+            &cx, &mut owners, |owner| &mut owner.tags, Model::primary_key_value, &MAPPED_ASSOCIATIONS,
+        ).await), 1);
+        assert!(!owners[0].tags.has_pending_ops());
+        assert!(!owners[0].tags.is_loaded());
+        let rows = ok(session.connection().query(&cx,
+            "SELECT owner_code, tenant, tag_code FROM main.mapped_associations WHERE tag_code = 'blue'", &[],
+        ).await);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<String>("owner_code").unwrap(), "Alpha");
+        assert_eq!(rows[0].get_named::<i64>("tenant").unwrap(), 10);
+
+        assert_eq!(ok(session.load_many_to_many_pk(
+            &cx, &mut owners, |owner| &mut owner.tags, Model::primary_key_value, &MAPPED_ASSOCIATIONS,
+        ).await), 2);
+        owners[0].tags.unlink(&tags[2]);
+        assert_eq!(ok(session.flush_related_many_pk(
+            &cx, &mut owners, |owner| &mut owner.tags, Model::primary_key_value, &MAPPED_ASSOCIATIONS,
+        ).await), 1);
+        ok(session.commit(&cx).await);
+        let remaining = ok(session.connection().query(&cx,
+            "SELECT tenant FROM main.mapped_associations ORDER BY tenant", &[],
+        ).await);
+        assert_eq!(remaining.iter().map(|row| row.get_named::<i64>("tenant").unwrap()).collect::<Vec<_>>(), [10, 20]);
+    });
+}
+
+#[test]
+fn mapped_association_preflight_and_failed_flush_retain_every_pending_snapshot() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let (mut session, mut owners, tags) = mapped_association_fixture(&cx).await;
+        for invalid in [vec![], vec![Value::BigInt(2); 3]] {
+            assert!(matches!(
+                session
+                    .load_many_to_many_pk(
+                        &cx,
+                        &mut owners,
+                        |owner| &mut owner.tags,
+                        |owner| if owner.id == Some(2) {
+                            invalid.clone()
+                        } else {
+                            owner.primary_key_value()
+                        },
+                        &MAPPED_ASSOCIATIONS,
+                    )
+                    .await,
+                Outcome::Err(_)
+            ));
+            assert!(owners.iter().all(|owner| !owner.tags.is_loaded()));
+            assert_eq!(owners[0].tags.parent_pk(), Some(&Value::BigInt(1)));
+            assert_eq!(owners[1].tags.parent_pk(), Some(&Value::BigInt(2)));
+            assert_eq!(
+                session.tracked_count(),
+                0,
+                "invalid callback must not enroll a valid prefix"
+            );
+        }
+        // Existing callers that supplied the link-local tuple remain valid,
+        // even though this model's actual primary key has only one component.
+        let mut legacy = owners.clone();
+        assert_eq!(
+            ok(session
+                .load_many_to_many_pk(
+                    &cx,
+                    &mut legacy,
+                    |owner| &mut owner.tags,
+                    |owner| vec![
+                        Value::from(owner.base.owner_code.clone()),
+                        Value::BigInt(owner.tenant)
+                    ],
+                    &MAPPED_ASSOCIATIONS,
+                )
+                .await),
+            2
+        );
+        assert_eq!(legacy[0].tags.get().unwrap()[0].id, Some(11));
+        owners[0].tags.link(&tags[2]);
+        owners[1].tags.link(&tags[2]); // A shared tenant column cannot name both 20 and 10.
+        let before = ok(session
+            .connection()
+            .query_one(&cx, "SELECT total_changes() AS changes", &[])
+            .await)
+        .unwrap()
+        .get_named::<i64>("changes")
+        .unwrap();
+        assert!(matches!(
+            session
+                .flush_related_many_pk(
+                    &cx,
+                    &mut owners,
+                    |owner| &mut owner.tags,
+                    Model::primary_key_value,
+                    &MAPPED_ASSOCIATIONS,
+                )
+                .await,
+            Outcome::Err(_)
+        ));
+        assert!(
+            !session.in_transaction(),
+            "invalid suffix must reject before BEGIN or a valid prefix write"
+        );
+        let after = ok(session
+            .connection()
+            .query_one(&cx, "SELECT total_changes() AS changes", &[])
+            .await)
+        .unwrap()
+        .get_named::<i64>("changes")
+        .unwrap();
+        assert_eq!(before, after);
+        assert!(
+            owners[..2]
+                .iter()
+                .all(|owner| owner.tags.pending_links() == [vec![Value::BigInt(13)]])
+        );
+        let _ = owners[1].tags.take_pending_links();
+
+        let mut transient = tags[2].clone();
+        transient.id = None;
+        transient.base.id = None;
+        owners[1].tags.link(&transient);
+        assert!(matches!(
+            session
+                .flush_related_many_pk(
+                    &cx,
+                    &mut owners,
+                    |owner| &mut owner.tags,
+                    Model::primary_key_value,
+                    &MAPPED_ASSOCIATIONS,
+                )
+                .await,
+            Outcome::Err(_)
+        ));
+        assert!(!session.in_transaction());
+        assert_eq!(owners[0].tags.pending_links(), [vec![Value::BigInt(13)]]);
+        assert_eq!(owners[1].tags.pending_links(), [vec![Value::Null]]);
+        let _ = owners[1].tags.take_pending_links();
+
+        // The first INSERT succeeds; the second hits an already-existing link.
+        owners[0].tags.link(&tags[0]);
+        assert!(matches!(
+            session
+                .flush_related_many_pk(
+                    &cx,
+                    &mut owners,
+                    |owner| &mut owner.tags,
+                    Model::primary_key_value,
+                    &MAPPED_ASSOCIATIONS,
+                )
+                .await,
+            Outcome::Err(_)
+        ));
+        let expected = vec![vec![Value::BigInt(13)], vec![Value::BigInt(11)]];
+        assert_eq!(owners[0].tags.pending_links(), expected);
+        assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+        ok(session.rollback(&cx).await);
+        assert_eq!(owners[0].tags.pending_links(), expected);
+        let rows = ok(session
+            .connection()
+            .query(
+                &cx,
+                "SELECT tag_code FROM main.mapped_associations WHERE tenant = 10",
+                &[],
+            )
+            .await);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<String>("tag_code").unwrap(), "RED");
+        let snapshot = owners[0]
+            .tags
+            .pending_changes_for_columns(&["tag_code", "tenant"], Dialect::Sqlite)
+            .unwrap();
+        assert_eq!(snapshot[0].1, [Value::from("blue"), Value::BigInt(10)]);
+    });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "permuted_children")]
+struct PermutedAssociationChild {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    number: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "permuted_owners")]
+struct PermutedAssociationOwner {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    number: i64,
+    #[sqlmodel(relationship(
+        model = "PermutedAssociationChild", many_to_many,
+        local_keys = ["number", "tenant"], remote_keys = ["number", "tenant"],
+        link_table(table = "main.permuted_links", local_columns = ["owner_number", "owner_tenant"], remote_columns = ["child_number", "child_tenant"])
+    ))]
+    children: RelatedMany<PermutedAssociationChild>,
+}
+
+#[test]
+fn association_primary_key_permutations_preserve_tenant_boundaries() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE permuted_owners (tenant INTEGER, number INTEGER, PRIMARY KEY (tenant, number))",
+            "CREATE TABLE permuted_children (tenant INTEGER, number INTEGER, PRIMARY KEY (tenant, number))",
+            "CREATE TABLE main.permuted_links (owner_number INTEGER, owner_tenant INTEGER, child_number INTEGER, child_tenant INTEGER, PRIMARY KEY (owner_number, owner_tenant, child_number, child_tenant))",
+            "INSERT INTO permuted_owners VALUES (1, 7), (2, 7)",
+            "INSERT INTO permuted_children VALUES (1, 9), (2, 9), (1, 10)",
+            "INSERT INTO main.permuted_links VALUES (7, 1, 9, 1), (7, 2, 9, 2)",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut owners = ok(sqlmodel::select!(PermutedAssociationOwner)
+            .order_by(OrderBy::asc(Expr::col("tenant"))).all(&cx, &connection).await);
+        let link = PermutedAssociationOwner::RELATIONSHIPS[0].link_table.unwrap();
+        let mut session = Session::new(connection);
+        assert_eq!(ok(session.load_many_to_many_pk(
+            &cx, &mut owners, |owner| &mut owner.children, Model::primary_key_value, &link,
+        ).await), 2);
+        assert_eq!(owners[0].children.get().unwrap()[0].primary_key_value(), [Value::BigInt(1), Value::BigInt(9)]);
+        assert_eq!(owners[1].children.get().unwrap()[0].primary_key_value(), [Value::BigInt(2), Value::BigInt(9)]);
+        let child = PermutedAssociationChild { tenant: 1, number: 10 };
+        owners[0].children.link(&child);
+        assert_eq!(ok(session.flush_related_many_pk(
+            &cx, &mut owners, |owner| &mut owner.children, Model::primary_key_value, &link,
+        ).await), 1);
+        let row = ok(session.connection().query_one(&cx,
+            "SELECT owner_number, owner_tenant, child_number, child_tenant FROM main.permuted_links WHERE child_number = 10", &[],
+        ).await).unwrap();
+        assert_eq!(row.get_named::<i64>("owner_number").unwrap(), 7);
+        assert_eq!(row.get_named::<i64>("owner_tenant").unwrap(), 1);
+        assert_eq!(row.get_named::<i64>("child_number").unwrap(), 10);
+        assert_eq!(row.get_named::<i64>("child_tenant").unwrap(), 1);
+        owners[0].children.unlink(&child);
+        assert_eq!(ok(session.flush_related_many_pk(
+            &cx, &mut owners, |owner| &mut owner.children, Model::primary_key_value, &link,
+        ).await), 1);
+        ok(session.commit(&cx).await);
+        let rows = ok(session.connection().query(&cx, "SELECT child_tenant FROM main.permuted_links ORDER BY child_tenant", &[]).await);
+        assert_eq!(rows.iter().map(|row| row.get_named::<i64>("child_tenant").unwrap()).collect::<Vec<_>>(), [1, 2]);
+    });
+}

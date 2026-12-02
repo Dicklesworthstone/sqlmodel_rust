@@ -477,7 +477,7 @@ impl LinkTableOp {
                     .join(", ");
                 let sql = format!(
                     "INSERT INTO {} ({}) VALUES ({})",
-                    dialect.quote_identifier(table),
+                    dialect.quote_table(table),
                     col_list,
                     placeholders
                 );
@@ -519,7 +519,7 @@ impl LinkTableOp {
                     .join(" AND ");
                 let sql = format!(
                     "DELETE FROM {} WHERE {}",
-                    dialect.quote_identifier(table),
+                    dialect.quote_table(table),
                     where_clause
                 );
                 tracing::trace!(sql = %sql, "Executing link DELETE");
