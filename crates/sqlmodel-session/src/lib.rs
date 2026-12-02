@@ -806,7 +806,9 @@ impl InheritedRelationshipSource {
         let mut columns = Vec::new();
         let mut names: Vec<String> = Vec::new();
         for (table, fields) in std::iter::once((M::TABLE_NAME, M::fields())).chain(parent) {
-            for field in fields {
+            // Model metadata includes computed Rust fields, but SELECT and
+            // the derived table contain only stored database columns.
+            for field in fields.iter().filter(|field| !field.computed) {
                 let name = if joined {
                     format!("{table}__{}", field.column_name)
                 } else {
@@ -6443,6 +6445,7 @@ impl<C: Connection> Session<C> {
                     format!("{} AS {child}", dialect.quote_table(Child::TABLE_NAME)),
                     Child::fields()
                         .iter()
+                        .filter(|field| !field.computed)
                         .map(|field| {
                             format!("{child}.{}", dialect.quote_identifier(field.column_name))
                         })

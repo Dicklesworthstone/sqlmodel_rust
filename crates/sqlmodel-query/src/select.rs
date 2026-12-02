@@ -59,8 +59,16 @@ fn joined_inheritance_join<M: Model>() -> Option<Join> {
 fn joined_inheritance_select_columns<M: Model>(dialect: Dialect) -> Option<Vec<String>> {
     let (parent_table, parent_fields_fn) = joined_inheritance_parent::<M>()?;
 
-    let child_cols: Vec<&str> = M::fields().iter().map(|f| f.column_name).collect();
-    let parent_cols: Vec<&str> = parent_fields_fn().iter().map(|f| f.column_name).collect();
+    let child_cols: Vec<&str> = M::fields()
+        .iter()
+        .filter(|field| !field.computed)
+        .map(|field| field.column_name)
+        .collect();
+    let parent_cols: Vec<&str> = parent_fields_fn()
+        .iter()
+        .filter(|field| !field.computed)
+        .map(|field| field.column_name)
+        .collect();
 
     let mut parts = Vec::new();
     parts.extend(build_aliased_column_parts(
@@ -3100,6 +3108,78 @@ mod tests {
         assert!(sql.contains(
             "FROM \"employees\" INNER JOIN \"persons\" ON \"employees\".\"id\" = \"persons\".\"id\""
         ));
+    }
+
+    #[test]
+    fn joined_inheritance_select_omits_nonstored_computed_fields() {
+        #[derive(Clone)]
+        struct ComputedJoinedChild;
+
+        impl Model for ComputedJoinedChild {
+            const TABLE_NAME: &'static str = JoinedChild::TABLE_NAME;
+            const PRIMARY_KEY: &'static [&'static str] = JoinedChild::PRIMARY_KEY;
+
+            fn fields() -> &'static [FieldInfo] {
+                static FIELDS: &[FieldInfo] = &[
+                    FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("department", "department", sqlmodel_core::SqlType::Text),
+                    FieldInfo::new(
+                        "computed_child",
+                        "computed_child",
+                        sqlmodel_core::SqlType::Text,
+                    )
+                    .computed(true),
+                ];
+                FIELDS
+            }
+
+            fn to_row(&self) -> Vec<(&'static str, Value)> {
+                Vec::new()
+            }
+
+            fn from_row(_: &Row) -> Result<Self> {
+                Err(Error::Custom("SQL construction fixture".into()))
+            }
+
+            fn primary_key_value(&self) -> Vec<Value> {
+                Vec::new()
+            }
+
+            fn is_new(&self) -> bool {
+                true
+            }
+
+            fn inheritance() -> InheritanceInfo {
+                fn parent_fields() -> &'static [FieldInfo] {
+                    static FIELDS: &[FieldInfo] = &[
+                        FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
+                            .primary_key(true),
+                        FieldInfo::new("name", "name", sqlmodel_core::SqlType::Text),
+                        FieldInfo::new(
+                            "computed_parent",
+                            "computed_parent",
+                            sqlmodel_core::SqlType::Text,
+                        )
+                        .computed(true),
+                    ];
+                    FIELDS
+                }
+                InheritanceInfo {
+                    parent_fields_fn: Some(parent_fields),
+                    ..JoinedChild::inheritance()
+                }
+            }
+        }
+
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let (sql, params) = Select::<ComputedJoinedChild>::new().build_with_dialect(dialect);
+            assert!(!sql.contains("computed_child"), "{sql}");
+            assert!(!sql.contains("computed_parent"), "{sql}");
+            assert!(sql.contains("employees__department"), "{sql}");
+            assert!(sql.contains("persons__name"), "{sql}");
+            assert!(sql.contains("INNER JOIN"), "{sql}");
+            assert!(params.is_empty());
+        }
     }
 
     #[test]

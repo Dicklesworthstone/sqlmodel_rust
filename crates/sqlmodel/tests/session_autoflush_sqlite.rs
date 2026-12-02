@@ -741,3 +741,100 @@ fn pending_collated_tenant_keys_load_without_flush_across_bounded_batches() {
         assert_eq!(ok(session.connection().query(&cx, "SELECT id FROM tenant_targets", &[]).await).len(), 1);
     });
 }
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "computed_collection_children")]
+struct ComputedCollectionChild {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    tenant: i64,
+    slug: String,
+    #[sqlmodel(computed)]
+    computed_label: String,
+}
+
+const COMPUTED_COLLECTION_LINK: LinkTableInfo = LinkTableInfo::composite(
+    "computed_collection_links",
+    &["parent_tenant", "parent_slug"],
+    &["child_id"],
+);
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "computed_collection_parents")]
+struct ComputedCollectionParent {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    slug: String,
+    #[sqlmodel(relationship(model = "ComputedCollectionChild", local_keys = ["tenant", "slug"], remote_keys = ["tenant", "slug"]))]
+    children: RelatedMany<ComputedCollectionChild>,
+    #[sqlmodel(relationship(
+        model = "ComputedCollectionChild", many_to_many,
+        link_table(table = "computed_collection_links", local_columns = ["parent_tenant", "parent_slug"], remote_columns = ["child_id"])
+    ))]
+    linked: RelatedMany<ComputedCollectionChild>,
+}
+
+#[test]
+fn computed_collection_fields_survive_native_batches_with_unflushed_children() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE computed_collection_children (id INTEGER PRIMARY KEY, tenant INTEGER NOT NULL, slug TEXT COLLATE NOCASE NOT NULL)",
+            "CREATE TABLE computed_collection_links (parent_tenant INTEGER NOT NULL, parent_slug TEXT COLLATE NOCASE NOT NULL, child_id INTEGER NOT NULL REFERENCES computed_collection_children(id))",
+            "INSERT INTO computed_collection_children VALUES (1, 7, 'Alpha')",
+            "INSERT INTO computed_collection_links VALUES (7, 'aLpHa', 1)",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        session.add(&ComputedCollectionChild {
+            id: 2,
+            tenant: 7,
+            slug: "Needle".into(),
+            computed_label: "pending Rust value".into(),
+        });
+        let mut parents: Vec<_> = (0..1001)
+            .map(|index| ComputedCollectionParent {
+                tenant: 7,
+                slug: match index {
+                    0 => "ALPHA".into(),
+                    1000 => "NEEDLE".into(),
+                    _ => format!("missing-{index}"),
+                },
+                children: RelatedMany::with_key_columns(&["tenant", "slug"], &["tenant", "slug"]),
+                linked: RelatedMany::with_link_table(COMPUTED_COLLECTION_LINK),
+            })
+            .collect();
+        assert_eq!(ok(session.load_one_to_many(
+            &cx, &mut parents, |parent| &mut parent.children,
+            |parent| Value::Array(parent.primary_key_value()),
+        ).await), 2);
+        let stored = parents[0].children.get().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, 1);
+        assert!(stored[0].computed_label.is_empty());
+        assert!(parents[1..1000].iter().all(|parent| parent.children.is_loaded() && parent.children.is_empty()));
+        let pending = parents[1000].children.get().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, 2);
+        assert_eq!(pending[0].computed_label, "pending Rust value");
+
+        assert_eq!(ok(session.load_many_to_many_pk(
+            &cx, &mut parents, |parent| &mut parent.linked,
+            Model::primary_key_value, &COMPUTED_COLLECTION_LINK,
+        ).await), 1);
+        let linked = parents[0].linked.get().unwrap();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].id, 1);
+        assert!(linked[0].computed_label.is_empty());
+        assert!(parents[1..].iter().all(|parent| parent.linked.is_loaded() && parent.linked.is_empty()));
+        assert_eq!(session.pending_new_count(), 1);
+        assert!(!session.in_transaction(), "collection reads must not flush pending values");
+        let stored = ok(session.connection().query(&cx, "SELECT id FROM computed_collection_children", &[]).await);
+        assert_eq!(stored.len(), 1);
+        ok(session.rollback(&cx).await);
+    });
+}

@@ -203,6 +203,8 @@ struct BulkParent {
     #[sqlmodel(primary_key, auto_increment)]
     id: Option<i64>,
     name: String,
+    #[sqlmodel(computed)]
+    computed_parent_label: String,
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +216,8 @@ struct BulkChild {
     id: Option<i64>,
     #[sqlmodel(unique)]
     detail: String,
+    #[sqlmodel(computed)]
+    computed_child_label: String,
 }
 
 impl BulkChild {
@@ -222,9 +226,11 @@ impl BulkChild {
             parent: BulkParent {
                 id,
                 name: name.to_string(),
+                computed_parent_label: String::new(),
             },
             id,
             detail: detail.to_string(),
+            computed_child_label: String::new(),
         }
     }
 }
@@ -250,6 +256,8 @@ struct InheritedCat {
     id: i64,
     owner_id: i64,
     name: String,
+    #[sqlmodel(computed)]
+    computed_name: String,
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
@@ -1916,6 +1924,10 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
     let ran = run_owned_on_every_driver(&cx, &CollectionUnitOfWork);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
+    let ran = run_owned_on_every_driver(&cx, &NativeCollectionMembership);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
@@ -3832,6 +3844,7 @@ impl OwnedScenario for InheritedRelationshipLoads {
         let cat = Lazy::<InheritedCat>::from_fk_columns("cat-1", &["name"]);
         assert!(expect_outcome(session.load_lazy(&cat, cx).await, d));
         assert_eq!(cat.get().unwrap().id, 1, "{d}");
+        assert!(cat.get().unwrap().computed_name.is_empty(), "{d}");
         let sibling = Lazy::<InheritedCat>::from_fk_columns("dog-2", &["name"]);
         assert!(!expect_outcome(session.load_lazy(&sibling, cx).await, d));
         assert!(
@@ -3979,6 +3992,8 @@ impl OwnedScenario for InheritedRelationshipLoads {
                 session.contains(child),
                 "{d}: link-loaded children are tracked"
             );
+            assert!(child.computed_child_label.is_empty(), "{d}");
+            assert!(child.parent.computed_parent_label.is_empty(), "{d}");
         }
         assert_eq!(
             expect_outcome(
@@ -4449,6 +4464,242 @@ impl OwnedScenario for CollectionUnitOfWork {
                         &format!("DROP TABLE {}", dialect.quote_table(table)),
                         &[],
                     )
+                    .await,
+                d,
+            );
+        }
+    }
+}
+
+const NATIVE_COLLECTION_LINK: LinkTableInfo = LinkTableInfo::composite(
+    "e2e_session_native_collection_links",
+    &["parent_tenant", "parent_code"],
+    &["child_id"],
+);
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_native_collection_children")]
+struct NativeCollectionChild {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    tenant: i64,
+    code: String,
+    label: String,
+    #[sqlmodel(computed)]
+    computed_label: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_session_native_collection_parents")]
+struct NativeCollectionParent {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    code: String,
+    #[sqlmodel(relationship(model = "NativeCollectionChild", local_keys = ["tenant", "code"], remote_keys = ["tenant", "code"]))]
+    children: RelatedMany<NativeCollectionChild>,
+    #[sqlmodel(relationship(
+        model = "NativeCollectionChild", many_to_many,
+        link_table(table = "e2e_session_native_collection_links", local_columns = ["parent_tenant", "parent_code"], remote_columns = ["child_id"])
+    ))]
+    linked: RelatedMany<NativeCollectionChild>,
+}
+
+/// Native comparisons determine membership; computed Rust fields are defaulted
+/// during hydration and must never appear in a database column projection.
+struct NativeCollectionMembership;
+
+impl OwnedScenario for NativeCollectionMembership {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let table = dialect.quote_table(NativeCollectionChild::TABLE_NAME);
+        let links = dialect.quote_table(NATIVE_COLLECTION_LINK.table_name);
+        for table in [&links, &table] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                    .await,
+                d,
+            );
+        }
+        let code_type = if dialect == Dialect::Mysql {
+            "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+        } else {
+            "VARCHAR(255)"
+        };
+        for sql in [
+            format!(
+                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, tenant BIGINT NOT NULL, code {code_type} NOT NULL, label VARCHAR(255) NOT NULL)"
+            ),
+            format!(
+                "CREATE TABLE {links} (parent_tenant BIGINT NOT NULL, parent_code {code_type} NOT NULL, child_id BIGINT NOT NULL)"
+            ),
+            format!(
+                "INSERT INTO {table} VALUES (1,7,'Alpha','one'),(2,7,'alpha','two'),(3,7,'Beta','three'),(4,7,'Pending','four'),(5,7,'pending','five'),(6,8,'Alpha','six')"
+            ),
+            format!(
+                "INSERT INTO {links} VALUES (7,'ALPHA',1),(7,'alpha',2),(7,'Alpha',3),(8,'Alpha',6)"
+            ),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let mut session = Session::new(conn);
+        let mut moved =
+            expect_outcome(session.get::<NativeCollectionChild>(cx, 1_i64).await, d).unwrap();
+        let deleted =
+            expect_outcome(session.get::<NativeCollectionChild>(cx, 2_i64).await, d).unwrap();
+        moved.code = "Pending".into();
+        moved.label = "moved locally".into();
+        session.mark_dirty(&moved);
+        session.delete(&deleted);
+        for (id, code) in [(9, "Pending"), (10, "pending")] {
+            session.add(&NativeCollectionChild {
+                id,
+                tenant: 7,
+                code: code.into(),
+                label: "unflushed".into(),
+                computed_label: String::new(),
+            });
+        }
+        let mut parents = [
+            (7, "Alpha"),
+            (7, "alpha"),
+            (7, "BETA"),
+            (7, "Pending"),
+            (7, "pending"),
+            (8, "ALPHA"),
+            (9, "Alpha"),
+        ]
+        .map(|(tenant, code)| NativeCollectionParent {
+            tenant,
+            code: code.into(),
+            children: RelatedMany::with_key_columns(&["tenant", "code"], &["tenant", "code"]),
+            linked: RelatedMany::with_link_table(NATIVE_COLLECTION_LINK),
+        });
+        let mut expected_children = Vec::new();
+        let mut expected_links = Vec::new();
+        for parent in &parents {
+            let params = parent.primary_key_value();
+            let rows = expect_outcome(
+                session
+                    .connection()
+                    .query(
+                        cx,
+                        &format!(
+                            "SELECT id FROM {table} WHERE tenant = {} AND code = {} ORDER BY id",
+                            dialect.placeholder(1),
+                            dialect.placeholder(2),
+                        ),
+                        &params,
+                    )
+                    .await,
+                d,
+            );
+            let stored: Vec<i64> = rows
+                .iter()
+                .map(|row| row.get_named("id").unwrap())
+                .collect();
+            let mut expected: Vec<_> = stored
+                .iter()
+                .copied()
+                .filter(|id| ![1, 2].contains(id))
+                .collect();
+            if stored.contains(&4) {
+                expected.extend([1, 9]);
+            }
+            if stored.contains(&5) {
+                expected.push(10);
+            }
+            expected.sort_unstable();
+            expected_children.push(expected);
+            let rows = expect_outcome(session.connection().query(cx, &format!(
+                "SELECT child_id FROM {links} WHERE parent_tenant = {} AND parent_code = {} ORDER BY child_id",
+                dialect.placeholder(1), dialect.placeholder(2),
+            ), &params).await, d);
+            let expected: Vec<i64> = rows
+                .iter()
+                .map(|row| row.get_named("child_id").unwrap())
+                .filter(|id| *id != 2)
+                .collect();
+            expected_links.push(expected);
+        }
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_one_to_many(
+                        cx,
+                        &mut parents,
+                        |parent| &mut parent.children,
+                        |parent| Value::Array(parent.primary_key_value()),
+                    )
+                    .await,
+                d
+            ),
+            expected_children.iter().map(Vec::len).sum::<usize>()
+        );
+        assert_eq!(
+            expect_outcome(
+                session
+                    .load_many_to_many_pk(
+                        cx,
+                        &mut parents,
+                        |parent| &mut parent.linked,
+                        Model::primary_key_value,
+                        &NATIVE_COLLECTION_LINK,
+                    )
+                    .await,
+                d
+            ),
+            expected_links.iter().map(Vec::len).sum::<usize>()
+        );
+        for (index, parent) in parents.iter().enumerate() {
+            let mut children: Vec<_> = parent.children.iter().map(|child| child.id).collect();
+            let mut linked: Vec<_> = parent.linked.iter().map(|child| child.id).collect();
+            children.sort_unstable();
+            linked.sort_unstable();
+            assert_eq!(
+                children, expected_children[index],
+                "{d}: native child membership"
+            );
+            assert_eq!(linked, expected_links[index], "{d}: native link membership");
+            for child in parent.children.iter().chain(parent.linked.iter()) {
+                assert!(
+                    child.computed_label.is_empty(),
+                    "{d}: computed field defaults during hydration"
+                );
+                if child.id == moved.id {
+                    assert_eq!(child.label, moved.label, "{d}: local edit survives");
+                }
+            }
+        }
+        assert_eq!(session.pending_new_count(), 2, "{d}");
+        assert_eq!(session.pending_dirty_count(), 1, "{d}");
+        assert_eq!(session.pending_delete_count(), 1, "{d}");
+        assert!(
+            !session.in_transaction(),
+            "{d}: collection reads do not flush"
+        );
+        let rows = expect_outcome(
+            session
+                .connection()
+                .query(cx, &format!("SELECT id FROM {table}"), &[])
+                .await,
+            d,
+        );
+        assert_eq!(rows.len(), 6, "{d}: pending writes remain pending");
+        expect_outcome(session.rollback(cx).await, d);
+        assert_eq!(
+            expect_outcome(session.get::<NativeCollectionChild>(cx, 1_i64).await, d)
+                .unwrap()
+                .code,
+            "Alpha",
+            "{d}"
+        );
+        for table in [&links, &table] {
+            expect_outcome(
+                session
+                    .connection()
+                    .execute(cx, &format!("DROP TABLE {table}"), &[])
                     .await,
                 d,
             );
