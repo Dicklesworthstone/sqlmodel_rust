@@ -74,6 +74,207 @@ fn as_i64(v: &Value) -> i64 {
     }
 }
 
+/// JSON-valued extraction must be composable and retain JSON null separately
+/// from an absent member. Scalar extraction remains the explicit unquoting API.
+async fn assert_json_extraction<C: Connection>(cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+    let dialect = driver.dialect();
+    let d = driver.name();
+    let as_json = |expression: Expr| {
+        if dialect == Dialect::Postgres {
+            expression.cast("TEXT").cast("JSONB")
+        } else {
+            expression
+        }
+    };
+    let document = serde_json::json!({
+        "message": "hello \"world\"\n\\path",
+        "null": null,
+        "yes": true,
+        "no": false,
+        "number": 7,
+        "json_text": "{\"inner\":1}",
+        "nested": {"message": "nested", "null": null},
+        "a.b": {"q\"\\key": "quoted"},
+        "items": [null, true, {"leaf": "tail"}],
+    });
+    let doc = as_json(Expr::lit(document.to_string()));
+    for (label, expression, expected) in [
+        (
+            "string",
+            doc.clone().json_get("message"),
+            serde_json::json!("hello \"world\"\n\\path"),
+        ),
+        ("true", doc.clone().json_get("yes"), serde_json::json!(true)),
+        (
+            "false",
+            doc.clone().json_get("no"),
+            serde_json::json!(false),
+        ),
+        (
+            "number",
+            doc.clone().json_get("number"),
+            serde_json::json!(7),
+        ),
+        (
+            "JSON null",
+            doc.clone().json_get("null"),
+            serde_json::Value::Null,
+        ),
+        (
+            "object",
+            doc.clone().json_get("nested"),
+            serde_json::json!({"message": "nested", "null": null}),
+        ),
+        (
+            "array",
+            doc.clone().json_get("items"),
+            serde_json::json!([null, true, {"leaf": "tail"}]),
+        ),
+        (
+            "nested string",
+            doc.clone().json_get("nested").json_get("message"),
+            serde_json::json!("nested"),
+        ),
+        (
+            "literal path labels",
+            doc.clone().json_path(&["a.b", "q\"\\key"]),
+            serde_json::json!("quoted"),
+        ),
+        (
+            "array JSON null",
+            doc.clone().json_get("items").json_get_index(0),
+            serde_json::Value::Null,
+        ),
+        (
+            "negative array index",
+            doc.clone()
+                .json_get("items")
+                .json_get_index(-1)
+                .json_get("leaf"),
+            serde_json::json!("tail"),
+        ),
+        ("empty path", doc.clone().json_path(&[]), document),
+    ] {
+        // Bind markers around each expression to exercise composition through
+        // the real projection builder, not only isolated SQL fragments.
+        let rows = expect_outcome(
+            Select::<Item>::new()
+                .limit(1)
+                .project("before", Expr::lit(91))
+                .project("value", expression)
+                .project("after", Expr::lit(37))
+                .all(cx, conn)
+                .await,
+            &format!("{d}: JSON extraction {label}"),
+        );
+        assert_eq!(rows.len(), 1, "{d}: {label}");
+        assert_eq!(rows[0].get_named::<i64>("before").unwrap(), 91);
+        assert_eq!(rows[0].get_named::<i64>("after").unwrap(), 37);
+        assert_eq!(
+            rows[0].get_named::<serde_json::Value>("value").unwrap(),
+            expected,
+            "{d}: {label}"
+        );
+    }
+
+    let string_type = if dialect == Dialect::Sqlite {
+        "text"
+    } else {
+        "string"
+    };
+    for (label, predicate) in [
+        (
+            "string remains valid JSON when chained",
+            doc.clone()
+                .json_get("message")
+                .json_typeof()
+                .lower()
+                .eq(string_type),
+        ),
+        (
+            "JSON-looking string stays a string",
+            doc.clone()
+                .json_get("json_text")
+                .json_typeof()
+                .lower()
+                .eq(string_type),
+        ),
+        (
+            "JSON null remains a value",
+            doc.clone().json_get("null").is_not_null(),
+        ),
+        (
+            "nested JSON null remains JSON",
+            doc.clone()
+                .json_path(&["nested", "null"])
+                .json_typeof()
+                .lower()
+                .eq("null"),
+        ),
+        (
+            "missing key is SQL NULL",
+            doc.clone().json_get("absent").is_null(),
+        ),
+        (
+            "SQL NULL document remains SQL NULL",
+            as_json(Expr::lit(Value::Null))
+                .json_get("message")
+                .is_null(),
+        ),
+        (
+            "text extraction unquotes",
+            doc.clone()
+                .json_get("nested")
+                .json_get_text("message")
+                .eq("nested"),
+        ),
+    ] {
+        let mut params = Vec::new();
+        let sql = format!(
+            "SELECT {}",
+            predicate.build_with_dialect(dialect, &mut params, 0)
+        );
+        let rows = expect_outcome(conn.query(cx, &sql, &params).await, label);
+        assert!(rows[0].get_as::<bool>(0).unwrap(), "{d}: {label}");
+    }
+
+    if dialect == Dialect::Sqlite {
+        // SQLite's scalar form deliberately retains native SQL numbers,
+        // booleans and NULL, while the JSON-valued form always returns JSON.
+        let rows = expect_outcome(
+            Select::<Item>::new()
+                .limit(1)
+                .project("number", doc.clone().json_get_text("number"))
+                .project("boolean", doc.clone().json_get_text("yes"))
+                .project("null", doc.clone().json_path_text(&["nested", "null"]))
+                .project("sum", Expr::lit(2).add(3).json_path(&[]))
+                .project(
+                    "prefixed",
+                    Expr::lit("prefix:").concat(doc.json_get("message")),
+                )
+                .all(cx, conn)
+                .await,
+            &format!("{d}: JSON scalar semantics and operator grouping"),
+        );
+        assert_eq!(rows[0].get_named::<i64>("number").unwrap(), 7);
+        assert!(rows[0].get_named::<bool>("boolean").unwrap());
+        assert!(
+            rows[0]
+                .get_named::<Option<String>>("null")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            rows[0].get_named::<serde_json::Value>("sum").unwrap(),
+            serde_json::json!(5)
+        );
+        assert_eq!(
+            rows[0].get_named::<String>("prefixed").unwrap(),
+            format!("prefix:{}", serde_json::json!("hello \"world\"\n\\path"))
+        );
+    }
+}
+
 struct Expressions;
 
 impl Scenario for Expressions {
@@ -99,6 +300,8 @@ impl Scenario for Expressions {
                 &format!("{d}: insert {}", it.id),
             );
         }
+
+        assert_json_extraction(cx, conn, driver).await;
 
         // JSON object labels are literal values, including path punctuation.
         let doc = Expr::lit(

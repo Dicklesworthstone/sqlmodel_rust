@@ -19,7 +19,9 @@ serde.workspace = true
 serde_json.workspace = true
 # The engine's public context types use Asupersync 0.6, matching SQLModel.
 # Keep the engine family aligned so diagnostics identify one qualified version.
-fsqlite = { version = "0.5.1", default-features = false, features = ["native", "async-api"] }
+# The query builder exposes JSON extraction and predicates for both SQLite
+# drivers. Native storage alone does not register FrankenSQLite's JSON functions.
+fsqlite = { version = "0.5.1", default-features = false, features = ["native", "async-api", "json"] }
 fsqlite-core = { version = "0.5.1", default-features = false, features = ["native"] }
 fsqlite-ast = "0.5.1"
 fsqlite-parser = "0.5.1"

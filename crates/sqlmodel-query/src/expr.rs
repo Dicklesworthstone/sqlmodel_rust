@@ -175,7 +175,7 @@ pub enum Expr {
     ///
     /// - PostgreSQL: `expr -> 'path'` or `expr -> path_expr`
     /// - MySQL: `JSON_EXTRACT(expr, '$.path')`
-    /// - SQLite: `json_extract(expr, '$.path')`
+    /// - SQLite: `expr -> '$.path'` (SQLite 3.38.0+)
     JsonExtract {
         /// The JSON expression to extract from
         expr: Box<Expr>,
@@ -187,7 +187,7 @@ pub enum Expr {
     ///
     /// - PostgreSQL: `expr ->> 'path'`
     /// - MySQL: `JSON_UNQUOTE(JSON_EXTRACT(expr, '$.path'))`
-    /// - SQLite: `json_extract(expr, '$.path')` (SQLite returns text by default)
+    /// - SQLite: `json_extract(expr, '$.path')` (returns native SQL scalars)
     JsonExtractText {
         /// The JSON expression to extract from
         expr: Box<Expr>,
@@ -198,7 +198,8 @@ pub enum Expr {
     /// JSON path extraction with nested path (returns JSON)
     ///
     /// - PostgreSQL: `expr #> '{path, to, value}'`
-    /// - MySQL/SQLite: `JSON_EXTRACT(expr, '$.path.to.value')`
+    /// - MySQL: `JSON_EXTRACT(expr, '$.path.to.value')`
+    /// - SQLite: `expr -> '$.path.to.value'` (SQLite 3.38.0+)
     JsonExtractPath {
         /// The JSON expression
         expr: Box<Expr>,
@@ -222,7 +223,7 @@ pub enum Expr {
     ///
     /// - PostgreSQL: `expr @> other` (JSONB only)
     /// - MySQL: `JSON_CONTAINS(expr, other)`
-    /// - SQLite: Not directly supported (requires json_each workaround)
+    /// - SQLite: Rejected when rendering; equality is not JSON containment.
     JsonContains {
         /// The JSON expression to check
         expr: Box<Expr>,
@@ -234,7 +235,7 @@ pub enum Expr {
     ///
     /// - PostgreSQL: `expr <@ other` (JSONB only)
     /// - MySQL: `JSON_CONTAINS(other, expr)`
-    /// - SQLite: Not directly supported
+    /// - SQLite: Rejected when rendering; equality is not JSON containment.
     JsonContainedBy {
         /// The JSON expression to check
         expr: Box<Expr>,
@@ -368,6 +369,10 @@ fn json_extract_sql(expr: &str, path: &str, dialect: Dialect, text: bool) -> Str
     match dialect {
         Dialect::Mysql if text => format!("JSON_UNQUOTE(JSON_EXTRACT({expr}, {path}))"),
         Dialect::Mysql => format!("JSON_EXTRACT({expr}, {path})"),
+        // json_extract strips JSON string quoting and converts JSON null to
+        // SQL NULL. The JSON-valued API must remain valid input to subsequent
+        // JSON operations and distinguish a null member from a missing path.
+        Dialect::Sqlite if !text => format!("{expr} -> {path}"),
         _ => format!("json_extract({expr}, {path})"),
     }
 }
@@ -1646,7 +1651,10 @@ impl Expr {
     /// SQL equivalent (keys and paths are bound at execution):
     /// - PostgreSQL: `expr -> 'key'`
     /// - MySQL: `JSON_EXTRACT(expr, '$.key')`
-    /// - SQLite: `json_extract(expr, '$.key')`
+    /// - SQLite: `expr -> '$.key'` (SQLite 3.38.0+)
+    ///
+    /// JSON strings retain their quotes, and JSON null remains distinct from
+    /// SQL NULL (a missing key). Use [`Self::json_get_text`] for a SQL scalar.
     ///
     /// # Example
     /// ```ignore
@@ -1666,7 +1674,7 @@ impl Expr {
     /// SQL equivalent (keys and paths are bound at execution):
     /// - PostgreSQL: `expr -> 0`
     /// - MySQL: `JSON_EXTRACT(expr, '$[0]')`
-    /// - SQLite: `json_extract(expr, '$[0]')`
+    /// - SQLite: `expr -> '$[0]'` (SQLite 3.38.0+)
     ///
     /// # Example
     /// ```ignore
@@ -1685,7 +1693,7 @@ impl Expr {
     /// SQL equivalent (keys and paths are bound at execution):
     /// - PostgreSQL: `expr ->> 'key'`
     /// - MySQL: `JSON_UNQUOTE(JSON_EXTRACT(expr, '$.key'))`
-    /// - SQLite: `json_extract(expr, '$.key')` (returns text)
+    /// - SQLite: `json_extract(expr, '$.key')` (native SQL text/number/null)
     ///
     /// # Example
     /// ```ignore
@@ -1718,7 +1726,7 @@ impl Expr {
     /// SQL equivalent (keys and paths are bound at execution):
     /// - PostgreSQL: `expr #> '{path, to, value}'`
     /// - MySQL: `JSON_EXTRACT(expr, '$.path.to.value')`
-    /// - SQLite: `json_extract(expr, '$.path.to.value')`
+    /// - SQLite: `expr -> '$.path.to.value'` (SQLite 3.38.0+)
     ///
     /// # Example
     /// ```ignore
@@ -1757,6 +1765,11 @@ impl Expr {
     /// - PostgreSQL: `expr @> other` (JSONB only)
     /// - MySQL: `JSON_CONTAINS(expr, other)`
     ///
+    /// # Panics
+    ///
+    /// Rendering for SQLite panics because it has no native JSON containment
+    /// operation. Plain equality does not implement subset containment.
+    ///
     /// # Example
     /// ```ignore
     /// Expr::col("tags").json_contains(Expr::lit(r#"["rust"]"#))
@@ -1774,6 +1787,11 @@ impl Expr {
     /// Generates dialect-specific SQL:
     /// - PostgreSQL: `expr <@ other` (JSONB only)
     /// - MySQL: `JSON_CONTAINS(other, expr)`
+    ///
+    /// # Panics
+    ///
+    /// Rendering for SQLite panics because it has no native JSON containment
+    /// operation. Plain equality does not implement subset containment.
     ///
     /// # Example
     /// ```ignore
@@ -1991,6 +2009,12 @@ impl Expr {
                 Dialect::Postgres => 35,
                 _ => 40,
             },
+            Expr::JsonExtract { .. } | Expr::JsonExtractPath { .. }
+                if dialect == Dialect::Sqlite =>
+            {
+                // SQLite groups -> with string concatenation, above arithmetic.
+                90
+            }
             Expr::JsonExtract { .. }
             | Expr::JsonExtractText { .. }
             | Expr::JsonExtractPath { .. }
@@ -2466,12 +2490,14 @@ impl Expr {
 
             // ==================== JSON Expressions ====================
             Expr::JsonExtract { expr, path } | Expr::JsonExtractText { expr, path } => {
+                let text = matches!(self, Expr::JsonExtractText { .. });
                 let expr_sql = if dialect == Dialect::Postgres {
                     expr.build_operand(dialect, params, offset, 60, true)
+                } else if dialect == Dialect::Sqlite && !text {
+                    expr.build_operand(dialect, params, offset, 90, true)
                 } else {
                     expr.build_with_dialect(dialect, params, offset)
                 };
-                let text = matches!(self, Expr::JsonExtractText { .. });
                 if dialect == Dialect::Postgres {
                     let op = if text { "->>" } else { "->" };
                     let arg = match path {
@@ -2500,12 +2526,14 @@ impl Expr {
             }
 
             Expr::JsonExtractPath { expr, path } | Expr::JsonExtractPathText { expr, path } => {
+                let text = matches!(self, Expr::JsonExtractPathText { .. });
                 let expr_sql = if dialect == Dialect::Postgres {
                     expr.build_operand(dialect, params, offset, 60, true)
+                } else if dialect == Dialect::Sqlite && !text {
+                    expr.build_operand(dialect, params, offset, 90, true)
                 } else {
                     expr.build_with_dialect(dialect, params, offset)
                 };
-                let text = matches!(self, Expr::JsonExtractPathText { .. });
                 if dialect == Dialect::Postgres {
                     let op = if text { "#>>" } else { "#>" };
                     let keys = bind_pg_keys(path, params, offset);
@@ -2518,6 +2546,10 @@ impl Expr {
             }
 
             Expr::JsonContains { expr, other } => {
+                assert!(
+                    dialect != Dialect::Sqlite,
+                    "SQLite does not support JSON containment; equality is not containment"
+                );
                 if dialect == Dialect::Postgres {
                     let expr_sql = expr.build_operand(dialect, params, offset, 60, true);
                     let other_sql = other.build_operand(dialect, params, offset, 60, false);
@@ -2525,17 +2557,14 @@ impl Expr {
                 }
                 let expr_sql = expr.build_with_dialect(dialect, params, offset);
                 let other_sql = other.build_with_dialect(dialect, params, offset);
-                if dialect == Dialect::Mysql {
-                    format!("JSON_CONTAINS({expr_sql}, {other_sql})")
-                } else {
-                    // SQLite doesn't have direct containment, fallback to expression
-                    format!(
-                        "/* JSON containment not supported in SQLite */ ({expr_sql} = {other_sql})"
-                    )
-                }
+                format!("JSON_CONTAINS({expr_sql}, {other_sql})")
             }
 
             Expr::JsonContainedBy { expr, other } => {
+                assert!(
+                    dialect != Dialect::Sqlite,
+                    "SQLite does not support JSON containment; equality is not containment"
+                );
                 if dialect == Dialect::Mysql {
                     // MySQL binds '?' in textual order. The target is emitted
                     // first even though this API is called on the candidate.
@@ -2543,16 +2572,9 @@ impl Expr {
                     let expr_sql = expr.build_with_dialect(dialect, params, offset);
                     return format!("JSON_CONTAINS({other_sql}, {expr_sql})");
                 }
-                if dialect == Dialect::Postgres {
-                    let expr_sql = expr.build_operand(dialect, params, offset, 60, true);
-                    let other_sql = other.build_operand(dialect, params, offset, 60, false);
-                    return format!("{expr_sql} <@ {other_sql}");
-                }
-                let expr_sql = expr.build_with_dialect(dialect, params, offset);
-                let other_sql = other.build_with_dialect(dialect, params, offset);
-                format!(
-                    "/* JSON contained-by not supported in SQLite */ ({expr_sql} = {other_sql})"
-                )
+                let expr_sql = expr.build_operand(dialect, params, offset, 60, true);
+                let other_sql = other.build_operand(dialect, params, offset, 60, false);
+                format!("{expr_sql} <@ {other_sql}")
             }
 
             Expr::JsonHasKey { expr, key } => {
@@ -4497,8 +4519,94 @@ mod tests {
         let expr = Expr::col("data").json_get("name");
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Sqlite, &mut params, 0);
-        assert_eq!(sql, "json_extract(\"data\", ?1)");
+        assert_eq!(sql, "\"data\" -> ?1");
         assert_eq!(params.len(), 1);
+    }
+
+    #[test]
+    fn sqlite_json_extraction_preserves_grouping_and_parameter_order() {
+        let document = r#"{"outer":{"message":"hello"}}"#;
+        for (expression, expected_sql, expected_params) in [
+            (
+                Expr::lit(2).add(3).json_path(&[]),
+                "(?5 + ?6) -> ?7",
+                vec![Value::Int(2), Value::Int(3), Value::from("$")],
+            ),
+            (
+                Expr::lit("prefix:").concat(Expr::lit(document).json_get("outer")),
+                "?5 || (?6 -> ?7)",
+                vec![
+                    Value::from("prefix:"),
+                    Value::from(document),
+                    Value::from(r#"$."outer""#),
+                ],
+            ),
+            (
+                Expr::lit(document)
+                    .json_get("outer")
+                    .json_get("message")
+                    .json_typeof(),
+                "json_type(?5 -> ?6 -> ?7)",
+                vec![
+                    Value::from(document),
+                    Value::from(r#"$."outer""#),
+                    Value::from(r#"$."message""#),
+                ],
+            ),
+            (
+                Expr::lit(document)
+                    .json_get("outer")
+                    .json_get_text("message"),
+                "json_extract(?5 -> ?6, ?7)",
+                vec![
+                    Value::from(document),
+                    Value::from(r#"$."outer""#),
+                    Value::from(r#"$."message""#),
+                ],
+            ),
+        ] {
+            let mut params = vec![Value::Int(99)];
+            assert_eq!(
+                expression.build_with_dialect(Dialect::Sqlite, &mut params, 3),
+                expected_sql
+            );
+            assert_eq!(params[0], Value::Int(99));
+            assert_eq!(&params[1..], expected_params);
+        }
+    }
+
+    #[test]
+    fn sqlite_json_extraction_keeps_json_and_scalar_forms_distinct() {
+        for (json, scalar, path) in [
+            (
+                Expr::col("data").json_get("q\"\\key"),
+                Expr::col("data").json_get_text("q\"\\key"),
+                r#"$."q\"\\key""#,
+            ),
+            (
+                Expr::col("data").json_path(&["outer", "a.b"]),
+                Expr::col("data").json_path_text(&["outer", "a.b"]),
+                r#"$."outer"."a.b""#,
+            ),
+            (
+                Expr::col("data").json_get_index(-1),
+                Expr::col("data").json_get_text_index(-1),
+                "$[#-1]",
+            ),
+        ] {
+            let mut params = Vec::new();
+            assert_eq!(
+                json.build_with_dialect(Dialect::Sqlite, &mut params, 0),
+                r#""data" -> ?1"#
+            );
+            assert_eq!(params, [Value::from(path)]);
+            params.clear();
+            assert_eq!(
+                scalar.build_with_dialect(Dialect::Sqlite, &mut params, 0),
+                r#"json_extract("data", ?1)"#
+            );
+            assert_eq!(params, [Value::from(path)]);
+        }
     }
 
     #[test]
@@ -4570,7 +4678,7 @@ mod tests {
             ),
             (
                 Dialect::Sqlite,
-                r#"json_extract("data", ?3)"#,
+                r#""data" -> ?3"#,
                 r#"json_extract("data", ?3)"#,
                 r#"$."a.b's""#,
                 vec![r#"$."a.b's"."b\"\\c""#],
@@ -4641,6 +4749,32 @@ mod tests {
         let mut params = Vec::new();
         let sql = expr.build_with_dialect(Dialect::Mysql, &mut params, 0);
         assert_eq!(sql, "JSON_CONTAINS(`tags`, '[\"rust\"]')");
+    }
+
+    #[test]
+    fn sqlite_json_containment_rejects_before_binding_either_operand() {
+        let candidate = Expr::lit(r#"{"name":"Ada"}"#);
+        let target = Expr::lit(r#"{"name":"Ada","active":true}"#);
+        for expression in [
+            target.clone().json_contains(candidate.clone()),
+            candidate.json_contained_by(target),
+        ] {
+            let mut params = vec![Value::Int(99)];
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                expression.build_with_dialect(Dialect::Sqlite, &mut params, 3)
+            }));
+            let failure =
+                failure.expect_err("SQLite containment must not silently become equality");
+            let message = failure
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| failure.downcast_ref::<String>().map(String::as_str));
+            assert_eq!(
+                message,
+                Some("SQLite does not support JSON containment; equality is not containment")
+            );
+            assert_eq!(params, [Value::Int(99)]);
+        }
     }
 
     #[test]
