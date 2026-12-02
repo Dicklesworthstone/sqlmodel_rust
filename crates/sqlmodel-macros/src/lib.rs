@@ -237,6 +237,10 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
 
     // Generate RELATIONSHIPS constant
     let relationships = generate_relationships(model, &core);
+    let inherited_relationship_name_check =
+        generate_inherited_relationship_name_check(model, &core);
+    let inherited_relationship_key_check =
+        generate_inherited_relationship_key_check(model, &core, &pk_slice);
 
     // Generate to_row implementation
     let to_row_body = generate_to_row(model, &core);
@@ -393,6 +397,9 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
         #hybrid_impl
 
         #joined_inheritance_check
+
+        #inherited_relationship_name_check
+        #inherited_relationship_key_check
     }
 }
 
@@ -1511,6 +1518,165 @@ fn generate_collection_constructor(
     quote::quote! { <#field_ty>::new(#fk) }
 }
 
+/// Only joined children store a distinct parent object with its own relationships.
+fn embedded_joined_parent(model: &ModelDef) -> Option<&parse::FieldDef> {
+    if model.config.inheritance == InheritanceStrategy::Joined
+        && model.config.inherits.is_some()
+        && model.config.discriminator_value.is_none()
+    {
+        model.fields.iter().find(|field| field.parent)
+    } else {
+        None
+    }
+}
+
+/// Reject inherited keys that could select a child's unrelated physical column.
+fn generate_inherited_relationship_key_check(
+    model: &ModelDef,
+    core: &proc_macro2::TokenStream,
+    child_primary_key: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let Some(parent) = embedded_joined_parent(model) else {
+        return quote::quote! {};
+    };
+    let parent_ty = &parent.ty;
+    let child_name = &model.name;
+    let fields = model.data_fields();
+    let columns: Vec<&str> = fields
+        .iter()
+        .map(|field| field.column_name.as_str())
+        .collect();
+
+    quote::quote! {
+        const _: () = {
+            const fn same_name(left: &str, right: &str) -> bool {
+                let left = left.as_bytes();
+                let right = right.as_bytes();
+                if left.len() != right.len() {
+                    return false;
+                }
+                let mut index = 0;
+                while index < left.len() {
+                    if left[index] != right[index] {
+                        return false;
+                    }
+                    index += 1;
+                }
+                true
+            }
+
+            const fn contains_name(names: &[&str], value: &str) -> bool {
+                let mut index = 0;
+                while index < names.len() {
+                    if same_name(names[index], value) {
+                        return true;
+                    }
+                    index += 1;
+                }
+                false
+            }
+
+            const fn validate_key(
+                key: &str,
+                columns: &[&str],
+                child_primary_key: &[&str],
+                parent_primary_key: &[&str],
+            ) {
+                if contains_name(columns, key)
+                    && (!contains_name(child_primary_key, key)
+                        || !contains_name(parent_primary_key, key))
+                {
+                    panic!(concat!(
+                        "joined child `",
+                        stringify!(#child_name),
+                        "` shadows an inherited relationship's non-primary local key; ",
+                        "rename the child column to keep relationship loading and cascades unambiguous"
+                    ));
+                }
+            }
+
+            let columns: &[&str] = &[#(#columns),*];
+            let child_primary_key: &[&str] = #child_primary_key;
+            let parent_primary_key = <#parent_ty as #core::Model>::PRIMARY_KEY;
+            let inherited = <#parent_ty as #core::Model>::RELATIONSHIPS;
+            let mut index = 0;
+            while index < inherited.len() {
+                let relationship = inherited[index];
+                let keys: &[&str] = if let Some(keys) = relationship.local_keys {
+                    keys
+                } else if let Some(key) = relationship.local_key {
+                    validate_key(key, columns, child_primary_key, parent_primary_key);
+                    &[]
+                } else {
+                    parent_primary_key
+                };
+                let mut key_index = 0;
+                while key_index < keys.len() {
+                    validate_key(keys[key_index], columns, child_primary_key, parent_primary_key);
+                    key_index += 1;
+                }
+                index += 1;
+            }
+        };
+    }
+}
+
+/// Reject shadowed relationship paths even if no query reads their metadata yet.
+fn generate_inherited_relationship_name_check(
+    model: &ModelDef,
+    core: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let Some(parent) = embedded_joined_parent(model) else {
+        return quote::quote! {};
+    };
+    let parent_ty = &parent.ty;
+    let child_name = &model.name;
+    let names: Vec<_> = model
+        .relationship_fields()
+        .iter()
+        .map(|field| field.name.to_string())
+        .collect();
+    if names.is_empty() {
+        return quote::quote! {};
+    }
+    quote::quote! {
+        const _: () = {
+            const fn same_name(left: &str, right: &str) -> bool {
+                let left = left.as_bytes();
+                let right = right.as_bytes();
+                if left.len() != right.len() {
+                    return false;
+                }
+                let mut index = 0;
+                while index < left.len() {
+                    if left[index] != right[index] {
+                        return false;
+                    }
+                    index += 1;
+                }
+                true
+            }
+
+            let inherited = <#parent_ty as #core::Model>::RELATIONSHIPS;
+            let names = [#(#names),*];
+            let mut local = 0;
+            while local < names.len() {
+                let mut base = 0;
+                while base < inherited.len() {
+                    if same_name(names[local], inherited[base].name) {
+                        panic!(concat!(
+                            "joined child `", stringify!(#child_name),
+                            "` declares a relationship with the same name as its embedded parent; rename one relationship"
+                        ));
+                    }
+                    base += 1;
+                }
+                local += 1;
+            }
+        };
+    }
+}
+
 /// Generate leaf or recursive relationship hydration with identical wrapper
 /// metadata. Recursive hydration keeps full joined rows until descendants have
 /// been decoded; the legacy leaf hook receives already projected related rows.
@@ -1520,19 +1686,38 @@ fn generate_hydrate_relationship(
     eager: bool,
 ) -> proc_macro2::TokenStream {
     let relationship_fields = model.relationship_fields();
-    if relationship_fields.is_empty() {
+    let fallback = if let Some(parent) = embedded_joined_parent(model) {
+        let field = &parent.name;
+        let ty = &parent.ty;
+        if eager {
+            quote::quote! {
+                <#ty as #core::Model>::hydrate_eager_relationship(
+                    &mut self.#field, relationship, rows, prefix, nested,
+                )
+            }
+        } else {
+            quote::quote! {
+                <#ty as #core::Model>::hydrate_relationship(
+                    &mut self.#field, relationship, rows,
+                )
+            }
+        }
+    } else {
         let unused = if eager {
             quote::quote! { let _ = (rows, prefix, nested); }
         } else {
             quote::quote! { let _ = rows; }
         };
-        return quote::quote! {
+        quote::quote! {{
             #unused
             Err(#core::Error::Custom(format!(
                 "model `{}` has no relationship `{relationship}`",
                 <Self as #core::Model>::TABLE_NAME
             )))
-        };
+        }}
+    };
+    if relationship_fields.is_empty() {
+        return fallback;
     }
 
     let mut arms = Vec::new();
@@ -1609,10 +1794,7 @@ fn generate_hydrate_relationship(
     quote::quote! {
         match relationship {
             #(#arms)*
-            other => Err(#core::Error::Custom(format!(
-                "model `{}` has no relationship `{other}`",
-                <Self as #core::Model>::TABLE_NAME
-            ))),
+            _ => #fallback,
         }
     }
 }
@@ -1623,10 +1805,6 @@ fn generate_relationships(
     core: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let relationship_fields = model.relationship_fields();
-
-    if relationship_fields.is_empty() {
-        return quote::quote! { &[] };
-    }
 
     let mut relationship_ts = Vec::new();
 
@@ -1794,8 +1972,46 @@ fn generate_relationships(
         });
     }
 
-    quote::quote! {
-        &[#(#relationship_ts),*]
+    if let Some(parent) = embedded_joined_parent(model) {
+        let parent_ty = &parent.ty;
+        let count = relationship_ts.len();
+        // Keep the combined metadata a true associated constant. Related-model
+        // metadata remains behind function pointers, so recursive relationships
+        // do not recursively evaluate their target's RELATIONSHIPS here.
+        quote::quote! {
+            &{
+                let inherited = <#parent_ty as #core::Model>::RELATIONSHIPS;
+                let declared: [#core::RelationshipInfo; #count] = [#(#relationship_ts),*];
+                let mut combined = [
+                    #core::RelationshipInfo::new("", "", #core::RelationshipKind::ManyToOne);
+                    <#parent_ty as #core::Model>::RELATIONSHIPS.len() + #count
+                ];
+                let mut index = 0;
+                while index < inherited.len() {
+                    combined[index] = inherited[index];
+                    // Defaults belong to the declaring model. Child and base
+                    // may declare the same composite columns in different order.
+                    if combined[index].local_key.is_none()
+                        && combined[index].local_keys.is_none()
+                    {
+                        combined[index].local_keys =
+                            Some(<#parent_ty as #core::Model>::PRIMARY_KEY);
+                    }
+                    index += 1;
+                }
+                let mut local = 0;
+                while local < declared.len() {
+                    combined[index] = declared[local];
+                    index += 1;
+                    local += 1;
+                }
+                combined
+            }
+        }
+    } else {
+        quote::quote! {
+            &[#(#relationship_ts),*]
+        }
     }
 }
 
@@ -2314,6 +2530,83 @@ mod crate_path_tests {
         assert_eq!(hydration.matches(&recurse).count(), 3, "{hydration}");
         syn::parse2::<syn::File>(generate_model_impl(&model))
             .expect("complete recursive derive expansion is valid Rust syntax");
+    }
+
+    #[test]
+    fn joined_relationship_codegen_inherits_metadata_and_delegates_to_the_parent_field() {
+        for child_has_relationship in [false, true] {
+            let mut input: syn::DeriveInput = parse_quote! {
+                #[sqlmodel(table = "staff", inherits = "Person", crate = "custom_facade")]
+                struct Staff {
+                    #[sqlmodel(parent)] person: Person,
+                    #[sqlmodel(primary_key)] id: i64,
+                    #[sqlmodel(column = "staff_code")] code: String,
+                }
+            };
+            if child_has_relationship {
+                let syn::Data::Struct(data) = &mut input.data else {
+                    unreachable!()
+                };
+                let syn::Fields::Named(fields) = &mut data.fields else {
+                    unreachable!()
+                };
+                fields.named.push(parse_quote! {
+                    #[sqlmodel(relationship(model = "Staff", foreign_key = "id"))]
+                    buddy: Lazy<Staff>
+                });
+            }
+            let model = parse_model(&input).expect("joined child with embedded relationships");
+            let core = quote::quote!(custom_facade::__private::core);
+            let metadata = generate_relationships(&model, &core).to_string();
+            assert!(
+                metadata
+                    .contains(&quote::quote!(<Person as #core::Model>::RELATIONSHIPS).to_string())
+            );
+            assert!(
+                metadata.contains(
+                    &quote::quote!(Some(<Person as #core::Model>::PRIMARY_KEY)).to_string()
+                )
+            );
+            let check = generate_inherited_relationship_name_check(&model, &core).to_string();
+            assert_eq!(
+                check.contains("same name as its embedded parent"),
+                child_has_relationship
+            );
+            let key_check = generate_inherited_relationship_key_check(
+                &model,
+                &core,
+                &quote::quote! { &["id"] },
+            )
+            .to_string();
+            assert!(
+                key_check.contains("shadows an inherited relationship's non-primary local key")
+            );
+            assert!(key_check.contains(
+                &quote::quote! { let child_primary_key: &[&str] = &["id"]; }.to_string()
+            ));
+            assert!(key_check.contains(
+                &quote::quote! { let columns: &[&str] = &["id", "staff_code"]; }.to_string()
+            ));
+            for eager in [false, true] {
+                let hydration = generate_hydrate_relationship(&model, &core, eager).to_string();
+                let delegate = if eager {
+                    quote::quote! {
+                        <Person as #core::Model>::hydrate_eager_relationship(
+                            &mut self.person, relationship, rows, prefix, nested,
+                        )
+                    }
+                } else {
+                    quote::quote! {
+                        <Person as #core::Model>::hydrate_relationship(
+                            &mut self.person, relationship, rows,
+                        )
+                    }
+                };
+                assert!(hydration.contains(&delegate.to_string()), "{hydration}");
+            }
+            syn::parse2::<syn::File>(generate_model_impl(&model))
+                .expect("merged metadata and parent delegation are valid Rust syntax");
+        }
     }
 
     #[test]

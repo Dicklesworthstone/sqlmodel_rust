@@ -145,6 +145,187 @@ fn eager_joined_children_keep_separate_parent_rows_and_optional_targets() {
 }
 
 #[test]
+fn joined_children_inherit_parent_relationships_and_their_key_order() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "main.inherited_departments")]
+    struct Department {
+        #[sqlmodel(primary_key)]
+        tenant_id: i64,
+        #[sqlmodel(primary_key)]
+        code: String,
+        title: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "main.inherited_people", inheritance = "joined")]
+    struct PersonRecord {
+        #[sqlmodel(primary_key)]
+        tenant_id: i64,
+        #[sqlmodel(primary_key)]
+        id: i64,
+        name: String,
+        department_code: Option<String>,
+        department_tenant: Option<i64>,
+        #[sqlmodel(relationship(
+            model = "Department",
+            local_keys = ["department_code", "department_tenant"],
+            remote_keys = ["code", "tenant_id"]
+        ))]
+        department: Lazy<Department>,
+        // This inherited default must keep the base's (tenant_id, id) order.
+        // The target's own inherited metadata points back here via a callback.
+        #[sqlmodel(relationship(
+            model = "Staff",
+            remote_keys = ["manager_tenant", "manager_id"]
+        ))]
+        reports: RelatedMany<Staff>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "main.inherited_staff", inherits = "PersonRecord")]
+    struct Staff {
+        #[sqlmodel(parent)]
+        person: PersonRecord,
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(primary_key)]
+        tenant_id: i64,
+        manager_tenant: Option<i64>,
+        manager_id: Option<i64>,
+        buddy_id: Option<i64>,
+        buddy_tenant: Option<i64>,
+        #[sqlmodel(relationship(model = "Staff", local_keys = ["buddy_id", "buddy_tenant"]))]
+        buddy: Lazy<Staff>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "main.inherited_directory")]
+    struct Directory {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        first_id: i64,
+        first_tenant: i64,
+        second_id: Option<i64>,
+        second_tenant: Option<i64>,
+        #[sqlmodel(relationship(model = "Staff", local_keys = ["first_id", "first_tenant"]))]
+        first: Lazy<Staff>,
+        #[sqlmodel(relationship(model = "Staff", local_keys = ["second_id", "second_tenant"]))]
+        second: Lazy<Staff>,
+    }
+
+    assert_eq!(
+        Staff::RELATIONSHIPS
+            .iter()
+            .map(|relationship| relationship.name)
+            .collect::<Vec<_>>(),
+        ["department", "reports", "buddy"]
+    );
+    assert_eq!(
+        Staff::RELATIONSHIPS[1].local_key_cols(),
+        ["tenant_id", "id"]
+    );
+    assert_eq!(Staff::PRIMARY_KEY, ["id", "tenant_id"]);
+    assert_eq!(
+        (Staff::RELATIONSHIPS[1].related_relationships_fn)(),
+        Staff::RELATIONSHIPS,
+        "recursive inherited metadata must remain deferred"
+    );
+
+    let _guard = TRACING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for statement in [
+            "CREATE TABLE inherited_departments (tenant_id BIGINT NOT NULL, code TEXT NOT NULL, title TEXT NOT NULL, PRIMARY KEY (tenant_id, code))",
+            "CREATE TABLE inherited_people (tenant_id BIGINT NOT NULL, id BIGINT NOT NULL, name TEXT NOT NULL, department_code TEXT, department_tenant BIGINT, PRIMARY KEY (tenant_id, id))",
+            "CREATE TABLE inherited_staff (id BIGINT NOT NULL, tenant_id BIGINT NOT NULL, manager_tenant BIGINT, manager_id BIGINT, buddy_id BIGINT, buddy_tenant BIGINT, PRIMARY KEY (id, tenant_id), FOREIGN KEY (id, tenant_id) REFERENCES inherited_people (id, tenant_id) ON DELETE CASCADE)",
+            "CREATE TABLE inherited_directory (id BIGINT PRIMARY KEY, first_id BIGINT NOT NULL, first_tenant BIGINT NOT NULL, second_id BIGINT, second_tenant BIGINT)",
+            "INSERT INTO inherited_departments VALUES (1, 'eng', 'Engineering'), (1, 'ops', 'Operations'), (2, 'eng', 'Other tenant')",
+            "INSERT INTO inherited_people VALUES (1, 10, 'Alice', 'eng', 1), (1, 20, 'Bob', 'eng', 1), (1, 30, 'Carol', 'ops', 1), (2, 10, 'Other', 'eng', 2), (1, 40, 'Unassigned', NULL, 1), (1, 50, 'Base only', 'eng', 1)",
+            "INSERT INTO inherited_staff VALUES (10, 1, NULL, NULL, 10, 2), (20, 1, 1, 10, NULL, NULL), (30, 1, 1, 10, NULL, NULL), (10, 2, NULL, NULL, 10, 1), (40, 1, NULL, NULL, NULL, NULL)",
+            "INSERT INTO inherited_directory VALUES (1, 10, 1, 10, 2), (2, 40, 1, NULL, NULL), (3, 50, 1, NULL, NULL)",
+        ] {
+            unwrap_outcome(connection.execute(&cx, statement, &[]).await);
+        }
+
+        let assert_reports = |staff: &Staff| {
+            assert!(staff.person.reports.is_loaded());
+            let mut reports: Vec<_> = staff.person.reports.iter().collect();
+            reports.sort_by_key(|report| report.id);
+            assert_eq!(reports.iter().map(|report| report.id).collect::<Vec<_>>(), [20, 30]);
+            assert_eq!(reports[0].person.department.get().unwrap().title, "Engineering");
+            assert_eq!(reports[1].person.department.get().unwrap().title, "Operations");
+            assert_eq!(staff.person.reports.parent_pk(), Some(&Value::Array(vec![Value::BigInt(1), Value::BigInt(10)])));
+        };
+
+        for paginated in [false, true] {
+            let mut query = sqlmodel::select!(Directory)
+                .eager(
+                    EagerLoader::new()
+                        .include_nested("first.department")
+                        .include_nested("first.reports.department")
+                        .include_nested("first.buddy.department")
+                        .include_nested("second.department")
+                        .include_nested("second.buddy.reports.department"),
+                )
+                .order_by(OrderBy::asc(Expr::table_column(Directory::TABLE_NAME, "id")));
+            if paginated {
+                query = query.limit(3);
+            }
+            let rows = unwrap_outcome(query.all_eager(&cx, &connection).await);
+            assert_eq!(rows.len(), 3);
+            let first = rows[0].first.get().unwrap();
+            let second = rows[0].second.get().unwrap();
+            assert_eq!((first.id, first.tenant_id), (10, 1));
+            assert_eq!(first.person.department.get().unwrap().title, "Engineering");
+            assert_reports(first);
+            assert_eq!((second.id, second.tenant_id), (10, 2));
+            assert_eq!(second.person.department.get().unwrap().title, "Other tenant");
+            assert_reports(second.buddy.get().unwrap());
+            assert_eq!(first.buddy.get().unwrap().person.department.get().unwrap().title, "Other tenant");
+            let unassigned = rows[1].first.get().unwrap();
+            assert!(unassigned.person.department.is_loaded());
+            assert!(unassigned.person.department.get().is_none());
+            assert!(unassigned.person.reports.is_loaded() && unassigned.person.reports.is_empty());
+            assert!(rows[1].second.is_loaded() && rows[1].second.get().is_none());
+            assert!(rows[2].first.is_loaded() && rows[2].first.get().is_none());
+        }
+
+        // A predicate on one inherited collection member qualifies its parent;
+        // it must not truncate that parent's fully loaded report collection.
+        let query = sqlmodel::select!(Staff)
+            .eager(EagerLoader::new().include("department").include_nested("reports.department"));
+        let report_base = query.eager_base_alias("reports").unwrap();
+        let mut selected = unwrap_outcome(
+            query
+                .filter(Expr::qualified(report_base, "name").eq("Bob"))
+                .limit(1)
+                .all_eager(&cx, &connection)
+                .await,
+        );
+        assert_eq!(selected.len(), 1);
+        assert_reports(&selected[0]);
+
+        // The leaf hook also targets the embedded base field, and replacement
+        // keeps its reversed typed lookup intact for subsequent lazy reloads.
+        let department_rows = unwrap_outcome(
+            connection.query(&cx, "SELECT * FROM inherited_departments WHERE tenant_id = 1 AND code = 'eng'", &[]).await,
+        );
+        selected[0].hydrate_relationship("department", &department_rows).unwrap();
+        assert_eq!(selected[0].person.department.get().unwrap().title, "Engineering");
+        assert!(selected[0].hydrate_relationship("missing", &department_rows).is_err());
+        let mut staff = selected.pop().unwrap();
+        assert_eq!(staff.person.department.fk_columns(), Some(&["code", "tenant_id"][..]));
+        staff.person.department.reset();
+        let mut session = Session::new(connection);
+        assert_eq!(unwrap_outcome(staff.person.department.load(&cx, &mut session).await).unwrap().title, "Engineering");
+    });
+}
+
+#[test]
 fn eager_relationships_route_inherited_keys_through_nested_and_paginated_joins() {
     #[derive(sqlmodel::Model, Debug, Clone)]
     #[sqlmodel(table = "eager_member_records", inheritance = "joined")]

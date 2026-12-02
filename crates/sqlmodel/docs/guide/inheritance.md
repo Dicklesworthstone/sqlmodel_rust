@@ -45,6 +45,89 @@ assert!(sql.contains("FROM \"students\" INNER JOIN \"persons\" ON \"students\".\
 
 When inserting or updating a JTI child, the session and query builders coordinate writes across both tables in the correct parent-to-child order within a transaction.
 
+### Relationships declared on the parent
+
+A joined child inherits the relationship metadata of its embedded
+`#[sqlmodel(parent)]` model. If `Person` declares `team` and `reports`, include
+them directly on a `Student` query with `include("team")` and
+`include_nested("reports.team")`. The hydrated values live on
+`student.person.team` and `student.person.reports`; they do not need duplicate
+fields on `Student`. The same paths work when another model loads students
+through a relationship, including repeated student roles and paginated queries.
+
+Inherited relationships retain the parent's declared local key mappings. When
+local keys are omitted, they use the parent's primary key order even if the
+child declares those primary key columns in a different order. Nested collections
+hydrate all their rows, and optional to-one relationships remain loaded as `None`
+when their joined target is absent. Lazy wrappers retain their lookup columns
+and typed key values for a later reset and reload.
+
+Child-specific relationships are added to the inherited metadata. Each name must
+be unique across the parent and child; a conflicting declaration fails at
+compile time even before a query accesses the child's metadata:
+
+```compile_fail
+use sqlmodel::prelude::*;
+
+#[derive(Model)]
+#[sqlmodel(table = "teams")]
+struct Team { #[sqlmodel(primary_key)] id: i64 }
+
+#[derive(Model)]
+#[sqlmodel(table = "people", inheritance = "joined")]
+struct Person {
+    #[sqlmodel(primary_key)] id: i64,
+    team_id: i64,
+    #[sqlmodel(relationship(model = "Team", foreign_key = "team_id"))]
+    team: Lazy<Team>,
+}
+
+#[derive(Model)]
+#[sqlmodel(table = "students", inherits = "Person")]
+struct Student {
+    #[sqlmodel(parent)] person: Person,
+    #[sqlmodel(primary_key)] id: i64,
+    second_team_id: i64,
+    #[sqlmodel(relationship(model = "Team", foreign_key = "second_team_id"))]
+    team: Lazy<Team>, // Conflicts with Person::team; choose a distinct name.
+}
+
+let _ = Student::RELATIONSHIPS;
+```
+
+An inherited relationship's local key may overlap a child column only when that
+column is a primary key in both tables. Reusing another parent key name for an
+unrelated child column would make relationship loading and cascades ambiguous,
+so the derive rejects it. This check uses physical column names, including
+renamed fields, and also applies when the child declares no relationships:
+
+```compile_fail
+use sqlmodel::prelude::*;
+
+#[derive(Model)]
+#[sqlmodel(table = "teams")]
+struct Team { #[sqlmodel(primary_key)] id: i64 }
+
+#[derive(Model)]
+#[sqlmodel(table = "people", inheritance = "joined")]
+struct Person {
+    #[sqlmodel(primary_key)] id: i64,
+    team_id: i64,
+    #[sqlmodel(relationship(model = "Team", foreign_key = "team_id"))]
+    team: Lazy<Team>,
+}
+
+#[derive(Model)]
+#[sqlmodel(table = "students", inherits = "Person")]
+struct Student {
+    #[sqlmodel(parent)] person: Person,
+    #[sqlmodel(primary_key)] id: i64,
+    #[sqlmodel(column = "team_id")]
+    unrelated_identifier: i64, // Choose a distinct physical column name.
+}
+```
+
+
 ---
 
 ## Single Table Inheritance (STI)
