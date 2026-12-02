@@ -695,6 +695,76 @@ fn plain_model_views_share_reference_invalidation_before_a_parent_delete() {
 }
 
 #[test]
+fn bulk_update_collated_aliases_invalidate_cached_rows_without_losing_pending_state() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE collated_records (id TEXT COLLATE NOCASE PRIMARY KEY NOT NULL, name TEXT NOT NULL)",
+            "INSERT INTO collated_records VALUES ('Alpha', 'stored alpha'), ('Beta', 'stored beta'), ('Gamma', 'stored gamma')",
+            "CREATE TABLE parents (id INTEGER PRIMARY KEY)",
+            "INSERT INTO parents VALUES (1)",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::with_config(
+            connection,
+            SessionConfig {
+                expire_on_commit: false,
+                ..SessionConfig::default()
+            },
+        );
+        let alpha = ok(session.get::<CollatedRecord>(&cx, "Alpha").await).unwrap();
+        let mut beta = ok(session.get::<CollatedRecord>(&cx, "Beta").await).unwrap();
+        let gamma = ok(session.get::<CollatedRecord>(&cx, "Gamma").await).unwrap();
+        let unrelated = ok(session.get::<Parent>(&cx, 1_i64).await).unwrap();
+        beta.name = "pending local beta".into();
+        session.mark_dirty(&beta);
+        session.delete(&gamma);
+        let pending = CollatedRecord {
+            id: "Delta".into(),
+            name: "pending insert".into(),
+        };
+        let token = session.add(&pending);
+
+        assert_eq!(ok(session.bulk_update(&cx, &[
+            CollatedRecord { id: "ALPHA".into(), name: "bulk alpha".into() },
+            CollatedRecord { id: "BETA".into(), name: "bulk beta".into() },
+        ]).await), 2);
+        assert!(session.is_expired(&alpha));
+        assert!(session.is_expired(&beta));
+        assert!(!session.is_expired(&unrelated));
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(session.pending_delete_count(), 1);
+        assert_eq!(session.pending_new_count(), 1);
+        assert_eq!(session.tracked::<CollatedRecord>(&token), Some(pending.clone()));
+        assert!(ok(session.get::<CollatedRecord>(&cx, "Gamma").await).is_none());
+        let updated = ok(session.get::<CollatedRecord>(&cx, "Alpha").await).unwrap();
+        assert_eq!(updated.id, "Alpha");
+        assert_eq!(updated.name, "bulk alpha");
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "Beta").await), Some(beta.clone()));
+
+        ok(session.flush(&cx).await);
+        let rows = ok(session.connection().query(
+            &cx, "SELECT name FROM collated_records WHERE id='Beta'", &[],
+        ).await);
+        assert_eq!(rows[0].get_named::<String>("name").unwrap(), beta.name);
+        ok(session.rollback(&cx).await);
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "Alpha").await), Some(alpha));
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "Beta").await).unwrap().name, "stored beta");
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "Gamma").await), Some(gamma));
+        assert!(ok(session.get::<CollatedRecord>(&cx, "Delta").await).is_none());
+
+        assert_eq!(ok(session.bulk_update(&cx, &[
+            CollatedRecord { id: "aLpHa".into(), name: "durable alpha".into() },
+        ]).await), 1);
+        ok(session.commit(&cx).await);
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "Alpha").await).unwrap().name, "durable alpha");
+    });
+}
+
+#[test]
 fn primary_key_collation_aliases_share_tracking_edits_and_refresh_history() {
     let rt = RuntimeBuilder::current_thread().build().expect("runtime");
     let cx = Cx::for_testing();

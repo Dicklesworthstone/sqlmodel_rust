@@ -8030,12 +8030,24 @@ impl<C: Connection> Session<C> {
     /// Keep their dirty baselines for changed-column flushes, and make the next
     /// clean read reload the row (including its current subtype).
     fn expire_bulk_update_views<M: Model>(&mut self, models: &[M]) {
-        if self.identity_map.is_empty() || M::PRIMARY_KEY.is_empty() {
+        if models.is_empty() || self.identity_map.is_empty() || M::PRIMARY_KEY.is_empty() {
             return;
         }
+        let integer_tuple = |values: &[Value]| {
+            values.len() == M::PRIMARY_KEY.len()
+                && values.iter().all(|value| {
+                    matches!(
+                        value,
+                        Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
+                    )
+                })
+        };
+        let mut exact_identity = relationship_columns_are_integer::<M>(M::PRIMARY_KEY);
         let mut keys = CollectionBatchKeys::default();
         for model in models {
-            keys.insert(Value::Array(model.primary_key_value()));
+            let values = model.primary_key_value();
+            exact_identity &= integer_tuple(&values);
+            keys.insert(Value::Array(values));
         }
         let inheritance = M::inheritance();
         let parent = inheritance
@@ -8066,7 +8078,16 @@ impl<C: Connection> Session<C> {
                     row.pk_values.get(index).cloned()
                 })
                 .collect();
-            if tuple.is_some_and(|values| keys.lookup(&Value::Array(values)).is_some()) {
+            // UPDATE resolves its predicate using native collation/coercion.
+            // Rust key equality cannot exclude a text alias ("ALPHA"/"Alpha")
+            // or another non-integer representation of the same stored row.
+            // Invalidate all compatible views in those domains; keep the narrow
+            // indexed path only when both sides have exact integer identities.
+            let affected = !exact_identity
+                || tuple.is_none_or(|values| {
+                    !integer_tuple(&values) || keys.lookup(&Value::Array(values)).is_some()
+                });
+            if affected {
                 row.shared_row_stale = true;
                 row.state = ObjectState::Expired;
                 row.expired_attributes = None;
@@ -8081,6 +8102,9 @@ impl<C: Connection> Session<C> {
     /// through change tracking. Matching tracked rows, including other model views
     /// sharing the same physical row, reload on their next clean read. Pending
     /// edits keep their original snapshots so flush updates only changed columns.
+    /// When primary-key equality depends on native collation or coercion, all
+    /// compatible tracked views are expired rather than guessing which aliases
+    /// identify the updated rows. Exact integer keys retain targeted invalidation.
     /// The transaction remains open until [`Self::commit`]; an execution failure
     /// or interruption requires [`Self::rollback`] before more writes run.
     /// With `auto_begin = false`, begin the transaction explicitly.
@@ -8845,12 +8869,13 @@ mod tests {
         const PRIMARY_KEY: &'static [&'static str] = &["id"];
 
         fn fields() -> &'static [sqlmodel_core::FieldInfo] {
-            &[
+            static FIELDS: &[sqlmodel_core::FieldInfo] = &[
                 sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::Integer)
                     .primary_key(true)
                     .auto_increment(true),
                 sqlmodel_core::FieldInfo::new("name", "name", sqlmodel_core::SqlType::Text),
-            ]
+            ];
+            FIELDS
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {
@@ -11316,13 +11341,14 @@ mod tests {
         const TABLE_NAME: &'static str = "batch_targets";
         const PRIMARY_KEY: &'static [&'static str] = &["tenant", "id"];
         fn fields() -> &'static [sqlmodel_core::FieldInfo] {
-            &[
+            static FIELDS: &[sqlmodel_core::FieldInfo] = &[
                 sqlmodel_core::FieldInfo::new("tenant", "tenant", sqlmodel_core::SqlType::BigInt)
                     .primary_key(true),
                 sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
                     .primary_key(true),
                 sqlmodel_core::FieldInfo::new("name", "name", sqlmodel_core::SqlType::Text),
-            ]
+            ];
+            FIELDS
         }
         fn to_row(&self) -> Vec<(&'static str, Value)> {
             vec![
@@ -14928,10 +14954,11 @@ mod tests {
 
         fn fields() -> &'static [sqlmodel_core::FieldInfo] {
             use sqlmodel_core::{FieldInfo, SqlType};
-            &[
+            static FIELDS: &[FieldInfo] = &[
                 FieldInfo::new("id1", "id1", SqlType::BigInt).primary_key(true),
                 FieldInfo::new("id2", "id2", SqlType::BigInt).primary_key(true),
-            ]
+            ];
+            FIELDS
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {
@@ -15435,6 +15462,44 @@ mod tests {
         } else {
             session.bulk_insert_with_batch_size(cx, models, 1).await
         }
+    }
+
+    #[test]
+    fn bulk_update_invalidation_keeps_exact_composite_integer_keys_targeted() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let first = CompositeBatchTarget {
+            tenant: 1,
+            id: Some(7),
+            name: "first tenant".into(),
+        };
+        let second = CompositeBatchTarget {
+            tenant: 2,
+            id: Some(7),
+            name: "second tenant".into(),
+        };
+        for model in [&first, &second] {
+            session.track_collection_child(
+                model,
+                ObjectKey::from_model(model),
+                model.primary_key_value(),
+            );
+        }
+        let first_key = ObjectKey::from_model(&first);
+        // Another typed view can report the same composite identity in a
+        // different column order and with narrower native integer values.
+        let tracked = session.identity_map.get_mut(&first_key).unwrap();
+        tracked.pk_columns = vec!["id", "tenant"];
+        tracked.pk_values = vec![Value::SmallInt(7), Value::Int(1)];
+
+        session.expire_bulk_update_views::<CompositeBatchTarget>(&[]);
+        assert_eq!(session.object_state(&first), Some(ObjectState::Persistent));
+        session.expire_bulk_update_views(std::slice::from_ref(&first));
+        assert_eq!(session.object_state(&first), Some(ObjectState::Expired));
+        assert!(session.identity_map[&first_key].shared_row_stale);
+        assert_eq!(session.object_state(&second), Some(ObjectState::Persistent));
+        assert!(!session.identity_map[&ObjectKey::from_model(&second)].shared_row_stale);
+        assert_eq!(state.lock().unwrap().query_calls, 0);
     }
 
     #[test]
