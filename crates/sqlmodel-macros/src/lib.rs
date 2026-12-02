@@ -828,6 +828,11 @@ fn generate_from_row(
 ) -> proc_macro2::TokenStream {
     let name = &model.name;
     let row_ident = quote::format_ident!("local_row");
+    let joined_parent_type = model
+        .fields
+        .iter()
+        .find(|field| field.parent)
+        .map(|field| &field.ty);
 
     // Support both "plain" rows (SELECT *) and prefixed/aliased rows (eager
     // loading, joined inheritance) by looking for `table__col` prefixes.
@@ -897,6 +902,7 @@ fn generate_from_row(
     // Relationship objects are not stored in the row, but their local foreign
     // key columns are. Seed to-one wrappers with the complete typed tuple so a
     // later lazy load (or reset after eager loading) can resolve the same object.
+    let mut needs_parent_values = false;
     let relationship_fields: Vec<_> = model
         .fields
         .iter()
@@ -936,13 +942,38 @@ fn generate_from_row(
                     .find(|field| field.column_name == *column)
                 {
                     let ty = &mapped.ty;
+                    let reject_ambiguous = joined_parent_type.map(|parent_ty| quote::quote! {
+                        if <#parent_ty as #core::Model>::fields().iter()
+                            .any(|field| field.column_name == #column)
+                            && !<Self as #core::Model>::PRIMARY_KEY.contains(&#column)
+                        {
+                            return Err(#core::Error::Custom(format!(
+                                "ambiguous joined relationship key column '{}' for '{}.{}'",
+                                #column, <Self as #core::Model>::TABLE_NAME, stringify!(#field_name),
+                            )));
+                        }
+                    });
                     quote::quote! {
+                        {
+                        #reject_ambiguous
                         match #row_ident.get_by_name(#column) {
                             Some(value) if !matches!(value, #core::Value::Null | #core::Value::Default) => {
                                 #core::Value::from(#row_ident.get_named::<#ty>(#column)?)
                             }
                             _ => #core::Value::Null,
                         }
+                        }
+                    }
+                } else if joined_parent_type.is_some() {
+                    needs_parent_values = true;
+                    quote::quote! {
+                        __sm_parent_values.iter()
+                            .find(|(name, _)| *name == #column)
+                            .map(|(_, value)| value.clone())
+                            .ok_or_else(|| #core::Error::Custom(format!(
+                                "unknown joined relationship key column '{}' for '{}.{}'",
+                                #column, <Self as #core::Model>::TABLE_NAME, stringify!(#field_name),
+                            )))?
                     }
                 } else {
                     quote::quote! {
@@ -982,41 +1013,48 @@ fn generate_from_row(
         })
         .collect();
 
-    // Joined-table inheritance parent field hydration.
+    // Hydrate a joined parent once before constructing relationship wrappers.
+    // Its typed row preserves inherited key widths and NULLs, even when the
+    // child and parent projections have independent eager aliases.
+    let parent_setup = joined_parent_type.map(|parent_ty| {
+        let parent_values = needs_parent_values.then(|| quote::quote! {
+            let __sm_parent_values = <#parent_ty as #core::Model>::to_row(&__sm_parent_model);
+        });
+        quote::quote! {
+            let __sm_parent_table = <Self as #core::Model>::inheritance().parent.ok_or_else(|| {
+                #core::Error::Custom(
+                    "joined inheritance parent_table missing in inheritance metadata".to_string(),
+                )
+            })?;
+            if !row.has_prefix(__sm_parent_table) {
+                return Err(#core::Error::Custom(format!(
+                    "expected prefixed parent columns for joined inheritance: {}__*",
+                    __sm_parent_table
+                )));
+            }
+            let __sm_parent_row = row.subset_by_prefix(__sm_parent_table);
+            let __sm_parent_model = <#parent_ty as #core::Model>::from_row(&__sm_parent_row).map_err(|e| {
+                #core::Error::Type(#core::TypeError {
+                    expected: "valid parent model row",
+                    actual: format!(
+                        "failed to hydrate joined inheritance parent table '{}' with prefix '{}__': {e}",
+                        __sm_parent_table, __sm_parent_table
+                    ),
+                    column: Some(format!("{}__*", __sm_parent_table)),
+                    rust_type: Some(stringify!(#parent_ty)),
+                })
+            })?;
+            #parent_values
+        }
+    });
     let parent_fields: Vec<_> = model
         .fields
         .iter()
         .filter(|f| f.parent)
         .map(|f| {
             let field_name = &f.name;
-            let ty = &f.ty;
             quote::quote! {
-                #field_name: {
-                    let inh = <Self as #core::Model>::inheritance();
-                    let parent_table = inh.parent.ok_or_else(|| {
-                        #core::Error::Custom(
-                            "joined inheritance parent_table missing in inheritance metadata".to_string(),
-                        )
-                    })?;
-                    if !row.has_prefix(parent_table) {
-                        return Err(#core::Error::Custom(format!(
-                            "expected prefixed parent columns for joined inheritance: {}__*",
-                            parent_table
-                        )));
-                    }
-                    let prow = row.subset_by_prefix(parent_table);
-                    <#ty as #core::Model>::from_row(&prow).map_err(|e| {
-                        #core::Error::Type(#core::TypeError {
-                            expected: "valid parent model row",
-                            actual: format!(
-                                "failed to hydrate joined inheritance parent table '{}' with prefix '{}__': {e}",
-                                parent_table, parent_table
-                            ),
-                            column: Some(format!("{}__*", parent_table)),
-                            rust_type: Some(stringify!(#ty)),
-                        })
-                    })?
-                }
+                #field_name: __sm_parent_model
             }
         })
         .collect();
@@ -1085,6 +1123,7 @@ fn generate_from_row(
         };
         let __sm_slots = #row_ident.locate_columns(#columns_list);
         #(#slot_decls)*
+        #parent_setup
 
         #result
     }

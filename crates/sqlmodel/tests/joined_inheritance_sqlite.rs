@@ -145,6 +145,243 @@ fn eager_joined_children_keep_separate_parent_rows_and_optional_targets() {
 }
 
 #[test]
+fn eager_relationships_route_inherited_keys_through_nested_and_paginated_joins() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "eager_member_records", inheritance = "joined")]
+    struct MemberRecord {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        code: String,
+        team_id: i64,
+        optional_code: Option<String>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "eager_members", inherits = "MemberRecord")]
+    struct Member {
+        #[sqlmodel(parent)]
+        record: MemberRecord,
+        #[sqlmodel(primary_key)]
+        id: i64,
+        tenant_id: i64,
+        #[sqlmodel(relationship(model = "Team", foreign_key = "team_id"))]
+        team: Lazy<Team>,
+        #[sqlmodel(relationship(model = "Profile", local_keys = ["tenant_id", "code"]))]
+        profile: Lazy<Profile>,
+        #[sqlmodel(relationship(model = "Profile", local_keys = ["code", "tenant_id"], remote_keys = ["code", "tenant_id"]))]
+        profile_reversed: Lazy<Profile>,
+        #[sqlmodel(relationship(model = "Profile", local_keys = ["tenant_id", "optional_code"]))]
+        optional_profile: Lazy<Profile>,
+        #[sqlmodel(relationship(model = "Note", local_keys = ["tenant_id", "code"], remote_keys = ["tenant_id", "member_code"]))]
+        notes: RelatedMany<Note>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "eager_profiles")]
+    struct Profile {
+        #[sqlmodel(primary_key)]
+        tenant_id: i64,
+        #[sqlmodel(primary_key)]
+        code: String,
+        label: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "eager_ambiguous_members", inherits = "MemberRecord")]
+    struct AmbiguousMember {
+        #[sqlmodel(parent)]
+        record: MemberRecord,
+        #[sqlmodel(primary_key)]
+        id: i64,
+        code: String,
+        #[sqlmodel(relationship(model = "Profile", foreign_key = "code", remote_key = "code"))]
+        profile: Lazy<Profile>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "eager_teams")]
+    struct Team {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        name: String,
+        #[sqlmodel(relationship(model = "Member", remote_key = "team_id"))]
+        members: RelatedMany<Member>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "eager_notes")]
+    struct Note {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        tenant_id: i64,
+        member_code: String,
+        detail: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "eager_directory")]
+    struct Directory {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        tenant_id: i64,
+        member_code: String,
+        second_tenant: Option<i64>,
+        second_code: Option<String>,
+        #[sqlmodel(relationship(model = "Member", local_keys = ["tenant_id", "member_code"], remote_keys = ["tenant_id", "code"]))]
+        member: Lazy<Member>,
+        #[sqlmodel(relationship(model = "Member", local_keys = ["second_tenant", "second_code"], remote_keys = ["tenant_id", "code"]))]
+        second: Lazy<Member>,
+    }
+
+    let _guard = TRACING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for statement in SchemaBuilder::new()
+            .create_table::<Team>()
+            .create_table::<Profile>()
+            .create_table::<MemberRecord>()
+            .create_table::<Member>()
+            .create_table::<Note>()
+            .create_table::<Directory>()
+            .build()
+        {
+            unwrap_outcome(connection.execute(&cx, &statement, &[]).await);
+        }
+        for statement in [
+            "INSERT INTO eager_teams VALUES (1, 'north'), (2, 'south')",
+            "INSERT INTO eager_profiles VALUES (1, 'alice', 'north-profile'), (2, 'alice', 'south-profile')",
+            "INSERT INTO eager_member_records VALUES (10, 'alice', 1, NULL), (20, 'alice', 2, NULL), (30, 'base-only', 1, NULL)",
+            "INSERT INTO eager_members VALUES (10, 1), (20, 2)",
+            "INSERT INTO eager_notes VALUES (101, 1, 'alice', 'first'), (102, 1, 'alice', 'second'), (201, 2, 'alice', 'south')",
+            "INSERT INTO eager_directory VALUES (1, 1, 'alice', 2, 'alice'), (2, 2, 'alice', NULL, NULL), (3, 1, 'missing', NULL, NULL), (4, 1, 'base-only', NULL, NULL)",
+        ] {
+            unwrap_outcome(connection.execute(&cx, statement, &[]).await);
+        }
+
+        // Each natural key spans both inherited tables. Repeated target roles
+        // and their descendants must use the correct independent base aliases.
+        for paginated in [false, true] {
+            let mut query = sqlmodel::select!(Directory)
+                .eager(
+                    EagerLoader::new()
+                        .include_nested("member.team")
+                        .include_nested("member.profile")
+                        .include_nested("member.profile_reversed")
+                        .include_nested("member.notes")
+                        .include_nested("second.team")
+                        .include_nested("second.profile")
+                        .include_nested("second.notes"),
+                )
+                .order_by(OrderBy::asc(Expr::qualified(Directory::TABLE_NAME, "id")));
+            if paginated {
+                query = query.limit(4);
+            }
+            let rows = unwrap_outcome(query.all_eager(&cx, &connection).await);
+            assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
+            let first = rows[0].member.get().unwrap();
+            let second = rows[0].second.get().unwrap();
+            assert_eq!((first.id, first.record.id, first.tenant_id), (10, 10, 1));
+            assert_eq!(first.record.code, "alice");
+            assert_eq!(first.team.get().unwrap().name, "north");
+            assert_eq!(first.team.fk(), Some(&Value::BigInt(1)));
+            assert_eq!(first.profile.get().unwrap().label, "north-profile");
+            assert_eq!(first.profile_reversed.get().unwrap().label, "north-profile");
+            assert_eq!(first.profile.fk(), Some(&Value::Array(vec![
+                Value::BigInt(1), Value::Text("alice".into()),
+            ])));
+            assert_eq!(first.profile_reversed.fk(), Some(&Value::Array(vec![
+                Value::Text("alice".into()), Value::BigInt(1),
+            ])));
+            assert!(first.optional_profile.fk().is_none());
+            assert_eq!(second.id, 20);
+            assert_eq!(second.team.get().unwrap().name, "south");
+            assert_eq!(second.team.fk(), Some(&Value::BigInt(2)));
+            assert_eq!(second.profile.get().unwrap().label, "south-profile");
+            let mut notes = first.notes.iter().map(|note| note.id).collect::<Vec<_>>();
+            notes.sort_unstable();
+            assert_eq!(notes, [101, 102]);
+            assert_eq!(second.notes.iter().map(|note| note.id).collect::<Vec<_>>(), [201]);
+            assert_eq!(rows[1].member.get().unwrap().id, 20);
+            for row in &rows[2..] {
+                assert!(row.member.is_loaded() && row.member.get().is_none());
+            }
+            for row in &rows[1..] {
+                assert!(row.second.is_loaded() && row.second.get().is_none());
+            }
+        }
+
+        // A root joined model's base must be in scope before a relationship ON
+        // clause references it. Qualification by one note must retain both notes.
+        let all_members = unwrap_outcome(
+            sqlmodel::select!(Member)
+                .eager(EagerLoader::new().include("team").include("profile").include("profile_reversed").include("notes"))
+                .order_by(OrderBy::asc(Expr::qualified(Member::TABLE_NAME, "id")))
+                .all_eager(&cx, &connection)
+                .await,
+        );
+        assert_eq!(all_members.len(), 2);
+        assert_eq!(all_members[0].team.get().unwrap().id, 1);
+        assert_eq!(all_members[0].notes.len(), 2);
+        for paginated in [false, true] {
+            let query = sqlmodel::select!(Member)
+                .eager(EagerLoader::new().include("team").include("notes"));
+            let notes = query.eager_alias("notes").unwrap();
+            let mut query = query.filter(Expr::qualified(notes, "detail").eq("first"));
+            if paginated {
+                query = query.limit(1);
+            }
+            let members = unwrap_outcome(query.all_eager(&cx, &connection).await);
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].id, 10);
+            assert_eq!(members[0].team.get().unwrap().id, 1);
+            let mut notes = members[0].notes.iter().map(|note| note.id).collect::<Vec<_>>();
+            notes.sort_unstable();
+            assert_eq!(notes, [101, 102]);
+        }
+
+        // The collection's remote foreign key is stored in the target base.
+        // The base-only row must not become a partially hydrated child object.
+        let teams = unwrap_outcome(
+            sqlmodel::select!(Team)
+                .eager(EagerLoader::new().include_nested("members.notes"))
+                .order_by(OrderBy::asc(Expr::qualified(Team::TABLE_NAME, "id")))
+                .limit(2)
+                .all_eager(&cx, &connection)
+                .await,
+        );
+        assert_eq!(teams.len(), 2);
+        assert_eq!(teams[0].members.iter().map(|member| member.id).collect::<Vec<_>>(), [10]);
+        assert_eq!(teams[1].members.iter().map(|member| member.id).collect::<Vec<_>>(), [20]);
+        assert_eq!(teams[0].members.iter().next().unwrap().notes.len(), 2);
+
+        // Reset must preserve the inherited lookup, including reversed mixed
+        // tuples and a NULL inherited component. Load through the real Session.
+        let mut member = all_members[0].clone();
+        member.team.reset();
+        member.profile.reset();
+        member.profile_reversed.reset();
+        member.optional_profile.reset();
+        let mut session = Session::new(connection);
+        assert_eq!(unwrap_outcome(member.team.load(&cx, &mut session).await).unwrap().id, 1);
+        assert_eq!(unwrap_outcome(member.profile.load(&cx, &mut session).await).unwrap().label, "north-profile");
+        assert_eq!(unwrap_outcome(member.profile_reversed.load(&cx, &mut session).await).unwrap().label, "north-profile");
+        assert!(unwrap_outcome(member.optional_profile.load(&cx, &mut session).await).is_none());
+
+        let ambiguous = sqlmodel_core::Row::new(
+            ["id", "code", "eager_member_records__id", "eager_member_records__code", "eager_member_records__team_id", "eager_member_records__optional_code"]
+                .into_iter().map(String::from).collect(),
+            vec![Value::BigInt(10), Value::Text("child-code".into()), Value::BigInt(10), Value::Text("base-code".into()), Value::BigInt(1), Value::Null],
+        );
+        let error = AmbiguousMember::from_row(&ambiguous).unwrap_err();
+        assert!(error.to_string().contains("ambiguous joined relationship key column"), "{error}");
+    });
+}
+
+#[test]
 fn sqlite_joined_inheritance_select_hydrates_parent_and_polymorphic_base() {
     let _guard = TRACING_TEST_LOCK
         .lock()

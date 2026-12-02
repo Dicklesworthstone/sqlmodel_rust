@@ -2,7 +2,7 @@
 
 use crate::clause::{Limit, Offset, OrderBy, Where, append_pagination};
 use crate::eager::{
-    EagerJoinAliases, EagerLoader, IncludePath, build_aliased_column_parts,
+    EagerJoinAliases, EagerJoinBase, EagerLoader, IncludePath, build_aliased_column_parts,
     build_aliased_join_clause, build_prefixed_column_parts, related_primary_key,
 };
 use crate::expr::{Dialect, Expr};
@@ -115,6 +115,16 @@ struct JoinedEagerBase {
     table: &'static str,
     fields: &'static [sqlmodel_core::FieldInfo],
     alias: String,
+}
+
+impl JoinedEagerBase {
+    fn join_source(&self) -> EagerJoinBase<'_> {
+        EagerJoinBase {
+            table: self.table,
+            alias: Some(&self.alias),
+            fields: self.fields,
+        }
+    }
 }
 
 impl EagerJoinInfo {
@@ -813,6 +823,24 @@ impl<M: Model> Select<M> {
         params: &mut Vec<Value>,
     ) -> sqlmodel_core::Result<String> {
         let mut sql = format!(" FROM {}", dialect.quote_table(M::TABLE_NAME));
+        // Relationships declared by a joined child may use keys stored in its
+        // base. Bring that base into scope before any dependent LEFT JOIN.
+        let joins = if joined_inheritance_parent::<M>().is_some() {
+            if M::PRIMARY_KEY.is_empty() {
+                return Err(sqlmodel_core::Error::Custom(
+                    "joined eager loading requires a primary key for the base join".to_string(),
+                ));
+            }
+            let (base, rest) = joins.split_first().ok_or_else(|| {
+                sqlmodel_core::Error::Custom(
+                    "joined eager loading is missing its base join".to_string(),
+                )
+            })?;
+            sql.push_str(&base.build_with_dialect(dialect, params, 0));
+            rest
+        } else {
+            joins
+        };
         Self::append_eager_joins(&mut sql, dialect, plan, params)?;
         self.append_relational_clauses(&mut sql, dialect, joins, where_clause, params);
         Ok(sql)
@@ -855,17 +883,33 @@ impl<M: Model> Select<M> {
         params: &mut Vec<Value>,
     ) -> sqlmodel_core::Result<()> {
         for node in plan {
-            let (parent_table, parent_key, parent_alias) = match node.parent {
-                Some(index) => {
-                    let parent = &plan[index];
-                    (
-                        parent.relationship.related_table,
-                        parent.related_pk.as_slice(),
-                        parent.alias.as_deref(),
-                    )
-                }
-                None => (M::TABLE_NAME, M::PRIMARY_KEY, None),
-            };
+            let (parent_table, parent_key, parent_alias, parent_fields, parent_base) =
+                match node.parent {
+                    Some(index) => {
+                        let parent = &plan[index];
+                        (
+                            parent.relationship.related_table,
+                            parent.related_pk.as_slice(),
+                            parent.alias.as_deref(),
+                            (parent.relationship.related_fields_fn)(),
+                            parent
+                                .joined_base
+                                .as_ref()
+                                .map(JoinedEagerBase::join_source),
+                        )
+                    }
+                    None => (
+                        M::TABLE_NAME,
+                        M::PRIMARY_KEY,
+                        None,
+                        M::fields(),
+                        joined_inheritance_parent::<M>().map(|(table, fields)| EagerJoinBase {
+                            table,
+                            alias: None,
+                            fields: fields(),
+                        }),
+                    ),
+                };
             let (join_sql, join_params) = build_aliased_join_clause(
                 dialect,
                 parent_table,
@@ -875,10 +919,9 @@ impl<M: Model> Select<M> {
                     parent: parent_alias,
                     related: node.alias.as_deref(),
                     link: node.link_alias.as_deref(),
-                    joined_base: node
-                        .joined_base
-                        .as_ref()
-                        .map(|base| (base.table, base.alias.as_str())),
+                    parent_fields,
+                    parent_base,
+                    joined_base: node.joined_base.as_ref().map(JoinedEagerBase::join_source),
                 },
             )?;
             sql.push_str(&join_sql);
@@ -1131,10 +1174,10 @@ impl<M: Model> Select<M> {
                 dialect.quote_table(M::TABLE_NAME),
                 dialect.quote_identifier(&page_alias)
             ));
-            Self::append_eager_joins(&mut sql, dialect, &join_info, &mut params)?;
             if let Some(join) = joined_inheritance_join::<M>() {
                 sql.push_str(&join.build_with_dialect(dialect, &mut params, 0));
             }
+            Self::append_eager_joins(&mut sql, dialect, &join_info, &mut params)?;
             if self.has_eager_pagination() || !self.order_by.is_empty() {
                 sql.push_str(" ORDER BY ");
                 sql.push_str(&order);
@@ -3000,6 +3043,13 @@ mod tests {
     impl Model for JoinedChild {
         const TABLE_NAME: &'static str = "employees";
         const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        const RELATIONSHIPS: &'static [RelationshipInfo] =
+            &[
+                RelationshipInfo::new("named_team", "teams", RelationshipKind::ManyToOne)
+                    .related_model::<EagerTeam>()
+                    .local_key("name")
+                    .remote_key("name"),
+            ];
 
         fn fields() -> &'static [FieldInfo] {
             static FIELDS: &[FieldInfo] = &[
@@ -3918,6 +3968,56 @@ mod tests {
                 base_aliases.insert(&base.alias);
             }
             assert_eq!(base_aliases.len(), 2);
+        }
+    }
+
+    #[test]
+    fn eager_inherited_local_keys_keep_bases_in_scope_at_every_depth() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let q = |name: &str| dialect.quote_identifier(name);
+            for paginated in [false, true] {
+                let mut root =
+                    Select::<JoinedChild>::new().eager(EagerLoader::new().include("named_team"));
+                let mut nested = Select::<EagerEmployee>::new()
+                    .eager(EagerLoader::new().include_nested("joined_child.named_team"));
+                if paginated {
+                    root = root.limit(1);
+                    nested = nested.limit(1);
+                }
+                let (sql, params, _) = root.build_eager_with_dialect(dialect).unwrap();
+                assert!(params.is_empty());
+                let base_join = format!("INNER JOIN {} ON", q("persons"));
+                let team_join = format!(
+                    "LEFT JOIN {} ON {}.{} = {}.{}",
+                    q("teams"),
+                    q("persons"),
+                    q("name"),
+                    q("teams"),
+                    q("name"),
+                );
+                assert!(sql.contains(&team_join), "{sql}");
+                assert!(
+                    sql.find(&base_join).unwrap() < sql.find(&team_join).unwrap(),
+                    "{sql}"
+                );
+                if paginated {
+                    // The root base also precedes the outer hydration join.
+                    assert!(
+                        sql.rfind(&base_join).unwrap() < sql.rfind(&team_join).unwrap(),
+                        "{sql}"
+                    );
+                }
+
+                let base = nested.eager_base_alias("joined_child").unwrap();
+                let team = nested.eager_alias("joined_child.named_team").unwrap();
+                let (sql, _, _) = nested.build_eager_with_dialect(dialect).unwrap();
+                let predicate = format!("{}.{} = {}.{}", q(&base), q("name"), q(&team), q("name"),);
+                assert_eq!(
+                    sql.matches(&predicate).count(),
+                    if paginated { 2 } else { 1 },
+                    "{sql}"
+                );
+            }
         }
     }
 
