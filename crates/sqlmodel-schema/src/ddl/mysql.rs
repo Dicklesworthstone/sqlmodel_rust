@@ -34,6 +34,9 @@ impl DdlGenerator for MysqlDdlGenerator {
                 SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => {
                     vec![super::UNSUPPORTED_SQLITE_GENERATED_KEY.to_owned()]
                 }
+                SchemaOperation::UnsupportedPostgresColumn { .. } => {
+                    vec![super::UNSUPPORTED_POSTGRES_COLUMN.to_owned()]
+                }
                 SchemaOperation::UnsupportedTableIdentity { .. } => {
                     vec![super::UNSUPPORTED_TABLE_IDENTITY.to_owned()]
                 }
@@ -284,6 +287,7 @@ mod tests {
             sqlite_collation: None,
             sqlite_generated: None,
             mysql: None,
+            postgres: None,
             nullable,
             default: None,
             primary_key: false,

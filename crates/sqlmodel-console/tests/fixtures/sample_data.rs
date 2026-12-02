@@ -23,6 +23,7 @@ fn col(
         sqlite_collation: None,
         sqlite_generated: None,
         mysql: None,
+        postgres: None,
         nullable,
         default: default.map(String::from),
         primary_key: pk,

@@ -38,6 +38,138 @@ fn compact_sql_fragment(input: &str) -> String {
         .to_ascii_lowercase()
 }
 
+#[test]
+#[ignore = "requires SQLMODEL_TEST_POSTGRES_URL (run with -- --ignored)"]
+fn postgres_native_column_roundtrip_preserves_generation_identity_types_and_collation() {
+    use sqlmodel_schema::diff::{SchemaOperation, schema_diff};
+    use sqlmodel_schema::{DatabaseSchema, Migration, MigrationRunner, generator_for_dialect};
+
+    let cfg = common::require_postgres_integration_config();
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = unwrap_outcome(SharedPgConnection::connect(&cx, cfg).await);
+        let schema = test_table_name("native_columns");
+        let table = format!("{schema}.items");
+        let copy = format!("{schema}.copy");
+        for sql in [
+            format!("CREATE SCHEMA \"{schema}\""),
+            format!("SET search_path TO \"{schema}\", pg_catalog"),
+            format!("CREATE TYPE \"{schema}\".\"Mood.Type\" AS ENUM ('Ready','ready')"),
+            format!("CREATE DOMAIN \"{schema}\".\"Money.Domain\" AS numeric(12,3) CHECK (VALUE >= 0)"),
+            format!("CREATE DOMAIN \"{schema}\".\"Label.Domain\" AS text COLLATE \"C\""),
+            format!("CREATE TABLE {table} (
+                id bigint GENERATED ALWAYS AS IDENTITY (START WITH 41 INCREMENT BY 7 MINVALUE 3 MAXVALUE 1000 CACHE 9 NO CYCLE) PRIMARY KEY,
+                qty integer NOT NULL DEFAULT 3,
+                label varchar(12) COLLATE \"C\" NOT NULL,
+                domain_label \"Label.Domain\",
+                amount \"Money.Domain\",
+                mood \"Mood.Type\",
+                moods \"Mood.Type\"[],
+                observed timestamp(3) with time zone,
+                span interval day to second(4),
+                doubled integer GENERATED ALWAYS AS (qty * 2) STORED
+            )"),
+        ] {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        let inspector = Introspector::new(Dialect::Postgres);
+        let original = unwrap_outcome(inspector.table_info(&cx, &conn, &table).await);
+        assert_eq!(original.column("amount").unwrap().sql_type,
+            format!("\"{schema}\".\"Money.Domain\""));
+        assert_eq!(original.column("mood").unwrap().sql_type,
+            format!("\"{schema}\".\"Mood.Type\""));
+        assert_eq!(original.column("moods").unwrap().sql_type,
+            format!("\"{schema}\".\"Mood.Type\"[]"));
+        assert_eq!(original.column("domain_label").unwrap().postgres.as_ref().unwrap().collation,
+            original.column("label").unwrap().postgres.as_ref().unwrap().collation);
+        assert_eq!(original.column("observed").unwrap().sql_type, "timestamp(3) with time zone");
+        assert_eq!(original.column("span").unwrap().sql_type, "interval day to second(4)");
+        let identity = original.column("id").unwrap().postgres.as_ref().unwrap().identity.as_ref().unwrap();
+        assert!(identity.always);
+        assert_eq!((identity.start, identity.increment, identity.minimum, identity.maximum, identity.cache), (41, 7, 3, 1000, 9));
+        assert!(!identity.cycle);
+        assert!(original.column("doubled").unwrap().is_generated(Dialect::Postgres));
+        assert!(original.column("doubled").unwrap().default.is_none());
+
+        // Replay under a different search_path: domain/enum names must retain
+        // their original namespace, including array element types. Opaque
+        // default/generated expressions with custom object references still
+        // require their original search_path; this fixture uses no such refs.
+        unwrap_outcome(conn.execute(&cx, "SET search_path TO public, pg_catalog", &[]).await);
+        let ddl = generator_for_dialect(Dialect::Postgres);
+        let mut cloned = original.clone();
+        cloned.name.clone_from(&copy);
+        // The original PK's catalog index is not an independent CREATE INDEX.
+        for sql in ddl.generate(&SchemaOperation::CreateTable(cloned)) {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        let copied = unwrap_outcome(inspector.table_info(&cx, &conn, &copy).await);
+        for name in ["id", "qty", "label", "domain_label", "amount", "mood", "moods", "observed", "span", "doubled"] {
+            assert_eq!(copied.column(name).unwrap().sql_type, original.column(name).unwrap().sql_type, "{name}");
+            assert_eq!(copied.column(name).unwrap().postgres, original.column(name).unwrap().postgres, "{name}");
+            assert_eq!(copied.column(name).unwrap().default, original.column(name).unwrap().default, "{name}");
+        }
+
+        let mut current = DatabaseSchema::new(Dialect::Postgres);
+        current.default_namespace = Some(schema.clone());
+        current.tables.insert(table.clone(), original.clone());
+        let mut expected = current.clone();
+        let target = expected.tables.get_mut(&table).unwrap();
+        target.columns.retain(|column| !column.is_generated(Dialect::Postgres));
+        for column in &mut target.columns {
+            column.postgres = None;
+            if matches!(column.name.as_str(), "label" | "domain_label") { column.sql_type = "text".into(); }
+        }
+        let changes = schema_diff(&current, &expected);
+        assert_eq!(changes.operations.len(), 2, "{:?}", changes.operations);
+        assert!(changes.operations.iter().all(|operation| matches!(operation, SchemaOperation::AlterColumnType { .. })), "{:?}", changes.operations);
+        let mut migration = Migration::from_operations(&changes.operations, &*ddl, "preserve native columns");
+        migration.id = "0001_native_columns".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(format!("{schema}.history"));
+
+        for step in 0_i64..3 {
+            if step == 1 { unwrap_outcome(runner.migrate(&cx, &conn).await); }
+            if step == 2 { unwrap_outcome(runner.rollback(&cx, &conn).await); }
+            let row = unwrap_outcome(conn.query(&cx,
+                &format!("INSERT INTO {table}(qty,label) VALUES ($1,'value') RETURNING id,doubled"),
+                &[(step + 3).into()],
+            ).await);
+            assert_eq!(row[0].get_named::<i64>("id").unwrap(), 41 + step * 7);
+            assert_eq!(row[0].get_named::<i64>("doubled").unwrap(), (step + 3) * 2);
+            let live = unwrap_outcome(inspector.table_info(&cx, &conn, &table).await);
+            for name in ["id", "label", "domain_label", "doubled"] {
+                assert_eq!(live.column(name).unwrap().postgres, original.column(name).unwrap().postgres);
+            }
+        }
+        assert!(matches!(conn.execute(&cx,
+            &format!("INSERT INTO {copy}(id,qty,label) VALUES (500,1,'explicit')"), &[],
+        ).await, Outcome::Err(_)), "ALWAYS policy was lost");
+        let rows = unwrap_outcome(conn.query(&cx,
+            &format!("INSERT INTO {copy}(qty,label) VALUES (5,'copy') RETURNING id,doubled"), &[],
+        ).await);
+        assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 41);
+        assert_eq!(rows[0].get_named::<i64>("doubled").unwrap(), 10);
+
+        // Explicitly changing native generation is never silently ignored or
+        // partially applied before the runner notices the unsupported change.
+        let mut changed_policy = current.clone();
+        changed_policy.tables.get_mut(&table).unwrap().columns.iter_mut()
+            .find(|column| column.name == "doubled").unwrap().postgres.as_mut().unwrap()
+            .generated.as_mut().unwrap().expression = "qty * 3".into();
+        let changes = schema_diff(&current, &changed_policy);
+        let script = ddl.generate_all(&changes.operations).join(";\n");
+        let refusal = Migration::new("0002_refuse", "refuse policy change",
+            format!("INSERT INTO {table}(qty,label) VALUES (99,'must not run');\n{script};"), "");
+        let refusal_runner = MigrationRunner::new(vec![refusal]).table_name(format!("{schema}.refusal_history"));
+        assert!(matches!(refusal_runner.migrate(&cx, &conn).await, Outcome::Err(_)));
+        let rows = unwrap_outcome(conn.query(&cx, &format!("SELECT COUNT(*) AS n FROM {table}"), &[]).await);
+        assert_eq!(rows[0].get_named::<i64>("n").unwrap(), 3);
+        unwrap_outcome(conn.execute(&cx, "RESET search_path", &[]).await);
+        unwrap_outcome(conn.execute(&cx, &format!("DROP SCHEMA \"{schema}\" CASCADE"), &[]).await);
+    });
+}
+
 fn unique_suffix() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1251,11 +1383,13 @@ fn postgres_parameterized_queries_are_prepared_once_and_cached() {
             unwrap_outcome(conn.query(&cx, "SELECT $1::int", &[Value::Int(1)]).await);
             conn.clear_statement_cache(&cx).await;
             assert_eq!(conn.statement_cache_len(&cx).await, 0);
-            assert_eq!(count_sqlmodel_stmts().await, 1, "only explicit handle remains");
+            assert_eq!(
+                count_sqlmodel_stmts().await,
+                1,
+                "only explicit handle remains"
+            );
         }
-        let rows = unwrap_outcome(
-            conn.query_prepared(&cx, &explicit, &[Value::Int(41)]).await,
-        );
+        let rows = unwrap_outcome(conn.query_prepared(&cx, &explicit, &[Value::Int(41)]).await);
         assert_eq!(rows[0].get_as::<i32>(0).unwrap(), 42);
 
         // A successful Parse still allocates a name when execution fails.
@@ -1264,7 +1398,11 @@ fn postgres_parameterized_queries_are_prepared_once_and_cached() {
                 conn.query(&cx, "SELECT 1 / $1::int", &[Value::Int(0)]).await,
                 Outcome::Err(Error::Query(error)) if error.sqlstate.as_deref() == Some("22012")
             ));
-            assert_eq!(count_sqlmodel_stmts().await, 1, "failed queries must release their names");
+            assert_eq!(
+                count_sqlmodel_stmts().await,
+                1,
+                "failed queries must release their names"
+            );
         }
 
         // Cleanup must also work while a failed transaction awaits ROLLBACK.

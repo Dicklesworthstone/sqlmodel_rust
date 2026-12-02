@@ -52,6 +52,9 @@ impl DdlGenerator for PostgresDdlGenerator {
 
     fn generate(&self, op: &SchemaOperation) -> Vec<String> {
         tracing::debug!(dialect = "postgres", op = ?op, "Generating DDL");
+        if !super::postgres_column_operation_is_supported(op) {
+            return vec![super::UNSUPPORTED_POSTGRES_COLUMN.to_owned()];
+        }
         if !super::unique_operation_is_supported(op, Dialect::Postgres) {
             return vec![super::UNSUPPORTED_UNIQUE_DEFINITION.to_owned()];
         }
@@ -64,6 +67,9 @@ impl DdlGenerator for PostgresDdlGenerator {
             } => super::alter_check_constraints(table_info, remove, add, Dialect::Postgres),
             SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => {
                 vec![super::UNSUPPORTED_SQLITE_GENERATED_KEY.to_owned()]
+            }
+            SchemaOperation::UnsupportedPostgresColumn { .. } => {
+                vec![super::UNSUPPORTED_POSTGRES_COLUMN.to_owned()]
             }
             SchemaOperation::UnsupportedTableIdentity { .. } => {
                 vec![super::UNSUPPORTED_TABLE_IDENTITY.to_owned()]
@@ -115,15 +121,30 @@ impl DdlGenerator for PostgresDdlGenerator {
                 table,
                 column,
                 to_type,
+                table_info,
                 ..
             } => {
                 // PostgreSQL uses ALTER COLUMN ... TYPE
                 // USING clause may be needed for type conversion
+                // Omitting COLLATE resets a column override to the new type's
+                // default. Retain it in both the forward and inverse operation.
+                let collation = table_info
+                    .as_ref()
+                    .and_then(|table| table.column(column))
+                    .and_then(|column| column.postgres.as_ref())
+                    .and_then(|native| native.collation.as_ref())
+                    .map_or_else(String::new, |name| {
+                        format!(
+                            " COLLATE {}",
+                            quote_table_reference(name, Dialect::Postgres)
+                        )
+                    });
                 vec![format!(
-                    "ALTER TABLE {} ALTER COLUMN {} TYPE {}",
+                    "ALTER TABLE {} ALTER COLUMN {} TYPE {}{}",
                     quote_table_reference(table, Dialect::Postgres),
                     quote_identifier(column, Dialect::Postgres),
-                    to_type
+                    to_type,
+                    collation
                 )]
             }
             SchemaOperation::AlterColumnNullable {
@@ -359,7 +380,8 @@ mod tests {
     use super::*;
     use crate::diff::SchemaOperation;
     use crate::introspect::{
-        ColumnInfo, ForeignKeyInfo, IndexInfo, ParsedSqlType, TableInfo, UniqueConstraintInfo,
+        ColumnInfo, ForeignKeyInfo, IndexInfo, ParsedSqlType, PostgresColumnInfo,
+        PostgresGeneratedColumn, PostgresIdentityInfo, TableInfo, UniqueConstraintInfo,
     };
 
     fn make_column(name: &str, sql_type: &str, nullable: bool) -> ColumnInfo {
@@ -370,6 +392,7 @@ mod tests {
             sqlite_collation: None,
             sqlite_generated: None,
             mysql: None,
+            postgres: None,
             nullable,
             default: None,
             primary_key: false,
@@ -392,6 +415,378 @@ mod tests {
             sqlite_strict: false,
             sqlite_without_rowid: false,
             sqlite_inline_desc_pk: None,
+        }
+    }
+
+    fn generated_column(stored: bool) -> ColumnInfo {
+        let mut column = make_column("normalized_name", "TEXT", false);
+        column.postgres = Some(PostgresColumnInfo {
+            collation: Some(r#"app."Case.Sensitive""#.to_owned()),
+            generated: Some(PostgresGeneratedColumn {
+                expression: r#"lower("display_name")"#.to_owned(),
+                stored,
+            }),
+            identity: None,
+        });
+        column
+    }
+
+    fn identity_column(always: bool, descending: bool) -> ColumnInfo {
+        let mut column = make_column("number", "BIGINT", false);
+        column.auto_increment = true;
+        column.postgres = Some(PostgresColumnInfo {
+            identity: Some(PostgresIdentityInfo {
+                always,
+                start: if descending { -12 } else { 12 },
+                increment: if descending { -3 } else { 3 },
+                minimum: if descending { -900 } else { -90 },
+                maximum: if descending { -3 } else { 900 },
+                cache: 17,
+                cycle: !descending,
+            }),
+            ..PostgresColumnInfo::default()
+        });
+        column
+    }
+
+    fn assert_column_plan_refused(label: &str, operation: SchemaOperation) {
+        let ddl = PostgresDdlGenerator;
+        let refusal = vec![crate::ddl::UNSUPPORTED_POSTGRES_COLUMN.to_owned()];
+        assert_eq!(ddl.generate(&operation), refusal, "{label}");
+        let earlier = SchemaOperation::CreateTable(make_table(
+            "must_not_run",
+            vec![make_column("id", "INTEGER", false)],
+            vec!["id"],
+        ));
+        assert_eq!(
+            ddl.generate_all(&[earlier, operation]),
+            refusal,
+            "{label}: no earlier DDL may escape a refused plan"
+        );
+    }
+
+    #[test]
+    fn generated_column_create_and_add_preserve_expression_storage_and_collation() {
+        let ddl = PostgresDdlGenerator;
+        for stored in [true, false] {
+            let column = generated_column(stored);
+            let mode = if stored { "STORED" } else { "VIRTUAL" };
+            let expected = format!(
+                r#""normalized_name" TEXT COLLATE "app"."Case.Sensitive" GENERATED ALWAYS AS (lower("display_name")) {mode} NOT NULL"#
+            );
+            let table = make_table(
+                "app.records",
+                vec![make_column("display_name", "TEXT", false), column.clone()],
+                vec![],
+            );
+            let created = ddl.generate(&SchemaOperation::CreateTable(table));
+            assert_eq!(created.len(), 1);
+            assert!(
+                created[0].contains(&expected),
+                "generated {mode} definition: {}",
+                created[0]
+            );
+            assert_eq!(
+                ddl.generate(&SchemaOperation::AddColumn {
+                    table: "app.records".to_owned(),
+                    column,
+                }),
+                vec![format!(
+                    r#"ALTER TABLE "app"."records" ADD COLUMN {expected}"#
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn identity_create_and_add_preserve_policy_and_every_sequence_option() {
+        let ddl = PostgresDdlGenerator;
+        for always in [true, false] {
+            for descending in [true, false] {
+                let column = identity_column(always, descending);
+                let policy = if always { "ALWAYS" } else { "BY DEFAULT" };
+                let options = if descending {
+                    "START WITH -12 INCREMENT BY -3 MINVALUE -900 MAXVALUE -3 CACHE 17 NO CYCLE"
+                } else {
+                    "START WITH 12 INCREMENT BY 3 MINVALUE -90 MAXVALUE 900 CACHE 17 CYCLE"
+                };
+                let expected = format!(
+                    r#""number" BIGINT NOT NULL GENERATED {policy} AS IDENTITY ({options})"#
+                );
+                let created = ddl.generate(&SchemaOperation::CreateTable(make_table(
+                    "app.records",
+                    vec![column.clone()],
+                    vec!["number"],
+                )));
+                assert_eq!(created.len(), 1);
+                assert!(
+                    created[0].contains(&expected),
+                    "identity definition: {}",
+                    created[0]
+                );
+                assert_eq!(
+                    ddl.generate(&SchemaOperation::AddColumn {
+                        table: "app.records".to_owned(),
+                        column,
+                    }),
+                    vec![format!(
+                        r#"ALTER TABLE "app"."records" ADD COLUMN {expected}"#
+                    )]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn contradictory_generated_and_identity_definitions_refuse_the_complete_plan() {
+        let generated = generated_column(true);
+        let identity = identity_column(true, false);
+        let sequence = identity
+            .postgres
+            .as_ref()
+            .unwrap()
+            .identity
+            .as_ref()
+            .unwrap()
+            .clone();
+        let mut invalid = Vec::new();
+
+        let mut column = generated.clone();
+        column.default = Some("'override'".to_owned());
+        invalid.push(("generated column with ordinary default", column));
+        let mut column = generated.clone();
+        column.auto_increment = true;
+        invalid.push(("generated column with auto increment", column));
+        let mut column = generated.clone();
+        column.postgres.as_mut().unwrap().identity = Some(sequence.clone());
+        invalid.push(("generated column with identity", column));
+        for expression in ["", "  ", "lower(\0)"] {
+            let mut column = generated.clone();
+            column
+                .postgres
+                .as_mut()
+                .unwrap()
+                .generated
+                .as_mut()
+                .unwrap()
+                .expression = expression.to_owned();
+            invalid.push(("invalid generated expression", column));
+        }
+        let mut column = identity.clone();
+        column.default = Some("99".to_owned());
+        invalid.push(("identity column with ordinary default", column));
+        let mut column = identity.clone();
+        column.nullable = true;
+        invalid.push(("nullable identity column", column));
+        let mut column = identity.clone();
+        column.auto_increment = false;
+        invalid.push(("identity missing auto increment metadata", column));
+        let mut column = identity.clone();
+        column.sql_type = "BIGSERIAL".to_owned();
+        column.parsed_type = ParsedSqlType::parse(&column.sql_type);
+        invalid.push(("serial pseudo type with identity", column));
+
+        for (label, invalid_sequence) in [
+            (
+                "zero increment",
+                PostgresIdentityInfo {
+                    increment: 0,
+                    ..sequence.clone()
+                },
+            ),
+            (
+                "zero cache",
+                PostgresIdentityInfo {
+                    cache: 0,
+                    ..sequence.clone()
+                },
+            ),
+            (
+                "negative cache",
+                PostgresIdentityInfo {
+                    cache: -1,
+                    ..sequence.clone()
+                },
+            ),
+            (
+                "equal bounds",
+                PostgresIdentityInfo {
+                    minimum: 12,
+                    maximum: 12,
+                    ..sequence.clone()
+                },
+            ),
+            (
+                "inverted bounds",
+                PostgresIdentityInfo {
+                    minimum: 13,
+                    maximum: 12,
+                    ..sequence.clone()
+                },
+            ),
+            (
+                "start below minimum",
+                PostgresIdentityInfo {
+                    start: -91,
+                    ..sequence.clone()
+                },
+            ),
+            (
+                "start above maximum",
+                PostgresIdentityInfo {
+                    start: 901,
+                    ..sequence.clone()
+                },
+            ),
+        ] {
+            let mut column = identity.clone();
+            column.postgres.as_mut().unwrap().identity = Some(invalid_sequence);
+            invalid.push((label, column));
+        }
+
+        for (label, column) in invalid {
+            assert_column_plan_refused(
+                label,
+                SchemaOperation::CreateTable(make_table(
+                    "app.records",
+                    vec![column.clone()],
+                    vec![],
+                )),
+            );
+            assert_column_plan_refused(
+                label,
+                SchemaOperation::AddColumn {
+                    table: "app.records".to_owned(),
+                    column,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn native_generation_rejects_ordinary_default_changes_and_nullable_identity() {
+        for column in [
+            generated_column(true),
+            generated_column(false),
+            identity_column(true, false),
+        ] {
+            for to_default in [Some("1".to_owned()), None] {
+                assert_column_plan_refused(
+                    "ordinary SET/DROP DEFAULT on a generated or identity column",
+                    SchemaOperation::AlterColumnDefault {
+                        table: "app.records".to_owned(),
+                        column: column.name.clone(),
+                        from_default: None,
+                        to_default,
+                        table_info: Some(make_table("app.records", vec![column.clone()], vec![])),
+                    },
+                );
+            }
+        }
+        let identity = identity_column(false, true);
+        assert_column_plan_refused(
+            "identity cannot drop NOT NULL",
+            SchemaOperation::AlterColumnNullable {
+                table: "app.records".to_owned(),
+                column: identity,
+                from_nullable: false,
+                to_nullable: true,
+                table_info: None,
+            },
+        );
+    }
+
+    #[test]
+    fn type_change_and_rollback_keep_the_explicit_native_collation() {
+        let ddl = PostgresDdlGenerator;
+        let mut column = make_column("display_name", "TEXT", false);
+        column.postgres = Some(PostgresColumnInfo {
+            collation: Some(r#"app."Case.Sensitive""#.to_owned()),
+            ..PostgresColumnInfo::default()
+        });
+        let operation = SchemaOperation::AlterColumnType {
+            table: "app.records".to_owned(),
+            column: column.name.clone(),
+            from_type: "TEXT".to_owned(),
+            to_type: "VARCHAR(120)".to_owned(),
+            table_info: Some(make_table("app.records", vec![column], vec![])),
+        };
+        assert_eq!(
+            ddl.generate(&operation),
+            vec![
+                r#"ALTER TABLE "app"."records" ALTER COLUMN "display_name" TYPE VARCHAR(120) COLLATE "app"."Case.Sensitive""#
+            ]
+        );
+        assert_eq!(
+            ddl.generate_rollback(&[operation]),
+            vec![
+                r#"ALTER TABLE "app"."records" ALTER COLUMN "display_name" TYPE TEXT COLLATE "app"."Case.Sensitive""#
+            ]
+        );
+    }
+
+    #[test]
+    fn identity_type_and_sequence_bounds_are_preflighted_for_create_add_and_alter() {
+        let identity = identity_column(true, false);
+        let mut invalid = Vec::new();
+        for sql_type in ["TEXT", "NUMERIC(20,0)", "BIGINT[]"] {
+            let mut column = identity.clone();
+            column.sql_type = sql_type.to_owned();
+            column.parsed_type = ParsedSqlType::parse(sql_type);
+            invalid.push(column);
+        }
+        for (sql_type, minimum, maximum) in [
+            ("SMALLINT", i64::from(i16::MIN) - 1, 100),
+            ("SMALLINT", -100, i64::from(i16::MAX) + 1),
+            ("INTEGER", i64::from(i32::MIN) - 1, 100),
+            ("INTEGER", -100, i64::from(i32::MAX) + 1),
+        ] {
+            let mut column = identity.clone();
+            column.sql_type = sql_type.to_owned();
+            column.parsed_type = ParsedSqlType::parse(sql_type);
+            let sequence = column.postgres.as_mut().unwrap().identity.as_mut().unwrap();
+            sequence.minimum = minimum;
+            sequence.maximum = maximum;
+            invalid.push(column);
+        }
+        for column in invalid {
+            assert_column_plan_refused(
+                "identity type or sequence bounds cannot be represented",
+                SchemaOperation::CreateTable(make_table(
+                    "app.records",
+                    vec![column.clone()],
+                    vec![],
+                )),
+            );
+            assert_column_plan_refused(
+                "identity type or sequence bounds cannot be represented",
+                SchemaOperation::AddColumn {
+                    table: "app.records".to_owned(),
+                    column,
+                },
+            );
+        }
+
+        let mut column = identity;
+        column
+            .postgres
+            .as_mut()
+            .unwrap()
+            .identity
+            .as_mut()
+            .unwrap()
+            .maximum = i64::from(i32::MAX) + 1;
+        for to_type in ["TEXT", "SMALLINT", "INTEGER"] {
+            assert_column_plan_refused(
+                "identity type changes validate the destination type and retained sequence bounds",
+                SchemaOperation::AlterColumnType {
+                    table: "app.records".to_owned(),
+                    column: column.name.clone(),
+                    from_type: "BIGINT".to_owned(),
+                    to_type: to_type.to_owned(),
+                    table_info: Some(make_table("app.records", vec![column.clone()], vec![])),
+                },
+            );
         }
     }
 

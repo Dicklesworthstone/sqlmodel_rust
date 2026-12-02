@@ -103,6 +103,45 @@ async fn check_drift(cx: &Cx, conn: &impl Connection) -> Outcome<(), Error> {
 
 ---
 
+## Preserving native PostgreSQL columns
+
+PostgreSQL introspection retains exact catalog type syntax, including numeric,
+timestamp, interval, and array modifiers. Custom types, domains, enums, and their
+array element types retain their schema-qualified names, even when they were
+visible through the connection's `search_path` during introspection.
+
+`ColumnInfo::postgres` contains the column's effective collation, generated
+expression and storage mode, and identity policy. Identity metadata preserves
+`ALWAYS` versus `BY DEFAULT` together with sequence start, increment, minimum,
+maximum, cache, and cycle settings. These are sequence **definition** settings;
+copying a table definition does not copy its sequence's current allocation state.
+Generated columns are emitted as generated expressions rather than ordinary
+defaults. Virtual generated columns require a PostgreSQL version that supports
+them.
+
+A portable model leaves `postgres` as `None`: existing native attributes survive
+ordinary renames and supported type changes, including collations inherited from
+a domain's type default. Computed database columns omitted from writable models
+are retained by the schema diff on PostgreSQL, MySQL, and SQLite. Use an explicit
+`DropColumn` operation when the intention is to remove one.
+
+An explicit change to native generation, identity, or collation metadata requires
+a hand-written migration. The generated plan refuses the change before any of its
+statements run, instead of reporting convergence or discarding the old policy.
+Contradictory generated/default/identity definitions, unsupported identity types
+or sequence bounds, and ordinary `SET DEFAULT` or `DROP DEFAULT` operations on
+generated or identity columns are likewise refused. Changing identity policy
+requires PostgreSQL's identity-specific DDL.
+
+Custom types and collations must already exist when their columns are recreated.
+Default and generated expressions retain PostgreSQL's catalog rendering; embedded
+function, sequence, or type references can depend on the original `search_path`.
+Keep that context when replaying such expressions, or write explicit migration
+expressions with qualified references. Type qualification alone does not relocate
+arbitrary SQL expressions or make incompatible type casts automatic.
+
+---
+
 ## Running Versioned Migrations (`MigrationRunner`)
 
 The `MigrationRunner` manages the execution of sequential migration files against a live database:

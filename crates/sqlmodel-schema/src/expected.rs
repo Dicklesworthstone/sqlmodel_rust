@@ -98,6 +98,7 @@ pub fn table_schema_from_fields(
             sqlite_collation: None,
             sqlite_generated: None,
             mysql: None,
+            postgres: None,
             // A primary-key column is NOT NULL by definition, whatever the Rust
             // field type says: `id: Option<i64>` is the idiomatic "assigned by
             // the database" key, not a nullable column.

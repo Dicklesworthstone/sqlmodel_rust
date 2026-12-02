@@ -342,6 +342,9 @@ pub struct ColumnInfo {
     /// Model-derived snapshots leave this unset, preserving the live column's
     /// attributes when changing its type, nullability, or default.
     pub mysql: Option<MysqlColumnInfo>,
+    /// Native PostgreSQL generation, identity and collation attributes.
+    /// Model-derived snapshots leave this unset to preserve the live definition.
+    pub postgres: Option<PostgresColumnInfo>,
     /// Whether the column is nullable
     pub nullable: bool,
     /// Default value expression
@@ -366,6 +369,59 @@ pub struct MysqlColumnInfo {
     pub generated: Option<String>,
     /// Invisible columns remain excluded from implicit projections/inserts.
     pub invisible: bool,
+}
+
+/// PostgreSQL attributes outside the portable column definition.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostgresColumnInfo {
+    /// Effective catalog collation, including its namespace and type defaults.
+    /// Retaining a domain's default preserves it when the column changes type.
+    /// `None` represents a column whose type is not collatable.
+    pub collation: Option<String>,
+    /// Database-computed expression and its storage mode.
+    pub generated: Option<PostgresGeneratedColumn>,
+    /// Identity generation policy and sequence definition (not its current value).
+    pub identity: Option<PostgresIdentityInfo>,
+}
+
+/// A PostgreSQL generated column. Virtual columns require PostgreSQL 18 or newer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostgresGeneratedColumn {
+    /// Catalog expression returned by `pg_get_expr`, without a surrounding clause.
+    pub expression: String,
+    /// `true` for STORED, `false` for VIRTUAL.
+    pub stored: bool,
+}
+
+/// Definition of the sequence owned by a PostgreSQL identity column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostgresIdentityInfo {
+    /// ALWAYS rejects explicit values unless the statement overrides the policy.
+    /// `false` selects BY DEFAULT.
+    pub always: bool,
+    pub start: i64,
+    pub increment: i64,
+    pub minimum: i64,
+    pub maximum: i64,
+    pub cache: i64,
+    pub cycle: bool,
+}
+
+impl ColumnInfo {
+    /// Whether the database computes this column instead of accepting values.
+    pub fn is_generated(&self, dialect: Dialect) -> bool {
+        match dialect {
+            Dialect::Sqlite => self.sqlite_generated.is_some(),
+            Dialect::Postgres => self
+                .postgres
+                .as_ref()
+                .is_some_and(|native| native.generated.is_some()),
+            Dialect::Mysql => self
+                .mysql
+                .as_ref()
+                .is_some_and(|native| native.generated.is_some()),
+        }
+    }
 }
 
 /// Information about a foreign key constraint.
@@ -876,6 +932,7 @@ impl Introspector {
                     sqlite_collation: None,
                     sqlite_generated,
                     mysql: None,
+                    postgres: None,
                     // Ordinary rowid tables permit NULL in non-alias primary
                     // keys unless explicitly forbidden. Fix up actual rowid
                     // aliases once the table definition is available.
@@ -906,23 +963,51 @@ impl Introspector {
         conn: &C,
         table_name: &str,
     ) -> Outcome<Vec<ColumnInfo>, Error> {
-        // Use a more comprehensive query to get full type info
+        // format_type preserves domains/enums, quoted type names, interval/time
+        // modifiers and array element modifiers which information_schema's
+        // generic data_type cannot reconstruct. Keep generation separate from
+        // DEFAULT: a generated expression is not an insert-time default.
         let sql = "SELECT
                        c.column_name,
-                       CASE WHEN c.data_type = 'ARRAY'
-                            THEN pg_catalog.format_type(a.atttypid, a.atttypmod)
-                            ELSE c.data_type END AS data_type,
-                       c.character_maximum_length,
-                       c.numeric_precision,
-                       c.numeric_scale,
+                       pg_catalog.format_type(a.atttypid, a.atttypmod) AS sql_type,
+                       COALESCE(etn.nspname, tn.nspname)::text AS type_schema,
+                       COALESCE(et.typname, ty.typname)::text AS type_name,
+                       pg_catalog.format_type(COALESCE(et.oid, ty.oid), NULL) AS type_display_name,
+                       (et.oid IS NOT NULL) AS type_is_array,
                        c.is_nullable,
                        c.column_default,
-                       c.is_identity,
+                       a.attgenerated::text AS generation_kind,
+                       CASE WHEN a.attgenerated <> ''
+                            THEN pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)
+                            ELSE NULL END AS generation_expression,
+                       a.attidentity::text AS identity_kind,
+                       seq.seqstart AS identity_start,
+                       seq.seqincrement AS identity_increment,
+                       seq.seqmin AS identity_minimum,
+                       seq.seqmax AS identity_maximum,
+                       seq.seqcache AS identity_cache,
+                       seq.seqcycle AS identity_cycle,
+                       cn.nspname::text AS collation_schema,
+                       co.collname::text AS collation_name,
                        COALESCE(d.description, '') as column_comment
                    FROM information_schema.columns c
                    JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema
                    JOIN pg_catalog.pg_class t ON t.relnamespace = n.oid AND t.relname = c.table_name
                    JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = c.ordinal_position
+                   JOIN pg_catalog.pg_type ty ON ty.oid = a.atttypid
+                   JOIN pg_catalog.pg_namespace tn ON tn.oid = ty.typnamespace
+                   LEFT JOIN pg_catalog.pg_type et ON et.oid = ty.typelem
+                       AND et.typarray = ty.oid AND ty.typstorage <> 'p'
+                   LEFT JOIN pg_catalog.pg_namespace etn ON etn.oid = et.typnamespace
+                   LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = t.oid AND ad.adnum = a.attnum
+                   LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
+                   LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace
+                   LEFT JOIN pg_catalog.pg_depend dep ON a.attidentity <> ''
+                       AND dep.refclassid = 'pg_catalog.pg_class'::regclass
+                       AND dep.refobjid = t.oid AND dep.refobjsubid = a.attnum
+                       AND dep.classid = 'pg_catalog.pg_class'::regclass
+                       AND dep.objsubid = 0 AND dep.deptype = 'i'
+                   LEFT JOIN pg_catalog.pg_sequence seq ON seq.seqrelid = dep.objid
                    LEFT JOIN pg_catalog.pg_description d ON d.classoid = 'pg_catalog.pg_class'::regclass
                        AND d.objoid = t.oid AND d.objsubid = a.attnum
                    WHERE c.table_name = $1 AND c.table_schema = COALESCE($2::text, current_schema()::text)
@@ -938,49 +1023,10 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let columns: Vec<ColumnInfo> = rows
-            .iter()
-            .filter_map(|row| {
-                let name = row.get_named::<String>("column_name").ok()?;
-                let data_type = row.get_named::<String>("data_type").ok()?;
-                let char_len = row.get_named::<i64>("character_maximum_length").ok();
-                let precision = row.get_named::<i64>("numeric_precision").ok();
-                let scale = row.get_named::<i64>("numeric_scale").ok();
-                let nullable_str = row.get_named::<String>("is_nullable").ok()?;
-                let default = row.get_named::<String>("column_default").ok();
-                let comment = row.get_named::<String>("column_comment").ok();
-
-                // Build a complete SQL type string
-                let sql_type = build_postgres_type(&data_type, char_len, precision, scale);
-                let parsed_type = ParsedSqlType::parse(&sql_type);
-
-                // Check if auto-increment by looking at default (nextval)
-                // A serial column defaults to `nextval(...)`; an identity column
-                // (what the schema builder emits) has no default and reports
-                // `is_identity = 'YES'`. Until 2026-09 only the first counted.
-                let identity = row
-                    .get_named::<String>("is_identity")
-                    .is_ok_and(|v| v.eq_ignore_ascii_case("YES"));
-                let auto_increment =
-                    identity || default.as_ref().is_some_and(|d| d.starts_with("nextval("));
-
-                Some(ColumnInfo {
-                    name,
-                    sql_type,
-                    parsed_type,
-                    sqlite_collation: None,
-                    sqlite_generated: None,
-                    mysql: None,
-                    nullable: nullable_str == "YES",
-                    default,
-                    primary_key: false, // filled in by table_info
-                    auto_increment,
-                    comment: comment.filter(|s| !s.is_empty()),
-                })
-            })
-            .collect();
-
-        Outcome::Ok(columns)
+        match decode_postgres_columns(&rows) {
+            Ok(columns) => Outcome::Ok(columns),
+            Err(error) => Outcome::Err(error),
+        }
     }
 
     async fn postgres_primary_key<C: Connection>(
@@ -2825,32 +2871,240 @@ fn quote_mysql_identifier(name: &str) -> String {
     format!("`{escaped}`")
 }
 
-/// Build a complete PostgreSQL type from the column catalog data.
-fn build_postgres_type(
-    data_type: &str,
-    char_len: Option<i64>,
-    precision: Option<i64>,
-    scale: Option<i64>,
-) -> String {
-    // format_type already supplied the element's modifiers and quoted identifiers.
-    if data_type.ends_with("[]") {
-        return data_type.to_owned();
-    }
-
-    // For character types with length
-    if let Some(len) = char_len {
-        return format!("{}({})", data_type.to_uppercase(), len);
-    }
-
-    // For numeric types with precision/scale
-    if let (Some(p), Some(s)) = (precision, scale)
-        && data_type == "numeric"
+/// Bind a custom type to its catalog namespace, independent of the search_path
+/// used when the migration is replayed. format_type supplies exact modifiers;
+/// its unmodified rendering identifies the prefix that can safely be replaced.
+fn qualify_postgres_type(row: &sqlmodel_core::Row) -> Result<String, Error> {
+    let sql_type: String = row.get_named("sql_type")?;
+    let schema: String = row.get_named("type_schema")?;
+    let name: String = row.get_named("type_name")?;
+    let display_name: String = row.get_named("type_display_name")?;
+    let is_array: bool = row.get_named("type_is_array")?;
+    let invalid = || {
+        Error::Custom(format!(
+            "Incomplete or ambiguous PostgreSQL type rendering {sql_type:?} for {schema}.{name}"
+        ))
+    };
+    if sql_type.trim().is_empty()
+        || display_name.trim().is_empty()
+        || schema.is_empty()
+        || name.is_empty()
+        || [&sql_type, &schema, &name, &display_name]
+            .iter()
+            .any(|value| value.contains('\0'))
     {
-        return format!("NUMERIC({},{})", p, s);
+        return Err(invalid());
     }
+    // Builtin types have SQL grammar such as timestamp(3) with time zone;
+    // quoting or splitting those names would change their meaning.
+    if schema == "pg_catalog" {
+        return Ok(sql_type);
+    }
+    let (display_schema, display_type) =
+        native_table_parts(&display_name, Dialect::Postgres).ok_or_else(invalid)?;
+    if display_type != name
+        || display_schema
+            .as_ref()
+            .is_some_and(|value| value != &schema)
+    {
+        return Err(invalid());
+    }
+    let rendered = if is_array {
+        sql_type.strip_suffix("[]").ok_or_else(invalid)?
+    } else {
+        sql_type.as_str()
+    };
+    let suffix = rendered.strip_prefix(&display_name).ok_or_else(invalid)?;
+    if !suffix.is_empty() && !postgres_type_modifier_is_complete(suffix) {
+        return Err(invalid());
+    }
+    Ok(format!(
+        "{}.{}{}{}",
+        Dialect::Postgres.quote_identifier(&schema),
+        Dialect::Postgres.quote_identifier(&name),
+        suffix,
+        if is_array { "[]" } else { "" }
+    ))
+}
 
-    // Default: just return the data type
-    data_type.to_uppercase()
+/// Extension types can define their own typmod output. Preserve one complete
+/// parenthesized modifier rather than assuming numeric precision/scale; refuse
+/// incomplete quoting, comments and additional clauses instead of guessing.
+fn postgres_type_modifier_is_complete(suffix: &str) -> bool {
+    let input = suffix.trim();
+    if !input.starts_with('(') || !input.ends_with(')') {
+        return false;
+    }
+    let mut depth = 0_u32;
+    let mut previous_end = 0;
+    for (offset, token) in expression_tokens(input, Dialect::Postgres) {
+        if !input[previous_end..offset].trim().is_empty() {
+            return false;
+        }
+        let end = offset + token.len();
+        match token {
+            "(" => depth += 1,
+            ")" => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+                if depth == 0 && end != input.len() {
+                    return false;
+                }
+            }
+            ";" | "[" | "]" => return false,
+            _ => {
+                if token.starts_with('`') {
+                    return false;
+                }
+                if let Some(quote @ ('\'' | '"')) = token.chars().next() {
+                    if quote == '\'' && token.contains('\\') {
+                        return false;
+                    }
+                    let mut chars = token[1..].chars().peekable();
+                    let mut closed = false;
+                    while let Some(ch) = chars.next() {
+                        if ch == quote {
+                            if chars.peek() == Some(&quote) {
+                                chars.next();
+                            } else {
+                                closed = chars.next().is_none();
+                                break;
+                            }
+                        }
+                    }
+                    if !closed {
+                        return false;
+                    }
+                } else if token.contains('$') {
+                    return false;
+                }
+            }
+        }
+        previous_end = end;
+    }
+    depth == 0 && previous_end == input.len()
+}
+
+/// Decode the complete catalog batch or fail without publishing a partial
+/// schema. A missing/malformed column must never become a DROP/ADD migration.
+fn decode_postgres_columns(rows: &[sqlmodel_core::Row]) -> Result<Vec<ColumnInfo>, Error> {
+    let mut names = std::collections::HashSet::new();
+    rows.iter()
+        .map(|row| {
+            let name: String = row.get_named("column_name")?;
+            let sql_type = qualify_postgres_type(row)?;
+            if name.is_empty() || sql_type.trim().is_empty() || !names.insert(name.clone()) {
+                return Err(Error::Custom(format!(
+                    "Invalid or duplicate PostgreSQL column {name}"
+                )));
+            }
+            let nullable = match row.get_named::<String>("is_nullable")?.as_str() {
+                "YES" => true,
+                "NO" => false,
+                _ => {
+                    return Err(Error::Custom(format!(
+                        "Invalid PostgreSQL nullability on {name}"
+                    )));
+                }
+            };
+            let default: Option<String> = row.get_named("column_default")?;
+            let generation: Option<String> = row.get_named("generation_expression")?;
+            let generated = match (
+                row.get_named::<String>("generation_kind")?.as_str(),
+                generation,
+            ) {
+                ("", None) => None,
+                (kind @ ("s" | "v"), Some(expression)) if !expression.trim().is_empty() => {
+                    Some(PostgresGeneratedColumn {
+                        expression,
+                        stored: kind == "s",
+                    })
+                }
+                _ => {
+                    return Err(Error::Custom(format!(
+                        "Incomplete PostgreSQL generated column {name}"
+                    )));
+                }
+            };
+            let identity = match (
+                row.get_named::<String>("identity_kind")?.as_str(),
+                row.get_named::<Option<i64>>("identity_start")?,
+                row.get_named::<Option<i64>>("identity_increment")?,
+                row.get_named::<Option<i64>>("identity_minimum")?,
+                row.get_named::<Option<i64>>("identity_maximum")?,
+                row.get_named::<Option<i64>>("identity_cache")?,
+                row.get_named::<Option<bool>>("identity_cycle")?,
+            ) {
+                ("", None, None, None, None, None, None) => None,
+                (
+                    kind @ ("a" | "d"),
+                    Some(start),
+                    Some(increment),
+                    Some(minimum),
+                    Some(maximum),
+                    Some(cache),
+                    Some(cycle),
+                ) => Some(PostgresIdentityInfo {
+                    always: kind == "a",
+                    start,
+                    increment,
+                    minimum,
+                    maximum,
+                    cache,
+                    cycle,
+                }),
+                _ => {
+                    return Err(Error::Custom(format!(
+                        "Incomplete PostgreSQL identity column {name}"
+                    )));
+                }
+            };
+            let collation = match (
+                row.get_named::<Option<String>>("collation_schema")?,
+                row.get_named::<Option<String>>("collation_name")?,
+            ) {
+                (None, None) => None,
+                (Some(schema), Some(name)) if !schema.is_empty() && !name.is_empty() => {
+                    Some(encode_identifier_parts(&[schema, name], Dialect::Postgres))
+                }
+                _ => {
+                    return Err(Error::Custom(format!(
+                        "Incomplete PostgreSQL collation on {name}"
+                    )));
+                }
+            };
+            let comment: String = row.get_named("column_comment")?;
+            let auto_increment =
+                identity.is_some() || default.as_ref().is_some_and(|d| d.starts_with("nextval("));
+            let column = ColumnInfo {
+                name,
+                parsed_type: ParsedSqlType::parse(&sql_type),
+                sql_type,
+                sqlite_collation: None,
+                sqlite_generated: None,
+                mysql: None,
+                postgres: Some(PostgresColumnInfo {
+                    collation,
+                    generated,
+                    identity,
+                }),
+                nullable,
+                auto_increment,
+                default,
+                primary_key: false, // Filled in by table_info, in key ordinal order.
+                comment: (!comment.is_empty()).then_some(comment),
+            };
+            if !crate::ddl::postgres_column_is_supported(&column) {
+                return Err(Error::Custom(format!(
+                    "Invalid PostgreSQL column definition {}",
+                    column.name
+                )));
+            }
+            Ok(column)
+        })
+        .collect()
 }
 
 fn normalize_check_expression(definition: &str) -> String {
@@ -3064,6 +3318,7 @@ fn decode_mysql_columns(rows: &[sqlmodel_core::Row]) -> Result<Vec<ColumnInfo>, 
                 sqlite_collation: None,
                 sqlite_generated: None,
                 mysql: Some(mysql),
+                postgres: None,
                 nullable,
                 default,
                 primary_key: key == "PRI",
@@ -4532,6 +4787,7 @@ mod tests {
                 sqlite_collation: None,
                 sqlite_generated: None,
                 mysql: None,
+                postgres: None,
                 nullable: false,
                 default: None,
                 primary_key: true,
@@ -4623,15 +4879,60 @@ mod tests {
         }
     }
 
+    fn postgres_catalog_row(
+        sql_type: &str,
+        overrides: &[(&str, sqlmodel_core::Value)],
+    ) -> sqlmodel_core::Row {
+        use sqlmodel_core::{Row, Value};
+        let mut fields = vec![
+            ("column_name", Value::Text("value".into())),
+            ("sql_type", Value::Text(sql_type.into())),
+            ("type_schema", Value::Text("pg_catalog".into())),
+            ("type_name", Value::Text("int8".into())),
+            ("type_display_name", Value::Text(sql_type.into())),
+            ("type_is_array", Value::Bool(false)),
+            ("is_nullable", Value::Text("NO".into())),
+            ("column_default", Value::Null),
+            ("generation_kind", Value::Text(String::new())),
+            ("generation_expression", Value::Null),
+            ("identity_kind", Value::Text(String::new())),
+            ("identity_start", Value::Null),
+            ("identity_increment", Value::Null),
+            ("identity_minimum", Value::Null),
+            ("identity_maximum", Value::Null),
+            ("identity_cache", Value::Null),
+            ("identity_cycle", Value::Null),
+            ("collation_schema", Value::Null),
+            ("collation_name", Value::Null),
+            ("column_comment", Value::Text(String::new())),
+        ];
+        for (name, value) in overrides {
+            fields
+                .iter_mut()
+                .find(|(field, _)| field == name)
+                .unwrap()
+                .1 = value.clone();
+        }
+        Row::new(
+            fields.iter().map(|(name, _)| (*name).to_owned()).collect(),
+            fields.into_iter().map(|(_, value)| value).collect(),
+        )
+    }
+
     #[test]
-    fn test_build_postgres_type_array() {
+    fn postgres_catalog_keeps_precise_scalar_and_array_types() {
         for formatted in [
             "integer[]",
             "character varying(7)[]",
             "numeric(12,3)[]",
-            r#""Mood"[]"#,
+            "numeric(5,-2)",
+            "timestamp(3) with time zone",
+            "time(2) without time zone",
+            "interval day to second(4)",
+            "bit varying(9)",
         ] {
-            assert_eq!(build_postgres_type(formatted, None, None, None), formatted);
+            let columns = decode_postgres_columns(&[postgres_catalog_row(formatted, &[])]).unwrap();
+            assert_eq!(columns[0].sql_type, formatted);
         }
 
         let parsed = ParsedSqlType::parse("timestamp(3) with time zone[]");
@@ -4641,15 +4942,288 @@ mod tests {
     }
 
     #[test]
-    fn test_build_postgres_type_varchar() {
-        let result = build_postgres_type("character varying", Some(100), None, None);
-        assert_eq!(result, "CHARACTER VARYING(100)");
+    fn postgres_catalog_keeps_generation_storage_and_collation() {
+        use sqlmodel_core::Value;
+        for (kind, stored) in [("s", true), ("v", false)] {
+            let row = postgres_catalog_row(
+                "text",
+                &[
+                    ("generation_kind", Value::Text(kind.into())),
+                    (
+                        "generation_expression",
+                        Value::Text("('Value:'::text || qty)".into()),
+                    ),
+                    ("collation_schema", Value::Text("Mixed.Schema".into())),
+                    ("collation_name", Value::Text("Mixed\"Collation".into())),
+                ],
+            );
+            let columns = decode_postgres_columns(&[row]).unwrap();
+            let column = &columns[0];
+            assert!(column.is_generated(Dialect::Postgres));
+            assert!(!column.auto_increment);
+            assert!(column.default.is_none());
+            let native = column.postgres.as_ref().unwrap();
+            assert_eq!(native.generated.as_ref().unwrap().stored, stored);
+            assert_eq!(
+                native.generated.as_ref().unwrap().expression,
+                "('Value:'::text || qty)"
+            );
+            assert_eq!(
+                identifier_parts(native.collation.as_ref().unwrap(), Dialect::Postgres).unwrap(),
+                ["Mixed.Schema", "Mixed\"Collation"]
+            );
+        }
     }
 
     #[test]
-    fn test_build_postgres_type_numeric() {
-        let result = build_postgres_type("numeric", None, Some(10), Some(2));
-        assert_eq!(result, "NUMERIC(10,2)");
+    fn postgres_catalog_keeps_identity_policy_and_sequence_options() {
+        use sqlmodel_core::Value;
+        for (kind, always) in [("a", true), ("d", false)] {
+            let columns = decode_postgres_columns(&[postgres_catalog_row(
+                "bigint",
+                &[
+                    ("identity_kind", Value::Text(kind.into())),
+                    ("identity_start", 41_i64.into()),
+                    ("identity_increment", 7_i64.into()),
+                    ("identity_minimum", 3_i64.into()),
+                    ("identity_maximum", 1000_i64.into()),
+                    ("identity_cache", 9_i64.into()),
+                    ("identity_cycle", Value::Bool(true)),
+                ],
+            )])
+            .unwrap();
+            assert!(columns[0].auto_increment);
+            assert!(!columns[0].is_generated(Dialect::Postgres));
+            assert_eq!(
+                columns[0].postgres.as_ref().unwrap().identity,
+                Some(PostgresIdentityInfo {
+                    always,
+                    start: 41,
+                    increment: 7,
+                    minimum: 3,
+                    maximum: 1000,
+                    cache: 9,
+                    cycle: true,
+                })
+            );
+        }
+        let columns = decode_postgres_columns(&[postgres_catalog_row(
+            "bigint",
+            &[(
+                "column_default",
+                Value::Text("nextval('seq'::regclass)".into()),
+            )],
+        )])
+        .unwrap();
+        assert!(columns[0].auto_increment);
+        assert!(columns[0].postgres.as_ref().unwrap().identity.is_none());
+    }
+
+    #[test]
+    fn malformed_postgres_catalog_rows_reject_the_complete_batch() {
+        use sqlmodel_core::Value;
+        let first = postgres_catalog_row("bigint", &[]);
+        for (field, value) in [
+            ("column_name", Value::Null),
+            ("sql_type", Value::Null),
+            ("is_nullable", Value::Text("UNKNOWN".into())),
+            ("generation_kind", Value::Text("s".into())),
+            ("generation_kind", Value::Text("future-mode".into())),
+            ("generation_expression", Value::Text("qty * 2".into())),
+            ("identity_kind", Value::Text("a".into())),
+            ("identity_start", 1_i64.into()),
+            ("collation_name", Value::Text("C".into())),
+            ("column_comment", Value::Null),
+        ] {
+            let bad = postgres_catalog_row(
+                "bigint",
+                &[
+                    ("column_name", Value::Text("second".into())),
+                    (field, value),
+                ],
+            );
+            assert!(
+                decode_postgres_columns(&[first.clone(), bad]).is_err(),
+                "accepted {field}"
+            );
+        }
+        let bad = postgres_catalog_row(
+            "bigint",
+            &[
+                ("generation_kind", Value::Text("s".into())),
+                ("generation_expression", Value::Text("qty * 2".into())),
+                ("column_default", Value::Text("2".into())),
+            ],
+        );
+        assert!(decode_postgres_columns(&[bad]).is_err());
+        assert!(decode_postgres_columns(&[first.clone(), first]).is_err());
+    }
+
+    fn postgres_type_row(
+        sql_type: &str,
+        schema: &str,
+        name: &str,
+        display_name: &str,
+        is_array: bool,
+    ) -> sqlmodel_core::Row {
+        use sqlmodel_core::{Row, Value};
+        Row::new(
+            [
+                "sql_type",
+                "type_schema",
+                "type_name",
+                "type_display_name",
+                "type_is_array",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            vec![
+                Value::Text(sql_type.into()),
+                Value::Text(schema.into()),
+                Value::Text(name.into()),
+                Value::Text(display_name.into()),
+                Value::Bool(is_array),
+            ],
+        )
+    }
+
+    #[test]
+    fn postgres_custom_types_keep_namespace_array_identity_and_extension_modifiers() {
+        for (formatted, schema, name, display, array, expected) in [
+            (
+                "money",
+                "ledger",
+                "money",
+                "money",
+                false,
+                r#""ledger"."money""#,
+            ),
+            (
+                "mood[]",
+                "public",
+                "mood",
+                "mood",
+                true,
+                r#""public"."mood"[]"#,
+            ),
+            (
+                "geometry(PointZ,4326)[]",
+                "spatial",
+                "geometry",
+                "geometry",
+                true,
+                r#""spatial"."geometry"(PointZ,4326)[]"#,
+            ),
+            (
+                "scores",
+                "tenant",
+                "scores",
+                "scores",
+                false,
+                r#""tenant"."scores""#,
+            ),
+            (
+                r#""domain[]""#,
+                "tenant",
+                "domain[]",
+                r#""domain[]""#,
+                false,
+                r#""tenant"."domain[]""#,
+            ),
+            (r#"" "[]"#, " ", " ", r#"" ""#, true, r#"" "." "[]"#),
+            (
+                r#""Case.Schema"."Geo""Type"(PointZ,4326)[]"#,
+                "Case.Schema",
+                "Geo\"Type",
+                r#""Case.Schema"."Geo""Type""#,
+                true,
+                r#""Case.Schema"."Geo""Type"(PointZ,4326)[]"#,
+            ),
+            (
+                r#""type(with.dot)"('a)''b', "x,y", -2)"#,
+                "tenant",
+                "type(with.dot)",
+                r#""type(with.dot)""#,
+                false,
+                r#""tenant"."type(with.dot)"('a)''b', "x,y", -2)"#,
+            ),
+        ] {
+            let row = postgres_type_row(formatted, schema, name, display, array);
+            assert_eq!(
+                qualify_postgres_type(&row).unwrap(),
+                expected,
+                "{formatted}"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_builtin_type_grammar_remains_unchanged() {
+        for (formatted, name, display, array) in [
+            (
+                "timestamp(3) with time zone",
+                "timestamptz",
+                "timestamp with time zone",
+                false,
+            ),
+            ("numeric(15,4)[]", "numeric", "numeric", true),
+            ("interval day to second(4)", "interval", "interval", false),
+            ("oidvector", "oidvector", "oidvector", false),
+        ] {
+            let row = postgres_type_row(formatted, "pg_catalog", name, display, array);
+            assert_eq!(qualify_postgres_type(&row).unwrap(), formatted);
+        }
+    }
+
+    #[test]
+    fn postgres_custom_type_qualification_refuses_ambiguous_catalog_renderings() {
+        for (formatted, schema, name, display, array) in [
+            ("mood", "", "mood", "mood", false),
+            ("mood", "tenant", "", "mood", false),
+            ("mood", "tenant", "mood", "", false),
+            ("other", "tenant", "mood", "mood", false),
+            ("other.mood", "tenant", "mood", "other.mood", false),
+            ("mood", "tenant", "different", "mood", false),
+            ("mood", "tenant", "mood", "mood", true),
+            ("mood[][]", "tenant", "mood", "mood", true),
+            ("mood[]", "tenant", "mood", "mood", false),
+            ("mood(4", "tenant", "mood", "mood", false),
+            ("mood(4); SELECT 1", "tenant", "mood", "mood", false),
+            ("mood(4) /* comment */", "tenant", "mood", "mood", false),
+            ("mood(4 /* comment */)", "tenant", "mood", "mood", false),
+            ("mood('unterminated)", "tenant", "mood", "mood", false),
+            ("mood('escaped'')", "tenant", "mood", "mood", false),
+            (r#"mood('mode\dependent')"#, "tenant", "mood", "mood", false),
+            ("mood(`non_postgres`)", "tenant", "mood", "mood", false),
+            ("mood($tag$x$tag$)", "tenant", "mood", "mood", false),
+        ] {
+            let row = postgres_type_row(formatted, schema, name, display, array);
+            assert!(qualify_postgres_type(&row).is_err(), "accepted {formatted}");
+        }
+        let missing = sqlmodel_core::Row::new(
+            vec!["sql_type".into()],
+            vec![sqlmodel_core::Value::Text("mood".into())],
+        );
+        assert!(qualify_postgres_type(&missing).is_err());
+    }
+
+    #[test]
+    fn postgres_catalog_decoding_qualifies_custom_types_before_schema_comparison() {
+        use sqlmodel_core::Value;
+        let row = postgres_catalog_row(
+            "mood[]",
+            &[
+                ("type_schema", Value::Text("tenant".into())),
+                ("type_name", Value::Text("mood".into())),
+                ("type_display_name", Value::Text("mood".into())),
+                ("type_is_array", Value::Bool(true)),
+            ],
+        );
+        assert_eq!(
+            decode_postgres_columns(&[row]).unwrap()[0].sql_type,
+            r#""tenant"."mood"[]"#
+        );
     }
 
     #[test]
@@ -4925,6 +5499,7 @@ mod tests {
             sqlite_collation: None,
             sqlite_generated: None,
             mysql: None,
+            postgres: None,
             nullable: !pk,
             default: None,
             primary_key: pk,
