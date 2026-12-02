@@ -24,7 +24,7 @@ type ParentFieldsFn = fn() -> &'static [sqlmodel_core::FieldInfo];
 pub(crate) fn sti_discriminator_filter<M: Model>() -> Option<Expr> {
     let inh = M::inheritance();
     match (inh.discriminator_column, inh.discriminator_value) {
-        (Some(col), Some(val)) => Some(Expr::qualified(M::TABLE_NAME, col).eq(val)),
+        (Some(col), Some(val)) => Some(Expr::table_column(M::TABLE_NAME, col).eq(val)),
         _ => None,
     }
 }
@@ -48,9 +48,11 @@ fn joined_inheritance_join<M: Model>() -> Option<Join> {
         return None;
     }
 
-    let mut on = Expr::qualified(M::TABLE_NAME, pks[0]).eq(Expr::qualified(parent_table, pks[0]));
+    let mut on =
+        Expr::table_column(M::TABLE_NAME, pks[0]).eq(Expr::table_column(parent_table, pks[0]));
     for pk in &pks[1..] {
-        on = on.and(Expr::qualified(M::TABLE_NAME, *pk).eq(Expr::qualified(parent_table, *pk)));
+        on = on
+            .and(Expr::table_column(M::TABLE_NAME, *pk).eq(Expr::table_column(parent_table, *pk)));
     }
 
     Some(Join::inner(parent_table, on))
@@ -89,6 +91,7 @@ fn joined_inheritance_select_columns<M: Model>(dialect: Dialect) -> Option<Vec<S
 fn table_columns<T: Model>() -> Vec<(&'static str, &'static str)> {
     T::fields()
         .iter()
+        .filter(|field| !field.computed)
         .map(|f| (T::TABLE_NAME, f.column_name))
         .collect()
 }
@@ -702,7 +705,9 @@ impl<M: Model> Select<M> {
                 || prefixes
                     .iter()
                     .any(|prefix| prefix != table && eager_prefixes_overlap(prefix, table));
-            if collides {
+            // Public eager_alias() values are single SQL identifiers. A
+            // physical schema-qualified name cannot serve as that alias.
+            if collides || table.contains('.') || table.starts_with(['"', '`']) {
                 node.alias = Some(allocate_eager_alias(
                     &mut next_alias,
                     &mut used,
@@ -1042,7 +1047,7 @@ impl<M: Model> Select<M> {
             .iter()
             .zip(&key_aliases)
             .map(|(column, key)| {
-                Expr::qualified(M::TABLE_NAME, *column)
+                Expr::table_column(M::TABLE_NAME, *column)
                     .is_not_distinct_from(Expr::qualified(page_alias, key))
                     .build_with_dialect(dialect, &mut Vec::new(), 0)
             })
@@ -1106,7 +1111,11 @@ impl<M: Model> Select<M> {
         let (joins, where_clause) = self.model_joins_and_filter();
 
         // Collect parent table columns (database column names).
-        let parent_cols: Vec<&str> = M::fields().iter().map(|f| f.column_name).collect();
+        let parent_cols: Vec<&str> = M::fields()
+            .iter()
+            .filter(|field| !field.computed)
+            .map(|field| field.column_name)
+            .collect();
 
         let has_collection = join_info.iter().any(|node| {
             matches!(
@@ -1135,7 +1144,11 @@ impl<M: Model> Select<M> {
         // For joined inheritance, also project parent-table columns so `#[sqlmodel(parent)]`
         // hydration can build the embedded parent model from `row.subset_by_prefix(parent_table)`.
         if let Some((parent_table, parent_fields_fn)) = joined_inheritance_parent::<M>() {
-            let parent_cols: Vec<&str> = parent_fields_fn().iter().map(|f| f.column_name).collect();
+            let parent_cols: Vec<&str> = parent_fields_fn()
+                .iter()
+                .filter(|field| !field.computed)
+                .map(|field| field.column_name)
+                .collect();
             col_parts.extend(build_aliased_column_parts(
                 dialect,
                 parent_table,
@@ -1147,6 +1160,7 @@ impl<M: Model> Select<M> {
         for node in &join_info {
             let related_cols: Vec<&str> = (node.relationship.related_fields_fn)()
                 .iter()
+                .filter(|field| !field.computed)
                 .map(|field| field.column_name)
                 .collect();
             col_parts.extend(build_aliased_column_parts(
@@ -1155,7 +1169,12 @@ impl<M: Model> Select<M> {
                 &related_cols,
             ));
             if let Some(base) = &node.joined_base {
-                let columns: Vec<_> = base.fields.iter().map(|field| field.column_name).collect();
+                let columns: Vec<_> = base
+                    .fields
+                    .iter()
+                    .filter(|field| !field.computed)
+                    .map(|field| field.column_name)
+                    .collect();
                 col_parts.extend(build_prefixed_column_parts(
                     dialect,
                     &base.alias,
@@ -1942,11 +1961,12 @@ fn polymorphic_joined_left_join<Base: Model, Child: Model>() -> Option<Join> {
         return None;
     }
 
-    let mut on =
-        Expr::qualified(Base::TABLE_NAME, pks[0]).eq(Expr::qualified(Child::TABLE_NAME, pks[0]));
+    let mut on = Expr::table_column(Base::TABLE_NAME, pks[0])
+        .eq(Expr::table_column(Child::TABLE_NAME, pks[0]));
     for pk in &pks[1..] {
         on = on.and(
-            Expr::qualified(Base::TABLE_NAME, *pk).eq(Expr::qualified(Child::TABLE_NAME, *pk)),
+            Expr::table_column(Base::TABLE_NAME, *pk)
+                .eq(Expr::table_column(Child::TABLE_NAME, *pk)),
         );
     }
 
@@ -2235,7 +2255,7 @@ fn concrete_union_columns(
     let mut unified: Vec<(&'static str, &'static sqlmodel_core::FieldInfo)> = Vec::new();
     for fields in children {
         for field in *fields {
-            if !unified.iter().any(|(name, _)| *name == field.column_name) {
+            if !field.computed && !unified.iter().any(|(name, _)| *name == field.column_name) {
                 unified.push((field.column_name, field));
             }
         }
@@ -2352,7 +2372,10 @@ fn build_concrete_union_sql<Base: Model>(
         let mut projections: Vec<String> = Vec::with_capacity(unified.len() + 1);
         for (name, first_field) in &unified {
             let alias = dialect.quote_identifier(name);
-            let projection = match fields.iter().find(|f| f.column_name == *name) {
+            let projection = match fields
+                .iter()
+                .find(|f| !f.computed && f.column_name == *name)
+            {
                 Some(_) => format!(
                     "{}.{} AS {alias}",
                     dialect.quote_table(table),
@@ -3118,6 +3141,7 @@ mod tests {
         impl Model for ComputedJoinedChild {
             const TABLE_NAME: &'static str = JoinedChild::TABLE_NAME;
             const PRIMARY_KEY: &'static [&'static str] = JoinedChild::PRIMARY_KEY;
+            const RELATIONSHIPS: &'static [RelationshipInfo] = JoinedChild::RELATIONSHIPS;
 
             fn fields() -> &'static [FieldInfo] {
                 static FIELDS: &[FieldInfo] = &[
@@ -3178,6 +3202,28 @@ mod tests {
             assert!(sql.contains("employees__department"), "{sql}");
             assert!(sql.contains("persons__name"), "{sql}");
             assert!(sql.contains("INNER JOIN"), "{sql}");
+            assert!(params.is_empty());
+
+            for paginated in [false, true] {
+                let mut query = Select::<ComputedJoinedChild>::new()
+                    .eager(EagerLoader::new().include("named_team"));
+                if paginated {
+                    query = query.limit(2);
+                }
+                let (sql, params) = query.build_eager_sql_with_dialect(dialect);
+                assert!(!sql.contains("computed_child"), "{sql}");
+                assert!(!sql.contains("computed_parent"), "{sql}");
+                assert!(sql.contains("employees__department"), "{sql}");
+                assert!(sql.contains("persons__name"), "{sql}");
+                assert!(sql.contains("LEFT JOIN"), "{sql}");
+                assert!(params.is_empty());
+            }
+
+            let (sql, params) = Select::<JoinedParent>::new()
+                .polymorphic_joined::<ComputedJoinedChild>()
+                .build_with_dialect(dialect);
+            assert!(!sql.contains("computed_child"), "{sql}");
+            assert!(sql.contains("employees__department"), "{sql}");
             assert!(params.is_empty());
         }
     }
@@ -4696,6 +4742,57 @@ mod tests {
         assert!(sql.contains("CAST(NULL AS TEXT) AS \"office\""));
         assert!(sql.ends_with("AS \"persons\" WHERE \"name\" = $3"));
         assert_eq!(params.len(), 3);
+    }
+
+    #[test]
+    fn concrete_union_omits_computed_fields_and_fills_only_stored_columns() {
+        static STORED: &[FieldInfo] = &[
+            FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt).primary_key(true),
+            FieldInfo::new("label", "label", sqlmodel_core::SqlType::Text),
+            FieldInfo::new(
+                "computed_only",
+                "computed_only",
+                sqlmodel_core::SqlType::Text,
+            )
+            .computed(true),
+        ];
+        static COMPUTED: &[FieldInfo] = &[
+            FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt).primary_key(true),
+            FieldInfo::new("label", "label", sqlmodel_core::SqlType::Text).computed(true),
+        ];
+        for (dialect, stored, absent) in [
+            (
+                Dialect::Sqlite,
+                "\"app\".\"stored\".\"label\" AS \"label\"",
+                "CAST(NULL AS TEXT) AS \"label\"",
+            ),
+            (
+                Dialect::Postgres,
+                "\"app\".\"stored\".\"label\" AS \"label\"",
+                "CAST(NULL AS TEXT) AS \"label\"",
+            ),
+            (
+                Dialect::Mysql,
+                "`app`.`stored`.`label` AS `label`",
+                "CAST(NULL AS CHAR) AS `label`",
+            ),
+        ] {
+            let (sql, params) = build_concrete_union_sql::<ConcreteBase>(
+                &Select::new(),
+                dialect,
+                &[("app.stored", STORED), ("app.computed", COMPUTED)],
+            );
+            assert!(!sql.contains("computed_only"), "{sql}");
+            assert!(sql.contains(stored), "{sql}");
+            assert!(sql.contains(absent), "{sql}");
+            assert_eq!(
+                params,
+                vec![
+                    Value::Text("app.stored".into()),
+                    Value::Text("app.computed".into())
+                ]
+            );
+        }
     }
 
     #[test]

@@ -382,6 +382,182 @@ fn eager_relationships_route_inherited_keys_through_nested_and_paginated_joins()
 }
 
 #[test]
+fn schema_qualified_inheritance_and_eager_queries_omit_computed_columns() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "main.scoped_records", inheritance = "joined")]
+    struct ScopedRecord {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        name: String,
+        #[sqlmodel(computed)]
+        display: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "main.scoped_members", inherits = "ScopedRecord")]
+    struct ScopedMember {
+        #[sqlmodel(parent)]
+        record: ScopedRecord,
+        #[sqlmodel(primary_key)]
+        id: i64,
+        team_id: Option<i64>,
+        #[sqlmodel(computed)]
+        description: String,
+        #[sqlmodel(relationship(model = "ActiveTeam", foreign_key = "team_id"))]
+        team: Lazy<ActiveTeam>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(
+        table = "main.scoped_teams",
+        inheritance = "single",
+        discriminator = "kind"
+    )]
+    struct ScopedTeam {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        name: String,
+        kind: String,
+        #[sqlmodel(computed)]
+        label: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(inherits = "ScopedTeam", discriminator_value = "active")]
+    struct ActiveTeam {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        name: String,
+        #[sqlmodel(computed)]
+        label: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "main.scoped_groups")]
+    struct ScopedGroup {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(computed)]
+        description: String,
+        #[sqlmodel(relationship(model = "ScopedMember", remote_key = "team_id"))]
+        members: RelatedMany<ScopedMember>,
+    }
+
+    let _guard = TRACING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for statement in [
+            "CREATE TABLE scoped_records (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE scoped_members (id INTEGER PRIMARY KEY, team_id INTEGER)",
+            "CREATE TABLE scoped_teams (id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL)",
+            "CREATE TABLE scoped_groups (id INTEGER PRIMARY KEY)",
+            "INSERT INTO scoped_records VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Carol'), (4, 'Base only')",
+            "INSERT INTO scoped_members VALUES (1, 10), (2, 20), (3, NULL)",
+            "INSERT INTO scoped_teams VALUES (10, 'Active', 'active'), (20, 'Inactive', 'inactive')",
+            "INSERT INTO scoped_groups VALUES (10), (20)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, statement, &[]).await);
+        }
+
+        let plain = unwrap_outcome(
+            select!(ScopedMember)
+                .order_by(Expr::table_column(ScopedMember::TABLE_NAME, "id").asc())
+                .all(&cx, &conn)
+                .await,
+        );
+        assert_eq!(plain.len(), 3);
+        assert_eq!(plain[0].record.name, "Alice");
+        assert!(plain[0].record.display.is_empty());
+        assert!(plain[0].description.is_empty());
+
+        for paginated in [false, true] {
+            let mut query = select!(ScopedMember)
+                .eager(EagerLoader::new().include("team"))
+                .order_by(Expr::table_column(ScopedRecord::TABLE_NAME, "id").asc());
+            if paginated {
+                query = query.limit(3);
+            }
+            let rows = unwrap_outcome(query.all_eager(&cx, &conn).await);
+            assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+            let team = rows[0].team.get().unwrap();
+            assert_eq!((team.id, team.name.as_str()), (10, "Active"));
+            assert!(team.label.is_empty());
+            assert!(rows[1].team.is_loaded() && rows[1].team.get().is_none());
+            assert!(rows[2].team.is_loaded() && rows[2].team.get().is_none());
+        }
+
+        // eager_alias returns a literal alias usable by Expr::qualified,
+        // even when the related physical table includes a schema.
+        let query = select!(ScopedMember).eager(EagerLoader::new().include("team"));
+        let team_alias = query.eager_alias("team").unwrap();
+        let filtered = unwrap_outcome(
+            query
+                .filter(Expr::qualified(team_alias, "name").eq("Active"))
+                .limit(1)
+                .all_eager(&cx, &conn)
+                .await,
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, 1);
+
+        for paginated in [false, true] {
+            let mut query = select!(ScopedGroup)
+                .eager(EagerLoader::new().include_nested("members.team"))
+                .order_by(Expr::table_column(ScopedGroup::TABLE_NAME, "id").asc());
+            if paginated {
+                query = query.limit(1);
+            }
+            let groups = unwrap_outcome(query.all_eager(&cx, &conn).await);
+            assert_eq!(groups.len(), if paginated { 1 } else { 2 });
+            assert!(groups[0].description.is_empty());
+            let members = groups[0].members.get().unwrap();
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].record.name, "Alice");
+            assert!(members[0].record.display.is_empty());
+            assert!(members[0].description.is_empty());
+            assert_eq!(members[0].team.get().unwrap().id, 10);
+        }
+
+        let variants = unwrap_outcome(
+            select!(ScopedRecord)
+                .polymorphic_joined::<ScopedMember>()
+                .order_by(Expr::table_column(ScopedRecord::TABLE_NAME, "id").asc())
+                .all(&cx, &conn)
+                .await,
+        );
+        assert_eq!(variants.len(), 4);
+        assert!(matches!(&variants[0], PolymorphicJoined::Child(member)
+            if member.id == 1 && member.description.is_empty() && member.record.display.is_empty()));
+        assert!(matches!(&variants[3], PolymorphicJoined::Base(record)
+            if record.id == 4 && record.display.is_empty()));
+
+        let active = unwrap_outcome(select!(ActiveTeam).all(&cx, &conn).await);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, 10);
+        assert_eq!(
+            unwrap_outcome(update!(ActiveTeam).set("name", "Renamed").execute(&cx, &conn).await),
+            1
+        );
+        let teams = unwrap_outcome(
+            select!(ScopedTeam).order_by(Expr::col("id").asc()).all(&cx, &conn).await,
+        );
+        assert_eq!(teams[0].name, "Renamed");
+        assert_eq!(teams[1].name, "Inactive");
+        assert!(teams.iter().all(|team| team.label.is_empty()));
+        assert_eq!(
+            unwrap_outcome(sqlmodel_query::DeleteBuilder::<ActiveTeam>::new().execute(&cx, &conn).await),
+            1
+        );
+        let survivor = unwrap_outcome(select!(ScopedTeam).one(&cx, &conn).await);
+        assert_eq!((survivor.id, survivor.kind.as_str()), (20, "inactive"));
+    });
+}
+
+#[test]
 fn sqlite_joined_inheritance_select_hydrates_parent_and_polymorphic_base() {
     let _guard = TRACING_TEST_LOCK
         .lock()

@@ -18,9 +18,20 @@ pub use sqlmodel_core::Dialect;
 pub enum Expr {
     /// Column reference with optional table qualifier
     Column {
-        /// Optional table name or alias
+        /// Optional single table name or alias (dots are literal).
         table: Option<String>,
         /// Column name
+        name: String,
+    },
+
+    /// Column of a physical table, which may be schema-qualified.
+    ///
+    /// Each segment of `table` is quoted independently. Use [`Expr::qualified`]
+    /// for a SQL alias, including an alias that contains a literal dot.
+    TableColumn {
+        /// Physical table reference, such as `app.users`.
+        table: String,
+        /// Column name, quoted as one identifier.
         name: String,
     },
 
@@ -686,10 +697,26 @@ impl Expr {
         }
     }
 
-    /// Create a qualified column reference (table.column).
+    /// Create a column reference qualified by a single table name or SQL alias.
+    ///
+    /// Dots in the qualifier are literal parts of that identifier. For a
+    /// physical table with a schema, use [`Expr::table_column`] instead.
     pub fn qualified(table: impl Into<String>, column: impl Into<String>) -> Self {
         Expr::Column {
             table: Some(table.into()),
+            name: column.into(),
+        }
+    }
+
+    /// Create a column reference to a physical, optionally schema-qualified table.
+    ///
+    /// For example, `Expr::table_column("app.users", "id")` renders as
+    /// `"app"."users"."id"` on PostgreSQL and SQLite. The table follows the
+    /// same quoting rules as FROM/JOIN targets. Once a table has a SQL alias,
+    /// reference that alias with [`Expr::qualified`] instead.
+    pub fn table_column(table: impl Into<String>, column: impl Into<String>) -> Self {
+        Expr::TableColumn {
+            table: table.into(),
             name: column.into(),
         }
     }
@@ -2169,6 +2196,12 @@ impl Expr {
                 }
             }
 
+            Expr::TableColumn { table, name } => format!(
+                "{}.{}",
+                dialect.quote_table(table),
+                dialect.quote_identifier(name)
+            ),
+
             Expr::Literal(value) => {
                 if matches!(value, Value::Default) {
                     "DEFAULT".to_string()
@@ -3116,6 +3149,62 @@ mod tests {
         let sql = expr.build(&mut params, 0);
         assert_eq!(sql, "\"users\".\"name\"");
         assert!(params.is_empty());
+    }
+
+    #[test]
+    fn physical_table_columns_preserve_namespaces_and_literal_aliases() {
+        for (dialect, physical, alias) in [
+            (
+                Dialect::Postgres,
+                "\"app\".\"users\".\"id\" = $1",
+                "\"app.users\".\"id\" = $1",
+            ),
+            (
+                Dialect::Sqlite,
+                "\"app\".\"users\".\"id\" = ?1",
+                "\"app.users\".\"id\" = ?1",
+            ),
+            (
+                Dialect::Mysql,
+                "`app`.`users`.`id` = ?",
+                "`app.users`.`id` = ?",
+            ),
+        ] {
+            let mut params = Vec::new();
+            assert_eq!(
+                Expr::table_column("app.users", "id")
+                    .eq(7)
+                    .build_with_dialect(dialect, &mut params, 0),
+                physical
+            );
+            assert_eq!(params, vec![Value::Int(7)]);
+            params.clear();
+            assert_eq!(
+                Expr::qualified("app.users", "id").eq(7).build_with_dialect(
+                    dialect,
+                    &mut params,
+                    0
+                ),
+                alias
+            );
+            assert_eq!(params, vec![Value::Int(7)]);
+        }
+        assert_eq!(
+            Expr::table_column("\"app.archive\".\"user.list\"", "a\"b").build_with_dialect(
+                Dialect::Postgres,
+                &mut Vec::new(),
+                0
+            ),
+            "\"app.archive\".\"user.list\".\"a\"\"b\""
+        );
+        assert_eq!(
+            Expr::table_column("app`archive.users", "a`b").build_with_dialect(
+                Dialect::Mysql,
+                &mut Vec::new(),
+                0
+            ),
+            "`app``archive`.`users`.`a``b`"
+        );
     }
 
     // ==================== Literal Tests ====================
