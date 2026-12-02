@@ -2520,6 +2520,8 @@ fn diff_unique_constraints(
 fn index_type(index: &IndexInfo, dialect: Dialect) -> &str {
     if dialect == Dialect::Sqlite {
         ""
+    } else if dialect == Dialect::Mysql {
+        crate::introspect::mysql_index_type(index.index_type.as_deref().unwrap_or("btree"))
     } else {
         index.index_type.as_deref().unwrap_or("btree")
     }
@@ -2544,6 +2546,7 @@ fn diff_indexes(
         dialect == Dialect::Mysql
             && !index.unique
             && index.native_terms.is_none()
+            && index_type(index, dialect).eq_ignore_ascii_case("btree")
             && !expected.iter().any(|declared| declared.name == index.name)
             && ((index.columns.len() == 1
                 && foreign_keys.iter().any(|fk| {
@@ -4814,6 +4817,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mysql_fulltext_index_on_fk_columns_is_not_an_implicit_support_index() {
+        let fk = ForeignKeyInfo {
+            name: Some("player_team_code".into()),
+            column: "team_code".into(),
+            foreign_table: "teams".into(),
+            foreign_column: "code".into(),
+            on_delete: None,
+            on_update: None,
+        };
+        let support = IndexInfo {
+            name: "team_code".into(),
+            columns: vec!["team_code".into()],
+            native_terms: None,
+            sqlite_terms: None,
+            sqlite_key_collations: vec![],
+            unique: false,
+            primary: false,
+            index_type: Some("BTREE".into()),
+        };
+        let mut fulltext = support.clone();
+        fulltext.name = "team_code_words".into();
+        fulltext.index_type = Some("FULLTEXT".into());
+        let mut table = make_table(
+            "players",
+            vec![make_column("team_code", "VARCHAR(64)", false)],
+        );
+        table.foreign_keys.push(fk);
+        table.indexes = vec![support, fulltext];
+        let mut current = DatabaseSchema::new(Dialect::Mysql);
+        current.tables.insert(table.name.clone(), table);
+        let mut expected = current.clone();
+        expected.tables.get_mut("players").unwrap().indexes.clear();
+        let operations = schema_diff(&current, &expected).operations;
+        assert!(
+            matches!(operations.as_slice(), [SchemaOperation::DropIndex {
+            name, index: Some(index), ..
+        }] if name == "team_code_words" && index.index_type.as_deref() == Some("FULLTEXT"))
+        );
+    }
+
     /// Found by the e2e schema fixpoint scenario on MySQL: tables were created
     /// in hash-map order, so a referencing table could come before the table
     /// it references.
@@ -5361,7 +5405,11 @@ mod tests {
             assert!(up.iter().any(|sql| sql.contains(after)), "{up:?}");
             let down = ddl.generate_rollback(&operations);
             assert!(down.iter().any(|sql| sql.contains(before)), "{down:?}");
-            assert_eq!(down.len(), 2);
+            assert_eq!(down.len(), if dialect == Dialect::Mysql { 1 } else { 2 });
+            if dialect == Dialect::Mysql {
+                assert!(up[0].starts_with("ALTER TABLE"));
+                assert!(down[0].contains("DROP INDEX `by_name`, ADD UNIQUE INDEX `by_name`"));
+            }
 
             let mut applied = current.clone();
             for operation in &operations {
@@ -5417,6 +5465,36 @@ mod tests {
                     .contains("USING HASH")
             );
         }
+    }
+
+    #[test]
+    fn mysql_spatial_catalog_and_declared_kind_aliases_reach_the_same_fixpoint() {
+        let mut table = make_table("places", vec![make_column("location", "POINT", false)]);
+        table.indexes.push(IndexInfo {
+            name: "area".into(),
+            columns: vec!["location".into()],
+            native_terms: None,
+            sqlite_terms: None,
+            sqlite_key_collations: vec![],
+            unique: false,
+            primary: false,
+            index_type: Some("RTREE".into()),
+        });
+        let mut current = DatabaseSchema::new(Dialect::Mysql);
+        current.tables.insert(table.name.clone(), table);
+        let mut expected = current.clone();
+        expected.tables.get_mut("places").unwrap().indexes[0].index_type = Some("SPATIAL".into());
+        assert!(schema_diff(&current, &expected).is_empty());
+        assert_eq!(
+            table_signature(&current.tables["places"], Dialect::Mysql),
+            table_signature(&expected.tables["places"], Dialect::Mysql)
+        );
+        let ddl = crate::generator_for_dialect(Dialect::Mysql);
+        let sql = ddl.generate(&SchemaOperation::CreateIndex {
+            table: "places".into(),
+            index: expected.tables["places"].indexes[0].clone(),
+        });
+        assert_eq!(sql, ["CREATE SPATIAL INDEX `area` ON `places`(`location`)"]);
     }
 
     #[test]

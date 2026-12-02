@@ -4291,6 +4291,439 @@ impl Scenario for MysqlCompleteColumnMigrations {
     }
 }
 
+/// Exercise native secondary indexes through the actual introspector, diff,
+/// migration runner and inverse operations on both MySQL and MariaDB.
+struct MysqlNativeIndexLifecycle;
+
+async fn mysql_native_index_schema<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    tables: &[String],
+    label: &str,
+) -> DatabaseSchema {
+    let mut schema = DatabaseSchema::new(Dialect::Mysql);
+    for table in tables {
+        let info = expect_outcome(
+            Introspector::new(Dialect::Mysql)
+                .table_info(cx, conn, table)
+                .await,
+            label,
+        );
+        schema.tables.insert(table.clone(), info);
+    }
+    schema
+}
+
+async fn assert_mysql_native_index_membership<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    table: &str,
+    memory: &str,
+    label: &str,
+) {
+    assert!(
+        matches!(
+            conn.execute(cx, &format!(
+                "INSERT INTO {table} VALUES (20, 1, 'keep-two', 'duplicate prefix', ST_GeomFromText('POINT(3 4)'))"
+            ), &[]).await,
+            Outcome::Err(_)
+        ),
+        "{label}: a unique prefix still enforces uniqueness while invisible/ignored"
+    );
+    assert!(
+        matches!(
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {memory} VALUES (20, 3, 'same')"),
+                &[]
+            )
+            .await,
+            Outcome::Err(_)
+        ),
+        "{label}: the unique HASH index must retain uniqueness"
+    );
+    let fulltext = expect_outcome(
+        conn.query(cx, &format!(
+            "SELECT COUNT(*) AS n FROM {table} WHERE MATCH(body) AGAINST ('orbital' IN BOOLEAN MODE)"
+        ), &[]).await,
+        label,
+    );
+    assert_eq!(
+        fulltext[0].get_named::<i64>("n").unwrap(),
+        1,
+        "{label}: full-text membership"
+    );
+    let spatial = expect_outcome(
+        conn.query(cx, &format!(
+            "SELECT COUNT(*) AS n FROM {table} WHERE MBRContains(ST_GeomFromText('POLYGON((0 0,0 10,10 10,10 0,0 0))'), location)"
+        ), &[]).await,
+        label,
+    );
+    assert_eq!(
+        spatial[0].get_named::<i64>("n").unwrap(),
+        2,
+        "{label}: spatial membership"
+    );
+}
+
+impl Scenario for MysqlNativeIndexLifecycle {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = Dialect::Mysql;
+        let q = |name: &str| dialect.quote_identifier(name);
+        let environment = expect_outcome(
+            conn.query(
+                cx,
+                "SELECT DATABASE() AS database_name, VERSION() AS server_version",
+                &[],
+            )
+            .await,
+            d,
+        );
+        let database = environment[0].get_named::<String>("database_name").unwrap();
+        let maria = environment[0]
+            .get_named::<String>("server_version")
+            .unwrap()
+            .contains("MariaDB");
+        let visibility = if maria { "IGNORED" } else { "INVISIBLE" };
+        let table = format!("{}.{}", q(&database), q(&unique_table("e2e_native_keys")));
+        let memory = format!("{}.{}", q(&database), q(&unique_table("e2e_hash_keys")));
+        let tables = [table.clone(), memory.clone()];
+        let history = unique_table("e2e_native_key_history");
+        let prefix_name = "prefix`(code),tenant";
+        for sql in [
+            format!(
+                "CREATE TABLE {table} (
+                    id INT NOT NULL PRIMARY KEY,
+                    tenant INT NOT NULL,
+                    code VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+                    body TEXT NOT NULL,
+                    location POINT NOT NULL,
+                    UNIQUE KEY plain_pair (id, tenant)
+                ) ENGINE=InnoDB"
+            ),
+            format!(
+                "CREATE UNIQUE INDEX {} ON {table} (code(4) DESC, tenant)
+                 COMMENT 'owner''s, prefix' {visibility}",
+                q(prefix_name)
+            ),
+            format!("CREATE INDEX plain_columns ON {table} (tenant, code)"),
+            format!(
+                "CREATE FULLTEXT INDEX document_words ON {table} (body) COMMENT 'document words'"
+            ),
+            format!(
+                "CREATE SPATIAL INDEX location_bounds ON {table} (location) COMMENT 'bounding boxes'"
+            ),
+            format!(
+                "CREATE TABLE {memory} (
+                    id INT NOT NULL,
+                    tenant INT NOT NULL,
+                    code VARCHAR(64) NOT NULL,
+                    PRIMARY KEY (id) USING BTREE,
+                    KEY by_tenant_hash (tenant) USING HASH,
+                    UNIQUE KEY unique_code_hash (code) USING HASH,
+                    KEY by_tenant_tree (tenant) USING BTREE
+                ) ENGINE=MEMORY"
+            ),
+            format!(
+                "INSERT INTO {table} VALUES
+                 (1, 1, 'keep-one', 'orbital comet', ST_GeomFromText('POINT(1 2)')),
+                 (2, 2, 'keep-other', 'asteroid field', ST_GeomFromText('POINT(8 9)'))"
+            ),
+            format!("INSERT INTO {memory} VALUES (1, 1, 'same'), (2, 2, 'different')"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, &format!("{d}: {sql}"));
+        }
+        if !maria {
+            expect_outcome(
+                conn.execute(cx, &format!(
+                    "CREATE INDEX folded_code ON {table} ((lower(code)) DESC) COMMENT 'functional key'"
+                ), &[]).await,
+                d,
+            );
+        }
+        let original = mysql_native_index_schema(cx, conn, &tables, d).await;
+        let captured = &original.tables[&table];
+        let prefix = captured
+            .indexes
+            .iter()
+            .find(|index| index.name == prefix_name)
+            .unwrap();
+        assert!(prefix.unique);
+        assert_eq!(prefix.columns, ["code", "tenant"]);
+        let terms = &prefix.native_terms.as_ref().unwrap().sql;
+        for clause in ["(4) DESC", "COMMENT 'owner''s, prefix'", visibility] {
+            assert!(terms.contains(clause), "{d}: missing {clause}: {terms}");
+        }
+        assert_eq!(
+            captured.unique_constraints.len(),
+            1,
+            "{d}: only the plain UNIQUE becomes a constraint"
+        );
+        assert_eq!(
+            captured.unique_constraints[0].name.as_deref(),
+            Some("plain_pair")
+        );
+        assert!(
+            captured
+                .indexes
+                .iter()
+                .find(|index| index.name == "plain_columns")
+                .unwrap()
+                .native_terms
+                .is_none()
+        );
+        if !maria {
+            let functional = captured
+                .indexes
+                .iter()
+                .find(|index| index.name == "folded_code")
+                .unwrap();
+            assert!(
+                functional.columns.is_empty(),
+                "{d}: an expression-only index must survive"
+            );
+            assert!(
+                functional
+                    .native_terms
+                    .as_ref()
+                    .unwrap()
+                    .sql
+                    .contains("lower(")
+            );
+        }
+        let hash_unique = original.tables[&memory]
+            .indexes
+            .iter()
+            .find(|index| index.name == "unique_code_hash")
+            .unwrap();
+        assert!(hash_unique.unique);
+        assert_eq!(hash_unique.index_type.as_deref(), Some("HASH"));
+        assert!(
+            original.tables[&memory].unique_constraints.is_empty(),
+            "{d}: HASH uniqueness cannot become a plain constraint"
+        );
+        assert_mysql_native_index_membership(cx, conn, &table, &memory, d).await;
+
+        // Each native attribute independently causes an actual replacement.
+        for change in ["prefix", "order", "visibility", "comment", "method"] {
+            let mut alternative = original.clone();
+            let (target_table, name) = if change == "method" {
+                (&memory, "by_tenant_hash")
+            } else {
+                (&table, prefix_name)
+            };
+            let target = alternative
+                .tables
+                .get_mut(target_table)
+                .unwrap()
+                .indexes
+                .iter_mut()
+                .find(|index| index.name == name)
+                .unwrap();
+            if change == "method" {
+                target.index_type = Some("BTREE".into());
+            } else {
+                let sql = &mut target.native_terms.as_mut().unwrap().sql;
+                *sql = match change {
+                    "prefix" => sql.replacen("(4)", "(6)", 1),
+                    "order" => sql.replacen(" DESC", "", 1),
+                    "visibility" => sql.replacen(&format!(" {visibility}"), "", 1),
+                    "comment" => sql.replacen("owner''s, prefix", "changed comment", 1),
+                    _ => unreachable!(),
+                };
+            }
+            let difference = schema_diff(&original, &alternative);
+            assert!(
+                matches!(difference.operations.as_slice(), [
+                    SchemaOperation::DropIndex { name: removed, index: Some(_), .. },
+                    SchemaOperation::CreateIndex { index, .. },
+                ] if removed == name && index.name == name),
+                "{d}: {change} must replace exactly one index: {:?}",
+                difference.operations,
+            );
+        }
+        let mut without_indexes = original.clone();
+        for table in without_indexes.tables.values_mut() {
+            table.indexes.retain(|index| index.primary);
+        }
+        let removal = schema_diff(&original, &without_indexes);
+        assert_eq!(removal.operations.len(), if maria { 7 } else { 8 });
+        assert!(
+            removal
+                .operations
+                .iter()
+                .all(|op| matches!(op, SchemaOperation::DropIndex { index: Some(_), .. }))
+        );
+        let ddl = generator_for_dialect(dialect);
+        let mut migration =
+            Migration::from_operations(&removal.operations, &*ddl, "remove native MySQL indexes");
+        migration.id = "0001_mysql_native_index_removal".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        let removed = mysql_native_index_schema(cx, conn, &tables, d).await;
+        assert!(
+            schema_diff(&removed, &without_indexes).is_empty(),
+            "{d}: removal fixpoint"
+        );
+        for sql in [
+            format!(
+                "INSERT INTO {table} VALUES (20, 1, 'keep-two', 'without index', ST_GeomFromText('POINT(3 4)'))"
+            ),
+            format!("INSERT INTO {memory} VALUES (20, 3, 'same')"),
+            format!("DELETE FROM {table} WHERE id=20"),
+            format!("DELETE FROM {memory} WHERE id=20"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored = mysql_native_index_schema(cx, conn, &tables, d).await;
+        let difference = schema_diff(&restored, &original);
+        assert!(
+            difference.is_empty(),
+            "{d}: native index rollback fixpoint: {:?}",
+            difference.operations
+        );
+        assert_mysql_native_index_membership(cx, conn, &table, &memory, "restored native indexes")
+            .await;
+
+        // Removing tenant from the unique key conflicts with the two existing
+        // "keep" prefixes. Failure must preserve the old index in one native
+        // ALTER, because separate MySQL DDL statements cannot be rolled back.
+        let mut conflicting = original.clone();
+        let target = conflicting
+            .tables
+            .get_mut(&table)
+            .unwrap()
+            .indexes
+            .iter_mut()
+            .find(|index| index.name == prefix_name)
+            .unwrap();
+        target.columns = vec!["code".into()];
+        target.native_terms.as_mut().unwrap().sql = format!("({}(4))", q("code"));
+        let rejected = schema_diff(&restored, &conflicting);
+        let mut migration = Migration::from_operations(
+            &rejected.operations,
+            &*ddl,
+            "reject conflicting native unique index",
+        );
+        migration.id = "0002_mysql_invalid_index_replacement".into();
+        let rejected_runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        assert!(
+            matches!(rejected_runner.migrate(cx, conn).await, Outcome::Err(_)),
+            "{d}: stricter uniqueness must reject existing duplicate prefixes"
+        );
+        let after_failure = mysql_native_index_schema(cx, conn, &tables, d).await;
+        let difference = schema_diff(&after_failure, &original);
+        assert!(
+            difference.is_empty(),
+            "{d}: failed replacement must retain original index: {:?}",
+            difference.operations
+        );
+        assert_eq!(
+            count(cx, conn, &q(&history), d).await,
+            0,
+            "{d}: a failed index replacement must not advance migration history"
+        );
+        assert_mysql_native_index_membership(
+            cx,
+            conn,
+            &table,
+            &memory,
+            "failed native index replacement",
+        )
+        .await;
+
+        let mut changed = original.clone();
+        let target = changed
+            .tables
+            .get_mut(&table)
+            .unwrap()
+            .indexes
+            .iter_mut()
+            .find(|index| index.name == prefix_name)
+            .unwrap();
+        let sql = &mut target.native_terms.as_mut().unwrap().sql;
+        *sql = sql
+            .replacen("(4)", "(6)", 1)
+            .replacen(&format!(" {visibility}"), "", 1);
+        changed
+            .tables
+            .get_mut(&memory)
+            .unwrap()
+            .indexes
+            .iter_mut()
+            .find(|index| index.name == "by_tenant_hash")
+            .unwrap()
+            .index_type = Some("BTREE".into());
+        let replacement = schema_diff(&restored, &changed);
+        assert_eq!(replacement.operations.len(), 4);
+        let mut migration = Migration::from_operations(
+            &replacement.operations,
+            &*ddl,
+            "change native MySQL index behavior",
+        );
+        migration.id = "0003_mysql_native_index_replacement".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        let replaced = mysql_native_index_schema(cx, conn, &tables, d).await;
+        let difference = schema_diff(&replaced, &changed);
+        assert!(
+            difference.is_empty(),
+            "{d}: replacement fixpoint: {:?}",
+            difference.operations
+        );
+        expect_outcome(
+            conn.execute(cx, &format!(
+                "INSERT INTO {table} VALUES (20, 1, 'keep-two', 'longer unique prefix', ST_GeomFromText('POINT(3 4)'))"
+            ), &[]).await,
+            "six-character prefixes must distinguish keep-one from keep-two",
+        );
+        expect_outcome(
+            conn.execute(cx, &format!("DELETE FROM {table} WHERE id=20"), &[])
+                .await,
+            d,
+        );
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored = mysql_native_index_schema(cx, conn, &tables, d).await;
+        assert!(
+            schema_diff(&restored, &original).is_empty(),
+            "{d}: replacement rollback fixpoint"
+        );
+        assert_mysql_native_index_membership(
+            cx,
+            conn,
+            &table,
+            &memory,
+            "rolled-back index replacements",
+        )
+        .await;
+        assert_eq!(count(cx, conn, &table, d).await, 2);
+        assert_eq!(count(cx, conn, &memory, d).await, 2);
+        for name in [table, memory, q(&history)] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {name}"), &[]).await,
+                d,
+            );
+        }
+    }
+}
+
+#[test]
+fn mysql_native_indexes_preserve_semantics_and_rollback() {
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() == Dialect::Mysql)
+        .collect();
+    if drivers.is_empty() {
+        eprintln!(
+            "sqlmodel-e2e: native MySQL index scenario requires SQLMODEL_TEST_MYSQL_URL or SQLMODEL_TEST_MARIADB_URL"
+        );
+        return;
+    }
+    run_on_drivers(&Cx::for_testing(), &drivers, &MysqlNativeIndexLifecycle);
+}
+
 #[test]
 fn postgres_native_indexes_preserve_semantics_and_rollback() {
     let drivers: Vec<_> = DriverUnderTest::available()

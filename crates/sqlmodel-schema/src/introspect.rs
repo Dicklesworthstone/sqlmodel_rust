@@ -440,14 +440,6 @@ pub struct IndexInfo {
     pub primary: bool,
 }
 
-#[derive(Default)]
-struct MySqlIndexAccumulator {
-    columns: Vec<(i64, String)>,
-    unique: bool,
-    index_type: Option<String>,
-    primary: bool,
-}
-
 /// Database introspector.
 pub struct Introspector {
     /// Database type for dialect-specific queries
@@ -630,7 +622,16 @@ impl Introspector {
                 let mut uks = Vec::new();
                 let mut idxs = Vec::new();
                 for idx in indexes {
-                    if idx.unique && !idx.primary && idx.sqlite_terms.is_none() {
+                    if idx.unique
+                        && !idx.primary
+                        && idx.sqlite_terms.is_none()
+                        && idx.native_terms.is_none()
+                        && (self.dialect != Dialect::Mysql
+                            || idx
+                                .index_type
+                                .as_deref()
+                                .is_none_or(|method| method.eq_ignore_ascii_case("BTREE")))
+                    {
                         uks.push(UniqueConstraintInfo {
                             name: Some(idx.name.clone()),
                             columns: idx.columns.clone(),
@@ -1575,6 +1576,33 @@ impl Introspector {
         conn: &C,
         table_name: &str,
     ) -> Outcome<Vec<IndexInfo>, Error> {
+        // SHOW CREATE retains options that SHOW INDEX cannot describe. Some
+        // session modes suppress them, so verify the catalog is complete.
+        let context_rows = match conn
+            .query(
+                cx,
+                "SELECT VERSION() AS server_version, @@SESSION.sql_mode AS sql_mode, \
+                 @@SESSION.sql_quote_show_create AS quote_identifiers",
+                &[],
+            )
+            .await
+        {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        let context = match context_rows.as_slice() {
+            [row] => match MysqlIndexContext::from_row(row) {
+                Ok(context) => context,
+                Err(error) => return Outcome::Err(error),
+            },
+            _ => {
+                return Outcome::Err(Error::Custom(
+                    "Incomplete MySQL index session metadata".into(),
+                ));
+            }
+        };
         let sql = format!(
             "SHOW INDEX FROM {}",
             quote_table_reference(table_name, self.dialect)
@@ -1585,55 +1613,798 @@ impl Introspector {
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-
-        // Group by index name, preserving declared key order via Seq_in_index.
-        let mut index_map: HashMap<String, MySqlIndexAccumulator> = HashMap::new();
-
-        for row in &rows {
-            let Ok(name) = row.get_named::<String>("Key_name") else {
-                continue;
-            };
-            let Ok(column) = row.get_named::<String>("Column_name") else {
-                continue;
-            };
-            let seq_in_index = row
-                .get_named::<i64>("Seq_in_index")
-                .ok()
-                .unwrap_or(i64::MAX);
-            let non_unique = row.get_named::<i64>("Non_unique").ok().unwrap_or(1);
-            let index_type = row.get_named::<String>("Index_type").ok();
-            let primary = name == "PRIMARY";
-
-            index_map
-                .entry(name.clone())
-                .and_modify(|idx| idx.columns.push((seq_in_index, column.clone())))
-                .or_insert_with(|| MySqlIndexAccumulator {
-                    columns: vec![(seq_in_index, column)],
-                    unique: non_unique == 0,
-                    index_type: index_type.clone(),
-                    primary,
-                });
+        let sql = format!(
+            "SHOW CREATE TABLE {}",
+            quote_table_reference(table_name, self.dialect)
+        );
+        let create_rows = match conn.query(cx, &sql, &[]).await {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        let definition = match create_rows.as_slice() {
+            [row] => match row.get_named::<String>("Create Table") {
+                Ok(definition) => definition,
+                Err(error) => return Outcome::Err(error),
+            },
+            _ => {
+                return Outcome::Err(Error::Custom(
+                    "Incomplete MySQL SHOW CREATE TABLE result".into(),
+                ));
+            }
+        };
+        match mysql_indexes_from_rows(&rows, &definition, &context) {
+            Ok(indexes) => Outcome::Ok(indexes),
+            Err(error) => Outcome::Err(error),
         }
-
-        let indexes = index_map
-            .into_iter()
-            .map(|(name, mut acc)| {
-                acc.columns.sort_by_key(|(seq, _)| *seq);
-                IndexInfo {
-                    sqlite_key_collations: Vec::new(),
-                    name,
-                    columns: acc.columns.into_iter().map(|(_, col)| col).collect(),
-                    native_terms: None,
-                    sqlite_terms: None,
-                    unique: acc.unique,
-                    index_type: acc.index_type,
-                    primary: acc.primary,
-                }
-            })
-            .collect();
-
-        Outcome::Ok(indexes)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MysqlIndexContext {
+    maria: bool,
+    version: u32,
+    no_backslash_escapes: bool,
+    ansi_quotes: bool,
+}
+
+impl MysqlIndexContext {
+    fn from_row(row: &sqlmodel_core::Row) -> Result<Self, Error> {
+        let version = row.get_named::<String>("server_version")?;
+        let maria = version.to_ascii_lowercase().contains("mariadb");
+        let number = if maria {
+            version.strip_prefix("5.5.5-").unwrap_or(&version)
+        } else {
+            &version
+        };
+        let mut parts = number.split('.');
+        let major = parts.next().and_then(|part| part.parse::<u32>().ok());
+        let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
+        let patch = parts.next().and_then(|part| {
+            let end = part
+                .find(|ch: char| !ch.is_ascii_digit())
+                .unwrap_or(part.len());
+            part[..end].parse::<u32>().ok()
+        });
+        let version = match (major, minor, patch) {
+            (Some(major), Some(minor), Some(patch))
+                if major < 100 && minor < 100 && patch < 100 =>
+            {
+                major * 10_000 + minor * 100 + patch
+            }
+            _ => return Err(Error::Custom("Unrecognized MySQL server version".into())),
+        };
+        let mode = row.get_named::<String>("sql_mode")?.to_ascii_uppercase();
+        let modes: Vec<_> = mode.split(',').map(str::trim).collect();
+        if row.get_named::<i64>("quote_identifiers")? != 1
+            || modes.iter().any(|mode| {
+                matches!(
+                    *mode,
+                    "NO_KEY_OPTIONS" | "ANSI" | "DB2" | "MAXDB" | "MSSQL" | "ORACLE" | "POSTGRESQL"
+                )
+            })
+        {
+            return Err(Error::Custom(
+                "MySQL index introspection requires quoted SHOW CREATE identifiers and SQL modes that retain native key options".into(),
+            ));
+        }
+        Ok(Self {
+            maria,
+            version,
+            no_backslash_escapes: modes.contains(&"NO_BACKSLASH_ESCAPES"),
+            ansi_quotes: modes.contains(&"ANSI_QUOTES"),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct MysqlIndexKey {
+    column: Option<String>,
+    expression: Option<String>,
+    prefix: Option<i64>,
+    descending: bool,
+}
+
+#[derive(Debug)]
+struct MysqlIndexDefinition {
+    unique: bool,
+    primary: bool,
+    kind: &'static str,
+    keys: Vec<MysqlIndexKey>,
+    terms: String,
+    visible: bool,
+    comment: String,
+}
+
+fn mysql_index_error(name: &str, detail: &str) -> Error {
+    Error::Custom(format!("Cannot preserve MySQL index {name:?}: {detail}"))
+}
+
+/// MySQL and MariaDB use different catalog labels for the same spatial kind.
+pub(crate) fn mysql_index_type(method: &str) -> &str {
+    if method.eq_ignore_ascii_case("SPATIAL") {
+        "RTREE"
+    } else {
+        method
+    }
+}
+
+/// Both native catalogs must describe the same complete index. In particular,
+/// NULL Column_name denotes a functional key, not a row that can be discarded.
+fn mysql_indexes_from_rows(
+    rows: &[sqlmodel_core::Row],
+    create_sql: &str,
+    context: &MysqlIndexContext,
+) -> Result<Vec<IndexInfo>, Error> {
+    let mut definitions = mysql_index_definitions(create_sql, context)?;
+    let mut groups: std::collections::BTreeMap<String, Vec<(i64, &sqlmodel_core::Row)>> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let name = row.get_named::<String>("Key_name")?;
+        let ordinal = row.get_named::<i64>("Seq_in_index")?;
+        if name.is_empty() || ordinal < 1 {
+            return Err(mysql_index_error(&name, "invalid key identity or ordinal"));
+        }
+        groups.entry(name).or_default().push((ordinal, row));
+    }
+    if groups.len() != definitions.len() {
+        return Err(mysql_index_error(
+            "",
+            "SHOW INDEX and SHOW CREATE disagree about the complete index set",
+        ));
+    }
+    groups
+        .into_iter()
+        .map(|(name, mut rows)| {
+            let definition = definitions
+                .remove(&name)
+                .ok_or_else(|| mysql_index_error(&name, "missing SHOW CREATE definition"))?;
+            rows.sort_by_key(|(ordinal, _)| *ordinal);
+            if rows.len() != definition.keys.len() {
+                return Err(mysql_index_error(&name, "incomplete key list"));
+            }
+            let method = mysql_index_type(&rows[0].1.get_named::<String>("Index_type")?)
+                .to_ascii_uppercase();
+            let supported_method = match definition.kind {
+                "INDEX" => matches!(method.as_str(), "BTREE" | "HASH"),
+                "FULLTEXT" => method == "FULLTEXT",
+                "SPATIAL" => method == "RTREE",
+                _ => false,
+            };
+            if !supported_method {
+                return Err(mysql_index_error(
+                    &name,
+                    "unsupported or inconsistent access method",
+                ));
+            }
+            for (((ordinal, row), key), expected_ordinal) in
+                rows.iter().zip(&definition.keys).zip(1_i64..)
+            {
+                let unique = match row.get_named::<i64>("Non_unique")? {
+                    0 => true,
+                    1 => false,
+                    _ => return Err(mysql_index_error(&name, "invalid uniqueness metadata")),
+                };
+                let visible = if context.maria {
+                    if context.version >= 100_600 || row.contains_column("Ignored") {
+                        match row.get_named::<String>("Ignored")?.as_str() {
+                            "YES" => false,
+                            "NO" => true,
+                            _ => return Err(mysql_index_error(&name, "invalid IGNORED metadata")),
+                        }
+                    } else {
+                        true
+                    }
+                } else if context.version >= 80_000 || row.contains_column("Visible") {
+                    match row.get_named::<String>("Visible")?.as_str() {
+                        "YES" => true,
+                        "NO" => false,
+                        _ => return Err(mysql_index_error(&name, "invalid visibility metadata")),
+                    }
+                } else {
+                    true
+                };
+                if *ordinal != expected_ordinal
+                    || unique != definition.unique
+                    || visible != definition.visible
+                    || !mysql_index_type(&row.get_named::<String>("Index_type")?)
+                        .eq_ignore_ascii_case(&method)
+                    || row.get_named::<String>("Index_comment")? != definition.comment
+                    || !row.get_named::<String>("Comment")?.is_empty()
+                    || row
+                        .get_named::<Option<String>>("Packed")?
+                        .is_some_and(|value| !value.is_empty())
+                {
+                    return Err(mysql_index_error(
+                        &name,
+                        "incomplete, inconsistent or unsupported index state",
+                    ));
+                }
+                let column = row.get_named::<Option<String>>("Column_name")?;
+                let expression = if row.contains_column("Expression")
+                    || (!context.maria && context.version >= 80_013)
+                {
+                    row.get_named::<Option<String>>("Expression")?
+                } else {
+                    None
+                };
+                if column != key.column || column.is_some() == expression.is_some() {
+                    return Err(mysql_index_error(
+                        &name,
+                        "inconsistent column or functional key metadata",
+                    ));
+                }
+                match (expression.as_deref(), key.expression.as_deref()) {
+                    (Some(actual), Some(expected))
+                        if mysql_index_expression(actual, context)?
+                            == mysql_index_expression(expected, context)? => {}
+                    (None, None) => {}
+                    _ => {
+                        return Err(mysql_index_error(
+                            &name,
+                            "inconsistent functional key expression",
+                        ));
+                    }
+                }
+                let prefix = row.get_named::<Option<i64>>("Sub_part")?;
+                // SPATIAL indexes expose the engine's internal bounding-box width
+                // (for example 32 bytes), not a declared column prefix.
+                if prefix.is_some_and(|length| length <= 0)
+                    || (method != "RTREE" && prefix != key.prefix)
+                    || (method == "RTREE" && key.prefix.is_some())
+                {
+                    return Err(mysql_index_error(&name, "inconsistent prefix length"));
+                }
+                match row.get_named::<Option<String>>("Collation")?.as_deref() {
+                    Some("A") if !key.descending => {}
+                    Some("D") if key.descending => {}
+                    None if method != "BTREE" => {}
+                    _ => return Err(mysql_index_error(&name, "inconsistent key sort order")),
+                }
+            }
+            let columns: Vec<_> = definition
+                .keys
+                .iter()
+                .filter_map(|key| key.column.clone())
+                .collect();
+            let plain = native_plain_index(&definition.terms, &columns, Dialect::Mysql);
+            if definition.primary && (!plain || method != "BTREE") {
+                return Err(mysql_index_error(
+                    &name,
+                    "native PRIMARY KEY attributes cannot be represented by an ordered column list",
+                ));
+            }
+            Ok(IndexInfo {
+                name,
+                columns,
+                native_terms: (!plain).then(|| NativeIndexTerms {
+                    dialect: Dialect::Mysql,
+                    sql: definition.terms,
+                }),
+                sqlite_terms: None,
+                sqlite_key_collations: Vec::new(),
+                unique: definition.unique,
+                index_type: Some(method),
+                primary: definition.primary,
+            })
+        })
+        .collect()
+}
+
+/// Tokenize the native SHOW CREATE grammar, including its session-dependent
+/// quoted strings. Comments stay visible so executable options are not lost.
+fn mysql_index_tokens<'a>(
+    input: &'a str,
+    context: &MysqlIndexContext,
+) -> Result<Vec<(usize, &'a str)>, Error> {
+    let bytes = input.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        let first = bytes[i];
+        i += 1;
+        match first {
+            byte if byte.is_ascii_whitespace() => continue,
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'-' if bytes.get(i) == Some(&b'-')
+                && bytes
+                    .get(i + 1)
+                    .is_none_or(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control()) =>
+            {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i) == Some(&b'*') => {
+                i = input[i + 1..]
+                    .find("*/")
+                    .map(|end| i + end + 3)
+                    .ok_or_else(|| mysql_index_error("", "unterminated catalog comment"))?;
+            }
+            b'\'' | b'"' | b'`' => {
+                let identifier = first == b'`' || (first == b'"' && context.ansi_quotes);
+                let mut closed = false;
+                while i < bytes.len() {
+                    let byte = bytes[i];
+                    i += 1;
+                    if byte == first {
+                        if bytes.get(i) == Some(&first) {
+                            i += 1;
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else if byte == b'\\' && !identifier && !context.no_backslash_escapes {
+                        if i == bytes.len() {
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err(mysql_index_error("", "unterminated catalog quote"));
+                }
+            }
+            byte if sqlite_word_byte(byte) => {
+                while i < bytes.len() && sqlite_word_byte(bytes[i]) {
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        tokens.push((start, &input[start..i]));
+    }
+    Ok(tokens)
+}
+
+fn mysql_index_comment(token: &str) -> bool {
+    token.starts_with("/*") || token.starts_with("--") || token.starts_with('#')
+}
+
+fn mysql_index_literal(token: &str, context: &MysqlIndexContext) -> Result<String, Error> {
+    let delimiter = token
+        .chars()
+        .next()
+        .ok_or_else(|| mysql_index_error("", "missing literal"))?;
+    if !matches!(delimiter, '\'' | '"') || !token.ends_with(delimiter) || token.len() < 2 {
+        return Err(mysql_index_error("", "invalid index string literal"));
+    }
+    let mut chars = token[1..token.len() - 1].chars().peekable();
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == delimiter {
+            if chars.next() != Some(delimiter) {
+                return Err(mysql_index_error("", "incomplete escaped quote"));
+            }
+            value.push(ch);
+        } else if ch == '\\' && !context.no_backslash_escapes {
+            let escaped = chars
+                .next()
+                .ok_or_else(|| mysql_index_error("", "incomplete string escape"))?;
+            match escaped {
+                '0' => value.push('\0'),
+                'b' => value.push('\u{0008}'),
+                'n' => value.push('\n'),
+                'r' => value.push('\r'),
+                't' => value.push('\t'),
+                'Z' => value.push('\u{001a}'),
+                '%' | '_' => {
+                    value.push('\\');
+                    value.push(escaped);
+                }
+                other => value.push(other),
+            }
+        } else {
+            value.push(ch);
+        }
+    }
+    Ok(value)
+}
+
+/// Expand active version comments into ordinary clauses. MariaDB deliberately
+/// ignores MySQL comments numbered 50700..99999: retaining such wrappers around
+/// INVISIBLE would silently change semantics when a migration changes servers.
+fn mysql_normalize_index_sql(sql: &str, context: &MysqlIndexContext) -> Result<String, Error> {
+    let mut normalized = String::new();
+    let mut end = 0;
+    for (start, token) in mysql_index_tokens(sql, context)? {
+        normalized.push_str(&sql[end..start]);
+        end = start + token.len();
+        if mysql_index_comment(token) {
+            let executable = token
+                .strip_prefix("/*!")
+                .map(|body| (false, body))
+                .or_else(|| token.strip_prefix("/*M!").map(|body| (true, body)));
+            if let Some((maria_only, body)) = executable {
+                let body = body
+                    .strip_suffix("*/")
+                    .ok_or_else(|| mysql_index_error("", "invalid executable option"))?;
+                let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+                let (version, body) = if digits == 0 {
+                    (0, body)
+                } else if matches!(digits, 5 | 6) {
+                    (
+                        body[..digits]
+                            .parse::<u32>()
+                            .map_err(|_| mysql_index_error("", "invalid option version"))?,
+                        &body[digits..],
+                    )
+                } else {
+                    return Err(mysql_index_error(
+                        "",
+                        "unsupported executable option version",
+                    ));
+                };
+                if (!maria_only || context.maria)
+                    && version <= context.version
+                    && !(context.maria && !maria_only && (50_700..=99_999).contains(&version))
+                {
+                    if body.contains("/*") {
+                        return Err(mysql_index_error("", "nested executable option"));
+                    }
+                    normalized.push(' ');
+                    normalized.push_str(&mysql_normalize_index_sql(body, context)?);
+                }
+            }
+            normalized.push(' ');
+        } else if token.starts_with('"') && context.ansi_quotes {
+            let identifier = token[1..token.len() - 1].replace("\"\"", "\"");
+            normalized.push_str(&Dialect::Mysql.quote_identifier(&identifier));
+        } else if token.starts_with(['\'', '"']) {
+            let value = mysql_index_literal(token, context)?;
+            if value.contains(['\\', '\0']) {
+                return Err(mysql_index_error(
+                    "",
+                    "mode-dependent backslash or NUL in a native index literal",
+                ));
+            }
+            normalized.push('\'');
+            normalized.push_str(&value.replace('\'', "''"));
+            normalized.push('\'');
+        } else {
+            normalized.push_str(token);
+        }
+    }
+    normalized.push_str(&sql[end..]);
+    Ok(normalized.trim().to_owned())
+}
+
+fn mysql_index_expression(sql: &str, context: &MysqlIndexContext) -> Result<Vec<String>, Error> {
+    let sql = mysql_normalize_index_sql(sql, context)?;
+    let mut tokens: Vec<_> = mysql_index_tokens(&sql, context)?
+        .into_iter()
+        .map(|(_, token)| token.to_owned())
+        .collect();
+    loop {
+        if tokens.first().map(String::as_str) != Some("(")
+            || tokens.last().map(String::as_str) != Some(")")
+        {
+            break;
+        }
+        let mut depth = 0_i64;
+        let enclosing = tokens.iter().enumerate().all(|(i, token)| {
+            match token.as_str() {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+            depth > 0 || (depth == 0 && i == tokens.len() - 1)
+        });
+        if !enclosing {
+            break;
+        }
+        tokens = tokens[1..tokens.len() - 1].to_vec();
+    }
+    if tokens.is_empty() {
+        return Err(mysql_index_error("", "empty functional key"));
+    }
+    Ok(tokens)
+}
+
+fn mysql_index_definitions(
+    create_sql: &str,
+    context: &MysqlIndexContext,
+) -> Result<std::collections::BTreeMap<String, MysqlIndexDefinition>, Error> {
+    let tokens = mysql_index_tokens(create_sql, context)?;
+    let opening = tokens
+        .iter()
+        .position(|(_, token)| *token == "(")
+        .ok_or_else(|| mysql_index_error("", "missing CREATE TABLE body"))?;
+    let mut start = tokens[opening].0 + 1;
+    let mut depth = 1_i64;
+    let mut fragments = Vec::new();
+    let mut closed = false;
+    for &(offset, token) in &tokens[opening + 1..] {
+        match token {
+            "(" => depth += 1,
+            ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    fragments.push(&create_sql[start..offset]);
+                    closed = true;
+                    break;
+                }
+            }
+            "," if depth == 1 => {
+                fragments.push(&create_sql[start..offset]);
+                start = offset + 1;
+            }
+            _ => {}
+        }
+    }
+    if !closed {
+        return Err(mysql_index_error("", "incomplete CREATE TABLE body"));
+    }
+    let mut definitions = std::collections::BTreeMap::new();
+    for fragment in fragments {
+        let initial = mysql_index_tokens(fragment, context)?;
+        let Some((_, first)) = initial
+            .iter()
+            .find(|(_, token)| !mysql_index_comment(token))
+        else {
+            return Err(mysql_index_error("", "empty CREATE TABLE member"));
+        };
+        if !matches!(
+            first.to_ascii_uppercase().as_str(),
+            "PRIMARY" | "UNIQUE" | "KEY" | "INDEX" | "FULLTEXT" | "SPATIAL" | "VECTOR"
+        ) {
+            continue;
+        }
+        let sql = mysql_normalize_index_sql(fragment, context)?;
+        let tokens = mysql_index_tokens(&sql, context)?;
+        let mut i = 0;
+        let first = tokens[i].1.to_ascii_uppercase();
+        i += 1;
+        let primary = first == "PRIMARY";
+        let unique = primary || first == "UNIQUE";
+        let kind = match first.as_str() {
+            "FULLTEXT" => "FULLTEXT",
+            "SPATIAL" => "SPATIAL",
+            "VECTOR" => {
+                return Err(mysql_index_error(
+                    "",
+                    "VECTOR indexes are not representable",
+                ));
+            }
+            _ => "INDEX",
+        };
+        if !matches!(first.as_str(), "KEY" | "INDEX") {
+            if !tokens.get(i).is_some_and(|(_, token)| {
+                token.eq_ignore_ascii_case("KEY") || token.eq_ignore_ascii_case("INDEX")
+            }) {
+                return Err(mysql_index_error("", "unrecognized index declaration"));
+            }
+            i += 1;
+        }
+        let name = if primary {
+            "PRIMARY".to_owned()
+        } else {
+            let (_, token) = tokens
+                .get(i)
+                .ok_or_else(|| mysql_index_error("", "missing index name"))?;
+            let parts = identifier_parts(token, Dialect::Mysql)
+                .filter(|parts| parts.len() == 1 && !parts[0].is_empty())
+                .ok_or_else(|| mysql_index_error("", "invalid index identifier"))?;
+            i += 1;
+            parts[0].clone()
+        };
+        let mut method_seen = false;
+        if tokens
+            .get(i)
+            .is_some_and(|(_, token)| token.eq_ignore_ascii_case("USING"))
+        {
+            let method = tokens
+                .get(i + 1)
+                .map(|(_, token)| token.to_ascii_uppercase());
+            if !method
+                .as_deref()
+                .is_some_and(|method| matches!(method, "BTREE" | "HASH" | "RTREE"))
+            {
+                return Err(mysql_index_error(
+                    &name,
+                    "unsupported declared access method",
+                ));
+            }
+            method_seen = true;
+            i += 2;
+        }
+        let key_start = i;
+        if tokens.get(i).map(|(_, token)| *token) != Some("(") {
+            return Err(mysql_index_error(&name, "missing parenthesized keys"));
+        }
+        let mut depth = 1_i64;
+        i += 1;
+        let mut part_start = i;
+        let mut keys = Vec::new();
+        while i < tokens.len() && depth > 0 {
+            let token = tokens[i].1;
+            if token == "(" {
+                depth += 1;
+            }
+            if token == ")" {
+                depth -= 1;
+            }
+            if (token == "," && depth == 1) || depth == 0 {
+                let mut part = &tokens[part_start..i];
+                let descending = part
+                    .last()
+                    .is_some_and(|(_, token)| token.eq_ignore_ascii_case("DESC"));
+                if part.last().is_some_and(|(_, token)| {
+                    token.eq_ignore_ascii_case("ASC") || token.eq_ignore_ascii_case("DESC")
+                }) {
+                    part = &part[..part.len() - 1];
+                }
+                let mut key = MysqlIndexKey {
+                    column: None,
+                    expression: None,
+                    prefix: None,
+                    descending,
+                };
+                if part.first().map(|(_, token)| *token) == Some("(")
+                    && part.last().map(|(_, token)| *token) == Some(")")
+                    && part.len() >= 3
+                {
+                    key.expression =
+                        Some(sql[part[0].0 + 1..part[part.len() - 1].0].trim().to_owned());
+                } else {
+                    let column = part
+                        .first()
+                        .and_then(|(_, token)| identifier_parts(token, Dialect::Mysql))
+                        .filter(|parts| parts.len() == 1 && !parts[0].is_empty())
+                        .ok_or_else(|| mysql_index_error(&name, "invalid named key"))?;
+                    key.column = Some(column[0].clone());
+                    match part {
+                        [_] => {}
+                        [_, (_, "("), (_, length), (_, ")")] => {
+                            key.prefix = length.parse::<i64>().ok().filter(|length| *length > 0);
+                            if key.prefix.is_none() {
+                                return Err(mysql_index_error(&name, "invalid key prefix"));
+                            }
+                        }
+                        _ => return Err(mysql_index_error(&name, "unsupported key attributes")),
+                    }
+                }
+                keys.push(key);
+                part_start = i + 1;
+            }
+            i += 1;
+        }
+        if depth != 0 || keys.is_empty() {
+            return Err(mysql_index_error(&name, "incomplete index keys"));
+        }
+        let mut terms = sql[tokens[key_start].0..tokens[i - 1].0 + 1].to_owned();
+        let mut visible = true;
+        let mut comment = String::new();
+        let mut options = std::collections::HashSet::new();
+        if method_seen {
+            options.insert("USING".to_owned());
+        }
+        while i < tokens.len() {
+            let start = tokens[i].0;
+            let option = tokens[i].1.to_ascii_uppercase();
+            i += 1;
+            let identity = match option.as_str() {
+                "VISIBLE" | "INVISIBLE" | "IGNORED" | "NOT" => "VISIBILITY",
+                _ => &option,
+            };
+            if !options.insert(identity.to_owned()) {
+                return Err(mysql_index_error(&name, "duplicate native index option"));
+            }
+            if tokens.get(i).map(|(_, token)| *token) == Some("=") {
+                i += 1;
+            }
+            let mut retain = true;
+            match option.as_str() {
+                "USING" => {
+                    if !tokens.get(i).is_some_and(|(_, token)| {
+                        matches!(
+                            token.to_ascii_uppercase().as_str(),
+                            "BTREE" | "HASH" | "RTREE"
+                        )
+                    }) {
+                        return Err(mysql_index_error(&name, "unsupported access method option"));
+                    }
+                    i += 1;
+                    retain = false;
+                }
+                "COMMENT" | "ENGINE_ATTRIBUTE" | "SECONDARY_ENGINE_ATTRIBUTE" => {
+                    if option != "COMMENT" && context.maria {
+                        return Err(mysql_index_error(
+                            &name,
+                            "unsupported MySQL engine attribute on MariaDB",
+                        ));
+                    }
+                    let (_, token) = tokens
+                        .get(i)
+                        .ok_or_else(|| mysql_index_error(&name, "missing string option"))?;
+                    let value = mysql_index_literal(
+                        token,
+                        &MysqlIndexContext {
+                            no_backslash_escapes: true,
+                            ..*context
+                        },
+                    )?;
+                    if option == "COMMENT" {
+                        comment = value;
+                    }
+                    i += 1;
+                }
+                "KEY_BLOCK_SIZE" => {
+                    if !tokens
+                        .get(i)
+                        .is_some_and(|(_, token)| token.parse::<u64>().is_ok())
+                    {
+                        return Err(mysql_index_error(&name, "invalid key block size"));
+                    }
+                    i += 1;
+                }
+                "WITH" => {
+                    if !tokens
+                        .get(i)
+                        .is_some_and(|(_, token)| token.eq_ignore_ascii_case("PARSER"))
+                        || !tokens.get(i + 1).is_some_and(|(_, token)| {
+                            identifier_parts(token, Dialect::Mysql)
+                                .is_some_and(|parts| parts.len() == 1)
+                        })
+                        || kind != "FULLTEXT"
+                    {
+                        return Err(mysql_index_error(&name, "invalid full-text parser option"));
+                    }
+                    i += 2;
+                }
+                "VISIBLE" | "INVISIBLE" if !context.maria => {
+                    visible = option == "VISIBLE";
+                    retain = !visible;
+                }
+                "IGNORED" if context.maria => visible = false,
+                "NOT"
+                    if context.maria
+                        && tokens
+                            .get(i)
+                            .is_some_and(|(_, token)| token.eq_ignore_ascii_case("IGNORED")) =>
+                {
+                    i += 1;
+                    retain = false;
+                }
+                "CLUSTERING" if context.maria => {
+                    if !tokens.get(i).is_some_and(|(_, token)| {
+                        token.eq_ignore_ascii_case("YES") || token.eq_ignore_ascii_case("NO")
+                    }) {
+                        return Err(mysql_index_error(&name, "invalid clustering option"));
+                    }
+                    i += 1;
+                }
+                _ => return Err(mysql_index_error(&name, "unsupported native index option")),
+            }
+            if retain {
+                terms.push(' ');
+                let last = tokens[i - 1];
+                terms.push_str(&sql[start..last.0 + last.1.len()]);
+            }
+        }
+        let definition = MysqlIndexDefinition {
+            unique,
+            primary,
+            kind,
+            keys,
+            terms,
+            visible,
+            comment,
+        };
+        if definitions.insert(name.clone(), definition).is_some() {
+            return Err(mysql_index_error(
+                &name,
+                "duplicate SHOW CREATE index definition",
+            ));
+        }
+    }
+    Ok(definitions)
 }
 
 #[derive(Debug)]
@@ -2838,6 +3609,374 @@ pub(crate) fn sqlite_constraint_name(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mysql_index_test_context(maria: bool) -> MysqlIndexContext {
+        MysqlIndexContext {
+            maria,
+            version: if maria { 110_809 } else { 80_413 },
+            no_backslash_escapes: false,
+            ansi_quotes: false,
+        }
+    }
+
+    fn mysql_index_test_row(
+        name: &str,
+        ordinal: i64,
+        column: Option<&str>,
+        overrides: &[(&str, sqlmodel_core::Value)],
+    ) -> sqlmodel_core::Row {
+        use sqlmodel_core::Value;
+        let mut fields = vec![
+            ("Key_name", Value::from(name)),
+            ("Seq_in_index", Value::BigInt(ordinal)),
+            ("Column_name", column.map_or(Value::Null, Value::from)),
+            ("Expression", Value::Null),
+            ("Non_unique", Value::Int(1)),
+            ("Index_type", Value::from("BTREE")),
+            ("Sub_part", Value::Null),
+            ("Collation", Value::from("A")),
+            ("Comment", Value::from("")),
+            ("Index_comment", Value::from("")),
+            ("Packed", Value::Null),
+            ("Visible", Value::from("YES")),
+            ("Ignored", Value::from("NO")),
+        ];
+        for (name, value) in overrides {
+            let field = fields.iter_mut().find(|(field, _)| field == name).unwrap();
+            field.1 = value.clone();
+        }
+        sqlmodel_core::Row::new(
+            fields.iter().map(|(name, _)| (*name).to_owned()).collect(),
+            fields.into_iter().map(|(_, value)| value).collect(),
+        )
+    }
+
+    #[test]
+    fn mysql_indexes_preserve_prefix_function_order_options_and_visibility() {
+        use sqlmodel_core::Value;
+        let context = mysql_index_test_context(false);
+        let sql = r#"CREATE TABLE `items(x)` (
+            `code` varchar(64) DEFAULT 'a,b)\'x',
+            `tenant` int,
+            UNIQUE KEY `prefix,unique` (`code`(4) DESC,`tenant`)
+                COMMENT 'owner\'s, prefix' /*!80000 INVISIBLE */,
+            KEY `functional` ((lower(`code`)) DESC),
+            KEY `plain` (`tenant`,`code`),
+            KEY `hashed` USING HASH (`tenant`)
+        ) ENGINE=InnoDB"#;
+        let prefix_options = [
+            ("Non_unique", Value::Int(0)),
+            ("Index_comment", Value::from("owner's, prefix")),
+            ("Visible", Value::from("NO")),
+        ];
+        let mut first = prefix_options.to_vec();
+        first.extend([("Sub_part", Value::Int(4)), ("Collation", Value::from("D"))]);
+        let rows = [
+            mysql_index_test_row("plain", 2, Some("code"), &[]),
+            mysql_index_test_row("prefix,unique", 2, Some("tenant"), &prefix_options),
+            mysql_index_test_row(
+                "functional",
+                1,
+                None,
+                &[
+                    ("Expression", Value::from("lower(`code`)")),
+                    ("Collation", Value::from("D")),
+                ],
+            ),
+            mysql_index_test_row("prefix,unique", 1, Some("code"), &first),
+            mysql_index_test_row("plain", 1, Some("tenant"), &[]),
+            mysql_index_test_row(
+                "hashed",
+                1,
+                Some("tenant"),
+                &[
+                    ("Index_type", Value::from("HASH")),
+                    ("Collation", Value::Null),
+                ],
+            ),
+        ];
+        let indexes = mysql_indexes_from_rows(&rows, sql, &context).unwrap();
+        let index = |name| indexes.iter().find(|index| index.name == name).unwrap();
+        assert_eq!(index("prefix,unique").columns, ["code", "tenant"]);
+        assert!(index("prefix,unique").unique);
+        assert_eq!(
+            index("prefix,unique").native_terms.as_ref().unwrap().sql,
+            "(`code`(4) DESC,`tenant`) COMMENT 'owner''s, prefix' INVISIBLE"
+        );
+        assert!(index("functional").columns.is_empty());
+        assert_eq!(
+            index("functional").native_terms.as_ref().unwrap().sql,
+            "((lower(`code`)) DESC)"
+        );
+        assert_eq!(index("plain").columns, ["tenant", "code"]);
+        assert!(index("plain").native_terms.is_none());
+        assert!(index("hashed").native_terms.is_none());
+        assert_eq!(index("hashed").index_type.as_deref(), Some("HASH"));
+    }
+
+    #[test]
+    fn mysql_index_kinds_do_not_confuse_spatial_width_with_column_prefixes() {
+        use sqlmodel_core::Value;
+        let sql = r#"CREATE TABLE `items` (
+            `body` text, `point` point NOT NULL,
+            FULLTEXT KEY `words` (`body`) /*!50100 WITH PARSER `ngram` */,
+            SPATIAL KEY `area` (`point`)
+        )"#;
+        let rows = [
+            mysql_index_test_row(
+                "words",
+                1,
+                Some("body"),
+                &[
+                    ("Index_type", Value::from("FULLTEXT")),
+                    ("Collation", Value::Null),
+                ],
+            ),
+            mysql_index_test_row(
+                "area",
+                1,
+                Some("point"),
+                &[
+                    ("Index_type", Value::from("RTREE")),
+                    ("Sub_part", Value::Int(32)),
+                    ("Collation", Value::Null),
+                ],
+            ),
+        ];
+        let indexes =
+            mysql_indexes_from_rows(&rows, sql, &mysql_index_test_context(false)).unwrap();
+        assert_eq!(indexes[0].name, "area");
+        assert_eq!(indexes[0].index_type.as_deref(), Some("RTREE"));
+        assert!(indexes[0].native_terms.is_none());
+        assert_eq!(indexes[1].index_type.as_deref(), Some("FULLTEXT"));
+        assert_eq!(
+            indexes[1].native_terms.as_ref().unwrap().sql,
+            "(`body`) WITH PARSER `ngram`"
+        );
+    }
+
+    #[test]
+    fn mariadb_spatial_catalog_labels_preserve_native_index_kind() {
+        use sqlmodel_core::Value;
+        let row = mysql_index_test_row(
+            "area",
+            1,
+            Some("point"),
+            &[
+                ("Index_type", Value::from("SPATIAL")),
+                ("Sub_part", Value::Int(32)),
+                ("Collation", Value::from("A")),
+            ],
+        );
+        let indexes = mysql_indexes_from_rows(
+            &[row],
+            "CREATE TABLE items (point POINT NOT NULL, SPATIAL KEY area (point))",
+            &mysql_index_test_context(true),
+        )
+        .unwrap();
+        assert_eq!(indexes[0].index_type.as_deref(), Some("RTREE"));
+        assert_eq!(indexes[0].columns, ["point"]);
+        assert!(indexes[0].native_terms.is_none());
+    }
+
+    #[test]
+    fn mariadb_index_options_and_ansi_identifiers_remain_replayable() {
+        use sqlmodel_core::Value;
+        let context = MysqlIndexContext {
+            ansi_quotes: true,
+            no_backslash_escapes: true,
+            ..mysql_index_test_context(true)
+        };
+        let sql = r#"CREATE TABLE "items" (
+            "code" varchar(64),
+            UNIQUE KEY "owner""s,key" ("code"(8) DESC) USING BTREE
+                KEY_BLOCK_SIZE=16 COMMENT 'owner''s key' IGNORED
+        )"#;
+        let row = mysql_index_test_row(
+            "owner\"s,key",
+            1,
+            Some("code"),
+            &[
+                ("Non_unique", Value::Int(0)),
+                ("Sub_part", Value::Int(8)),
+                ("Collation", Value::from("D")),
+                ("Ignored", Value::from("YES")),
+                ("Index_comment", Value::from("owner's key")),
+            ],
+        );
+        let indexes = mysql_indexes_from_rows(&[row], sql, &context).unwrap();
+        assert_eq!(indexes[0].name, "owner\"s,key");
+        assert_eq!(
+            indexes[0].native_terms.as_ref().unwrap().sql,
+            "(`code`(8) DESC) KEY_BLOCK_SIZE=16 COMMENT 'owner''s key' IGNORED"
+        );
+        assert_eq!(
+            mysql_normalize_index_sql(
+                "(`code`) /*!80000 INVISIBLE */ /*M!100600 IGNORED */",
+                &context
+            )
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+            ["(`code`)", "IGNORED"]
+        );
+    }
+
+    #[test]
+    fn mysql_index_catalog_mismatches_reject_the_complete_result() {
+        use sqlmodel_core::Value;
+        let context = mysql_index_test_context(false);
+        let sql = "CREATE TABLE items (a INT, b INT, KEY pair_key (a,b))";
+        let first = mysql_index_test_row("pair_key", 1, Some("a"), &[]);
+        let second = mysql_index_test_row("pair_key", 2, Some("b"), &[]);
+        assert!(mysql_indexes_from_rows(&[first.clone()], sql, &context).is_err());
+        assert!(mysql_indexes_from_rows(&[first.clone(), first.clone()], sql, &context).is_err());
+        for (field, value) in [
+            ("Seq_in_index", Value::Int(3)),
+            ("Column_name", Value::Null),
+            ("Expression", Value::from("abs(b)")),
+            ("Non_unique", Value::Int(0)),
+            ("Index_type", Value::from("HASH")),
+            ("Sub_part", Value::Int(1)),
+            ("Collation", Value::from("D")),
+            ("Index_comment", Value::from("unreported")),
+            ("Visible", Value::from("NO")),
+            ("Comment", Value::from("disabled")),
+            ("Packed", Value::from("unknown packing")),
+        ] {
+            let malformed = mysql_index_test_row("pair_key", 2, Some("b"), &[(field, value)]);
+            assert!(
+                mysql_indexes_from_rows(&[first.clone(), malformed], sql, &context).is_err(),
+                "{field}"
+            );
+        }
+        for missing in ["Visible", "Expression", "Sub_part", "Index_comment"] {
+            let values: Vec<_> = second.iter().filter(|(name, _)| *name != missing).collect();
+            let malformed = sqlmodel_core::Row::new(
+                values.iter().map(|(name, _)| (*name).to_owned()).collect(),
+                values.into_iter().map(|(_, value)| value.clone()).collect(),
+            );
+            assert!(
+                mysql_indexes_from_rows(&[first.clone(), malformed], sql, &context).is_err(),
+                "{missing}"
+            );
+        }
+        let mut inconsistent = vec![first, second];
+        inconsistent.push(mysql_index_test_row("unreported", 1, Some("a"), &[]));
+        assert!(mysql_indexes_from_rows(&inconsistent, sql, &context).is_err());
+    }
+
+    #[test]
+    fn mysql_indexes_refuse_unrepresented_primary_and_native_attributes() {
+        use sqlmodel_core::Value;
+        let context = mysql_index_test_context(false);
+        for definition in [
+            "PRIMARY KEY (a DESC)",
+            "PRIMARY KEY (a) COMMENT 'primary'",
+            "PRIMARY KEY (a) USING HASH",
+        ] {
+            let sql = format!("CREATE TABLE items (a INT, {definition})");
+            let row = mysql_index_test_row(
+                "PRIMARY",
+                1,
+                Some("a"),
+                &[
+                    ("Non_unique", Value::Int(0)),
+                    (
+                        "Collation",
+                        if definition.contains("DESC") {
+                            Value::from("D")
+                        } else if definition.contains("HASH") {
+                            Value::Null
+                        } else {
+                            Value::from("A")
+                        },
+                    ),
+                    (
+                        "Index_comment",
+                        Value::from(if definition.contains("COMMENT") {
+                            "primary"
+                        } else {
+                            ""
+                        }),
+                    ),
+                    (
+                        "Index_type",
+                        Value::from(if definition.contains("HASH") {
+                            "HASH"
+                        } else {
+                            "BTREE"
+                        }),
+                    ),
+                ],
+            );
+            assert!(
+                mysql_indexes_from_rows(&[row], &sql, &context).is_err(),
+                "{definition}"
+            );
+        }
+        for definition in [
+            "KEY idx (a) FUTURE_OPTION=1",
+            "KEY idx (a) VISIBLE INVISIBLE",
+            "KEY idx (a) IGNORED",
+            "KEY idx (a) COMMENT 'path\\\\file'",
+            "VECTOR INDEX idx (a)",
+            "UNIQUE KEY idx (a WITHOUT OVERLAPS)",
+        ] {
+            let sql = format!("CREATE TABLE items (a INT, {definition})");
+            assert!(
+                mysql_index_definitions(&sql, &context).is_err(),
+                "{definition}"
+            );
+        }
+        let plain = "CREATE TABLE items (a INT, PRIMARY KEY (a))";
+        let row = mysql_index_test_row("PRIMARY", 1, Some("a"), &[("Non_unique", Value::Int(0))]);
+        let index = mysql_indexes_from_rows(&[row], plain, &context).unwrap();
+        assert!(index[0].primary);
+        assert_eq!(index[0].columns, ["a"]);
+    }
+
+    #[test]
+    fn mysql_index_context_rejects_modes_that_hide_native_definitions() {
+        use sqlmodel_core::Value;
+        let row = |version: &str, mode: &str, quotes: i64| {
+            sqlmodel_core::Row::new(
+                ["server_version", "sql_mode", "quote_identifiers"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                vec![
+                    Value::from(version),
+                    Value::from(mode),
+                    Value::BigInt(quotes),
+                ],
+            )
+        };
+        let maria = MysqlIndexContext::from_row(&row(
+            "5.5.5-11.8.9-MariaDB",
+            "ANSI_QUOTES,NO_BACKSLASH_ESCAPES",
+            1,
+        ))
+        .unwrap();
+        assert!(maria.maria && maria.ansi_quotes && maria.no_backslash_escapes);
+        assert_eq!(maria.version, 110_809);
+        let mysql =
+            MysqlIndexContext::from_row(&row("8.4.13.1", "STRICT_TRANS_TABLES", 1)).unwrap();
+        assert_eq!(mysql.version, 80_413);
+        assert!(!mysql.maria);
+        for mode in [
+            "NO_KEY_OPTIONS",
+            "ANSI",
+            "ORACLE",
+            "NO_FIELD_OPTIONS,NO_KEY_OPTIONS,NO_TABLE_OPTIONS",
+        ] {
+            assert!(
+                MysqlIndexContext::from_row(&row("11.8.9-MariaDB", mode, 1)).is_err(),
+                "{mode}"
+            );
+        }
+        assert!(MysqlIndexContext::from_row(&row("8.4.13", "", 0)).is_err());
+        assert!(MysqlIndexContext::from_row(&row("unrecognized", "", 1)).is_err());
+    }
 
     fn postgres_unique_rows(options: &PostgresUniqueInfo) -> [sqlmodel_core::Row; 2] {
         use sqlmodel_core::Value;

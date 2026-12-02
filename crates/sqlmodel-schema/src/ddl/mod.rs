@@ -74,9 +74,21 @@ pub trait DdlGenerator {
         if self.dialect() == "mysql" && mysql_mixed_check_changes(ops) {
             return mysql_combined_check_change(self, ops);
         }
+        let replacements = if self.dialect() == "mysql" {
+            match mysql_index_replacement_statements(ops) {
+                Ok(replacements) => replacements,
+                Err(refusal) => return vec![refusal],
+            }
+        } else {
+            std::collections::BTreeMap::new()
+        };
         let mut statements = Vec::new();
-        for op in ops {
-            let generated = self.generate(op);
+        for (position, op) in ops.iter().enumerate() {
+            let generated = match replacements.get(&position) {
+                Some(Some(statement)) => vec![statement.clone()],
+                Some(None) => continue,
+                None => self.generate(op),
+            };
             if let Some(refusal) = generated.iter().find(|sql| {
                 matches!(
                     sql.as_str(),
@@ -1021,27 +1033,16 @@ fn generate_create_index(table: &str, index: &IndexInfo, dialect: Dialect) -> St
         .map(|c| quote_identifier(c, dialect))
         .collect();
 
-    // Include index type for databases that support it
-    let using = match dialect {
-        Dialect::Postgres => {
-            if let Some(ref idx_type) = index.index_type {
-                format!(" USING {}", idx_type)
-            } else {
-                String::new()
-            }
-        }
-        Dialect::Mysql => {
-            if let Some(ref idx_type) = index.index_type {
-                if idx_type.eq_ignore_ascii_case("BTREE") {
-                    String::new()
-                } else {
-                    format!(" USING {}", idx_type)
-                }
-            } else {
-                String::new()
-            }
-        }
-        Dialect::Sqlite => String::new(),
+    if dialect == Dialect::Mysql {
+        return generate_mysql_index(table, index, false);
+    }
+    let using = if dialect == Dialect::Postgres {
+        index
+            .index_type
+            .as_ref()
+            .map_or_else(String::new, |method| format!(" USING {method}"))
+    } else {
+        String::new()
     };
 
     if let Some(terms) = &index.native_terms {
@@ -1061,6 +1062,167 @@ fn generate_create_index(table: &str, index: &IndexInfo, dialect: Dialect) -> St
         using,
         cols.join(", ")
     )
+}
+
+/// Emit either a standalone CREATE INDEX or an ADD INDEX clause. Keeping the
+/// structured parts here avoids reparsing names or expressions out of SQL.
+fn generate_mysql_index(table: &str, index: &IndexInfo, for_alter: bool) -> String {
+    let dialect = Dialect::Mysql;
+    if index.primary
+        || (index.native_terms.is_none() && index.columns.is_empty())
+        || index.sqlite_terms.is_some()
+        || !index.sqlite_key_collations.is_empty()
+        || index.native_terms.as_ref().is_some_and(|terms| {
+            terms.dialect != dialect || !terms.sql.trim_start().starts_with('(')
+        })
+    {
+        return UNSUPPORTED_INDEX_DEFINITION.to_owned();
+    }
+    let method =
+        crate::introspect::mysql_index_type(index.index_type.as_deref().unwrap_or("BTREE"))
+            .to_ascii_uppercase();
+    let unique = if index.unique { "UNIQUE " } else { "" };
+    let (kind, using) = match method.as_str() {
+        "BTREE" | "HASH" => (unique, Some(method.as_str())),
+        "FULLTEXT" if !index.unique => ("FULLTEXT ", None),
+        "RTREE" if !index.unique => ("SPATIAL ", None),
+        _ => return UNSUPPORTED_INDEX_DEFINITION.to_owned(),
+    };
+    let keys = index.native_terms.as_ref().map_or_else(
+        || {
+            format!(
+                "({})",
+                index
+                    .columns
+                    .iter()
+                    .map(|column| quote_identifier(column, dialect))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        },
+        |terms| terms.sql.clone(),
+    );
+    let (verb, on) = if for_alter {
+        ("ADD", String::new())
+    } else {
+        (
+            "CREATE",
+            format!(" ON {}", quote_table_reference(table, dialect)),
+        )
+    };
+    let statement = format!(
+        "{verb} {kind}INDEX {}{on}{keys}",
+        quote_identifier(&index.name, dialect)
+    );
+    match using {
+        // A suffix method is valid in both CREATE and ALTER. Explicit BTREE
+        // avoids silently selecting MEMORY's default HASH index.
+        Some(method) if index.native_terms.is_some() => format!("{statement}\nUSING {method}\n"),
+        Some(method) => format!("{statement} USING {method}"),
+        None if index.native_terms.is_some() => format!("{statement}\n"),
+        None => statement,
+    }
+}
+
+#[derive(Default)]
+struct MysqlIndexChanges<'a> {
+    drops: Vec<(usize, &'a str)>,
+    creates: Vec<(usize, &'a IndexInfo)>,
+}
+
+/// MySQL commits each DDL statement independently. A failed stricter index
+/// must leave its old rule intact, so each replacement is one ALTER TABLE.
+/// Diff sorting can put all drops before all creates. Pair by native identity
+/// within index-only runs, without moving work across any other kind of DDL.
+fn mysql_index_replacement_statements(
+    ops: &[SchemaOperation],
+) -> Result<std::collections::BTreeMap<usize, Option<String>>, String> {
+    let mut replacements = std::collections::BTreeMap::new();
+    let mut all_changes: std::collections::BTreeMap<(&str, String), MysqlIndexChanges<'_>> =
+        std::collections::BTreeMap::new();
+    let mut cursor = 0;
+    while cursor < ops.len() {
+        let mut changes: std::collections::BTreeMap<(&str, String), MysqlIndexChanges<'_>> =
+            std::collections::BTreeMap::new();
+        while cursor < ops.len() {
+            match &ops[cursor] {
+                SchemaOperation::DropIndex { table, name, .. } => {
+                    // Index identifiers are case-insensitive on both servers;
+                    // table identity retains its separate native case rules.
+                    let key = (table.as_str(), name.to_lowercase());
+                    changes
+                        .entry(key.clone())
+                        .or_default()
+                        .drops
+                        .push((cursor, name));
+                    all_changes
+                        .entry(key)
+                        .or_default()
+                        .drops
+                        .push((cursor, name));
+                }
+                SchemaOperation::CreateIndex { table, index } => {
+                    let key = (table.as_str(), index.name.to_lowercase());
+                    changes
+                        .entry(key.clone())
+                        .or_default()
+                        .creates
+                        .push((cursor, index));
+                    all_changes
+                        .entry(key)
+                        .or_default()
+                        .creates
+                        .push((cursor, index));
+                }
+                _ => break,
+            }
+            cursor += 1;
+        }
+        for ((table, _), changes) in changes {
+            if let ([(drop, name)], [(create, index)]) =
+                (changes.drops.as_slice(), changes.creates.as_slice())
+                && drop < create
+            {
+                let add = generate_mysql_index(table, index, true);
+                if add == UNSUPPORTED_INDEX_DEFINITION {
+                    return Err(add);
+                }
+                replacements.insert(
+                    *drop,
+                    Some(format!(
+                        "ALTER TABLE {} DROP INDEX {}, {add}",
+                        quote_table_reference(table, Dialect::Mysql),
+                        quote_identifier(name, Dialect::Mysql),
+                    )),
+                );
+                replacements.insert(*create, None);
+            }
+        }
+        // The next operation, when present, is the non-index ordering barrier.
+        cursor += usize::from(cursor < ops.len());
+    }
+    // A replacement across another DDL operation cannot be moved safely, and
+    // repeated identities cannot be paired unambiguously. Refuse the complete
+    // plan instead of falling back to an auto-committing DROP followed by ADD.
+    for changes in all_changes.values() {
+        let forward = changes
+            .drops
+            .first()
+            .zip(changes.creates.last())
+            .is_some_and(|((drop, _), (create, _))| drop < create);
+        if forward {
+            let paired = matches!(
+                (changes.drops.as_slice(), changes.creates.as_slice()),
+                ([(drop, _)], [(create, _)])
+                    if matches!(replacements.get(drop), Some(Some(_)))
+                        && matches!(replacements.get(create), Some(None))
+            );
+            if !paired {
+                return Err(UNSUPPORTED_INDEX_DEFINITION.to_owned());
+            }
+        }
+    }
+    Ok(replacements)
 }
 
 /// Generate DROP INDEX SQL.
@@ -1683,6 +1845,179 @@ mod tests {
                 "CREATE UNIQUE INDEX \"per_tenant\"\"active\" ON \"tenant\".\"items\" USING btree{terms}\n"
             )
         );
+    }
+
+    #[test]
+    fn mysql_index_ddl_preserves_native_options_and_uses_real_index_kinds() {
+        let mut index = IndexInfo {
+            name: "by`value".into(),
+            columns: vec!["value".into()],
+            native_terms: None,
+            sqlite_terms: None,
+            sqlite_key_collations: vec![],
+            unique: false,
+            primary: false,
+            index_type: None,
+        };
+        assert_eq!(
+            generate_create_index("tenant.items", &index, Dialect::Mysql),
+            "CREATE INDEX `by``value` ON `tenant`.`items`(`value`) USING BTREE"
+        );
+        index.unique = true;
+        index.native_terms = Some(crate::NativeIndexTerms {
+            dialect: Dialect::Mysql,
+            sql: "(`value`(8) DESC) COMMENT 'prefix' INVISIBLE".into(),
+        });
+        assert_eq!(
+            generate_create_index("tenant.items", &index, Dialect::Mysql),
+            "CREATE UNIQUE INDEX `by``value` ON `tenant`.`items`(`value`(8) DESC) COMMENT 'prefix' INVISIBLE\nUSING BTREE\n"
+        );
+        index.native_terms = None;
+        index.index_type = Some("hash".into());
+        assert_eq!(
+            generate_create_index("tenant.items", &index, Dialect::Mysql),
+            "CREATE UNIQUE INDEX `by``value` ON `tenant`.`items`(`value`) USING HASH"
+        );
+        index.unique = false;
+        index.index_type = Some("FULLTEXT".into());
+        index.native_terms = Some(crate::NativeIndexTerms {
+            dialect: Dialect::Mysql,
+            sql: "(`value`) WITH PARSER `ngram`".into(),
+        });
+        assert_eq!(
+            generate_create_index("tenant.items", &index, Dialect::Mysql),
+            "CREATE FULLTEXT INDEX `by``value` ON `tenant`.`items`(`value`) WITH PARSER `ngram`\n"
+        );
+        index.native_terms = None;
+        index.index_type = Some("RTREE".into());
+        assert_eq!(
+            generate_create_index("tenant.items", &index, Dialect::Mysql),
+            "CREATE SPATIAL INDEX `by``value` ON `tenant`.`items`(`value`)"
+        );
+    }
+
+    #[test]
+    fn mysql_index_replacements_are_atomic_across_nonadjacent_pairs() {
+        let index = |name: &str, prefix: usize| IndexInfo {
+            name: name.into(),
+            columns: vec!["code".into()],
+            native_terms: Some(crate::NativeIndexTerms {
+                dialect: Dialect::Mysql,
+                sql: format!("(`code`({prefix})) COMMENT 'native key'"),
+            }),
+            sqlite_terms: None,
+            sqlite_key_collations: vec![],
+            unique: true,
+            primary: false,
+            index_type: Some("BTREE".into()),
+        };
+        let drop = |name: &str| SchemaOperation::DropIndex {
+            table: "tenant.items".into(),
+            name: name.into(),
+            index: Some(index(name, 4)),
+        };
+        let create = |name: &str| SchemaOperation::CreateIndex {
+            table: "tenant.items".into(),
+            index: index(name, 6),
+        };
+        let ops = [
+            drop("first"),
+            drop("second"),
+            create("first"),
+            create("second"),
+        ];
+        let ddl = generator_for_dialect(Dialect::Mysql);
+        let up = ddl.generate_all(&ops);
+        assert_eq!(up.len(), 2);
+        for (sql, name) in up.iter().zip(["first", "second"]) {
+            assert!(sql.starts_with(&format!(
+                "ALTER TABLE `tenant`.`items` DROP INDEX `{name}`, ADD UNIQUE INDEX `{name}`"
+            )));
+            assert!(sql.contains("(`code`(6)) COMMENT 'native key'"));
+            assert!(sql.contains("USING BTREE"));
+        }
+        let down = ddl.generate_rollback(&ops);
+        assert_eq!(down.len(), 2);
+        assert!(down[0].contains("DROP INDEX `second`, ADD UNIQUE INDEX `second`"));
+        assert!(down.iter().all(|sql| sql.contains("(`code`(4))")));
+
+        let barrier = SchemaOperation::AddColumn {
+            table: "tenant.items".into(),
+            column: make_column("extra", "INTEGER", true),
+        };
+        assert_eq!(
+            ddl.generate_all(&[
+                SchemaOperation::DropTable("keep_data".into()),
+                drop("first"),
+                barrier,
+                create("first"),
+            ]),
+            [UNSUPPORTED_INDEX_DEFINITION]
+        );
+        assert_eq!(
+            ddl.generate_all(&[
+                SchemaOperation::DropTable("keep_data".into()),
+                drop("first"),
+                create("first"),
+                drop("FIRST"),
+                create("FiRsT"),
+            ]),
+            [UNSUPPORTED_INDEX_DEFINITION]
+        );
+        let mixed_case = ddl.generate_all(&[drop("first"), create("FiRsT")]);
+        assert_eq!(mixed_case.len(), 1);
+        assert!(mixed_case[0].contains("DROP INDEX `first`, ADD UNIQUE INDEX `FiRsT`"));
+        let temporary = ddl.generate_all(&[create("first"), drop("FIRST")]);
+        assert_eq!(temporary.len(), 2);
+        assert!(temporary[0].starts_with("CREATE UNIQUE INDEX `first`"));
+        assert!(temporary[1].starts_with("DROP INDEX `FIRST`"));
+
+        let mut invalid = index("first", 6);
+        invalid.native_terms.as_mut().unwrap().dialect = Dialect::Postgres;
+        assert_eq!(
+            ddl.generate_all(&[
+                SchemaOperation::DropTable("keep_data".into()),
+                drop("first"),
+                SchemaOperation::CreateIndex {
+                    table: "tenant.items".into(),
+                    index: invalid
+                },
+            ]),
+            [UNSUPPORTED_INDEX_DEFINITION]
+        );
+    }
+
+    #[test]
+    fn mysql_unrepresentable_index_kinds_refuse_before_other_ddl() {
+        let ddl = generator_for_dialect(Dialect::Mysql);
+        for (method, unique, primary) in [
+            ("GIN", false, false),
+            ("FULLTEXT", true, false),
+            ("RTREE", true, false),
+            ("BTREE", true, true),
+        ] {
+            let index = IndexInfo {
+                name: "invalid".into(),
+                columns: vec!["value".into()],
+                native_terms: None,
+                sqlite_terms: None,
+                sqlite_key_collations: vec![],
+                unique,
+                primary,
+                index_type: Some(method.into()),
+            };
+            assert_eq!(
+                ddl.generate_all(&[
+                    SchemaOperation::DropTable("keep_data".into()),
+                    SchemaOperation::CreateIndex {
+                        table: "items".into(),
+                        index
+                    },
+                ]),
+                [UNSUPPORTED_INDEX_DEFINITION],
+                "{method}"
+            );
+        }
     }
 
     #[test]
