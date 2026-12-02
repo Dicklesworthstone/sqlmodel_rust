@@ -24,6 +24,214 @@ struct Child {
     parent_id: i64,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "assignment_db_parents")]
+struct AssignmentDbParent {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    tenant: i64,
+    code: String,
+    #[sqlmodel(relationship(
+        model = "AssignmentDbChild",
+        local_keys = ["tenant", "code"],
+        remote_keys = ["owner_tenant", "owner_code"],
+        back_populates = "parent"
+    ))]
+    children: RelatedMany<AssignmentDbChild>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "assignment_db_children")]
+struct AssignmentDbChild {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_tenant: Option<i64>,
+    owner_code: Option<String>,
+    label: String,
+    #[sqlmodel(relationship(
+        model = "AssignmentDbParent",
+        local_keys = ["owner_tenant", "owner_code"],
+        remote_keys = ["tenant", "code"],
+        back_populates = "children"
+    ))]
+    parent: Related<AssignmentDbParent>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "assignment_lookup_probes")]
+struct AssignmentLookupProbe {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_tenant: Option<i64>,
+    owner_code: Option<String>,
+    #[sqlmodel(relationship(
+        model = "AssignmentDbParent",
+        local_keys = ["owner_code", "owner_tenant"],
+        remote_keys = ["code", "tenant"]
+    ))]
+    related: Related<AssignmentDbParent>,
+    #[sqlmodel(relationship(
+        model = "AssignmentDbParent",
+        local_keys = ["owner_code", "owner_tenant"],
+        remote_keys = ["code", "tenant"]
+    ))]
+    lazy: Lazy<AssignmentDbParent>,
+}
+
+#[test]
+fn null_to_one_rows_keep_declared_mappings_after_hydration_and_reset() {
+    for (tenant, code) in [(Some(7_i64), None), (None, Some("alpha")), (None, None)] {
+        let row = Row::new(
+            vec!["id".into(), "owner_tenant".into(), "owner_code".into()],
+            vec![1_i64.into(), tenant.into(), code.map(str::to_string).into()],
+        );
+        let mut probe = AssignmentLookupProbe::from_row(&row).unwrap();
+        assert!(probe.related.is_empty() && !probe.related.is_loaded());
+        assert!(probe.lazy.is_empty() && !probe.lazy.is_loaded());
+        assert_eq!(probe.related.fk_columns(), Some(&["code", "tenant"][..]));
+        assert_eq!(probe.lazy.fk_columns(), Some(&["code", "tenant"][..]));
+        probe.hydrate_relationship("related", &[]).unwrap();
+        probe.hydrate_relationship("lazy", &[]).unwrap();
+        assert!(probe.related.is_loaded() && probe.related.get().is_none());
+        assert!(probe.lazy.is_loaded() && probe.lazy.get().is_none());
+        assert_eq!(probe.related.fk_columns(), Some(&["code", "tenant"][..]));
+        assert_eq!(probe.lazy.fk_columns(), Some(&["code", "tenant"][..]));
+        probe.lazy.reset();
+        assert!(!probe.lazy.is_loaded());
+        assert!(probe.lazy.lookup().unwrap().is_none());
+        assert_eq!(probe.lazy.fk_columns(), Some(&["code", "tenant"][..]));
+    }
+}
+
+#[test]
+fn to_one_assignment_clear_and_reassignment_persist_matching_alternate_foreign_keys() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE assignment_db_parents (id INTEGER PRIMARY KEY, tenant INTEGER NOT NULL, code TEXT NOT NULL, UNIQUE(tenant, code))",
+            "CREATE TABLE assignment_db_children (tenant INTEGER NOT NULL, id INTEGER NOT NULL, owner_tenant INTEGER, owner_code TEXT, label TEXT NOT NULL, PRIMARY KEY(tenant,id), FOREIGN KEY(owner_tenant,owner_code) REFERENCES assignment_db_parents(tenant,code))",
+            "INSERT INTO assignment_db_parents VALUES (1,7,'alpha'),(2,7,'beta')",
+            "INSERT INTO assignment_db_children VALUES (10,5,7,'alpha','moving'),(20,5,7,'beta','other tenant')",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        let mut old_parent = ok(session.get::<AssignmentDbParent>(&cx, 1_i64).await).unwrap();
+        let mut new_parent = ok(session.get::<AssignmentDbParent>(&cx, 2_i64).await).unwrap();
+        assert_eq!(ok(session.load_one_to_many(
+            &cx, std::slice::from_mut(&mut old_parent), |parent| &mut parent.children,
+            |parent| Value::from(parent.id),
+        ).await), 1);
+        assert_eq!(ok(session.load_one_to_many(
+            &cx, std::slice::from_mut(&mut new_parent), |parent| &mut parent.children,
+            |parent| Value::from(parent.id),
+        ).await), 1);
+        let mut child = old_parent.children.get().unwrap()[0].clone();
+        child.parent.set_loaded(Some(old_parent.clone())).unwrap();
+
+        session.unrelate_from_one(
+            &mut child, |child| &mut child.parent,
+            |child| {
+                child.owner_tenant = None;
+                child.owner_code = None;
+            },
+            &mut old_parent, |parent| &mut parent.children,
+        ).unwrap();
+        assert!(old_parent.children.is_loaded() && old_parent.children.is_empty());
+        assert!(child.parent.is_loaded() && child.parent.get().is_none());
+        assert_eq!(child.parent.fk_columns(), Some(&["tenant", "code"][..]));
+        session.relate_to_one(
+            &mut child, |child| &mut child.parent,
+            |child| {
+                child.owner_tenant = Some(7);
+                child.owner_code = Some("beta".into());
+            },
+            &mut new_parent, |parent| &mut parent.children,
+        ).unwrap();
+        assert_eq!(child.parent.get().unwrap().id, Some(2));
+        assert_eq!(
+            child.parent.fk(),
+            Some(&Value::Array(vec![7_i64.into(), "beta".into()])),
+        );
+        let mut inverse_keys: Vec<_> = new_parent.children.iter()
+            .map(|child| (child.tenant, child.id)).collect();
+        inverse_keys.sort_unstable();
+        assert_eq!(inverse_keys, [(10, 5), (20, 5)]);
+        assert!(!old_parent.children.has_pending_ops());
+        assert!(!new_parent.children.has_pending_ops());
+
+        session.mark_dirty(&child);
+        ok(session.flush(&cx).await);
+        let rows = ok(session.connection().query(
+            &cx, "SELECT owner_tenant,owner_code FROM assignment_db_children WHERE tenant=10 AND id=5", &[],
+        ).await);
+        assert_eq!(rows[0].get_named::<i64>("owner_tenant").unwrap(), 7);
+        assert_eq!(rows[0].get_named::<String>("owner_code").unwrap(), "beta");
+        ok(session.commit(&cx).await);
+        session.expire(&child, None);
+        child = ok(session.get_by_pk::<AssignmentDbChild>(&cx, &[10_i64.into(), 5_i64.into()]).await).unwrap();
+        assert_eq!(
+            child.parent.lookup().unwrap().unwrap().values(),
+            &[7_i64.into(), "beta".into()],
+        );
+        child.parent.set_loaded(Some(new_parent.clone())).unwrap();
+        session.unrelate_from_one(
+            &mut child, |child| &mut child.parent,
+            |child| {
+                child.owner_tenant = None;
+                child.owner_code = None;
+            },
+            &mut new_parent, |parent| &mut parent.children,
+        ).unwrap();
+        assert_eq!(new_parent.children.len(), 1);
+        assert_eq!(new_parent.children.get().unwrap()[0].tenant, 20);
+        session.mark_dirty(&child);
+        ok(session.flush(&cx).await);
+        let rows = ok(session.connection().query(
+            &cx, "SELECT owner_tenant,owner_code FROM assignment_db_children WHERE tenant=10 AND id=5", &[],
+        ).await);
+        assert!(rows[0].get_named::<Option<i64>>("owner_tenant").unwrap().is_none());
+        assert!(rows[0].get_named::<Option<String>>("owner_code").unwrap().is_none());
+        ok(session.commit(&cx).await);
+        session.expire(&child, None);
+        child = ok(session.get_by_pk::<AssignmentDbChild>(&cx, &[10_i64.into(), 5_i64.into()]).await).unwrap();
+        assert!(child.parent.is_empty() && !child.parent.is_loaded());
+        assert_eq!(child.parent.fk_columns(), Some(&["tenant", "code"][..]));
+
+        // A NULL database row must keep the alternate mapping. The owner's
+        // id is 1, while the referenced tenant/code tuple is (7, "alpha").
+        session.relate_to_one(
+            &mut child, |child| &mut child.parent,
+            |child| {
+                child.owner_tenant = Some(7);
+                child.owner_code = Some("alpha".into());
+            },
+            &mut old_parent, |parent| &mut parent.children,
+        ).unwrap();
+        assert_eq!(
+            child.parent.fk(),
+            Some(&Value::Array(vec![7_i64.into(), "alpha".into()])),
+        );
+        assert_eq!(child.parent.get().unwrap().id, Some(1));
+        assert_eq!(old_parent.children.len(), 1);
+        session.mark_dirty(&child);
+        ok(session.flush(&cx).await);
+        let rows = ok(session.connection().query(
+            &cx, "SELECT owner_tenant,owner_code FROM assignment_db_children WHERE tenant=10 AND id=5", &[],
+        ).await);
+        assert_eq!(rows[0].get_named::<i64>("owner_tenant").unwrap(), 7);
+        assert_eq!(rows[0].get_named::<String>("owner_code").unwrap(), "alpha");
+        assert!(!old_parent.children.has_pending_ops());
+        assert!(!new_parent.children.has_pending_ops());
+        ok(session.commit(&cx).await);
+    });
+}
+
 #[derive(sqlmodel::Model, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[sqlmodel(table = "collated_records")]
 struct CollatedRecord {

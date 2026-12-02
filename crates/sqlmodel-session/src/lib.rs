@@ -1027,6 +1027,53 @@ fn model_relationship_value<M: Model>(model: &M, columns: &[&str]) -> Result<Opt
     }))
 }
 
+/// Update only a known-complete inverse view. An unloaded collection must stay
+/// unloaded; treating one assigned child as its complete contents would hide
+/// other database members. These are cache changes, not link-table writes.
+#[allow(clippy::result_large_err)]
+fn sync_loaded_inverse<Child: Model + Clone + 'static>(
+    related: &mut sqlmodel_core::RelatedMany<Child>,
+    child: &Child,
+    include: bool,
+) -> Result<(), Error> {
+    if related.is_many_to_many() {
+        return Err(Error::Custom(
+            "to-one synchronization requires a one-to-many inverse collection".into(),
+        ));
+    }
+    let Some(loaded) = related.get() else {
+        return Ok(());
+    };
+    if !include && loaded.is_empty() {
+        return Ok(());
+    }
+    let key = ObjectKey::try_from_pk::<Child>(&child.primary_key_value()).map_err(|error| {
+        Error::Custom(format!(
+            "cannot synchronize a loaded inverse collection without a complete child identity; flush a generated-key child and retrieve its tracked clone first: {error}"
+        ))
+    })?;
+    let mut children = Vec::with_capacity(loaded.len() + usize::from(include));
+    let mut replaced = false;
+    for member in loaded {
+        if ObjectKey::try_from_pk::<Child>(&member.primary_key_value()).ok() == Some(key) {
+            if include && !replaced {
+                children.push(child.clone());
+                replaced = true;
+            }
+        } else {
+            // Other pending generated children have no complete identity yet.
+            // They cannot equal this complete key and retain their own entries.
+            children.push(member.clone());
+        }
+    }
+    if include && !replaced {
+        children.push(child.clone());
+    }
+    related.reset();
+    let _ = related.set_loaded(children);
+    Ok(())
+}
+
 /// Only declared integer columns with integer parameters have the same exact
 /// identity representation before and after a database comparison. Text,
 /// arrays, decimals, missing metadata and explicit SQL overrides need indexed
@@ -7179,8 +7226,21 @@ impl<C: Connection> Session<C> {
 
     /// Relate a child to a parent with bidirectional sync.
     ///
-    /// Sets the parent on the child (ManyToOne side) and adds the child to the
-    /// parent's collection (OneToMany side) if `back_populates` is defined.
+    /// The callback sets the child's scalar foreign-key fields. The helper
+    /// replaces its `Related` lookup and cached object, then adds or replaces
+    /// the child in an already-loaded inverse collection by its complete key.
+    /// An unloaded inverse remains unloaded. No many-to-many operations are queued.
+    /// Both caller-owned models remain unchanged if validation fails.
+    ///
+    /// The target lookup must contain concrete values. Flush a target whose
+    /// relationship key is generated and retrieve it through [`Self::tracked`]
+    /// first. Updating a loaded inverse also requires a complete child key.
+    /// Alternate and reordered lookup columns are retained, including after clear.
+    ///
+    /// These helpers update caller-owned snapshots. Call [`Self::mark_dirty`]
+    /// for a persistent child or [`Self::add`] for a new child to persist its FK.
+    /// For a move between two separately held parents, first unrelate the old
+    /// parent and then relate the new one; a parent not supplied here is not mutated.
     ///
     /// # Example
     ///
@@ -7188,15 +7248,17 @@ impl<C: Connection> Session<C> {
     /// // Hero has a ManyToOne relationship to Team (hero.team)
     /// // Team has a OneToMany relationship to Hero (team.heroes) with back_populates
     ///
+    /// let team_id = team.id;
     /// session.relate_to_one(
     ///     &mut hero,
     ///     |h| &mut h.team,
-    ///     |h| h.team_id = team.id,  // Set FK
+    ///     |h| h.team_id = team_id,  // Set FK
     ///     &mut team,
     ///     |t| &mut t.heroes,
-    /// );
-    /// // Now hero.team is set AND team.heroes includes hero
+    /// )?;
+    /// // hero.team is set; an already-loaded team.heroes now includes hero.
     /// ```
+    #[allow(clippy::result_large_err)]
     pub fn relate_to_one<Child, Parent, FC, FP, FK>(
         &self,
         child: &mut Child,
@@ -7204,34 +7266,58 @@ impl<C: Connection> Session<C> {
         set_fk: FK,
         parent: &mut Parent,
         parent_accessor: FP,
-    ) where
+    ) -> Result<(), Error>
+    where
         Child: Model + Clone + 'static,
         Parent: Model + Clone + 'static,
         FC: FnOnce(&mut Child) -> &mut sqlmodel_core::Related<Parent>,
         FP: FnOnce(&mut Parent) -> &mut sqlmodel_core::RelatedMany<Child>,
         FK: FnOnce(&mut Child),
     {
-        // Set the forward direction: child.parent = Related::loaded(parent)
-        let related = child_accessor(child);
-        let _ = related.set_loaded(Some(parent.clone()));
+        let mut staged_child = child.clone();
+        let related = child_accessor(&mut staged_child);
+        let columns = related.fk_columns();
+        let value = model_relationship_value(parent, columns.unwrap_or(Parent::PRIMARY_KEY))?
+            .ok_or_else(|| {
+                Error::Custom(format!(
+                    "cannot assign a relationship to {} without a complete target lookup; flush a generated-key target and retrieve its tracked clone first",
+                    Parent::TABLE_NAME,
+                ))
+            })?;
+        let replacement = match columns {
+            Some(columns) => sqlmodel_core::Related::from_fk_columns(value, columns),
+            None => sqlmodel_core::Related::from_fk(value),
+        };
+        // Validate alternate-column names and tuple arity before publishing a
+        // loaded cache that would otherwise bypass lookup validation forever.
+        replacement.lookup()?.ok_or_else(|| {
+            Error::Custom("relationship assignment requires a complete target lookup".into())
+        })?;
+        let _ = replacement.set_loaded(Some(parent.clone()));
+        *related = replacement;
+        set_fk(&mut staged_child);
 
-        // Set the FK value
-        set_fk(child);
-
-        // Set the reverse direction: parent.children.link(child)
-        let related_many = parent_accessor(parent);
-        related_many.link(child);
+        let mut staged_parent = parent.clone();
+        sync_loaded_inverse(parent_accessor(&mut staged_parent), &staged_child, true)?;
+        *child = staged_child;
+        *parent = staged_parent;
 
         tracing::debug!(
             child_model = std::any::type_name::<Child>(),
             parent_model = std::any::type_name::<Parent>(),
             "Established bidirectional ManyToOne <-> OneToMany relationship"
         );
+        Ok(())
     }
 
     /// Unrelate a child from a parent with bidirectional sync.
     ///
-    /// Clears the parent on the child and removes the child from the parent's collection.
+    /// The callback clears the child's scalar foreign keys. The helper caches
+    /// the absent target without losing its lookup-column mapping and removes
+    /// the complete child identity from an already-loaded inverse collection.
+    /// An unloaded inverse remains unloaded; no link-table writes are queued.
+    /// Validation errors leave both caller-owned models unchanged. Persist the
+    /// child's scalar change with [`Self::mark_dirty`] or [`Self::add`].
     ///
     /// # Example
     ///
@@ -7242,8 +7328,9 @@ impl<C: Connection> Session<C> {
     ///     |h| h.team_id = None,  // Clear FK
     ///     &mut team,
     ///     |t| &mut t.heroes,
-    /// );
+    /// )?;
     /// ```
+    #[allow(clippy::result_large_err)]
     pub fn unrelate_from_one<Child, Parent, FC, FP, FK>(
         &self,
         child: &mut Child,
@@ -7251,29 +7338,35 @@ impl<C: Connection> Session<C> {
         clear_fk: FK,
         parent: &mut Parent,
         parent_accessor: FP,
-    ) where
+    ) -> Result<(), Error>
+    where
         Child: Model + Clone + 'static,
         Parent: Model + Clone + 'static,
         FC: FnOnce(&mut Child) -> &mut sqlmodel_core::Related<Parent>,
         FP: FnOnce(&mut Parent) -> &mut sqlmodel_core::RelatedMany<Child>,
         FK: FnOnce(&mut Child),
     {
-        // Clear the forward direction by assigning an empty Related
-        let related = child_accessor(child);
-        *related = sqlmodel_core::Related::empty();
+        let mut staged_child = child.clone();
+        let related = child_accessor(&mut staged_child);
+        let cleared = match related.fk_columns() {
+            Some(columns) => sqlmodel_core::Related::empty_with_columns(columns),
+            None => sqlmodel_core::Related::empty(),
+        };
+        let _ = cleared.set_loaded(None);
+        *related = cleared;
+        clear_fk(&mut staged_child);
 
-        // Clear the FK value
-        clear_fk(child);
-
-        // Remove from the reverse direction
-        let related_many = parent_accessor(parent);
-        related_many.unlink(child);
+        let mut staged_parent = parent.clone();
+        sync_loaded_inverse(parent_accessor(&mut staged_parent), &staged_child, false)?;
+        *child = staged_child;
+        *parent = staged_parent;
 
         tracing::debug!(
             child_model = std::any::type_name::<Child>(),
             parent_model = std::any::type_name::<Parent>(),
             "Removed bidirectional ManyToOne <-> OneToMany relationship"
         );
+        Ok(())
     }
 
     /// Relate two objects in a many-to-many relationship with bidirectional sync.
@@ -7963,6 +8056,536 @@ mod tests {
         fn is_new(&self) -> bool {
             self.id.is_none()
         }
+    }
+
+    #[derive(Debug, Clone)]
+    struct AssignmentParent {
+        id: Option<i64>,
+        code: String,
+        children: sqlmodel_core::RelatedMany<AssignmentChild>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct AssignmentChild {
+        tenant: i64,
+        id: Option<i64>,
+        parent_id: Option<i64>,
+        parent_code: Option<String>,
+        label: String,
+        parent: sqlmodel_core::Related<AssignmentParent>,
+    }
+
+    impl Model for AssignmentParent {
+        const TABLE_NAME: &'static str = "assignment_parents";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            static FIELDS: &[sqlmodel_core::FieldInfo] = &[
+                sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
+                    .primary_key(true)
+                    .auto_increment(true),
+                sqlmodel_core::FieldInfo::new("code", "code", sqlmodel_core::SqlType::Text),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("id", self.id.map_or(Value::Null, Value::BigInt)),
+                ("code", self.code.clone().into()),
+            ]
+        }
+
+        fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self {
+                id: row.get_named("id")?,
+                code: row.get_named("code")?,
+                children: sqlmodel_core::RelatedMany::new("parent_id"),
+            })
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![self.id.map_or(Value::Null, Value::BigInt)]
+        }
+
+        fn is_new(&self) -> bool {
+            self.id.is_none()
+        }
+    }
+
+    impl Model for AssignmentChild {
+        const TABLE_NAME: &'static str = "assignment_children";
+        const PRIMARY_KEY: &'static [&'static str] = &["tenant", "id"];
+
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            static FIELDS: &[sqlmodel_core::FieldInfo] = &[
+                sqlmodel_core::FieldInfo::new("tenant", "tenant", sqlmodel_core::SqlType::BigInt)
+                    .primary_key(true),
+                sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
+                    .primary_key(true),
+                sqlmodel_core::FieldInfo::new(
+                    "parent_id",
+                    "parent_id",
+                    sqlmodel_core::SqlType::BigInt,
+                )
+                .nullable(true),
+                sqlmodel_core::FieldInfo::new(
+                    "parent_code",
+                    "parent_code",
+                    sqlmodel_core::SqlType::Text,
+                )
+                .nullable(true),
+                sqlmodel_core::FieldInfo::new("label", "label", sqlmodel_core::SqlType::Text),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("tenant", self.tenant.into()),
+                ("id", self.id.map_or(Value::Null, Value::BigInt)),
+                (
+                    "parent_id",
+                    self.parent_id.map_or(Value::Null, Value::BigInt),
+                ),
+                (
+                    "parent_code",
+                    self.parent_code.clone().map_or(Value::Null, Value::Text),
+                ),
+                ("label", self.label.clone().into()),
+            ]
+        }
+
+        fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+            let parent_id: Option<i64> = row.get_named("parent_id")?;
+            Ok(Self {
+                tenant: row.get_named("tenant")?,
+                id: row.get_named("id")?,
+                parent_id,
+                parent_code: row.get_named("parent_code")?,
+                label: row.get_named("label")?,
+                parent: parent_id.map_or_else(
+                    sqlmodel_core::Related::empty,
+                    sqlmodel_core::Related::from_fk,
+                ),
+            })
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![
+                self.tenant.into(),
+                self.id.map_or(Value::Null, Value::BigInt),
+            ]
+        }
+
+        fn is_new(&self) -> bool {
+            self.id.is_none()
+        }
+    }
+
+    fn assignment_parent(id: Option<i64>, code: &str) -> AssignmentParent {
+        AssignmentParent {
+            id,
+            code: code.into(),
+            children: sqlmodel_core::RelatedMany::new("parent_id"),
+        }
+    }
+
+    fn assignment_child(
+        tenant: i64,
+        id: Option<i64>,
+        parent: &AssignmentParent,
+    ) -> AssignmentChild {
+        AssignmentChild {
+            tenant,
+            id,
+            parent_id: parent.id,
+            parent_code: None,
+            label: format!("child-{tenant}"),
+            parent: parent.id.map_or_else(
+                sqlmodel_core::Related::empty,
+                sqlmodel_core::Related::from_fk,
+            ),
+        }
+    }
+
+    #[test]
+    fn to_one_assignment_replaces_cached_targets_and_composite_inverse_members() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let session = Session::new(MockConnection::new(Arc::clone(&state)));
+        for initial_cache in ["unloaded", "missing", "loaded"] {
+            let old_parent = assignment_parent(Some(1), "old");
+            let mut parent = assignment_parent(Some(2), "new");
+            let mut child = assignment_child(1, Some(7), &old_parent);
+            match initial_cache {
+                "missing" => child.parent.set_loaded(None).unwrap(),
+                "loaded" => child.parent.set_loaded(Some(old_parent.clone())).unwrap(),
+                _ => {}
+            }
+            let other_tenant = assignment_child(2, Some(7), &parent);
+            let other_id = assignment_child(1, Some(8), &parent);
+            let pending_other = assignment_child(3, None, &parent);
+            parent
+                .children
+                .set_loaded(vec![other_tenant, other_id, pending_other])
+                .unwrap();
+            parent.children.set_parent_pk(Value::Int(2));
+
+            session
+                .relate_to_one(
+                    &mut child,
+                    |child| &mut child.parent,
+                    |child| child.parent_id = Some(2),
+                    &mut parent,
+                    |parent| &mut parent.children,
+                )
+                .unwrap();
+            assert_eq!(child.parent_id, Some(2));
+            assert_eq!(child.parent.fk(), Some(&Value::BigInt(2)));
+            assert_eq!(child.parent.get().unwrap().id, Some(2));
+            assert_eq!(
+                parent
+                    .children
+                    .iter()
+                    .map(|child| (child.tenant, child.id))
+                    .collect::<Vec<_>>(),
+                [(2, Some(7)), (1, Some(8)), (3, None), (1, Some(7))],
+            );
+            let inverse = parent.children.get().unwrap().last().unwrap();
+            assert_eq!(inverse.parent_id, Some(2));
+            assert_eq!(inverse.parent.get().unwrap().id, Some(2));
+            assert_eq!(parent.children.parent_pk(), Some(&Value::Int(2)));
+            assert!(!parent.children.has_pending_ops());
+
+            child.label = "updated child snapshot".into();
+            session
+                .relate_to_one(
+                    &mut child,
+                    |child| &mut child.parent,
+                    |child| child.parent_id = Some(2),
+                    &mut parent,
+                    |parent| &mut parent.children,
+                )
+                .unwrap();
+            assert_eq!(
+                parent.children.len(),
+                4,
+                "repeat assignment must not duplicate a child"
+            );
+            assert_eq!(
+                parent
+                    .children
+                    .iter()
+                    .find(|child| child.tenant == 1 && child.id == Some(7))
+                    .unwrap()
+                    .label,
+                "updated child snapshot",
+            );
+
+            session
+                .unrelate_from_one(
+                    &mut child,
+                    |child| &mut child.parent,
+                    |child| child.parent_id = None,
+                    &mut parent,
+                    |parent| &mut parent.children,
+                )
+                .unwrap();
+            assert!(child.parent_id.is_none());
+            assert!(child.parent.is_empty() && child.parent.is_loaded());
+            assert!(child.parent.get().is_none());
+            assert_eq!(
+                parent
+                    .children
+                    .iter()
+                    .map(|child| (child.tenant, child.id))
+                    .collect::<Vec<_>>(),
+                [(2, Some(7)), (1, Some(8)), (3, None)],
+            );
+            assert!(!parent.children.has_pending_ops());
+        }
+        assert_eq!(session.tracked_count(), 0);
+        let guard = state.lock().unwrap();
+        assert!(guard.queried.is_empty() && guard.executed.is_empty());
+    }
+
+    #[test]
+    fn to_one_assignment_retains_alternate_tuple_mapping_across_clear_and_reassignment() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let session = Session::new(MockConnection::new(state));
+        let mut old_parent = assignment_parent(Some(1), "old");
+        let mut parent = assignment_parent(Some(2), "new");
+        parent.children = sqlmodel_core::RelatedMany::with_key_columns(
+            &["code", "id"],
+            &["parent_code", "parent_id"],
+        );
+        parent.children.set_loaded(Vec::new()).unwrap();
+        let mut child = assignment_child(1, Some(7), &old_parent);
+        child.parent_code = Some("old".into());
+        child.parent = sqlmodel_core::Related::from_fk_columns(
+            Value::Array(vec!["old".into(), 1_i64.into()]),
+            &["code", "id"],
+        );
+        child.parent.set_loaded(Some(old_parent.clone())).unwrap();
+        session
+            .relate_to_one(
+                &mut child,
+                |child| &mut child.parent,
+                |child| {
+                    child.parent_id = Some(2);
+                    child.parent_code = Some("new".into());
+                },
+                &mut parent,
+                |parent| &mut parent.children,
+            )
+            .unwrap();
+        assert_eq!(
+            child.parent.fk(),
+            Some(&Value::Array(vec!["new".into(), 2_i64.into()])),
+        );
+        assert_eq!(child.parent.fk_columns(), Some(&["code", "id"][..]));
+        assert_eq!(
+            child.parent.lookup().unwrap().unwrap().columns(),
+            &["code", "id"]
+        );
+        assert_eq!(parent.children.local_columns(), &["code", "id"]);
+        assert_eq!(parent.children.fk_columns(), &["parent_code", "parent_id"]);
+        session
+            .unrelate_from_one(
+                &mut child,
+                |child| &mut child.parent,
+                |child| {
+                    child.parent_id = None;
+                    child.parent_code = None;
+                },
+                &mut parent,
+                |parent| &mut parent.children,
+            )
+            .unwrap();
+        assert!(child.parent.lookup().unwrap().is_none());
+        assert!(child.parent.is_loaded() && child.parent.is_empty());
+        assert_eq!(child.parent.fk_columns(), Some(&["code", "id"][..]));
+        assert!(parent.children.is_loaded() && parent.children.is_empty());
+        session
+            .relate_to_one(
+                &mut child,
+                |child| &mut child.parent,
+                |child| {
+                    child.parent_id = Some(1);
+                    child.parent_code = Some("old".into());
+                },
+                &mut old_parent,
+                |parent| &mut parent.children,
+            )
+            .unwrap();
+        assert_eq!(
+            child.parent.fk(),
+            Some(&Value::Array(vec!["old".into(), 1_i64.into()])),
+        );
+        assert!(!old_parent.children.is_loaded());
+        assert!(!old_parent.children.has_pending_ops());
+        assert!(!parent.children.has_pending_ops());
+    }
+
+    #[test]
+    fn to_one_assignment_errors_leave_both_models_unchanged() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let session = Session::new(MockConnection::new(state));
+        for invalid in ["target", "mapping", "child", "inverse"] {
+            let old_parent = assignment_parent(Some(1), "old");
+            let mut parent = assignment_parent(Some(2), "new");
+            let mut child = assignment_child(1, Some(7), &old_parent);
+            child.parent.set_loaded(Some(old_parent)).unwrap();
+            match invalid {
+                "target" => parent.id = None,
+                "mapping" => {
+                    child.parent = sqlmodel_core::Related::from_fk_columns(1_i64, &["missing"]);
+                }
+                "child" => {
+                    child.id = None;
+                    parent.children.set_loaded(Vec::new()).unwrap();
+                }
+                "inverse" => {
+                    parent.children = sqlmodel_core::RelatedMany::with_link_table(
+                        sqlmodel_core::LinkTableInfo::new("wrong_inverse", "parent", "child"),
+                    );
+                    parent.children.set_loaded(vec![child.clone()]).unwrap();
+                    parent.children.link(&child);
+                }
+                _ => unreachable!(),
+            }
+            let before = (format!("{child:?}"), format!("{parent:?}"));
+            assert!(
+                session
+                    .relate_to_one(
+                        &mut child,
+                        |child| &mut child.parent,
+                        |child| {
+                            child.parent_id = Some(2);
+                            child.label = "must not be published".into();
+                        },
+                        &mut parent,
+                        |parent| &mut parent.children,
+                    )
+                    .is_err(),
+                "{invalid}"
+            );
+            assert_eq!(
+                (format!("{child:?}"), format!("{parent:?}")),
+                before,
+                "{invalid}"
+            );
+        }
+
+        let old_parent = assignment_parent(Some(1), "old");
+        let mut parent = assignment_parent(Some(2), "new");
+        let mut child = assignment_child(1, None, &old_parent);
+        child.parent.set_loaded(Some(old_parent)).unwrap();
+        parent
+            .children
+            .set_loaded(vec![assignment_child(2, Some(9), &parent)])
+            .unwrap();
+        let before = (format!("{child:?}"), format!("{parent:?}"));
+        assert!(
+            session
+                .unrelate_from_one(
+                    &mut child,
+                    |child| &mut child.parent,
+                    |child| {
+                        child.parent_id = None;
+                        child.label = "must not be published".into();
+                    },
+                    &mut parent,
+                    |parent| &mut parent.children,
+                )
+                .is_err()
+        );
+        assert_eq!((format!("{child:?}"), format!("{parent:?}")), before);
+    }
+
+    #[test]
+    fn to_one_assignment_keeps_unloaded_inverses_unknown_for_new_children() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let session = Session::new(MockConnection::new(state));
+        let old_parent = assignment_parent(Some(1), "old");
+        let mut parent = assignment_parent(Some(2), "new");
+        let mut child = assignment_child(1, None, &old_parent);
+        session
+            .relate_to_one(
+                &mut child,
+                |child| &mut child.parent,
+                |child| child.parent_id = Some(2),
+                &mut parent,
+                |parent| &mut parent.children,
+            )
+            .unwrap();
+        assert_eq!(child.parent.fk(), Some(&Value::BigInt(2)));
+        assert!(!parent.children.is_loaded());
+        assert!(!parent.children.has_pending_ops());
+        session
+            .unrelate_from_one(
+                &mut child,
+                |child| &mut child.parent,
+                |child| child.parent_id = None,
+                &mut parent,
+                |parent| &mut parent.children,
+            )
+            .unwrap();
+        assert!(child.parent.is_loaded() && child.parent.is_empty());
+        assert!(!parent.children.is_loaded());
+
+        // The referenced alternate value is already concrete even though the
+        // target's independent generated primary key has not been assigned.
+        let mut pending_parent = assignment_parent(None, "pending-code");
+        child.parent = sqlmodel_core::Related::empty_with_columns(&["code"]);
+        session
+            .relate_to_one(
+                &mut child,
+                |child| &mut child.parent,
+                |child| child.parent_code = Some("pending-code".into()),
+                &mut pending_parent,
+                |parent| &mut parent.children,
+            )
+            .unwrap();
+        assert_eq!(child.parent.fk(), Some(&Value::from("pending-code")));
+        assert!(child.parent.get().unwrap().id.is_none());
+        assert!(!pending_parent.children.is_loaded());
+        assert!(!pending_parent.children.has_pending_ops());
+    }
+
+    #[test]
+    fn inverse_sync_uses_complete_keys_and_normalizes_integer_widths() {
+        #[derive(Debug, Clone, PartialEq)]
+        struct DynamicKey(Vec<Value>);
+
+        impl Model for DynamicKey {
+            const TABLE_NAME: &'static str = "dynamic_assignment_keys";
+            const PRIMARY_KEY: &'static [&'static str] = &["tenant", "id"];
+
+            fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+                &[]
+            }
+
+            fn to_row(&self) -> Vec<(&'static str, Value)> {
+                Self::PRIMARY_KEY
+                    .iter()
+                    .copied()
+                    .zip(self.0.clone())
+                    .collect()
+            }
+
+            fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+                Ok(Self(vec![row.get_named("tenant")?, row.get_named("id")?]))
+            }
+
+            fn primary_key_value(&self) -> Vec<Value> {
+                self.0.clone()
+            }
+
+            fn is_new(&self) -> bool {
+                self.0
+                    .iter()
+                    .any(|value| matches!(value, Value::Null | Value::Default))
+            }
+        }
+
+        let old = DynamicKey(vec![Value::SmallInt(1), Value::Int(2)]);
+        let current = DynamicKey(vec![Value::BigInt(1), Value::BigInt(2)]);
+        let other_tenant = DynamicKey(vec![Value::Int(3), Value::Int(2)]);
+        let other_id = DynamicKey(vec![Value::Int(1), Value::Int(4)]);
+        let mut inverse = sqlmodel_core::RelatedMany::new("owner_id");
+        inverse
+            .set_loaded(vec![
+                old.clone(),
+                other_tenant.clone(),
+                old,
+                other_id.clone(),
+            ])
+            .unwrap();
+
+        sync_loaded_inverse(&mut inverse, &current, true).unwrap();
+        assert_eq!(
+            inverse.get().unwrap(),
+            &[current.clone(), other_tenant.clone(), other_id.clone()],
+            "integer widths identify one child; both other composite identities survive",
+        );
+        for values in [
+            vec![Value::Null, Value::Int(2)],
+            vec![Value::Int(1), Value::Default],
+            vec![Value::Int(1)],
+        ] {
+            for include in [true, false] {
+                let before = inverse.get().unwrap().to_vec();
+                assert!(
+                    sync_loaded_inverse(&mut inverse, &DynamicKey(values.clone()), include)
+                        .is_err()
+                );
+                assert_eq!(inverse.get().unwrap(), before);
+            }
+        }
+        sync_loaded_inverse(&mut inverse, &current, false).unwrap();
+        assert_eq!(inverse.get().unwrap(), &[other_tenant, other_id]);
+        assert!(!inverse.has_pending_ops());
     }
 
     /// The cached field is deliberately absent from to_row/from_row, so tests

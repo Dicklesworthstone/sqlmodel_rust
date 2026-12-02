@@ -818,6 +818,19 @@ impl<T: Model> Related<T> {
         }
     }
 
+    /// Create an empty relationship while retaining its declared lookup columns.
+    ///
+    /// A NULL foreign key does not change an alternate or reordered key mapping.
+    /// Keeping that mapping allows a later assignment to use the same columns.
+    #[must_use]
+    pub const fn empty_with_columns(columns: &'static [&'static str]) -> Self {
+        Self {
+            fk_value: None,
+            fk_columns: Some(columns),
+            loaded: OnceLock::new(),
+        }
+    }
+
     /// Create from a foreign key value (not yet loaded).
     #[must_use]
     pub fn from_fk(fk: impl Into<Value>) -> Self {
@@ -1414,6 +1427,17 @@ impl<T: Model> Lazy<T> {
         }
     }
 
+    /// Create an empty lazy relationship without losing its declared lookup columns.
+    #[must_use]
+    pub fn empty_with_columns(columns: &'static [&'static str]) -> Self {
+        Self {
+            fk_value: None,
+            fk_columns: Some(columns),
+            loaded: OnceLock::new(),
+            load_attempted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     /// Create from a foreign key value (not yet loaded).
     #[must_use]
     pub fn from_fk(fk: impl Into<Value>) -> Self {
@@ -1966,6 +1990,31 @@ mod tests {
         assert!(!rel.is_loaded());
         assert!(rel.get().is_none());
         assert!(rel.fk().is_none());
+    }
+
+    #[test]
+    fn empty_to_one_wrappers_retain_explicit_lookup_columns() {
+        let related = Related::<Team>::empty_with_columns(&["name"]);
+        assert!(related.is_empty());
+        assert!(!related.is_loaded());
+        assert_eq!(related.fk_columns(), Some(&["name"][..]));
+        assert!(related.lookup().unwrap().is_none());
+        related.set_loaded(None).unwrap();
+        let cloned = related.clone();
+        assert!(cloned.is_loaded() && cloned.get().is_none());
+        assert_eq!(cloned.fk_columns(), Some(&["name"][..]));
+
+        let mut lazy = Lazy::<CompositeTarget>::empty_with_columns(&["external_id", "tenant"]);
+        assert!(lazy.is_empty());
+        assert!(!lazy.is_loaded());
+        assert_eq!(lazy.fk_columns(), Some(&["external_id", "tenant"][..]));
+        assert!(lazy.lookup().unwrap().is_none());
+        lazy.set_loaded(None).unwrap();
+        lazy.reset();
+        let cloned = lazy.clone();
+        assert!(!cloned.is_loaded());
+        assert!(cloned.is_empty());
+        assert_eq!(cloned.fk_columns(), Some(&["external_id", "tenant"][..]));
     }
 
     #[test]

@@ -988,12 +988,19 @@ fn generate_from_row(
             } else {
                 quote::quote! { <#field_ty>::from_fk(__sm_fk) }
             };
+            let empty = if let Some(columns) = &rel.remote_keys {
+                quote::quote! { <#field_ty>::empty_with_columns(&[#(#columns),*]) }
+            } else if let Some(column) = &rel.remote_key {
+                quote::quote! { <#field_ty>::empty_with_columns(&[#column]) }
+            } else {
+                quote::quote! { <#field_ty>::empty() }
+            };
             let key = if values.len() == 1 {
                 let value = &values[0];
                 quote::quote! {
                     let __sm_fk = #value;
                     if matches!(__sm_fk, #core::Value::Null | #core::Value::Default) {
-                        <#field_ty>::empty()
+                        #empty
                     } else {
                         #construct
                     }
@@ -1002,7 +1009,7 @@ fn generate_from_row(
                 quote::quote! {
                     let __sm_values = vec![#(#values),*];
                     if __sm_values.iter().any(|value| matches!(value, #core::Value::Null | #core::Value::Default)) {
-                        <#field_ty>::empty()
+                        #empty
                     } else {
                         let __sm_fk = #core::Value::Array(__sm_values);
                         #construct
@@ -1571,7 +1578,8 @@ fn generate_hydrate_relationship(
                 let loaded = match (self.#field_name.fk().cloned(), self.#field_name.fk_columns()) {
                     (Some(fk), Some(columns)) => <#field_ty>::from_fk_columns(fk, columns),
                     (Some(fk), None) => <#field_ty>::from_fk(fk),
-                    (None, _) => <#field_ty>::empty(),
+                    (None, Some(columns)) => <#field_ty>::empty_with_columns(columns),
+                    (None, None) => <#field_ty>::empty(),
                 };
                 let _ = loaded.set_loaded(object);
                 self.#field_name = loaded;
@@ -2293,6 +2301,15 @@ mod crate_path_tests {
             hydration.contains(&quote::quote!(from_fk_columns(__sm_fk, &["name"])).to_string()),
             "{hydration}"
         );
+        for columns in [
+            quote::quote!(&["number", "tenant"]),
+            quote::quote!(&["name"]),
+        ] {
+            assert!(
+                hydration.contains(&quote::quote!(empty_with_columns(#columns)).to_string()),
+                "NULL hydration must retain its declared mapping: {hydration}"
+            );
+        }
         assert!(
             hydration.contains(
                 &quote::quote!(custom_facade::__private::core::Value::Array(__sm_values))
@@ -2309,6 +2326,10 @@ mod crate_path_tests {
             assert!(
                 replacement.contains(&quote::quote!(from_fk_columns(fk, columns)).to_string()),
                 "{replacement}"
+            );
+            assert!(
+                replacement.contains(&quote::quote!(empty_with_columns(columns)).to_string()),
+                "loaded-null replacement must retain its mapping: {replacement}"
             );
         }
         syn::parse2::<syn::File>(generate_model_impl(&model))
