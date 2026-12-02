@@ -223,7 +223,7 @@ pub enum Expr {
     ///
     /// - PostgreSQL: `expr @> other` (JSONB only)
     /// - MySQL: `JSON_CONTAINS(expr, other)`
-    /// - SQLite: Rejected when rendering; equality is not JSON containment.
+    /// - SQLite: Recursive JSON1 structural containment (SQLite 3.38.0+)
     JsonContains {
         /// The JSON expression to check
         expr: Box<Expr>,
@@ -235,7 +235,7 @@ pub enum Expr {
     ///
     /// - PostgreSQL: `expr <@ other` (JSONB only)
     /// - MySQL: `JSON_CONTAINS(other, expr)`
-    /// - SQLite: Rejected when rendering; equality is not JSON containment.
+    /// - SQLite: Reversed recursive JSON1 structural containment (SQLite 3.38.0+)
     JsonContainedBy {
         /// The JSON expression to check
         expr: Box<Expr>,
@@ -375,6 +375,96 @@ fn json_extract_sql(expr: &str, path: &str, dialect: Dialect, text: bool) -> Str
         Dialect::Sqlite if !text => format!("{expr} -> {path}"),
         _ => format!("json_extract({expr}, {path})"),
     }
+}
+
+/// Evaluate structural containment using SQLite's JSON1 scalar representation.
+///
+/// A non-flattenable derived row evaluates each operand once, including
+/// correlated/volatile operands. A correlated MATERIALIZED CTE alone is not
+/// sufficient: SQLite can rematerialize it at each reference. Container matches
+/// are computed from children to parents; comparing
+/// leaves independently would incorrectly combine fields from different array
+/// elements. Array positions and duplicates do not constrain containment.
+///
+/// The recursion has one step per candidate container, not one branch per
+/// possible tree embedding. Only completed container matches enter the map.
+/// Depth comes from parent links because JSON1 only guarantees that node IDs are
+/// unique, not that they encode traversal order. Map keys are those integer IDs,
+/// never user-supplied JSON labels or paths.
+fn sqlite_json_contains_sql(target: &str, candidate: &str) -> String {
+    format!(
+        r#"(SELECT (WITH RECURSIVE
+__sqlmodel_json_target AS MATERIALIZED (
+ SELECT j.id, j.parent, j.key, j.type, j.atom
+ FROM json_tree(__sqlmodel_json_args.target) AS j
+),
+__sqlmodel_json_candidate AS MATERIALIZED (
+ SELECT j.id, j.parent, j.key, j.type, j.atom
+ FROM json_tree(__sqlmodel_json_args.candidate) AS j
+),
+__sqlmodel_json_depth(id, depth) AS (
+ SELECT id, 0 FROM __sqlmodel_json_candidate WHERE parent IS NULL
+ UNION ALL
+ SELECT c.id, d.depth + 1
+ FROM __sqlmodel_json_candidate AS c JOIN __sqlmodel_json_depth AS d ON c.parent = d.id
+ WHERE c.type IN ('array', 'object')
+),
+__sqlmodel_json_ordered AS MATERIALIZED (
+ SELECT c.id, c.type, row_number() OVER (ORDER BY d.depth DESC, c.id) AS step
+ FROM __sqlmodel_json_candidate AS c JOIN __sqlmodel_json_depth AS d ON c.id = d.id
+ WHERE c.type IN ('array', 'object')
+),
+__sqlmodel_json_matches(step, matches) AS (
+ SELECT 0, '{{}}'
+ UNION ALL
+ SELECT o.step, json_set(m.matches, '$."' || o.id || '"', json((
+  SELECT json_group_array(t.id) FROM __sqlmodel_json_target AS t
+  WHERE t.type = o.type AND NOT EXISTS (
+   SELECT 1 FROM __sqlmodel_json_candidate AS cc WHERE cc.parent = o.id AND NOT EXISTS (
+    SELECT 1 FROM __sqlmodel_json_target AS tc WHERE tc.parent = t.id
+    AND (o.type = 'array' OR tc.key = cc.key COLLATE BINARY)
+    AND CASE WHEN cc.type IN ('array', 'object') THEN EXISTS (
+     SELECT 1 FROM json_each(json_extract(m.matches, '$."' || cc.id || '"')) AS hit
+     WHERE hit.value = tc.id
+    ) ELSE
+     (tc.type = cc.type OR (tc.type IN ('integer', 'real') AND cc.type IN ('integer', 'real')))
+     AND tc.atom IS cc.atom COLLATE BINARY
+    END
+   )
+  )
+ ))) FROM __sqlmodel_json_matches AS m JOIN __sqlmodel_json_ordered AS o ON o.step = m.step + 1
+)
+SELECT CASE
+ WHEN __sqlmodel_json_args.target IS NULL OR __sqlmodel_json_args.candidate IS NULL THEN NULL
+ WHEN EXISTS (
+  SELECT 1 FROM __sqlmodel_json_target WHERE typeof(key) = 'text'
+  GROUP BY parent, key COLLATE BINARY HAVING COUNT(*) > 1
+ ) OR EXISTS (
+  SELECT 1 FROM __sqlmodel_json_candidate WHERE typeof(key) = 'text'
+  GROUP BY parent, key COLLATE BINARY HAVING COUNT(*) > 1
+ ) THEN json('SQLModel JSON containment requires unique object keys')
+ WHEN (SELECT type FROM __sqlmodel_json_candidate WHERE parent IS NULL) NOT IN ('array', 'object')
+ THEN EXISTS (
+  SELECT 1 FROM __sqlmodel_json_candidate AS cc, __sqlmodel_json_target AS t,
+   __sqlmodel_json_target AS root
+  WHERE cc.parent IS NULL AND root.parent IS NULL
+  AND (t.parent IS NULL OR (root.type = 'array' AND t.parent = root.id))
+  AND (t.type = cc.type OR (t.type IN ('integer', 'real') AND cc.type IN ('integer', 'real')))
+  AND t.atom IS cc.atom COLLATE BINARY
+ )
+ ELSE (
+  SELECT EXISTS (
+   SELECT 1 FROM __sqlmodel_json_candidate AS root,
+    json_each(json_extract(m.matches, '$."' || root.id || '"')) AS hit,
+    __sqlmodel_json_target AS t
+   WHERE root.parent IS NULL AND t.parent IS NULL AND hit.value = t.id
+  ) FROM __sqlmodel_json_matches AS m
+  WHERE m.step = (SELECT COUNT(*) FROM __sqlmodel_json_ordered)
+ )
+END) FROM (
+ SELECT {target} AS target, {candidate} AS candidate LIMIT -1 OFFSET 0
+) AS __sqlmodel_json_args)"#
+    )
 }
 
 /// Binary operators.
@@ -1764,11 +1854,17 @@ impl Expr {
     /// Generates dialect-specific SQL:
     /// - PostgreSQL: `expr @> other` (JSONB only)
     /// - MySQL: `JSON_CONTAINS(expr, other)`
+    /// - SQLite: a recursive JSON1 expression for structural containment
     ///
-    /// # Panics
-    ///
-    /// Rendering for SQLite panics because it has no native JSON containment
-    /// operation. Plain equality does not implement subset containment.
+    /// SQLite requires version 3.38 or newer with JSON1 enabled.
+    /// SQLite follows PostgreSQL's structural rules: object keys must match at
+    /// the same nesting level, and arrays ignore element order and duplicates.
+    /// A top-level array can also contain a primitive value. JSON numbers use
+    /// SQLite's INTEGER/REAL comparison; JSON booleans remain distinct from numbers.
+    /// SQL NULL yields SQL NULL, while JSON `null` is a value. Invalid JSON and
+    /// objects with duplicate keys produce a SQLite JSON error. The latter are
+    /// rejected instead of choosing a database-specific key normalization.
+    /// MySQL retains its native, more permissive nested-array containment rules.
     ///
     /// # Example
     /// ```ignore
@@ -1787,11 +1883,8 @@ impl Expr {
     /// Generates dialect-specific SQL:
     /// - PostgreSQL: `expr <@ other` (JSONB only)
     /// - MySQL: `JSON_CONTAINS(other, expr)`
-    ///
-    /// # Panics
-    ///
-    /// Rendering for SQLite panics because it has no native JSON containment
-    /// operation. Plain equality does not implement subset containment.
+    /// - SQLite: the reverse of [`Expr::json_contains`], with the same JSON1
+    ///   type, SQL NULL, and duplicate-key rules
     ///
     /// # Example
     /// ```ignore
@@ -2546,10 +2639,6 @@ impl Expr {
             }
 
             Expr::JsonContains { expr, other } => {
-                assert!(
-                    dialect != Dialect::Sqlite,
-                    "SQLite does not support JSON containment; equality is not containment"
-                );
                 if dialect == Dialect::Postgres {
                     let expr_sql = expr.build_operand(dialect, params, offset, 60, true);
                     let other_sql = other.build_operand(dialect, params, offset, 60, false);
@@ -2557,14 +2646,14 @@ impl Expr {
                 }
                 let expr_sql = expr.build_with_dialect(dialect, params, offset);
                 let other_sql = other.build_with_dialect(dialect, params, offset);
-                format!("JSON_CONTAINS({expr_sql}, {other_sql})")
+                if dialect == Dialect::Mysql {
+                    format!("JSON_CONTAINS({expr_sql}, {other_sql})")
+                } else {
+                    sqlite_json_contains_sql(&expr_sql, &other_sql)
+                }
             }
 
             Expr::JsonContainedBy { expr, other } => {
-                assert!(
-                    dialect != Dialect::Sqlite,
-                    "SQLite does not support JSON containment; equality is not containment"
-                );
                 if dialect == Dialect::Mysql {
                     // MySQL binds '?' in textual order. The target is emitted
                     // first even though this API is called on the candidate.
@@ -2572,9 +2661,14 @@ impl Expr {
                     let expr_sql = expr.build_with_dialect(dialect, params, offset);
                     return format!("JSON_CONTAINS({other_sql}, {expr_sql})");
                 }
-                let expr_sql = expr.build_operand(dialect, params, offset, 60, true);
-                let other_sql = other.build_operand(dialect, params, offset, 60, false);
-                format!("{expr_sql} <@ {other_sql}")
+                if dialect == Dialect::Postgres {
+                    let expr_sql = expr.build_operand(dialect, params, offset, 60, true);
+                    let other_sql = other.build_operand(dialect, params, offset, 60, false);
+                    return format!("{expr_sql} <@ {other_sql}");
+                }
+                let expr_sql = expr.build_with_dialect(dialect, params, offset);
+                let other_sql = other.build_with_dialect(dialect, params, offset);
+                sqlite_json_contains_sql(&other_sql, &expr_sql)
             }
 
             Expr::JsonHasKey { expr, key } => {
@@ -4752,29 +4846,49 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_json_containment_rejects_before_binding_either_operand() {
-        let candidate = Expr::lit(r#"{"name":"Ada"}"#);
-        let target = Expr::lit(r#"{"name":"Ada","active":true}"#);
-        for expression in [
-            target.clone().json_contains(candidate.clone()),
-            candidate.json_contained_by(target),
-        ] {
+    fn sqlite_json_containment_preserves_bindings_and_evaluates_each_operand_once() {
+        let target = r#"{"name":"Ada","active":true}"#;
+        let candidate = r#"{"name":"Ada"}"#;
+        for reverse in [false, true] {
+            let predicate = if reverse {
+                Expr::lit(candidate).json_contained_by(Expr::lit(target))
+            } else {
+                Expr::lit(target).json_contains(Expr::lit(candidate))
+            };
             let mut params = vec![Value::Int(99)];
-            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                expression.build_with_dialect(Dialect::Sqlite, &mut params, 3)
-            }));
-            let failure =
-                failure.expect_err("SQLite containment must not silently become equality");
-            let message = failure
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| failure.downcast_ref::<String>().map(String::as_str));
-            assert_eq!(
-                message,
-                Some("SQLite does not support JSON containment; equality is not containment")
+            let sql = predicate.and(Expr::lit(3).eq(3)).build_with_dialect(
+                Dialect::Sqlite,
+                &mut params,
+                3,
             );
-            assert_eq!(params, [Value::Int(99)]);
+            let (left, right, arguments) = if reverse {
+                ("?6", "?5", [candidate, target])
+            } else {
+                ("?5", "?6", [target, candidate])
+            };
+            assert!(sql.contains(&format!(
+                "SELECT {left} AS target, {right} AS candidate LIMIT -1 OFFSET 0"
+            )));
+            assert!(sql.ends_with(" AND ?7 = ?8"), "{sql}");
+            assert_eq!(
+                params,
+                [
+                    Value::Int(99),
+                    Value::Text(arguments[0].into()),
+                    Value::Text(arguments[1].into()),
+                    Value::Int(3),
+                    Value::Int(3),
+                ]
+            );
         }
+
+        let mut params = Vec::new();
+        let sql = Expr::function("volatile_target", vec![])
+            .json_contains(Expr::function("volatile_candidate", vec![]))
+            .build_with_dialect(Dialect::Sqlite, &mut params, 0);
+        assert_eq!(sql.matches("volatile_target()").count(), 1);
+        assert_eq!(sql.matches("volatile_candidate()").count(), 1);
+        assert!(params.is_empty());
     }
 
     #[test]

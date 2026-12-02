@@ -110,6 +110,180 @@ fn expression_projections_retain_joins_groups_and_parameter_order() {
 }
 
 #[test]
+fn sqlite_json_containment_preserves_complete_structure_and_scalar_types() {
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let conn = SqliteConnection::open_memory().unwrap();
+            for (target, candidate, expected) in [
+                (r#"{"a":1,"b":2}"#, r#"{ "b" : 2 }"#, true),
+                (r#"{"a":1,"b":2}"#, r#"{"b":3}"#, false),
+                (r#"{"a":1}"#, "{}", true),
+                (r#"{"a":1}"#, "[]", false),
+                ("[]", "{}", false),
+                ("[]", "[]", true),
+                ("[1,2,3]", "[3,1,1]", true),
+                ("[1,2,[1,3]]", "[1,3]", false),
+                ("[1,2,[1,3]]", "[[1,3]]", true),
+                ("[1,2,3]", "2", true),
+                ("[[1,2]]", "2", false),
+                (r#"{"x":[1]}"#, r#"{"x":1}"#, false),
+                (r#"[{"a":1},{"b":2}]"#, r#"[{"a":1,"b":2}]"#, false),
+                (r#"[{"a":1,"b":2}]"#, r#"[{"a":1},{"b":2}]"#, true),
+                (r#"[{"a":1,"b":2}]"#, r#"{"a":1}"#, false),
+                (r#"{"x":null}"#, r#"{"x":null}"#, true),
+                ("{}", r#"{"x":null}"#, false),
+                (r#"{"x":true}"#, r#"{"x":1}"#, false),
+                (r#"{"x":false}"#, r#"{"x":0}"#, false),
+                (r#"{"x":1.0}"#, r#"{"x":1}"#, true),
+                ("null", "null", true),
+                ("true", "1", false),
+                (r#""x""#, r#""x""#, true),
+                (r#""X""#, r#""x""#, false),
+                ("1", "1.0", true),
+                ("[null]", "null", true),
+                (r#"{"a":{"a":{"x":1}}}"#, r#"{"a":{"a":{}}}"#, true),
+                (r#"{"a":{"a":{"x":1}}}"#, r#"{"a":{"x":1}}"#, false),
+                (r#"{"x":[]}"#, r#"{"x":[]}"#, true),
+                (r#"{"x":[]}"#, r#"{"x":{}}"#, false),
+                (
+                    r#"{"a.b":{"q\"\\key":null,"extra":true}}"#,
+                    r#"{"a.b":{"q\"\\key":null}}"#,
+                    true,
+                ),
+            ] {
+                for reverse in [false, true] {
+                    let predicate = if reverse {
+                        Expr::lit(candidate).json_contained_by(Expr::lit(target))
+                    } else {
+                        Expr::lit(target).json_contains(Expr::lit(candidate))
+                    };
+                    let predicate = Expr::lit(7).eq(7).and(predicate).and(Expr::lit(9).eq(9));
+                    let mut params = Vec::new();
+                    let sql = format!(
+                        "SELECT {}",
+                        predicate.build_with_dialect(Dialect::Sqlite, &mut params, 0)
+                    );
+                    let rows = ok(conn.query(&cx, &sql, &params).await);
+                    assert_eq!(
+                        rows[0].get_as::<bool>(0).unwrap(),
+                        expected,
+                        "target={target}, candidate={candidate}, reverse={reverse}"
+                    );
+                }
+            }
+
+            for (key, candidate, expected) in [
+                ("flag", "true", Some(true)),
+                ("flag", "1", Some(false)),
+                ("nil", "null", Some(true)),
+                ("text", r#""null""#, Some(true)),
+                ("missing", "null", None),
+            ] {
+                let value = Expr::lit(r#"{"nested":{"flag":true,"nil":null,"text":"null"}}"#)
+                    .json_path(&["nested", key]);
+                let predicate = value.json_contains(Expr::lit(candidate));
+                let mut params = Vec::new();
+                let sql = format!(
+                    "SELECT {}",
+                    predicate.build_with_dialect(Dialect::Sqlite, &mut params, 0)
+                );
+                let rows = ok(conn.query(&cx, &sql, &params).await);
+                assert_eq!(rows[0].get_as::<Option<bool>>(0).unwrap(), expected);
+            }
+        });
+}
+
+#[test]
+fn sqlite_json_containment_is_correlated_and_preserves_null_and_error_semantics() {
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let conn = SqliteConnection::open_memory().unwrap();
+            ok(conn
+                .execute(
+                    &cx,
+                    "CREATE TABLE json_cases(id INTEGER PRIMARY KEY, target TEXT COLLATE NOCASE, candidate TEXT)",
+                    &[],
+                )
+                .await);
+            for (id, target, candidate) in [
+                (1_i64, r#"[{"name":"Ada","extra":true}]"#, r#"[{"name":"Ada"}]"#),
+                (2_i64, r#"[{"name":"Ada","extra":true}]"#, r#"[{"name":"ada"}]"#),
+                (3_i64, r#"[{"name":"ada"}]"#, r#"[{"name":"ada"}]"#),
+            ] {
+                ok(conn
+                    .execute(
+                        &cx,
+                        "INSERT INTO json_cases VALUES (?1, ?2, ?3)",
+                        &[Value::BigInt(id), Value::from(target), Value::from(candidate)],
+                    )
+                    .await);
+            }
+            // Deliberately reuse an internal CTE name as the outer alias. The
+            // operand must resolve in the enclosing query, not capture itself.
+            let target = Expr::qualified("__sqlmodel_json_args", "target");
+            let candidate = Expr::qualified("__sqlmodel_json_args", "candidate");
+            let predicate = target.json_contains(candidate);
+            let mut params = Vec::new();
+            let sql = format!(
+                "SELECT id FROM json_cases AS __sqlmodel_json_args WHERE {} ORDER BY id",
+                predicate.build_with_dialect(Dialect::Sqlite, &mut params, 0)
+            );
+            let rows = ok(conn.query(&cx, &sql, &params).await);
+            assert_eq!(
+                rows.iter().map(|row| row.get_as::<i64>(0).unwrap()).collect::<Vec<_>>(),
+                [1, 3]
+            );
+
+            for (target, candidate) in [
+                (Value::Null, Value::from("{}")),
+                (Value::from("{}"), Value::Null),
+                (Value::Null, Value::Null),
+                (Value::Null, Value::from("invalid JSON")),
+                (Value::from("invalid JSON"), Value::Null),
+            ] {
+                for reverse in [false, true] {
+                    let predicate = if reverse {
+                        Expr::lit(candidate.clone()).json_contained_by(Expr::lit(target.clone()))
+                    } else {
+                        Expr::lit(target.clone()).json_contains(Expr::lit(candidate.clone()))
+                    };
+                    let mut params = Vec::new();
+                    let sql = format!(
+                        "SELECT {}",
+                        predicate.build_with_dialect(Dialect::Sqlite, &mut params, 0)
+                    );
+                    let rows = ok(conn.query(&cx, &sql, &params).await);
+                    assert_eq!(rows[0].get_as::<Option<bool>>(0).unwrap(), None);
+                }
+            }
+            for (target, candidate) in [
+                ("invalid JSON", "{}"),
+                ("{}", "invalid JSON"),
+                (r#"{"x":1,"x":2}"#, r#"{"x":1}"#),
+                ("{}", r#"{"x":1,"x":2}"#),
+                (r#"{"nested":{"x":1,"x":2}}"#, "{}"),
+            ] {
+                let predicate = Expr::lit(target).json_contains(Expr::lit(candidate));
+                let mut params = Vec::new();
+                let sql = format!(
+                    "SELECT {}",
+                    predicate.build_with_dialect(Dialect::Sqlite, &mut params, 0)
+                );
+                assert!(
+                    matches!(conn.query(&cx, &sql, &params).await, Outcome::Err(_)),
+                    "ambiguous or invalid JSON must be rejected: {target}, {candidate}"
+                );
+            }
+        });
+}
+
+#[test]
 fn correlated_eager_exists_uses_the_relationship_and_skips_whole_parents() {
     let matching = || {
         let q = select!(Team).eager(EagerLoader::new().include("scores"));

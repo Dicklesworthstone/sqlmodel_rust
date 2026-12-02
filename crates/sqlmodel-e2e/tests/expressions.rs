@@ -363,30 +363,44 @@ impl Scenario for Expressions {
             assert_eq!(rows[0].get_as::<bool>(0).unwrap(), expected, "{d}: {case}");
         }
 
-        // Contained-by reverses the SQL argument order on MySQL. Both values
-        // must remain associated with their own positional placeholder.
-        if dialect != Dialect::Sqlite {
-            let json = |value: &str| {
-                let expr = Expr::lit(value);
-                if dialect == Dialect::Postgres {
-                    expr.cast("TEXT").cast("JSONB")
+        // Contained-by reverses the SQL argument order on MySQL. SQLite must
+        // use structural containment, preserving entire array-element matches.
+        let json = |value: &str| {
+            let expr = Expr::lit(value);
+            if dialect == Dialect::Postgres {
+                expr.cast("TEXT").cast("JSONB")
+            } else {
+                expr
+            }
+        };
+        for (candidate, target, expected) in [
+            (r#"{"name":"Ada"}"#, r#"{"name":"Ada","active":true}"#, true),
+            (
+                r#"{"name":"Ada","active":true}"#,
+                r#"{"name":"Ada"}"#,
+                false,
+            ),
+            (r#"["rust"]"#, r#"["rust","sql"]"#, true),
+            (r#"["rust","sql"]"#, r#"["rust"]"#, false),
+            ("[3, 1, 1]", "[1, 2, 3]", true),
+            (r#"{"nested":{}}"#, r#"{"nested":{"a":1}}"#, true),
+            (r#"{"x":1.0}"#, r#"{"x":1.0,"y":2}"#, true),
+            (r#"{"x":null}"#, r#"{"x":null,"y":2}"#, true),
+            (r#"{"x":null}"#, "{}", false),
+            (r#"{"x":true}"#, r#"{"x":1}"#, false),
+            (r#"[{"a":1,"b":2}]"#, r#"[{"a":1},{"b":2}]"#, false),
+            (r#"[{"a":1},{"b":2}]"#, r#"[{"a":1,"b":2}]"#, true),
+            ("[]", "[]", true),
+            ("{}", "[]", false),
+            ("null", "[null]", true),
+        ] {
+            for reverse in [false, true] {
+                let predicate = if reverse {
+                    json(candidate).json_contained_by(json(target))
                 } else {
-                    expr
+                    json(target).json_contains(json(candidate))
                 }
-            };
-            for (candidate, target, expected) in [
-                (r#"{"name":"Ada"}"#, r#"{"name":"Ada","active":true}"#, true),
-                (
-                    r#"{"name":"Ada","active":true}"#,
-                    r#"{"name":"Ada"}"#,
-                    false,
-                ),
-                (r#"["rust"]"#, r#"["rust","sql"]"#, true),
-                (r#"["rust","sql"]"#, r#"["rust"]"#, false),
-            ] {
-                let predicate = json(candidate)
-                    .json_contained_by(json(target))
-                    .and(Expr::lit(11).eq(11));
+                .and(Expr::lit(11).eq(11));
                 let mut params = Vec::new();
                 let sql = format!(
                     "SELECT {}",
@@ -394,14 +408,32 @@ impl Scenario for Expressions {
                 );
                 let rows = expect_outcome(
                     conn.query(cx, &sql, &params).await,
-                    "JSON contained-by bindings",
+                    "JSON containment semantics and bindings",
                 );
                 assert_eq!(
                     rows[0].get_as::<bool>(0).unwrap(),
                     expected,
-                    "{d}: {candidate} contained by {target}"
+                    "{d}: {candidate} contained by {target}; reverse={reverse}"
                 );
             }
+        }
+
+        // Value accessors must preserve JSON booleans, strings and null when
+        // they become operands of another JSON expression.
+        for (key, candidate) in [("flag", "true"), ("name", r#""Ada""#), ("absent", "null")] {
+            let predicate = json(r#"{"flag":true,"name":"Ada","absent":null}"#)
+                .json_get(key)
+                .json_contains(json(candidate));
+            let mut params = Vec::new();
+            let sql = format!(
+                "SELECT {}",
+                predicate.build_with_dialect(dialect, &mut params, 0)
+            );
+            let rows = expect_outcome(
+                conn.query(cx, &sql, &params).await,
+                "JSON extraction preserves containment operand types",
+            );
+            assert!(rows[0].get_as::<bool>(0).unwrap(), "{d}: {key}");
         }
 
         // These trees used to be flattened into a different computation or
