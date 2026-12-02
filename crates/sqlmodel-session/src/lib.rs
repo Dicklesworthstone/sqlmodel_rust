@@ -262,6 +262,26 @@ pub struct GetOptions {
     pub nowait: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookupPurpose {
+    Get,
+    Refresh,
+    Merge,
+}
+
+impl LookupPurpose {
+    fn deleted<T>(self) -> Outcome<Option<T>, Error> {
+        let operation = match self {
+            Self::Get => return Outcome::Ok(None),
+            Self::Refresh => "refresh",
+            Self::Merge => "merge",
+        };
+        Outcome::Err(Error::Custom(format!(
+            "cannot {operation} an object pending deletion; rollback or re-add it first"
+        )))
+    }
+}
+
 impl GetOptions {
     /// Create new default options.
     #[must_use]
@@ -886,8 +906,6 @@ fn build_alternate_batch_select(
     result_alias: &str,
 ) -> Result<(String, Vec<Value>), Error> {
     let related = dialect.quote_identifier("__sqlmodel_related");
-    let requests = dialect.quote_identifier("__sqlmodel_requests");
-    let slot = dialect.quote_identifier("lookup_index");
     let (from, projection, columns, mut params) = if let Some(source) = inherited {
         (
             source.from.clone(),
@@ -909,33 +927,69 @@ fn build_alternate_batch_select(
             Vec::new(),
         )
     };
+    let (join, index, bindings) = indexed_relationship_requests(
+        dialect,
+        table_name,
+        &columns,
+        keys,
+        params.len(),
+        first_index,
+    )?;
+    params.extend(bindings);
+    Ok((
+        format!(
+            "SELECT {projection}, {index} AS {} FROM {from} {join}",
+            dialect.quote_identifier(result_alias),
+        ),
+        params,
+    ))
+}
+
+/// Preserve the database's association between each request and every matching
+/// row. Comparing a returned key in Rust loses column collation and coercion.
+#[allow(clippy::result_large_err)]
+fn indexed_relationship_requests(
+    dialect: sqlmodel_core::Dialect,
+    table_name: &str,
+    columns: &[String],
+    keys: &[Value],
+    offset: usize,
+    first_index: usize,
+) -> Result<(String, String, Vec<Value>), Error> {
     if keys.is_empty() || keys.len() > 500 {
         return Err(Error::Custom(
-            "alternate relationship lookup requires between 1 and 500 request tuples".into(),
+            "indexed relationship lookup requires between 1 and 500 request tuples".into(),
         ));
     }
+    let requests = dialect.quote_identifier("__sqlmodel_requests");
+    let slot = dialect.quote_identifier("lookup_index");
+    let index_expression = format!("{requests}.{slot}");
+    let mut params = Vec::new();
     let mut indexes = Vec::with_capacity(keys.len());
     let mut predicates = Vec::with_capacity(keys.len());
     for (index, key) in keys.iter().enumerate() {
-        let index = first_index + index;
+        let index = first_index
+            .checked_add(index)
+            .and_then(|index| i64::try_from(index).ok())
+            .ok_or_else(|| Error::Custom("relationship lookup index is out of range".into()))?;
         indexes.push(format!("SELECT {index} AS {slot}"));
         let (predicate, bindings) = relationship_batch_predicate(
             dialect,
             table_name,
-            &columns,
+            columns,
             std::slice::from_ref(key),
-            params.len(),
+            offset + params.len(),
         )?;
-        predicates.push(format!("({requests}.{slot} = {index} AND {predicate})"));
+        predicates.push(format!("({index_expression} = {index} AND {predicate})"));
         params.extend(bindings);
     }
     Ok((
         format!(
-            "SELECT {projection}, {requests}.{slot} AS {} FROM {from} JOIN ({}) AS {requests} ON {}",
-            dialect.quote_identifier(result_alias),
+            "JOIN ({}) AS {requests} ON {}",
             indexes.join(" UNION ALL "),
             predicates.join(" OR "),
         ),
+        index_expression,
         params,
     ))
 }
@@ -978,35 +1032,64 @@ fn model_relationship_value<M: Model>(model: &M, columns: &[&str]) -> Result<Opt
 fn relationship_lookup_has_exact_integer_identity<M: Model>(
     lookup: &RelationshipLookup<M>,
 ) -> bool {
+    lookup.is_primary_key()
+        && relationship_columns_are_integer::<M>(lookup.columns())
+        && lookup.values().iter().all(|value| {
+            matches!(
+                value,
+                Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
+            )
+        })
+}
+
+fn relationship_columns_are_integer<M: Model>(columns: &[&str]) -> bool {
     use sqlmodel_core::SqlType;
 
     let parent = M::inheritance()
         .parent_fields_fn
         .map_or(&[][..], |fields| fields());
-    lookup.is_primary_key()
-        && lookup
-            .columns()
-            .iter()
-            .zip(lookup.values())
-            .all(|(column, value)| {
+    !columns.is_empty()
+        && columns.iter().all(|column| {
+            M::fields()
+                .iter()
+                .chain(parent)
+                .find(|field| field.column_name == *column)
+                .is_some_and(|field| {
+                    field.sql_type_override.is_none()
+                        && matches!(
+                            field.sql_type,
+                            SqlType::TinyInt
+                                | SqlType::SmallInt
+                                | SqlType::Integer
+                                | SqlType::BigInt
+                        )
+                })
+        })
+}
+
+/// A compact collection IN query is sufficient only when both the mapped
+/// columns and every parameter use the same exact integer identity domain.
+fn relationship_columns_have_exact_integer_identity<M: Model>(
+    columns: &[&str],
+    keys: &[Value],
+) -> bool {
+    relationship_columns_are_integer::<M>(columns)
+        && !keys.is_empty()
+        && (0..columns.len()).all(|index| {
+            keys.iter().all(|key| {
+                let value = if columns.len() == 1 {
+                    Some(key)
+                } else if let Value::Array(values) = key {
+                    values.get(index).filter(|_| values.len() == columns.len())
+                } else {
+                    None
+                };
                 matches!(
                     value,
-                    Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
-                ) && M::fields()
-                    .iter()
-                    .chain(parent)
-                    .find(|field| field.column_name == *column)
-                    .is_some_and(|field| {
-                        field.sql_type_override.is_none()
-                            && matches!(
-                                field.sql_type,
-                                SqlType::TinyInt
-                                    | SqlType::SmallInt
-                                    | SqlType::Integer
-                                    | SqlType::BigInt
-                            )
-                    })
+                    Some(Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_))
+                )
             })
+        })
 }
 
 /// SQL comparisons against text can change meaning when one parameter is
@@ -1210,13 +1293,17 @@ fn build_pending_relationship_comparison(
 struct PendingRelationshipComparisons {
     requested_count: usize,
     probes: HashSet<usize>,
-    matching: HashMap<usize, usize>,
+    matching: HashMap<usize, HashSet<usize>>,
+    collection: bool,
 }
 
 impl PendingRelationshipComparisons {
     fn matches(&self, request: usize, probe: usize) -> Option<bool> {
-        (request < self.requested_count && self.probes.contains(&probe))
-            .then(|| self.matching.get(&request) == Some(&probe))
+        (request < self.requested_count && self.probes.contains(&probe)).then(|| {
+            self.matching
+                .get(&request)
+                .is_some_and(|matches| matches.contains(&probe))
+        })
     }
 }
 
@@ -1389,6 +1476,19 @@ fn collection_parent_alias<M: Model>(mut alias: String) -> String {
         alias.push('_');
     }
     alias
+}
+
+#[allow(clippy::result_large_err)]
+fn collection_result_index(
+    row: &sqlmodel_core::Row,
+    alias: &str,
+    requested_count: usize,
+) -> Result<usize, Error> {
+    let index = row.get_named::<i64>(alias)?;
+    usize::try_from(index)
+        .ok()
+        .filter(|&index| index < requested_count)
+        .ok_or_else(|| Error::Custom("collection query returned an invalid request index".into()))
 }
 
 /// Resolve repeated parents by exact tuple identity after numeric-width normalization.
@@ -2336,7 +2436,7 @@ impl<C: Connection> Session<C> {
         pk_values: &[Value],
         options: &GetOptions,
     ) -> Outcome<Option<M>, Error> {
-        self.get_with_options_impl(cx, pk_values, options, false)
+        self.get_with_options_impl(cx, pk_values, options, LookupPurpose::Get)
             .await
     }
 
@@ -2347,8 +2447,9 @@ impl<C: Connection> Session<C> {
         cx: &Cx,
         pk_values: &[Value],
         options: &GetOptions,
-        refresh: bool,
+        purpose: LookupPurpose,
     ) -> Outcome<Option<M>, Error> {
+        let refresh = purpose == LookupPurpose::Refresh;
         let key = match ObjectKey::try_from_pk::<M>(pk_values) {
             Ok(key) => key,
             Err(error) => return Outcome::Err(error),
@@ -2367,14 +2468,7 @@ impl<C: Connection> Session<C> {
 
         if let Some(tracked) = self.identity_map.get(&key) {
             if tracked.state == ObjectState::Deleted {
-                return if refresh {
-                    Outcome::Err(Error::Custom(
-                        "cannot refresh an object pending deletion; rollback or re-add it first"
-                            .to_string(),
-                    ))
-                } else {
-                    Outcome::Ok(None)
-                };
+                return purpose.deleted();
             }
             if refresh && tracked.state == ObjectState::New {
                 return Outcome::Err(Error::Custom(
@@ -2420,7 +2514,10 @@ impl<C: Connection> Session<C> {
             }
         }
 
-        if !refresh {
+        // Resolve a merge's stored identity before autoflush can erase a
+        // pending deletion. Otherwise a collated alias becomes a false miss
+        // and merge queues a replacement INSERT for the just-deleted row.
+        if !refresh && !(purpose == LookupPurpose::Merge && !self.pending_delete.is_empty()) {
             match self.flush_before_query(cx).await {
                 Outcome::Ok(()) => {}
                 failure => return failure.map(|()| None),
@@ -2479,14 +2576,7 @@ impl<C: Connection> Session<C> {
         };
         if let Some(tracked) = self.identity_map.get(&key) {
             if tracked.state == ObjectState::Deleted {
-                return if refresh {
-                    Outcome::Err(Error::Custom(
-                        "cannot refresh an object pending deletion; rollback or re-add it first"
-                            .to_string(),
-                    ))
-                } else {
-                    Outcome::Ok(None)
-                };
+                return purpose.deleted();
             }
             if refresh && tracked.state == ObjectState::New {
                 return Outcome::Err(Error::Custom(
@@ -2936,7 +3026,12 @@ impl<C: Connection> Session<C> {
         // succeeds. Failure, cancellation, or dropping this future cannot
         // discard identity or pending edits.
         let result = self
-            .get_with_options_impl::<M>(cx, &pk_values, &GetOptions::default(), true)
+            .get_with_options_impl::<M>(
+                cx,
+                &pk_values,
+                &GetOptions::default(),
+                LookupPurpose::Refresh,
+            )
             .await;
 
         match &result {
@@ -6153,13 +6248,14 @@ impl<C: Connection> Session<C> {
                         },
                         Err(error) => return Outcome::Err(error),
                     };
-                    if let Some(previous) = comparisons.matching.insert(request, probe)
-                        && previous != probe
+                    let matching = comparisons.matching.entry(request).or_default();
+                    if !comparisons.collection && !matching.is_empty() && !matching.contains(&probe)
                     {
                         return Outcome::Err(Error::Custom(format!(
                             "ambiguous to-one relationship to {table} through {columns:?}: multiple pending keys match the same lookup"
                         )));
                     }
+                    matching.insert(probe);
                 }
             }
         }
@@ -6322,14 +6418,12 @@ impl<C: Connection> Session<C> {
             let group = if missing {
                 None
             } else {
-                Some(keys.insert(key.clone()))
+                Some(keys.insert_relationship_lookup(key.clone()))
             };
             pending.push((index, key, group));
         }
 
-        let aliases: Vec<_> = (0..local_cols.len())
-            .map(|index| collection_parent_alias::<Child>(format!("__parent_pk{index}")))
-            .collect();
+        let result_alias = collection_parent_alias::<Child>("__sqlmodel_parent_index".into());
         let mut hydrated = Vec::new();
         if !keys.values.is_empty() {
             self.record_lazy_load(P::TABLE_NAME, Child::TABLE_NAME);
@@ -6337,42 +6431,31 @@ impl<C: Connection> Session<C> {
                 Ok(source) => source,
                 Err(error) => return Outcome::Err(error),
             };
-            let child = dialect.quote_table(Child::TABLE_NAME);
-            let (source, link_source, link, mut projection, source_params) =
-                if let Some(source) = &inherited {
-                    let link = dialect.quote_identifier("__sqlmodel_link");
-                    (
-                        source.from.clone(),
-                        format!("{} AS {link}", dialect.quote_table(link_table.table_name)),
-                        link,
-                        source.projection.clone(),
-                        source.params.clone(),
-                    )
-                } else {
-                    let link = dialect.quote_table(link_table.table_name);
-                    (
-                        child.clone(),
-                        link.clone(),
-                        link,
-                        Child::fields()
-                            .iter()
-                            .map(|field| {
-                                format!("{child}.{}", dialect.quote_identifier(field.column_name))
-                            })
-                            .collect(),
-                        Vec::new(),
-                    )
-                };
+            let child = dialect.quote_identifier("__sqlmodel_related");
+            let (source, projection, source_params) = if let Some(source) = &inherited {
+                (
+                    source.from.clone(),
+                    source.projection.clone(),
+                    source.params.clone(),
+                )
+            } else {
+                (
+                    format!("{} AS {child}", dialect.quote_table(Child::TABLE_NAME)),
+                    Child::fields()
+                        .iter()
+                        .map(|field| {
+                            format!("{child}.{}", dialect.quote_identifier(field.column_name))
+                        })
+                        .collect(),
+                    Vec::new(),
+                )
+            };
+            let link = dialect.quote_identifier("__sqlmodel_link");
+            let link_source = format!("{} AS {link}", dialect.quote_table(link_table.table_name));
             let link_columns: Vec<_> = local_cols
                 .iter()
                 .map(|name| format!("{link}.{}", dialect.quote_identifier(name)))
                 .collect();
-            // A JOIN needs explicit child projection names on FrankenSQLite.
-            projection.extend(
-                link_columns.iter().zip(&aliases).map(|(column, alias)| {
-                    format!("{column} AS {}", dialect.quote_identifier(alias))
-                }),
-            );
             let mut join = Vec::with_capacity(remote_cols.len());
             for (link_col, pk_col) in remote_cols.iter().zip(Child::PRIMARY_KEY) {
                 let column = match &inherited {
@@ -6387,29 +6470,38 @@ impl<C: Connection> Session<C> {
                     dialect.quote_identifier(link_col)
                 ));
             }
-            let prefix = format!(
-                "SELECT {} FROM {source} JOIN {link_source} ON {} WHERE ",
-                projection.join(", "),
-                join.join(" AND ")
-            );
+            let from = format!("{source} JOIN {link_source} ON {}", join.join(" AND "));
             let rows = match self
                 .query_relationship_batches(
                     cx,
                     link_columns.len(),
                     source_params.len(),
-                    usize::MAX,
+                    500,
                     &keys.values,
                     |chunk| {
-                        let (predicate, bindings) = relationship_batch_predicate(
+                        let first = keys
+                            .values
+                            .iter()
+                            .position(|key| std::ptr::eq(key, &chunk[0]))
+                            .expect("batch borrows requested keys");
+                        let (join, index, bindings) = indexed_relationship_requests(
                             dialect,
                             link_table.table_name,
                             &link_columns,
                             chunk,
                             source_params.len(),
+                            first,
                         )?;
                         let mut params = source_params.clone();
                         params.extend(bindings);
-                        Ok((format!("{prefix}{predicate}"), params))
+                        Ok((
+                            format!(
+                                "SELECT {}, {index} AS {} FROM {from} {join}",
+                                projection.join(", "),
+                                dialect.quote_identifier(&result_alias),
+                            ),
+                            params,
+                        ))
                     },
                 )
                 .await
@@ -6420,22 +6512,9 @@ impl<C: Connection> Session<C> {
                 Outcome::Panicked(panic) => return Outcome::Panicked(panic),
             };
             for row in &rows {
-                let mut tuple = Vec::with_capacity(aliases.len());
-                for alias in &aliases {
-                    match row.get_named::<Value>(alias) {
-                        Ok(value) => tuple.push(value),
-                        Err(error) => return Outcome::Err(error),
-                    }
-                }
-                let key = if tuple.len() == 1 {
-                    tuple.remove(0)
-                } else {
-                    Value::Array(tuple)
-                };
-                let Some(group) = keys.lookup(&key) else {
-                    return Outcome::Err(Error::Custom(
-                        "link-table result does not match a requested parent tuple".into(),
-                    ));
+                let group = match collection_result_index(row, &result_alias, keys.values.len()) {
+                    Ok(index) => index,
+                    Err(error) => return Outcome::Err(error),
                 };
                 let child = match Child::from_row(row) {
                     Ok(child) => child,
@@ -6612,7 +6691,7 @@ impl<C: Connection> Session<C> {
             let group = if components.iter().any(|v| matches!(v, Value::Null)) {
                 None
             } else {
-                Some(keys.insert(key))
+                Some(keys.insert_relationship_lookup(key))
             };
             pending.push((index, pk, group));
         }
@@ -6641,73 +6720,26 @@ impl<C: Connection> Session<C> {
             Err(error) => return Outcome::Err(error),
         };
         let reserved = inherited.as_ref().map_or(0, |source| source.params.len());
-        let rows = match self
-            .query_relationship_batches(
-                cx,
-                columns.len(),
-                reserved,
-                usize::MAX,
-                &keys.values,
-                |chunk| match &inherited {
-                    Some(source) => {
-                        source.batch_select(dialect, Child::TABLE_NAME, &columns, chunk, &aliases)
-                    }
-                    None => build_relationship_batch_select(
-                        dialect,
-                        Child::TABLE_NAME,
-                        &columns,
-                        chunk,
-                        &aliases,
-                    ),
-                },
-            )
-            .await
-        {
-            Outcome::Ok(rows) => rows,
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
-        };
-
-        // Validate aliases and hydrate every child before publishing any result.
-        let mut hydrated = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let mut values = Vec::with_capacity(aliases.len());
-            for alias in &aliases {
-                match row.get_named::<Value>(alias) {
-                    Ok(value) => values.push(value),
-                    Err(error) => return Outcome::Err(error),
-                }
-            }
-            let key = if values.len() == 1 {
-                values.remove(0)
-            } else {
-                Value::Array(values)
-            };
-            let Some(group) = keys.lookup(&key) else {
-                return Outcome::Err(Error::Custom(
-                    "one-to-many result does not match a requested parent tuple".to_string(),
-                ));
-            };
-            let child = match Child::from_row(row) {
-                Ok(child) => child,
-                Err(error) => return Outcome::Err(error),
-            };
-            let pk_values = child.primary_key_value();
-            let key = if Child::PRIMARY_KEY.is_empty() {
-                None
-            } else {
-                match ObjectKey::try_from_pk::<Child>(&pk_values) {
-                    Ok(key) => Some(key),
-                    Err(error) => return Outcome::Err(error),
-                }
-            };
-            hydrated.push((group, child, pk_values, key));
+        let result_alias = collection_parent_alias::<Child>("__sqlmodel_parent_index".into());
+        let requested_count = keys.values.len();
+        // Validate projections before an optional autoflush writes. Capture the
+        // pending clones afterwards because generated IDs can rekey inserts.
+        if let Err(error) = build_alternate_batch_select(
+            dialect,
+            Child::TABLE_NAME,
+            &columns,
+            &keys.values[..1],
+            inherited.as_ref(),
+            0,
+            &result_alias,
+        ) {
+            return Outcome::Err(error);
+        }
+        match self.flush_before_query(cx).await {
+            Outcome::Ok(()) => {}
+            failure => return failure.map(|()| 0),
         }
 
-        // Stage pending rows before enrolling database rows. Their current FK
-        // controls membership, even when the query returns an older FK or no row.
-        // Reuse transient identity tokens for inserts with generated child keys.
         let mut local_children = Vec::new();
         let mut local_seen = std::collections::HashSet::new();
         for key in self.pending_new.iter().chain(&self.pending_dirty) {
@@ -6752,14 +6784,156 @@ impl<C: Connection> Session<C> {
             } else {
                 Value::Array(tuple)
             };
-            if let Some(group) = keys.lookup(&tuple) {
-                local_children.push((group, *key, child.clone()));
-            }
+            let probe = keys.insert_relationship_lookup(tuple);
+            local_children.push((*key, child.clone(), probe));
+        }
+
+        let exact_integer =
+            relationship_columns_have_exact_integer_identity::<Child>(&columns, &keys.values);
+        let mut comparisons = PendingRelationshipComparisons {
+            requested_count,
+            probes: local_children.iter().map(|(_, _, probe)| *probe).collect(),
+            collection: true,
+            ..PendingRelationshipComparisons::default()
+        };
+        let needs_comparison = !exact_integer
+            && comparisons.probes.iter().any(|probe| {
+                (0..requested_count).any(|request| {
+                    request != *probe
+                        && !relationship_keys_provably_distinct::<Child>(
+                            &columns,
+                            &keys.values[request],
+                            &keys.values[*probe],
+                        )
+                })
+            });
+        if needs_comparison
+            && !relationship_pending_comparison_supported::<Child>(&columns, &keys.values)
+        {
+            return Outcome::Err(Error::Custom(format!(
+                "cannot compare unflushed collection keys for {} through {:?} in their native database domain; flush pending changes before loading this relationship",
+                Child::TABLE_NAME,
+                columns,
+            )));
+        }
+        let rows = match self
+            .query_relationship_batches(
+                cx,
+                columns.len(),
+                reserved,
+                if exact_integer { usize::MAX } else { 500 },
+                &keys.values[..requested_count],
+                |chunk| {
+                    if !exact_integer {
+                        let first = keys
+                            .values
+                            .iter()
+                            .position(|key| std::ptr::eq(key, &chunk[0]))
+                            .expect("batch borrows requested keys");
+                        build_alternate_batch_select(
+                            dialect,
+                            Child::TABLE_NAME,
+                            &columns,
+                            chunk,
+                            inherited.as_ref(),
+                            first,
+                            &result_alias,
+                        )
+                    } else {
+                        match &inherited {
+                            Some(source) => source.batch_select(
+                                dialect,
+                                Child::TABLE_NAME,
+                                &columns,
+                                chunk,
+                                &aliases,
+                            ),
+                            None => build_relationship_batch_select(
+                                dialect,
+                                Child::TABLE_NAME,
+                                &columns,
+                                chunk,
+                                &aliases,
+                            ),
+                        }
+                    }
+                },
+            )
+            .await
+        {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+
+        // Validate aliases and hydrate every child before publishing any result.
+        let mut hydrated = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let group = if exact_integer {
+                let mut values = Vec::with_capacity(aliases.len());
+                for alias in &aliases {
+                    match row.get_named::<Value>(alias) {
+                        Ok(value) => values.push(value),
+                        Err(error) => return Outcome::Err(error),
+                    }
+                }
+                let key = if values.len() == 1 {
+                    values.remove(0)
+                } else {
+                    Value::Array(values)
+                };
+                match keys.lookup(&key).filter(|&group| group < requested_count) {
+                    Some(group) => group,
+                    None => {
+                        return Outcome::Err(Error::Custom(
+                            "one-to-many result does not match a requested parent tuple"
+                                .to_string(),
+                        ));
+                    }
+                }
+            } else {
+                match collection_result_index(row, &result_alias, requested_count) {
+                    Ok(index) => index,
+                    Err(error) => return Outcome::Err(error),
+                }
+            };
+            let child = match Child::from_row(row) {
+                Ok(child) => child,
+                Err(error) => return Outcome::Err(error),
+            };
+            let pk_values = child.primary_key_value();
+            let key = if Child::PRIMARY_KEY.is_empty() {
+                None
+            } else {
+                match ObjectKey::try_from_pk::<Child>(&pk_values) {
+                    Ok(key) => Some(key),
+                    Err(error) => return Outcome::Err(error),
+                }
+            };
+            hydrated.push((group, child, pk_values, key));
+        }
+
+        if needs_comparison {
+            comparisons = match self
+                .compare_pending_relationship_keys(
+                    cx,
+                    Child::TABLE_NAME,
+                    &columns,
+                    &keys.values,
+                    inherited.as_ref(),
+                    comparisons,
+                )
+                .await
+            {
+                Outcome::Ok(comparisons) => comparisons,
+                failure => return failure.map(|_| 0),
+            };
         }
 
         // Group by the current parent tuple and enroll only clean database rows.
-        let mut by_parent = vec![Vec::new(); keys.values.len()];
-        let mut seen = vec![std::collections::HashSet::new(); keys.values.len()];
+        let mut by_parent = vec![Vec::new(); requested_count];
+        let mut seen = vec![std::collections::HashSet::new(); requested_count];
         for (group, child, pk_values, key) in hydrated {
             // A keyless projection can populate a collection, but cannot
             // safely share a persistent identity with another result row.
@@ -6779,9 +6953,16 @@ impl<C: Connection> Session<C> {
             self.track_collection_child(&child, key, pk_values);
             by_parent[group].push(child);
         }
-        for (group, key, child) in local_children {
-            if seen[group].insert(key) {
-                by_parent[group].push(child);
+        for (key, child, probe) in local_children {
+            for group in 0..requested_count {
+                let matches = if needs_comparison {
+                    comparisons.matches(group, probe) == Some(true)
+                } else {
+                    group == probe
+                };
+                if matches && seen[group].insert(key) {
+                    by_parent[group].push(child.clone());
+                }
             }
         }
 
@@ -7249,9 +7430,15 @@ impl<C: Connection> Session<C> {
     ///    with values from the provided object and returns a clone of the tracked version.
     ///
     /// 2. **If `load` is true and object not in session**: Queries the database for
-    ///    an existing row, merges the provided values onto it, and tracks it.
+    ///    an existing row, merges the provided values onto it, and tracks it under
+    ///    the stored primary key. A key matched by database collation is an alias
+    ///    of that identity, not a request to change the row's primary key.
     ///
     /// 3. **If object not in session or DB**: Treats it as new (will INSERT on flush).
+    ///
+    /// Pending deletions must be rolled back or explicitly re-added before merge.
+    /// Non-database fields and loaded relationships from the supplied model survive
+    /// primary-key normalization. Unchanged tracked values do not queue an UPDATE.
     ///
     /// # Example
     ///
@@ -7283,9 +7470,12 @@ impl<C: Connection> Session<C> {
     >(
         &mut self,
         cx: &Cx,
-        model: M,
+        mut model: M,
         load: bool,
     ) -> Outcome<M, Error> {
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome.map(|()| model);
+        }
         let pk_values = model.primary_key_value();
         let key = ObjectKey::from_model(&model);
 
@@ -7296,44 +7486,16 @@ impl<C: Connection> Session<C> {
             "Merging object"
         );
 
-        // 1. Check identity map first
-        if let Some(tracked) = self.identity_map.get_mut(&key) {
-            // Skip if detached - we shouldn't merge into detached objects
-            if tracked.state == ObjectState::Detached {
-                tracing::debug!("Found detached object, treating as new");
-            } else {
-                tracing::debug!(
-                    state = ?tracked.state,
-                    "Found tracked object, updating with merged values"
-                );
-
-                // Update the tracked object with values from the provided model
-                let row_data = model.to_row();
-                tracked.object = Box::new(model.clone());
-                tracked.column_names = row_data.iter().map(|(name, _)| *name).collect();
-                tracked.values = row_data.into_iter().map(|(_, v)| v).collect();
-                tracked.pk_values.clone_from(&pk_values);
-
-                // A persistent object is now dirty. So is an expired one
-                // (every object is expired after `commit`): the merged values
-                // supersede the stale ones, so it is persistent again and flush
-                // must UPDATE it. Skipping it silently lost the merge (found by
-                // the e2e Session scenario, 2026-09).
-                if matches!(
-                    tracked.state,
-                    ObjectState::Persistent | ObjectState::Expired
-                ) {
-                    tracked.state = ObjectState::Persistent;
-                    tracked.expired_attributes = None;
-                    if !self.pending_dirty.contains(&key) {
-                        self.pending_dirty.push(key);
-                    }
-                }
-
-                // Return clone of the tracked object
-                if let Some(obj) = tracked.object.downcast_ref::<M>() {
-                    return Outcome::Ok(obj.clone());
-                }
+        // Use the same snapshot and queue rules as explicit reattachment.
+        // Maintaining a second update path here used to dirty unchanged models
+        // and overwrite a deleted clone without cancelling its queued DELETE.
+        if let Some(tracked) = self.identity_map.get(&key) {
+            if tracked.state == ObjectState::Deleted {
+                return LookupPurpose::Merge.deleted::<M>().map(|_| model);
+            }
+            if tracked.state != ObjectState::Detached {
+                self.add(&model);
+                return Outcome::Ok(model);
             }
         }
 
@@ -7347,29 +7509,40 @@ impl<C: Connection> Session<C> {
             if has_valid_pk {
                 tracing::debug!("Loading from database");
 
-                let db_result = self.get_by_pk::<M>(cx, &pk_values).await;
+                let db_result = self
+                    .get_with_options_impl::<M>(
+                        cx,
+                        &pk_values,
+                        &GetOptions::default(),
+                        LookupPurpose::Merge,
+                    )
+                    .await;
                 match db_result {
-                    Outcome::Ok(Some(_existing)) => {
-                        // Now update the tracked object (which was added by get_by_pk)
-                        // with the values from our model
-                        if let Some(tracked) = self.identity_map.get_mut(&key) {
-                            let row_data = model.to_row();
-                            tracked.object = Box::new(model.clone());
-                            tracked.column_names = row_data.iter().map(|(name, _)| *name).collect();
-                            tracked.values = row_data.into_iter().map(|(_, v)| v).collect();
-                            // pk_values stay the same from DB
-
-                            // Mark as dirty since we're updating with new values
-                            if !self.pending_dirty.contains(&key) {
-                                self.pending_dirty.push(key);
-                            }
-
-                            tracing::debug!("Merged values onto DB object");
-
-                            if let Some(obj) = tracked.object.downcast_ref::<M>() {
-                                return Outcome::Ok(obj.clone());
+                    Outcome::Ok(Some(existing)) => {
+                        let stored_pk = existing.primary_key_value();
+                        if let Err(error) = ObjectKey::try_from_pk::<M>(&stored_pk) {
+                            return Outcome::Err(error);
+                        }
+                        // get_with_options_impl enrolls the returned identity,
+                        // which need not hash like the caller's alias. Change only
+                        // key columns in our owned clone; from_row would discard
+                        // skipped fields and already-loaded relationship caches.
+                        for ((column, stored), supplied) in
+                            M::PRIMARY_KEY.iter().zip(&stored_pk).zip(&pk_values)
+                        {
+                            if supplied != stored
+                                && let Err(error) = model.set_primary_key(column, stored.clone())
+                            {
+                                return Outcome::Err(error);
                             }
                         }
+                        if model.primary_key_value() != stored_pk {
+                            return Outcome::Err(Error::Custom(
+                                "merge could not retain the database primary key".into(),
+                            ));
+                        }
+                        self.add(&model);
+                        return Outcome::Ok(model);
                     }
                     Outcome::Ok(None) => {
                         tracing::debug!("Object not found in database, treating as new");
@@ -12869,6 +13042,275 @@ mod tests {
         assert_eq!(groups.values, vec![original]);
     }
 
+    #[derive(Debug, Clone)]
+    struct NamedCollectionOwner {
+        key: String,
+        children: sqlmodel_core::RelatedMany<Team>,
+    }
+
+    impl NamedCollectionOwner {
+        fn new(key: impl Into<String>) -> Self {
+            Self {
+                key: key.into(),
+                children: sqlmodel_core::RelatedMany::new("name"),
+            }
+        }
+    }
+
+    impl Model for NamedCollectionOwner {
+        const TABLE_NAME: &'static str = "collection_owners";
+        const PRIMARY_KEY: &'static [&'static str] = &["key"];
+
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            static FIELDS: &[sqlmodel_core::FieldInfo] =
+                &[
+                    sqlmodel_core::FieldInfo::new("key", "key", sqlmodel_core::SqlType::Text)
+                        .primary_key(true),
+                ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![("key", Value::from(self.key.clone()))]
+        }
+
+        fn from_row(row: &Row) -> Result<Self, Error> {
+            Ok(Self::new(row.get_named::<String>("key")?))
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![Value::from(self.key.clone())]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    fn collection_team_row(id: i64, name: &str, index: i64) -> Row {
+        Row::new(
+            vec!["id".into(), "name".into(), "__sqlmodel_parent_index".into()],
+            vec![Value::BigInt(id), Value::from(name), Value::BigInt(index)],
+        )
+    }
+
+    #[test]
+    fn collection_indices_keep_native_membership_and_all_pending_children() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let mut owners = ["ALPHA", "alpha", "BETA", "missing"].map(NamedCollectionOwner::new);
+        runtime.block_on(async {
+            for (id, name) in [(1, "Alpha"), (2, "Beta"), (3, "Alpha")] {
+                state.lock().unwrap().query_outcome =
+                    Some(Outcome::Ok(vec![collection_team_row(id, name, 0)]));
+                unwrap_outcome(session.get::<Team>(&cx, id).await).unwrap();
+            }
+            unwrap_outcome(session.begin(&cx).await);
+            session.mark_dirty(&Team {
+                id: Some(1),
+                name: "bEtA".into(),
+            });
+            session.delete(&Team {
+                id: Some(2),
+                name: "Beta".into(),
+            });
+            let first = session.add(&Team {
+                id: None,
+                name: "alpha".into(),
+            });
+            let second = session.add(&Team {
+                id: None,
+                name: "AlPhA".into(),
+            });
+            assert_ne!(first, second);
+            state.lock().unwrap().query_outcomes = [
+                Outcome::Ok(vec![
+                    collection_team_row(1, "Alpha", 0),
+                    collection_team_row(1, "Alpha", 1),
+                    collection_team_row(2, "Beta", 2),
+                    collection_team_row(3, "Alpha", 0),
+                    collection_team_row(3, "Alpha", 1),
+                ]),
+                Outcome::Ok(vec![
+                    pending_relationship_comparison_row(0, 1),
+                    pending_relationship_comparison_row(0, 4),
+                    pending_relationship_comparison_row(1, 1),
+                    pending_relationship_comparison_row(1, 4),
+                    pending_relationship_comparison_row(2, 5),
+                ]),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(
+                unwrap_outcome(
+                    session
+                        .load_one_to_many(
+                            &cx,
+                            &mut owners,
+                            |owner| &mut owner.children,
+                            |owner| Value::from(owner.key.clone()),
+                        )
+                        .await
+                ),
+                7
+            );
+            for owner in &owners[..2] {
+                let children = owner.children.get().unwrap();
+                assert_eq!(children.len(), 3);
+                assert!(children.iter().any(|child| child.id == Some(3)));
+                assert_eq!(
+                    children.iter().filter(|child| child.id.is_none()).count(),
+                    2
+                );
+            }
+            assert_eq!(
+                owners[2].children.get().unwrap(),
+                &[Team {
+                    id: Some(1),
+                    name: "bEtA".into(),
+                }]
+            );
+            assert!(owners[3].children.get().unwrap().is_empty());
+            assert_eq!(session.pending_new_count(), 2);
+            assert_eq!(session.pending_dirty_count(), 1);
+            assert_eq!(session.pending_delete_count(), 1);
+            assert!(session.tracked::<Team>(&first).is_some());
+            assert!(session.tracked::<Team>(&second).is_some());
+            unwrap_outcome(session.rollback(&cx).await);
+        });
+    }
+
+    #[test]
+    fn collection_pending_comparison_failure_does_not_publish_database_prefix() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for failure in [
+            RetryTerminal::Error,
+            RetryTerminal::Cancelled,
+            RetryTerminal::Panicked,
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let token = session.add(&Team {
+                id: None,
+                name: "alpha".into(),
+            });
+            let mut owners = [NamedCollectionOwner::new("ALPHA")];
+            state.lock().unwrap().query_outcomes = [
+                Outcome::Ok(vec![collection_team_row(23, "Alpha", 0)]),
+                retry_terminal(failure, "pending collection comparison interrupted"),
+            ]
+            .into_iter()
+            .collect();
+            let result = runtime.block_on(session.load_one_to_many(
+                &cx,
+                &mut owners,
+                |owner| &mut owner.children,
+                |owner| Value::from(owner.key.clone()),
+            ));
+            assert_retry_terminal(result, failure, "pending collection comparison interrupted");
+            assert!(!owners[0].children.is_loaded());
+            assert!(owners[0].children.parent_pk().is_none());
+            assert_eq!(session.tracked_count(), 1);
+            assert_eq!(session.pending_new_count(), 1);
+            assert!(session.tracked::<Team>(&token).is_some());
+            assert_eq!(state.lock().unwrap().execute_calls, 0);
+        }
+    }
+
+    #[test]
+    fn dropped_collection_comparison_retains_pending_state_and_can_retry() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let token = session.add(&Team {
+            id: None,
+            name: "alpha".into(),
+        });
+        let mut owners = [NamedCollectionOwner::new("ALPHA")];
+        state.lock().unwrap().query_outcomes =
+            [Outcome::Ok(vec![collection_team_row(23, "Alpha", 0)])]
+                .into_iter()
+                .collect();
+        state.lock().unwrap().stall_query = true;
+        let mut future = Box::pin(session.load_one_to_many(
+            &cx,
+            &mut owners,
+            |owner| &mut owner.children,
+            |owner| Value::from(owner.key.clone()),
+        ));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        drop(future);
+        assert_eq!(state.lock().unwrap().query_calls, 2);
+        assert!(!owners[0].children.is_loaded());
+        assert_eq!(session.tracked_count(), 1);
+        assert_eq!(session.pending_new_count(), 1);
+        assert!(session.tracked::<Team>(&token).is_some());
+        state.lock().unwrap().stall_query = false;
+        state.lock().unwrap().query_outcomes = [
+            Outcome::Ok(vec![collection_team_row(23, "Alpha", 0)]),
+            Outcome::Ok(vec![pending_relationship_comparison_row(0, 1)]),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            unwrap_outcome(runtime.block_on(session.load_one_to_many(
+                &cx,
+                &mut owners,
+                |owner| &mut owner.children,
+                |owner| Value::from(owner.key.clone()),
+            ))),
+            2
+        );
+        assert_eq!(session.tracked_count(), 2);
+        assert_eq!(session.pending_new_count(), 1);
+    }
+
+    #[test]
+    fn collection_native_batches_validate_global_request_indices_before_publication() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for last_index in [-1, 500, 501] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let mut owners: Vec<_> = (0..501)
+                .map(|index| NamedCollectionOwner::new(format!("key-{index}")))
+                .collect();
+            state.lock().unwrap().query_outcomes = [
+                Outcome::Ok(vec![collection_team_row(23, "key-0", 0)]),
+                Outcome::Ok(vec![collection_team_row(24, "key-500", last_index)]),
+            ]
+            .into_iter()
+            .collect();
+            let result = runtime.block_on(session.load_one_to_many(
+                &cx,
+                &mut owners,
+                |owner| &mut owner.children,
+                |owner| Value::from(owner.key.clone()),
+            ));
+            if last_index == 500 {
+                assert_eq!(unwrap_outcome(result), 2);
+                assert_eq!(owners[0].children.get().unwrap()[0].id, Some(23));
+                assert_eq!(owners[500].children.get().unwrap()[0].id, Some(24));
+                assert_eq!(session.tracked_count(), 2);
+            } else {
+                assert!(matches!(result, Outcome::Err(Error::Custom(message))
+                    if message.contains("invalid request index")));
+                assert!(owners.iter().all(|owner| !owner.children.is_loaded()));
+                assert_eq!(session.tracked_count(), 0);
+            }
+            let state = state.lock().unwrap();
+            assert_eq!(state.queried.len(), 2);
+            assert_eq!(state.queried[0].1.len(), 500);
+            assert_eq!(state.queried[1].1, [Value::from("key-500")]);
+            assert!(state.queried[1].0.contains("SELECT 500 AS"));
+        }
+    }
+
     #[test]
     fn one_to_many_composite_batches_validate_all_rows_and_bind_unique_tuples() {
         let runtime = RuntimeBuilder::current_thread().build().unwrap();
@@ -14442,7 +14884,7 @@ mod tests {
     }
 
     #[test]
-    fn many_to_many_rejects_bad_children_and_missing_composite_parent_aliases() {
+    fn many_to_many_rejects_bad_children_and_missing_request_indices() {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
         let link = sqlmodel_core::LinkTableInfo::composite(
@@ -14454,34 +14896,28 @@ mod tests {
         for (malformed, column) in [
             (
                 Row::new(
-                    vec![
-                        "id1".into(),
-                        "id2".into(),
-                        "__parent_pk0".into(),
-                        "__parent_pk1".into(),
-                    ],
+                    vec!["id1".into(), "id2".into(), "__sqlmodel_parent_index".into()],
                     vec![
                         Value::BigInt(8),
                         Value::Text("invalid".into()),
-                        Value::BigInt(1),
-                        Value::BigInt(2),
+                        Value::BigInt(0),
                     ],
                 ),
                 "id2",
             ),
             (
                 Row::new(
-                    vec!["id1".into(), "__parent_pk0".into(), "__parent_pk1".into()],
-                    vec![Value::BigInt(8), Value::BigInt(1), Value::BigInt(2)],
+                    vec!["id1".into(), "__sqlmodel_parent_index".into()],
+                    vec![Value::BigInt(8), Value::BigInt(0)],
                 ),
                 "id2",
             ),
             (
                 Row::new(
-                    vec!["id1".into(), "id2".into(), "__parent_pk0".into()],
-                    vec![Value::BigInt(8), Value::BigInt(10), Value::BigInt(1)],
+                    vec!["id1".into(), "id2".into()],
+                    vec![Value::BigInt(8), Value::BigInt(10)],
                 ),
-                "__parent_pk1",
+                "__sqlmodel_parent_index",
             ),
         ] {
             let state = Arc::new(Mutex::new(MockState::default()));
@@ -14498,18 +14934,8 @@ mod tests {
             parents[0].children.set_parent_pk(original_pk.clone());
             state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
                 Row::new(
-                    vec![
-                        "id1".into(),
-                        "id2".into(),
-                        "__parent_pk0".into(),
-                        "__parent_pk1".into(),
-                    ],
-                    vec![
-                        Value::BigInt(7),
-                        Value::BigInt(9),
-                        Value::BigInt(1),
-                        Value::BigInt(2),
-                    ],
+                    vec!["id1".into(), "id2".into(), "__sqlmodel_parent_index".into()],
+                    vec![Value::BigInt(7), Value::BigInt(9), Value::BigInt(0)],
                 ),
                 malformed,
             ]));
@@ -14536,32 +14962,12 @@ mod tests {
 
                 state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
                     Row::new(
-                        vec![
-                            "id1".into(),
-                            "id2".into(),
-                            "__parent_pk0".into(),
-                            "__parent_pk1".into(),
-                        ],
-                        vec![
-                            Value::BigInt(7),
-                            Value::BigInt(9),
-                            Value::Int(1),
-                            Value::SmallInt(2),
-                        ],
+                        vec!["id1".into(), "id2".into(), "__sqlmodel_parent_index".into()],
+                        vec![Value::BigInt(7), Value::BigInt(9), Value::Int(0)],
                     ),
                     Row::new(
-                        vec![
-                            "id1".into(),
-                            "id2".into(),
-                            "__parent_pk0".into(),
-                            "__parent_pk1".into(),
-                        ],
-                        vec![
-                            Value::BigInt(8),
-                            Value::BigInt(10),
-                            Value::SmallInt(1),
-                            Value::Int(2),
-                        ],
+                        vec!["id1".into(), "id2".into(), "__sqlmodel_parent_index".into()],
+                        vec![Value::BigInt(8), Value::BigInt(10), Value::SmallInt(0)],
                     ),
                 ]));
                 assert_eq!(
@@ -14600,8 +15006,8 @@ mod tests {
                 let guard = state.lock().unwrap();
                 assert_eq!(guard.query_calls, 2);
                 let sql = guard.last_sql.as_deref().unwrap();
-                assert!(sql.contains("\"mm_children\".\"id1\""));
-                assert!(sql.contains("\"mm_children\".\"id2\""));
+                assert!(sql.contains("\"__sqlmodel_related\".\"id1\""));
+                assert!(sql.contains("\"__sqlmodel_related\".\"id2\""));
             });
         }
     }
@@ -14636,24 +15042,14 @@ mod tests {
                 Value::Float(2.5),
             ]
         };
-        let row = |flag, number| {
+        let row = |request| {
             Row::new(
-                vec![
-                    "id1".into(),
-                    "id2".into(),
-                    "__parent_pk0".into(),
-                    "__parent_pk1".into(),
-                ],
-                vec![
-                    Value::Int(7),
-                    Value::Int(8),
-                    Value::Int(flag),
-                    Value::Double(number),
-                ],
+                vec!["id1".into(), "id2".into(), "__sqlmodel_parent_index".into()],
+                vec![Value::Int(7), Value::Int(8), Value::Int(request)],
             )
         };
 
-        state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![row(1, 2.5), row(1, 99.0)]));
+        state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![row(0), row(2)]));
         let outcome = rt.block_on(session.load_many_to_many_pk(
             &cx,
             &mut parents,
@@ -14662,7 +15058,7 @@ mod tests {
             &link,
         ));
         assert!(
-            matches!(outcome, Outcome::Err(Error::Custom(message)) if message.contains("requested parent tuple"))
+            matches!(outcome, Outcome::Err(Error::Custom(message)) if message.contains("invalid request index"))
         );
         assert!(
             parents[..4]
@@ -14670,7 +15066,7 @@ mod tests {
                 .all(|p| !p.children.is_loaded() && p.children.parent_pk().is_none())
         );
 
-        state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![row(1, 2.5)]));
+        state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![row(0)]));
         assert_eq!(
             unwrap_outcome(rt.block_on(session.load_many_to_many_pk(
                 &cx,
@@ -14710,7 +15106,7 @@ mod tests {
     }
 
     #[test]
-    fn test_load_many_to_many_pk_composite_builds_tuple_where_clause() {
+    fn test_load_many_to_many_pk_composite_builds_indexed_tuple_join() {
         let rt = RuntimeBuilder::current_thread()
             .build()
             .expect("create asupersync runtime");
@@ -14752,11 +15148,11 @@ mod tests {
         let sql = guard.last_sql.clone().expect("sql captured");
         assert!(sql.contains("JOIN"));
         assert!(sql.contains("mm_link"));
-        assert!(sql.contains("WHERE"));
+        assert!(sql.contains("\"__sqlmodel_requests\".\"lookup_index\" = 0"));
         assert!(sql.contains("parent_id1") && sql.contains("parent_id2"));
-        assert!(
-            sql.contains("\"mm_link\".\"parent_id1\" = $1 AND \"mm_link\".\"parent_id2\" = $2")
-        );
+        assert!(sql.contains(
+            "\"__sqlmodel_link\".\"parent_id1\" = $1 AND \"__sqlmodel_link\".\"parent_id2\" = $2"
+        ));
     }
 
     #[test]
@@ -14975,6 +15371,72 @@ mod tests {
             "{:?}",
             updates[0]
         );
+    }
+
+    #[test]
+    fn merge_unchanged_and_deleted_objects_preserves_pending_queues() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+
+        rt.block_on(async {
+            let original = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+            let merged = unwrap_outcome(session.merge(&cx, original.clone(), true).await);
+            assert_eq!(merged, original);
+            assert_eq!(session.pending_dirty_count(), 0);
+            assert_eq!(session.pending_new_count(), 0);
+
+            session.delete(&original);
+            let mut edited = original.clone();
+            edited.name = "must not replace the deleted snapshot".into();
+            for load in [false, true] {
+                assert!(matches!(
+                    session.merge(&cx, edited.clone(), load).await,
+                    Outcome::Err(Error::Custom(message)) if message.contains("pending deletion")
+                ));
+            }
+            assert_eq!(session.pending_delete_count(), 1);
+            assert_eq!(session.pending_dirty_count(), 0);
+            assert_eq!(session.pending_new_count(), 0);
+            let tracked = &session.identity_map[&ObjectKey::from_model(&original)];
+            assert_eq!(tracked.object.downcast_ref::<Team>(), Some(&original));
+            assert_eq!(state.lock().unwrap().query_calls, 1);
+        });
+    }
+
+    #[test]
+    fn merge_cancelled_before_cached_update_does_not_change_the_object() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let original = Team {
+            id: Some(1),
+            name: "pending insert".into(),
+        };
+        let token = session.add(&original);
+        cx.set_cancel_requested(true);
+
+        rt.block_on(async {
+            assert!(matches!(
+                session
+                    .merge(
+                        &cx,
+                        Team {
+                            id: Some(1),
+                            name: "cancelled edit".into()
+                        },
+                        true,
+                    )
+                    .await,
+                Outcome::Cancelled(_)
+            ));
+        });
+        assert_eq!(session.tracked::<Team>(&token), Some(original));
+        assert_eq!(session.pending_new_count(), 1);
+        assert_eq!(session.pending_dirty_count(), 0);
+        assert_eq!(state.lock().unwrap().query_calls, 0);
     }
 
     /// An UPDATE names only the columns that changed since the snapshot;

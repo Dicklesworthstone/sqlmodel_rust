@@ -2,6 +2,7 @@
 
 use asupersync::runtime::RuntimeBuilder;
 use serde::{Deserialize, Serialize};
+use sqlmodel::LinkTableInfo;
 use sqlmodel::prelude::*;
 use sqlmodel_sqlite::SqliteConnection;
 
@@ -41,6 +42,56 @@ struct CollatedOwner {
     record: Lazy<CollatedRecord>,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "collated_collection_children")]
+struct CollatedCollectionChild {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    tenant: i64,
+    owner_code: String,
+    label: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "collated_collection_parents")]
+struct CollatedCollectionParent {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    tenant: i64,
+    code: String,
+    #[sqlmodel(skip)]
+    children: RelatedMany<CollatedCollectionChild>,
+    #[sqlmodel(skip)]
+    linked: RelatedMany<CollatedCollectionChild>,
+}
+
+fn collated_collection_parents() -> Vec<CollatedCollectionParent> {
+    [
+        (10, 1, "ALPHA"),
+        (11, 1, "alpha"),
+        (12, 2, "aLpHa"),
+        (13, 1, "missing"),
+        (14, 1, "BETA"),
+    ]
+    .into_iter()
+    .map(|(id, tenant, code)| CollatedCollectionParent {
+        id,
+        tenant,
+        code: code.into(),
+        children: RelatedMany::with_key_columns(&["tenant", "code"], &["tenant", "owner_code"]),
+        linked: RelatedMany::with_link_table(collated_collection_link()),
+    })
+    .collect()
+}
+
+fn collated_collection_link() -> LinkTableInfo {
+    LinkTableInfo::composite(
+        "collated_collection_links",
+        &["tenant", "owner_code"],
+        &["child_id"],
+    )
+}
+
 fn ok<T>(outcome: Outcome<T, Error>) -> T {
     match outcome {
         Outcome::Ok(value) => value,
@@ -48,6 +99,100 @@ fn ok<T>(outcome: Outcome<T, Error>) -> T {
         Outcome::Cancelled(reason) => panic!("cancelled: {reason:?}"),
         Outcome::Panicked(panic) => panic!("panicked: {panic:?}"),
     }
+}
+
+#[test]
+fn collated_composite_collections_keep_native_membership_pending_state_and_rollback() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE collated_collection_children (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant INTEGER NOT NULL, owner_code TEXT COLLATE NOCASE NOT NULL, label TEXT NOT NULL)",
+            "CREATE TABLE collated_collection_links (tenant INTEGER NOT NULL, owner_code TEXT COLLATE NOCASE NOT NULL, child_id INTEGER NOT NULL)",
+            "INSERT INTO collated_collection_children VALUES (1, 1, 'Alpha', 'a-one'), (2, 1, 'ALPHA', 'a-two'), (3, 2, 'alpha', 'other-tenant'), (4, 1, 'Beta', 'b-one'), (5, 1, 'bEtA', 'b-two')",
+            "INSERT INTO collated_collection_links VALUES (1, 'Alpha', 1), (1, 'ALPHA', 4), (1, 'Alpha', 4), (2, 'alpha', 3), (1, 'Beta', 2)",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        let ids = |children: &RelatedMany<CollatedCollectionChild>| {
+            let mut ids: Vec<_> = children.iter().map(|child| child.id.unwrap()).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let mut initial = collated_collection_parents();
+        assert_eq!(ok(session.load_one_to_many(
+            &cx, &mut initial, |parent| &mut parent.children, |parent| Value::BigInt(parent.id),
+        ).await), 7);
+        assert_eq!(ids(&initial[0].children), [1, 2]);
+        assert_eq!(ids(&initial[1].children), [1, 2]);
+        assert_eq!(ids(&initial[2].children), [3]);
+        assert!(initial[3].children.get().unwrap().is_empty());
+        assert_eq!(ids(&initial[4].children), [4, 5]);
+        let link = collated_collection_link();
+        assert_eq!(ok(session.load_many_to_many_pk(
+            &cx, &mut initial, |parent| &mut parent.linked,
+            |parent| vec![Value::BigInt(parent.tenant), Value::from(parent.code.clone())], &link,
+        ).await), 6);
+        assert_eq!(ids(&initial[0].linked), [1, 4]);
+        assert_eq!(ids(&initial[1].linked), [1, 4]);
+        assert_eq!(ids(&initial[2].linked), [3]);
+        assert!(initial[3].linked.get().unwrap().is_empty());
+        assert_eq!(ids(&initial[4].linked), [2]);
+        assert_eq!(session.tracked_count(), 5);
+
+        ok(session.begin(&cx).await);
+        let mut moved = ok(session.get::<CollatedCollectionChild>(&cx, 1_i64).await).unwrap();
+        moved.owner_code = "bEtA".into();
+        moved.label = "local-move".into();
+        session.mark_dirty(&moved);
+        let deleted = ok(session.get::<CollatedCollectionChild>(&cx, 2_i64).await).unwrap();
+        session.delete(&deleted);
+        let tokens: Vec<_> = [(1, "alpha", "local-one"), (1, "AlPhA", "local-two"), (2, "ALPHA", "local-other")]
+            .into_iter()
+            .map(|(tenant, owner_code, label)| session.add(&CollatedCollectionChild {
+                id: None, tenant, owner_code: owner_code.into(), label: label.into(),
+            }))
+            .collect();
+        let mut pending = collated_collection_parents();
+        assert_eq!(ok(session.load_one_to_many(
+            &cx, &mut pending, |parent| &mut parent.children, |parent| Value::BigInt(parent.id),
+        ).await), 9);
+        for parent in &pending[..2] {
+            let children = parent.children.get().unwrap();
+            assert_eq!(children.len(), 2);
+            assert!(children.iter().all(|child| child.id.is_none()));
+            assert!(children.iter().all(|child| child.tenant == 1));
+        }
+        assert_eq!(pending[2].children.len(), 2);
+        assert!(pending[2].children.iter().all(|child| child.tenant == 2));
+        assert!(pending[3].children.get().unwrap().is_empty());
+        assert_eq!(ids(&pending[4].children), [1, 4, 5]);
+        assert_eq!(pending[4].children.iter().find(|child| child.id == Some(1)).unwrap().label, "local-move");
+        assert_eq!(ok(session.load_many_to_many_pk(
+            &cx, &mut pending, |parent| &mut parent.linked,
+            |parent| vec![Value::BigInt(parent.tenant), Value::from(parent.code.clone())], &link,
+        ).await), 5);
+        assert_eq!(ids(&pending[0].linked), [1, 4]);
+        assert_eq!(pending[0].linked.iter().find(|child| child.id == Some(1)).unwrap().label, "local-move");
+        assert!(pending[4].linked.get().unwrap().is_empty());
+        assert_eq!(session.pending_new_count(), 3);
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(session.pending_delete_count(), 1);
+        ok(session.flush(&cx).await);
+        assert!(tokens.iter().all(|token| session.tracked::<CollatedCollectionChild>(token).unwrap().id.is_some()));
+        ok(session.rollback(&cx).await);
+        assert!(tokens.iter().all(|token| session.tracked::<CollatedCollectionChild>(token).is_none()));
+        let mut restored = collated_collection_parents();
+        assert_eq!(ok(session.load_one_to_many(
+            &cx, &mut restored, |parent| &mut parent.children, |parent| Value::BigInt(parent.id),
+        ).await), 7);
+        assert_eq!(ids(&restored[0].children), [1, 2]);
+        assert_eq!(ids(&restored[2].children), [3]);
+        assert_eq!(ids(&restored[4].children), [4, 5]);
+        assert_eq!(restored[0].children.iter().find(|child| child.id == Some(1)).unwrap().label, "a-one");
+    });
 }
 
 #[test]

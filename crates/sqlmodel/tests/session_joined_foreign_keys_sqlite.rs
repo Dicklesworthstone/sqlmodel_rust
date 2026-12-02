@@ -49,6 +49,37 @@ fn ok<T: std::fmt::Debug>(outcome: Outcome<T, Error>) -> T {
 }
 
 #[test]
+fn primary_key_assignment_keeps_joined_models_consistent() {
+    let mut staff = Staff {
+        id: 2,
+        member: Member {
+            id: 2,
+            badge: "caller badge".into(),
+            office_id: 1,
+        },
+    };
+    staff.set_primary_key("id", Value::BigInt(3)).unwrap();
+    assert_eq!(staff.id, 3);
+    assert_eq!(staff.member.id, 3);
+    assert_eq!(staff.member.badge, "caller badge");
+    assert_eq!(staff.member.office_id, 1);
+
+    assert!(
+        staff
+            .set_primary_key("id", Value::from("invalid integer"))
+            .is_err()
+    );
+    assert_eq!(staff.id, 3);
+    assert_eq!(staff.member.id, 3);
+    assert!(
+        staff
+            .set_primary_key("office_id", Value::BigInt(4))
+            .is_err()
+    );
+    assert_eq!(staff.member.office_id, 1);
+}
+
+#[test]
 fn joined_base_columns_order_pending_inserts_and_deletes() {
     let rt = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();

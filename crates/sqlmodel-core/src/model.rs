@@ -292,20 +292,36 @@ pub trait Model: Sized + Send + Sync {
     #[allow(clippy::result_large_err)]
     fn from_row(row: &Row) -> Result<Self>;
 
+    /// Assign a primary-key column without rebuilding the model.
+    ///
+    /// A database lookup can resolve an alias (for example, a differently cased
+    /// text key) to the stored identity. Sessions use this hook to retain that
+    /// identity while merging the caller's other fields, including loaded
+    /// relationships and fields that are not stored in the database. The derive
+    /// implements checked assignment for every mapped primary-key column and
+    /// keeps joined parent and child keys consistent.
+    ///
+    /// Hand-written models must implement this hook to support such merges.
+    /// Unsupported columns and values must return an error without mutation.
+    #[allow(clippy::result_large_err)]
+    fn set_primary_key(&mut self, column: &str, value: Value) -> Result<()> {
+        let _ = value;
+        Err(crate::Error::Custom(format!(
+            "model `{}` cannot assign primary key `{column}`",
+            Self::TABLE_NAME
+        )))
+    }
+
     /// Assign a database-generated primary key without rebuilding the model.
     ///
     /// Sessions call this after a successful auto-increment INSERT so loaded
     /// relationships and fields that are not stored in the database survive.
-    /// The derive implements it for `primary_key, auto_increment` fields using
-    /// checked value conversion. Hand-written models with generated keys must
-    /// implement the same contract; unsupported columns must return an error.
+    /// By default this uses [`Self::set_primary_key`], which the derive implements
+    /// using checked value conversion. Hand-written models with generated keys
+    /// can implement either hook; unsupported columns must return an error.
     #[allow(clippy::result_large_err)]
     fn set_generated_primary_key(&mut self, column: &str, value: Value) -> Result<()> {
-        let _ = value;
-        Err(crate::Error::Custom(format!(
-            "model `{}` cannot assign generated primary key `{column}`",
-            Self::TABLE_NAME
-        )))
+        self.set_primary_key(column, value)
     }
 
     /// If this is a joined-table inheritance *child* model, return the base (parent) table row.

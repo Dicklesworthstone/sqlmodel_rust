@@ -4572,6 +4572,243 @@ impl OwnedScenario for PendingNaturalKeys {
     }
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_merge_keys")]
+struct MergeKeyRecord {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key, column = "record_key")]
+    key: String,
+    name: String,
+    #[sqlmodel(skip)]
+    local_note: String,
+    #[sqlmodel(skip)]
+    cached_target: Lazy<PendingNaturalTarget>,
+}
+
+impl MergeKeyRecord {
+    fn detached(key: &str, name: &str) -> Self {
+        let cached_target = Lazy::from_fk(99_i64);
+        cached_target
+            .set_loaded(Some(PendingNaturalTarget {
+                id: 99,
+                tenant: 7,
+                code: "cached relationship".into(),
+            }))
+            .unwrap();
+        Self {
+            tenant: 7,
+            key: key.into(),
+            name: name.into(),
+            local_note: "caller-only state".into(),
+            cached_target,
+        }
+    }
+}
+
+struct MergeDatabaseIdentity;
+
+impl OwnedScenario for MergeDatabaseIdentity {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let table = dialect.quote_table(MergeKeyRecord::TABLE_NAME);
+        let key_type = match dialect {
+            Dialect::Sqlite => "TEXT COLLATE NOCASE",
+            Dialect::Mysql => "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+            Dialect::Postgres => "VARCHAR(255)",
+        };
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await,
+            d,
+        );
+        expect_outcome(
+            conn.execute(cx, &format!(
+                "CREATE TABLE {table} (tenant BIGINT NOT NULL, record_key {key_type} NOT NULL, name VARCHAR(255) NOT NULL, PRIMARY KEY (tenant, record_key))"
+            ), &[]).await,
+            d,
+        );
+        expect_outcome(
+            conn.execute(cx, &format!(
+                "INSERT INTO {table} VALUES (7, 'Alpha', 'stored'), (8, 'Alpha', 'other tenant')"
+            ), &[]).await,
+            d,
+        );
+        // PostgreSQL's default text equality is case-sensitive. The same
+        // lifecycle still runs there; native case aliases are exercised by
+        // SQLite's NOCASE and MySQL/MariaDB's case-insensitive collation.
+        let alias = if dialect == Dialect::Postgres {
+            "Alpha"
+        } else {
+            "ALPHA"
+        };
+        let mut session = Session::new(CapturingConnection::new(conn));
+        let merged = expect_outcome(
+            session
+                .merge(cx, MergeKeyRecord::detached(alias, "merged"), true)
+                .await,
+            &format!("{d}: merge stored composite identity"),
+        );
+        assert_eq!(merged.key, "Alpha", "{d}: retain the stored spelling");
+        assert_eq!(merged.tenant, 7, "{d}");
+        assert_eq!(merged.local_note, "caller-only state", "{d}");
+        assert_eq!(
+            merged.cached_target.get().unwrap().code,
+            "cached relationship",
+            "{d}"
+        );
+        assert!(session.contains(&merged), "{d}: returned object is tracked");
+        assert_eq!(session.tracked_count(), 1, "{d}");
+        assert_eq!(
+            session.pending_new_count(),
+            0,
+            "{d}: an alias is not an INSERT"
+        );
+        assert_eq!(session.pending_dirty_count(), 1, "{d}");
+
+        session.connection().clear();
+        expect_outcome(session.commit(cx).await, d);
+        let writes = session.connection().statements();
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|(sql, _)| sql.starts_with("UPDATE "))
+                .count(),
+            1,
+            "{d}: {writes:?}"
+        );
+        assert!(
+            !writes.iter().any(|(sql, _)| sql.starts_with("INSERT ")),
+            "{d}: {writes:?}"
+        );
+        let rows = expect_outcome(
+            session
+                .connection()
+                .query(
+                    cx,
+                    &format!("SELECT tenant, record_key, name FROM {table} ORDER BY tenant"),
+                    &[],
+                )
+                .await,
+            d,
+        );
+        assert_eq!(rows.len(), 2, "{d}");
+        assert_eq!(rows[0].get_as::<String>(1).unwrap(), "Alpha", "{d}");
+        assert_eq!(rows[0].get_as::<String>(2).unwrap(), "merged", "{d}");
+        assert_eq!(rows[1].get_as::<String>(2).unwrap(), "other tenant", "{d}");
+
+        // Another alias must resolve to that same expired identity. Rolling
+        // back its UPDATE must restore the committed snapshot, not the merge.
+        let changed = expect_outcome(
+            session
+                .merge(cx, MergeKeyRecord::detached(alias, "rolled back"), true)
+                .await,
+            d,
+        );
+        expect_outcome(session.flush(cx).await, d);
+        expect_outcome(session.rollback(cx).await, d);
+        let key = [Value::BigInt(7), Value::from("Alpha")];
+        let restored =
+            expect_outcome(session.get_by_pk::<MergeKeyRecord>(cx, &key).await, d).unwrap();
+        assert_eq!(
+            restored.name, "merged",
+            "{d}: rollback restores stored state"
+        );
+        assert_eq!(session.tracked_count(), 1, "{d}");
+        assert_eq!(changed.key, "Alpha", "{d}");
+
+        let unchanged = expect_outcome(
+            session
+                .merge(cx, MergeKeyRecord::detached(alias, "merged"), true)
+                .await,
+            d,
+        );
+        assert_eq!(session.pending_dirty_count(), 0, "{d}: no redundant UPDATE");
+        assert_eq!(unchanged.local_note, "caller-only state", "{d}");
+        session.delete(&unchanged);
+        assert!(
+            matches!(
+                session.merge(cx, MergeKeyRecord::detached(alias, "must not resurrect"), true).await,
+                Outcome::Err(Error::Custom(message)) if message.contains("pending deletion")
+            ),
+            "{d}"
+        );
+        assert_eq!(session.pending_delete_count(), 1, "{d}");
+        assert_eq!(session.pending_new_count(), 0, "{d}");
+        expect_outcome(session.rollback(cx).await, d);
+
+        // Autoflush must not erase the equality witness before merge can see
+        // that the alias identifies a pending deletion.
+        let mut session = Session::with_config(
+            session.into_connection(),
+            sqlmodel::SessionConfig {
+                auto_flush: true,
+                ..Default::default()
+            },
+        );
+        let stored =
+            expect_outcome(session.get_by_pk::<MergeKeyRecord>(cx, &key).await, d).unwrap();
+        session.delete(&stored);
+        session.connection().clear();
+        assert!(
+            matches!(
+                session.merge(cx, MergeKeyRecord::detached(alias, "must not insert"), true).await,
+                Outcome::Err(Error::Custom(message)) if message.contains("pending deletion")
+            ),
+            "{d}"
+        );
+        assert_eq!(session.pending_delete_count(), 1, "{d}");
+        assert!(
+            !session
+                .connection()
+                .statements()
+                .iter()
+                .any(|(sql, _)| sql.starts_with("DELETE ") || sql.starts_with("INSERT ")),
+            "{d}: reject before dispatching writes"
+        );
+        expect_outcome(session.rollback(cx).await, d);
+
+        // Checked assignment rejects an invalid value before changing any
+        // fields, and accepts a renamed natural-key column without rebuilding.
+        let mut assigned = MergeKeyRecord::detached("before", "local");
+        assert!(
+            assigned
+                .set_primary_key("tenant", Value::from("not an integer"))
+                .is_err(),
+            "{d}"
+        );
+        assert_eq!(assigned.tenant, 7, "{d}");
+        assert!(
+            assigned
+                .set_primary_key("name", Value::from("not a key"))
+                .is_err(),
+            "{d}"
+        );
+        assigned
+            .set_primary_key("record_key", Value::from("after"))
+            .unwrap();
+        assert_eq!(assigned.key, "after", "{d}");
+        assert_eq!(assigned.local_note, "caller-only state", "{d}");
+        assert_eq!(assigned.cached_target.get().unwrap().id, 99, "{d}");
+
+        expect_outcome(
+            session
+                .connection()
+                .execute(cx, &format!("DROP TABLE {table}"), &[])
+                .await,
+            d,
+        );
+    }
+}
+
+#[test]
+fn merge_preserves_database_identity_on_every_available_driver() {
+    let ran = run_owned_on_every_driver(&Cx::for_testing(), &MergeDatabaseIdentity);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+}
+
 /// Row-derived lazy relationships preserve mapped columns and resolve complete
 /// composite primary keys through both Session and the LazyLoader adapter.
 struct CompositeLazyLoads;

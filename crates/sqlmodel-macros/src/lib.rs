@@ -243,7 +243,8 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
 
     // Generate from_row implementation
     let from_row_body = generate_from_row(model, &core);
-    let generated_pk_body = generate_set_generated_primary_key(model, &core);
+    let assign_pk_body = generate_set_primary_key(model, &core, false);
+    let generated_pk_body = generate_set_primary_key(model, &core, true);
     // Generate hydrate_relationship implementation (eager loading)
     let hydrate_body = generate_hydrate_relationship(model, &core, false);
     let eager_hydrate_body = generate_hydrate_relationship(model, &core, true);
@@ -330,6 +331,14 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
                 #from_row_body
             }
 
+            fn set_primary_key(
+                &mut self,
+                column: &str,
+                value: #core::Value,
+            ) -> #core::Result<()> {
+                #assign_pk_body
+            }
+
             fn set_generated_primary_key(
                 &mut self,
                 column: &str,
@@ -387,24 +396,36 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
     }
 }
 
-/// Assign only the generated key, preserving every other field and relationship.
-fn generate_set_generated_primary_key(
+/// Assign only a key column, preserving every other field and relationship.
+fn generate_set_primary_key(
     model: &ModelDef,
     core: &proc_macro2::TokenStream,
+    generated: bool,
 ) -> proc_macro2::TokenStream {
-    let parent = model.fields.iter().find(|field| field.parent)
-        .filter(|_| model.config.inheritance == InheritanceStrategy::Joined && model.config.inherits.is_some());
+    let parent = model.fields.iter().find(|field| field.parent).filter(|_| {
+        model.config.inheritance == InheritanceStrategy::Joined && model.config.inherits.is_some()
+    });
     let arms = model.fields.iter().filter_map(|field| {
-        if !field.primary_key || field.skip || (!field.auto_increment && parent.is_none()) {
+        if !field.primary_key
+            || field.skip
+            || (generated && !field.auto_increment && parent.is_none())
+        {
             return None;
         }
         let column = &field.column_name;
         let name = &field.name;
         let assign = if let Some(parent) = parent {
             let parent_name = &parent.name;
+            // Preserve a hand-written parent's generated-key hook while
+            // natural-key normalization uses the general assignment hook.
+            let setter = if generated {
+                quote::quote! { set_generated_primary_key }
+            } else {
+                quote::quote! { set_primary_key }
+            };
             quote::quote! {
                 let assigned = ::std::convert::TryFrom::try_from(value.clone())?;
-                #core::Model::set_generated_primary_key(&mut self.#parent_name, column, value)?;
+                #core::Model::#setter(&mut self.#parent_name, column, value)?;
                 self.#name = assigned;
             }
         } else {
@@ -423,7 +444,7 @@ fn generate_set_generated_primary_key(
             _ => {
                 let _ = value;
                 Err(#core::Error::Custom(::std::format!(
-                    "model `{}` cannot assign generated primary key `{}`",
+                    "model `{}` cannot assign primary key `{}`",
                     <Self as #core::Model>::TABLE_NAME,
                     column,
                 )))
