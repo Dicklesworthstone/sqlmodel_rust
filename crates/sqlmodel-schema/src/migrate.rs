@@ -7,9 +7,9 @@
 //! - Tracking applied migrations
 
 use crate::ddl::{
-    DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN, UNSUPPORTED_COMPOSITE_FK,
-    UNSUPPORTED_CHECK_CONSTRAINTS,
-    UNSUPPORTED_PK_REORDER, UNSUPPORTED_SQLITE_GENERATED_KEY, UNSUPPORTED_TABLE_IDENTITY,
+    DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN, UNSUPPORTED_CHECK_CONSTRAINTS,
+    UNSUPPORTED_COMPOSITE_FK, UNSUPPORTED_PK_REORDER, UNSUPPORTED_SQLITE_GENERATED_KEY,
+    UNSUPPORTED_TABLE_IDENTITY,
 };
 use crate::diff::SchemaOperation;
 use asupersync::{Cx, Outcome};
@@ -17,7 +17,7 @@ use sqlmodel_core::Dialect;
 use sqlmodel_core::{
     Connection, Error, TransactionMode, TransactionOps, TransactionOptions, Value,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1207,6 +1207,54 @@ pub struct MigrationRunner {
 /// Default wait for the migration lock held by another runner.
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Keep every recorded migration, including definitions not supplied to this
+/// runner. Omitting a definition must never make an older migration look like
+/// the latest one when deciding which destructive DOWN script to execute.
+#[derive(Debug)]
+struct AppliedMigration {
+    at: i64,
+    checksum: String,
+}
+
+type MigrationHistory = HashMap<String, AppliedMigration>;
+
+#[allow(clippy::result_large_err)]
+fn decode_migration_history(rows: &[sqlmodel_core::Row]) -> Result<MigrationHistory, Error> {
+    let mut applied = HashMap::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let decode = || {
+            Ok::<_, Error>((
+                row.get_named::<String>("id")?,
+                AppliedMigration {
+                    at: row.get_named("applied_at")?,
+                    // Only an explicitly stored empty string denotes legacy
+                    // history. A missing, NULL or undecodable checksum is not
+                    // permission to skip drift validation.
+                    checksum: row.get_named("checksum")?,
+                },
+            ))
+        };
+        let (id, record) = decode().map_err(|error| {
+            Error::Custom(format!(
+                "invalid migration history row {}: {error}",
+                index + 1
+            ))
+        })?;
+        if id.trim().is_empty() || id.contains('\0') {
+            return Err(Error::Custom(format!(
+                "invalid migration history row {}: migration ID is empty or contains NUL",
+                index + 1
+            )));
+        }
+        if applied.insert(id.clone(), record).is_some() {
+            return Err(Error::Custom(format!(
+                "duplicate migration `{id}` in the history table"
+            )));
+        }
+    }
+    Ok(applied)
+}
+
 /// Validate and sanitize a table name to prevent SQL injection.
 ///
 /// Only allows alphanumeric characters and underscores.
@@ -1246,12 +1294,40 @@ impl MigrationRunner {
         self
     }
 
+    /// Validate the complete definition list before creating the history table,
+    /// acquiring a server lock, or executing a migration. Duplicate IDs used to
+    /// select the first definition twice and silently lose the second script.
+    #[allow(clippy::result_large_err)]
+    fn validate_definitions(&self) -> Result<(), Error> {
+        let mut ids = HashSet::with_capacity(self.migrations.len());
+        for migration in &self.migrations {
+            if migration.id.trim().is_empty()
+                || migration.id.contains('\0')
+                || migration.id.chars().count() > 255
+            {
+                return Err(Error::Custom(
+                    "migration IDs must contain 1 to 255 characters and no NUL".to_string(),
+                ));
+            }
+            if !ids.insert(migration.id.as_str()) {
+                return Err(Error::Custom(format!(
+                    "duplicate migration ID `{}` in the runner; every migration needs a unique ID",
+                    migration.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Ensure the migrations tracking table exists.
     ///
     /// The `id` column is `VARCHAR(255)` rather than `TEXT`: MySQL refuses a
     /// `TEXT` primary key without a key length, while SQLite and PostgreSQL treat
     /// `VARCHAR(255)` as text. Migration ids are short (timestamps or slugs).
     pub async fn init<C: Connection>(&self, cx: &Cx, conn: &C) -> Outcome<(), Error> {
+        if let Err(error) = self.validate_definitions() {
+            return Outcome::Err(error);
+        }
         let sql = format!(
             "CREATE TABLE IF NOT EXISTS {} (
                 id VARCHAR(255) PRIMARY KEY,
@@ -1271,6 +1347,12 @@ impl MigrationRunner {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Vec<(String, MigrationStatus)>, Error> {
+        self.history(cx, conn)
+            .await
+            .map(|applied| self.status_from_history(&applied))
+    }
+
+    async fn history<C: Connection>(&self, cx: &Cx, conn: &C) -> Outcome<MigrationHistory, Error> {
         // First ensure table exists
         match self.init(cx, conn).await {
             Outcome::Ok(()) => {}
@@ -1288,24 +1370,22 @@ impl MigrationRunner {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let mut applied: HashMap<String, (i64, String)> = HashMap::new();
-        for row in rows {
-            if let (Ok(id), Ok(at)) = (
-                row.get_named::<String>("id"),
-                row.get_named::<i64>("applied_at"),
-            ) {
-                let recorded = row.get_named::<String>("checksum").unwrap_or_default();
-                applied.insert(id, (at, recorded));
-            }
+        match decode_migration_history(&rows) {
+            Ok(applied) => Outcome::Ok(applied),
+            Err(error) => Outcome::Err(error),
         }
+    }
 
-        let status: Vec<_> = self
-            .migrations
+    fn status_from_history(&self, applied: &MigrationHistory) -> Vec<(String, MigrationStatus)> {
+        self.migrations
             .iter()
             .map(|m| {
                 let status = match applied.get(&m.id) {
                     None => MigrationStatus::Pending,
-                    Some((at, recorded)) => {
+                    Some(AppliedMigration {
+                        at,
+                        checksum: recorded,
+                    }) => {
                         let current = m.checksum();
                         // An empty recorded checksum is a row written before
                         // checksums existed; it cannot be verified.
@@ -1322,9 +1402,48 @@ impl MigrationRunner {
                 };
                 (m.id.clone(), status)
             })
-            .collect();
+            .collect()
+    }
 
-        Outcome::Ok(status)
+    /// Preserve declaration-order tie breaking among supplied definitions, but
+    /// never infer that a missing definition was applied before that candidate.
+    /// Legacy timestamps have second resolution, so equal timestamps are
+    /// ambiguous when any potentially newest definition is absent.
+    #[allow(clippy::result_large_err)]
+    fn rollback_target(&self, applied: &MigrationHistory) -> Result<Option<&Migration>, Error> {
+        let latest = self
+            .migrations
+            .iter()
+            .filter_map(|migration| applied.get(&migration.id).map(|record| (migration, record)))
+            .max_by_key(|(_, record)| record.at);
+        let known: HashSet<_> = self
+            .migrations
+            .iter()
+            .map(|migration| migration.id.as_str())
+            .collect();
+        let missing = applied
+            .iter()
+            .filter(|(id, record)| {
+                !known.contains(id.as_str())
+                    && latest.is_none_or(|(_, latest)| record.at >= latest.at)
+            })
+            .map(|(id, _)| id.as_str())
+            .min();
+        if let Some(id) = missing {
+            return Err(Error::Custom(format!(
+                "cannot roll back: applied migration `{id}` has no supplied definition and may be the latest migration; restore the missing definition before rolling back"
+            )));
+        }
+        let Some((migration, record)) = latest else {
+            return Ok(None);
+        };
+        if !record.checksum.is_empty() && record.checksum != migration.checksum() {
+            return Err(Error::Custom(format!(
+                "migration `{}` was modified after it was applied; restore its original definition before rolling back",
+                migration.id
+            )));
+        }
+        Ok(Some(migration))
     }
 
     /// Run one migration script (its statements one at a time) and then the
@@ -1348,9 +1467,10 @@ impl MigrationRunner {
         let direction = direction.name();
         let dialect = conn.dialect();
         let statements = split_statements_with_dialect(script, dialect);
-        if statements.iter().any(|s| {
-            without_leading_comments(s, dialect).trim() == UNSUPPORTED_CHECK_CONSTRAINTS
-        }) {
+        if statements
+            .iter()
+            .any(|s| without_leading_comments(s, dialect).trim() == UNSUPPORTED_CHECK_CONSTRAINTS)
+        {
             return Outcome::Err(Error::Custom(format!(
                 "migration `{id}` {direction} cannot safely alter CHECK constraints: verify source definitions and native names; MySQL CHECK/column changes mixed with other DDL require an explicit atomic ALTER TABLE"
             )));
@@ -1457,16 +1577,28 @@ impl MigrationRunner {
             };
             // Re-check under the lock: another runner may have applied (or
             // rolled back) this migration between our status read and BEGIN.
-            let check_sql = format!(
-                "SELECT 1 FROM {} WHERE id = {}",
-                self.table_name,
-                conn.dialect().placeholder(1)
-            );
-            let recorded = match tx
-                .query(cx, &check_sql, &[Value::Text(id.to_string())])
-                .await
-            {
-                Outcome::Ok(rows) => !rows.is_empty(),
+            let (check_sql, check_params) = match direction_kind {
+                ScriptDirection::Up => (
+                    format!(
+                        "SELECT id, applied_at, checksum FROM {} WHERE id = {}",
+                        self.table_name,
+                        conn.dialect().placeholder(1)
+                    ),
+                    vec![Value::Text(id.to_string())],
+                ),
+                ScriptDirection::Down => (
+                    format!("SELECT id, applied_at, checksum FROM {}", self.table_name),
+                    Vec::new(),
+                ),
+            };
+            let history = match tx.query(cx, &check_sql, &check_params).await {
+                Outcome::Ok(rows) => match decode_migration_history(&rows) {
+                    Ok(history) => history,
+                    Err(error) => {
+                        let _ = tx.rollback(cx).await;
+                        return Outcome::Err(error);
+                    }
+                },
                 Outcome::Err(e) => {
                     let _ = tx.rollback(cx).await;
                     return Outcome::Err(e);
@@ -1480,10 +1612,33 @@ impl MigrationRunner {
                     return Outcome::Panicked(p);
                 }
             };
+            let recorded = history.get(id);
             let already_done = match direction_kind {
-                ScriptDirection::Up => recorded,
-                ScriptDirection::Down => !recorded,
+                ScriptDirection::Up => recorded.is_some(),
+                ScriptDirection::Down => recorded.is_none(),
             };
+            if let Some(record) = recorded {
+                if !record.checksum.is_empty() && record.checksum != migration.checksum() {
+                    let _ = tx.rollback(cx).await;
+                    return Outcome::Err(Error::Custom(format!(
+                        "migration `{id}` was modified after it was applied; refusing {direction}"
+                    )));
+                }
+                if matches!(direction_kind, ScriptDirection::Down) {
+                    let target = self.rollback_target(&history);
+                    let error = match target {
+                        Ok(Some(target)) if target.id == id => None,
+                        Ok(_) => Some(Error::Custom(format!(
+                            "migration history changed while planning rollback of `{id}`; retry with current definitions"
+                        ))),
+                        Err(error) => Some(error),
+                    };
+                    if let Some(error) = error {
+                        let _ = tx.rollback(cx).await;
+                        return Outcome::Err(error);
+                    }
+                }
+            }
             if already_done {
                 return tx.rollback(cx).await.map(|()| false);
             }
@@ -1718,6 +1873,9 @@ impl MigrationRunner {
     /// Refuses to run while any applied migration is
     /// [`MigrationStatus::Drifted`].
     pub async fn migrate<C: Connection>(&self, cx: &Cx, conn: &C) -> Outcome<Vec<String>, Error> {
+        if let Err(error) = self.validate_definitions() {
+            return Outcome::Err(error);
+        }
         match self.acquire_lock(cx, conn).await {
             Outcome::Ok(()) => {}
             Outcome::Err(e) => return Outcome::Err(e),
@@ -1816,11 +1974,19 @@ impl MigrationRunner {
 
     /// Roll back the last applied migration and return its id, or `None` when
     /// nothing is applied. Holds the same lock as [`Self::migrate`].
+    ///
+    /// Refuses to execute an edited migration or skip a potentially newer
+    /// applied migration whose definition is absent. Restore the original
+    /// definitions before rolling back. Earlier unlisted history is permitted
+    /// only when its timestamps are strictly older than the rollback target.
     pub async fn rollback<C: Connection>(
         &self,
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Option<String>, Error> {
+        if let Err(error) = self.validate_definitions() {
+            return Outcome::Err(error);
+        }
         match self.acquire_lock(cx, conn).await {
             Outcome::Ok(()) => {}
             Outcome::Err(e) => return Outcome::Err(e),
@@ -1838,38 +2004,19 @@ impl MigrationRunner {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Option<String>, Error> {
-        let status = match self.status(cx, conn).await {
-            Outcome::Ok(s) => s,
+        let history = match self.history(cx, conn).await {
+            Outcome::Ok(history) => history,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        // Find the last applied migration
-        let last_applied = status
-            .iter()
-            .filter_map(|(id, s)| {
-                // A drifted migration can still be rolled back; that is how
-                // drift gets resolved.
-                if let MigrationStatus::Applied { at } | MigrationStatus::Drifted { at, .. } = s {
-                    Some((id.clone(), *at))
-                } else {
-                    None
-                }
-            })
-            .max_by_key(|(_, at)| *at);
-
-        let Some((id, _)) = last_applied else {
-            return Outcome::Ok(None);
+        let migration = match self.rollback_target(&history) {
+            Ok(Some(migration)) => migration,
+            Ok(None) => return Outcome::Ok(None),
+            Err(error) => return Outcome::Err(error),
         };
-
-        let Some(migration) = self.migrations.iter().find(|m| m.id == id) else {
-            // Migration not found in our list - cannot rollback
-            return Outcome::Err(Error::Custom(format!(
-                "Migration '{}' not found in migrations list",
-                id
-            )));
-        };
+        let id = migration.id.clone();
 
         // The down script and the removal of the tracking row, with the same
         // statement splitting and transaction rules as `migrate`.
@@ -2480,5 +2627,148 @@ mod tests {
     fn test_migration_runner_custom_table() {
         let runner = MigrationRunner::new(vec![]).table_name("custom_migrations");
         assert_eq!(runner.table_name, "custom_migrations");
+    }
+
+    fn history_row(id: Value, at: Value, checksum: Value) -> sqlmodel_core::Row {
+        sqlmodel_core::Row::new(
+            vec!["id".into(), "applied_at".into(), "checksum".into()],
+            vec![id, at, checksum],
+        )
+    }
+
+    #[test]
+    fn migration_definitions_reject_ambiguous_ids_before_execution() {
+        for id in [
+            "".to_owned(),
+            "  ".to_owned(),
+            "nul\0id".to_owned(),
+            "x".repeat(256),
+        ] {
+            let runner = MigrationRunner::new(vec![Migration::new(id, "invalid", "UP", "DOWN")]);
+            assert!(runner.validate_definitions().is_err());
+        }
+        let runner = MigrationRunner::new(vec![
+            Migration::new("same", "first", "FIRST UP", "FIRST DOWN"),
+            Migration::new("same", "second", "SECOND UP", "SECOND DOWN"),
+        ]);
+        assert!(
+            runner
+                .validate_definitions()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+        // Order is chosen by the caller, not by sorting IDs.
+        assert!(
+            MigrationRunner::new(vec![
+                Migration::new("z-first", "first", "UP", "DOWN"),
+                Migration::new("a-second", "second", "UP", "DOWN"),
+            ])
+            .validate_definitions()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn migration_history_decoding_rejects_a_malformed_suffix_or_duplicate() {
+        let valid = history_row("first".into(), Value::BigInt(10), "checksum".into());
+        let invalid = [
+            history_row(Value::Null, Value::BigInt(20), "checksum".into()),
+            history_row("".into(), Value::BigInt(20), "checksum".into()),
+            history_row("second".into(), "not a timestamp".into(), "checksum".into()),
+            history_row("second".into(), Value::BigInt(20), Value::Null),
+            sqlmodel_core::Row::new(
+                vec!["id".into(), "applied_at".into()],
+                vec!["second".into(), Value::BigInt(20)],
+            ),
+            valid.clone(),
+        ];
+        for row in invalid {
+            assert!(decode_migration_history(&[valid.clone(), row]).is_err());
+        }
+        let legacy = history_row("legacy".into(), Value::BigInt(20), "".into());
+        let decoded = decode_migration_history(&[valid, legacy]).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert!(decoded["legacy"].checksum.is_empty());
+    }
+
+    #[test]
+    fn rollback_accounts_for_unknown_history_without_changing_known_tie_order() {
+        let first = Migration::new("z-first", "first", "FIRST UP", "FIRST DOWN");
+        let second = Migration::new("a-second", "second", "SECOND UP", "SECOND DOWN");
+        let first_row = history_row(
+            first.id.clone().into(),
+            Value::BigInt(10),
+            first.checksum().into(),
+        );
+        let second_row = history_row(
+            second.id.clone().into(),
+            Value::BigInt(10),
+            second.checksum().into(),
+        );
+        let history = decode_migration_history(&[first_row, second_row]).unwrap();
+        let full = MigrationRunner::new(vec![first.clone(), second.clone()]);
+        assert_eq!(
+            full.rollback_target(&history).unwrap().unwrap().id,
+            second.id
+        );
+
+        let partial = MigrationRunner::new(vec![first]);
+        assert!(
+            partial
+                .rollback_target(&history)
+                .unwrap_err()
+                .to_string()
+                .contains("a-second")
+        );
+        assert!(
+            MigrationRunner::new(vec![])
+                .rollback_target(&history)
+                .is_err()
+        );
+
+        let mut history = history;
+        history.get_mut("a-second").unwrap().at = 11;
+        assert!(partial.rollback_target(&history).is_err());
+        // An older, unlisted prefix need not prevent a known, unambiguous latest rollback.
+        let newest_only = MigrationRunner::new(vec![second]);
+        assert_eq!(
+            newest_only.rollback_target(&history).unwrap().unwrap().id,
+            "a-second"
+        );
+    }
+
+    #[test]
+    fn rollback_requires_the_original_up_definition() {
+        let original = Migration::new("first", "first", "ORIGINAL UP", "ORIGINAL DOWN");
+        let history = decode_migration_history(&[history_row(
+            original.id.clone().into(),
+            Value::BigInt(10),
+            original.checksum().into(),
+        )])
+        .unwrap();
+        let mut changed = original.clone();
+        changed.up = "DIFFERENT UP".into();
+        changed.down = "DANGEROUS DOWN".into();
+        let changed = MigrationRunner::new(vec![changed]);
+        assert!(
+            changed
+                .rollback_target(&history)
+                .unwrap_err()
+                .to_string()
+                .contains("original definition")
+        );
+        assert!(matches!(
+            changed.status_from_history(&history)[0].1,
+            MigrationStatus::Drifted { .. }
+        ));
+        assert_eq!(
+            MigrationRunner::new(vec![original])
+                .rollback_target(&history)
+                .unwrap()
+                .unwrap()
+                .id,
+            "first"
+        );
     }
 }
