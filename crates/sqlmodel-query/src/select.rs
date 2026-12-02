@@ -1745,7 +1745,11 @@ impl<M: Model> Select<M> {
             // groups by mapped values and skips all-NULL root projections.
             let (query, params, _) = self.build_eager_with_dialect(dialect)?;
             let keys = if keyless {
-                M::fields().iter().map(|field| field.column_name).collect()
+                M::fields()
+                    .iter()
+                    .filter(|field| !field.computed)
+                    .map(|field| field.column_name)
+                    .collect()
             } else {
                 M::PRIMARY_KEY.to_vec()
             };

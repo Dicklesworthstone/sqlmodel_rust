@@ -78,7 +78,9 @@ pub fn table_schema_from_fields(
     let mut indexes = Vec::new();
     let mut check_constraints = Vec::new();
 
-    for field in fields {
+    // Keep schema planning consistent with model DML and CREATE TABLE:
+    // computed/hybrid metadata belongs to serialization, not storage.
+    for field in fields.iter().filter(|field| !field.computed) {
         // Convert FieldInfo to ColumnInfo
         // The model CREATE builder uses a rowid alias for this field. SQLite
         // requires the exact declared type INTEGER even when Rust uses i64.

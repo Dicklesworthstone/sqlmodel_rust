@@ -29,6 +29,11 @@ struct Team {
     /// A CHECK constraint and a database default.
     #[sqlmodel(column_constraints = ["rating BETWEEN 0 AND 10"], default = "5")]
     rating: i32,
+    /// Serialization-only fields must not become required database columns.
+    #[sqlmodel(computed)]
+    display_label: String,
+    #[sqlmodel(hybrid, sql = "UPPER(team_name)")]
+    upper_name: String,
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
@@ -180,6 +185,13 @@ impl OwnedScenario for Attributes {
             }
         }
         let teams_info = &current.tables[<Team as Model>::TABLE_NAME];
+        assert_eq!(
+            teams_info.columns.len(),
+            4,
+            "{d}: only stored fields have columns"
+        );
+        assert!(teams_info.column("display_label").is_none(), "{d}");
+        assert!(teams_info.column("upper_name").is_none(), "{d}");
         assert!(
             teams_info
                 .unique_constraints
@@ -268,7 +280,9 @@ impl OwnedScenario for Attributes {
                     id: 2,
                     name: "red".into(),
                     motto: None,
-                    rating: 3
+                    rating: 3,
+                    display_label: "Red team".into(),
+                    upper_name: "RED".into()
                 })
                 .execute(cx, &conn)
                 .await,
@@ -283,7 +297,9 @@ impl OwnedScenario for Attributes {
                     id: 2,
                     name: "blue".into(),
                     motto: Some("go".into()),
-                    rating: 11
+                    rating: 11,
+                    display_label: "Blue team".into(),
+                    upper_name: "BLUE".into()
                 })
                 .execute(cx, &conn)
                 .await,
@@ -296,12 +312,36 @@ impl OwnedScenario for Attributes {
                 id: 2,
                 name: "blue".into(),
                 motto: Some("go".into()),
-                rating: 7
+                rating: 7,
+                display_label: "Blue team".into(),
+                upper_name: "BLUE".into()
             })
             .execute(cx, &conn)
             .await,
             &format!("{d}: insert blue"),
         );
+        let blue = expect_outcome(
+            select!(Team)
+                .filter(Expr::col("id").eq(2_i64))
+                .one(cx, &conn)
+                .await,
+            &format!("{d}: read model with computed and hybrid fields"),
+        );
+        assert_eq!(blue.name, "blue", "{d}");
+        assert!(
+            blue.display_label.is_empty(),
+            "{d}: computed value initializes locally"
+        );
+        assert!(blue.upper_name.is_empty(), "{d}: hybrid value initializes locally");
+        let uppercase = expect_outcome(
+            select!(Team)
+                .filter(Expr::col("id").eq(2_i64))
+                .project("uppercase", Team::upper_name_expr())
+                .values::<String>(cx, &conn)
+                .await,
+            &format!("{d}: explicitly project the hybrid expression"),
+        );
+        assert_eq!(uppercase, ["BLUE"], "{d}");
 
         // auto_increment: generated ids come back; skip_insert leaves score to the default.
         let first = expect_outcome(

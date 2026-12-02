@@ -621,8 +621,18 @@ fn build_joined_child_select_sql_by_pk_in<M: Model>(
         ));
     }
 
-    let child_cols: Vec<&'static str> = M::fields().iter().map(|f| f.column_name).collect();
-    let parent_cols: Vec<&'static str> = parent_fields.iter().map(|f| f.column_name).collect();
+    // Computed fields remain in model metadata for serialization, but neither
+    // joined table stores them. Returning readback must use physical columns.
+    let child_cols: Vec<&'static str> = M::fields()
+        .iter()
+        .filter(|field| !field.computed)
+        .map(|field| field.column_name)
+        .collect();
+    let parent_cols: Vec<&'static str> = parent_fields
+        .iter()
+        .filter(|field| !field.computed)
+        .map(|field| field.column_name)
+        .collect();
 
     let child_q = dialect.quote_table(M::TABLE_NAME);
     let parent_q = dialect.quote_table(parent_table);

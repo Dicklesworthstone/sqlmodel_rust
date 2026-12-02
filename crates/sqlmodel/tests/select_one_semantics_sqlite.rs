@@ -125,3 +125,47 @@ fn sqlite_select_one_enforces_exactly_one_row() {
         }
     });
 }
+
+#[test]
+fn keyless_eager_cardinality_ignores_computed_fields() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "notes_without_keys")]
+    struct Note {
+        body: Option<String>,
+        user_id: Option<i64>,
+        #[sqlmodel(computed)]
+        summary: String,
+        #[sqlmodel(relationship(model = "User", foreign_key = "user_id"))]
+        user: Lazy<User>,
+    }
+
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for statement in [
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE notes_without_keys (body TEXT, user_id INTEGER)",
+            "INSERT INTO users VALUES (1, 'Alice')",
+            "INSERT INTO notes_without_keys VALUES ('first', 1), ('first', 1), ('second', 1), (NULL, NULL)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, statement, &[]).await).unwrap();
+        }
+        let query = || select!(Note).eager(EagerLoader::new().include("user"));
+        let rows = unwrap_outcome(query().all_eager(&cx, &conn).await).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|note| note.summary.is_empty()));
+        assert!(rows.iter().all(|note| note.user.get().unwrap().id == 1));
+        assert_eq!(unwrap_outcome(query().count(&cx, &conn).await).unwrap(), 2);
+        assert_eq!(unwrap_outcome(query().count_page(&cx, &conn).await).unwrap(), 2);
+        assert!(unwrap_outcome(query().exists(&cx, &conn).await).unwrap());
+
+        // All-NULL stored values have no root identity. A virtual field must
+        // not make the aggregate count a row that hydration discards.
+        let empty = || query().filter(Expr::col("user_id").is_null());
+        assert!(unwrap_outcome(empty().all_eager(&cx, &conn).await).unwrap().is_empty());
+        assert_eq!(unwrap_outcome(empty().count(&cx, &conn).await).unwrap(), 0);
+        assert_eq!(unwrap_outcome(empty().count_page(&cx, &conn).await).unwrap(), 0);
+        assert!(!unwrap_outcome(empty().exists(&cx, &conn).await).unwrap());
+    });
+}

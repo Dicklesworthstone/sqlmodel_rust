@@ -1943,6 +1943,13 @@ fn parse_sa_column_content(meta: &syn::meta::ParseNestedMeta<'_>) -> Result<SaCo
 
 /// Validate that attribute combinations make sense.
 fn validate_field_attrs(attrs: &FieldAttrs, field_name: &Ident, field_type: &Type) -> Result<()> {
+    if attrs.computed && attrs.primary_key {
+        return Err(Error::new_spanned(
+            field_name,
+            "computed fields cannot be primary keys; `primary_key` requires a stored database column",
+        ));
+    }
+
     // Cannot use skip with primary_key
     if attrs.skip && attrs.primary_key {
         return Err(Error::new_spanned(
@@ -3575,6 +3582,44 @@ mod tests {
         // data_fields should include computed
         assert_eq!(def.data_fields().len(), 3);
         assert!(def.data_fields().iter().any(|f| f.computed));
+    }
+
+    #[test]
+    fn test_computed_and_hybrid_primary_keys_are_rejected() {
+        let inputs: [DeriveInput; 4] = [
+            parse_quote! {
+                struct InvalidComputedKey {
+                    #[sqlmodel(computed, primary_key)]
+                    id: i64,
+                }
+            },
+            parse_quote! {
+                struct InvalidRepeatedKey {
+                    #[sqlmodel(primary_key)]
+                    #[sqlmodel(computed)]
+                    id: i64,
+                }
+            },
+            parse_quote! {
+                struct InvalidGeneratedKey {
+                    #[sqlmodel(primary_key, auto_increment, computed)]
+                    id: Option<i64>,
+                }
+            },
+            parse_quote! {
+                struct InvalidHybridKey {
+                    #[sqlmodel(primary_key, hybrid, sql = "1")]
+                    id: i64,
+                }
+            },
+        ];
+        for input in inputs {
+            let error = parse_model(&input).unwrap_err().to_string();
+            assert!(
+                error.contains("computed fields cannot be primary keys"),
+                "{error}"
+            );
+        }
     }
 
     // ==================== Hybrid Property Tests ====================

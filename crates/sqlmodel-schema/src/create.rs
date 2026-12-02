@@ -93,14 +93,16 @@ impl<M: Model> CreateTable<M> {
                 let pk = pk_cols[0];
                 let has_autoinc_pk = fields
                     .iter()
-                    .any(|f| f.column_name == pk && f.primary_key && f.auto_increment);
+                    .any(|f| !f.computed && f.column_name == pk && f.primary_key && f.auto_increment);
                 if has_autoinc_pk { Some(pk) } else { None }
             } else {
                 None
             }
         };
 
-        for field in fields {
+        // Model metadata also describes serialization-only computed/hybrid
+        // fields. They have no physical column and cannot contribute DDL.
+        for field in fields.iter().filter(|field| !field.computed) {
             let embed_pk = embedded_autoinc_pk.is_some_and(|col| {
                 col == field.column_name && field.primary_key && field.auto_increment
             });
@@ -667,6 +669,60 @@ mod tests {
         assert!(sql.contains("\"created_at\" TIMESTAMP WITH TIME ZONE NOT NULL"));
     }
 
+    #[derive(sqlmodel_macros::Model)]
+    #[sqlmodel(table = "computed_schema_model")]
+    struct ComputedSchemaModel {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        name: String,
+        #[sqlmodel(
+            computed,
+            column = "virtual_label",
+            unique,
+            index = "virtual_label_index",
+            foreign_key = "labels.id",
+            check = "virtual_label <> ''",
+            column_comment = "serialization only"
+        )]
+        label: String,
+    }
+
+    #[test]
+    fn computed_fields_do_not_create_columns_constraints_indexes_or_schema_drift() {
+        use crate::expected::ModelSchema;
+
+        assert!(
+            ComputedSchemaModel::fields()
+                .iter()
+                .any(|field| field.column_name == "virtual_label" && field.computed),
+            "serialization metadata must retain computed fields"
+        );
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let statements = SchemaBuilder::new()
+                .dialect(dialect)
+                .create_table::<ComputedSchemaModel>()
+                .build();
+            assert_eq!(statements.len(), 1, "{dialect:?}: {statements:?}");
+            assert!(statements[0].contains(&dialect.quote_identifier("name")));
+            assert!(!statements[0].contains("virtual_label"), "{statements:?}");
+            assert!(!statements[0].contains("labels"), "{statements:?}");
+            let schema = ComputedSchemaModel::table_schema(dialect);
+            assert_eq!(
+                schema
+                    .columns
+                    .iter()
+                    .map(|column| column.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["id", "name"],
+                "{dialect:?}: {schema:?}"
+            );
+            assert!(schema.foreign_keys.is_empty());
+            assert!(schema.unique_constraints.is_empty());
+            assert!(schema.check_constraints.is_empty());
+            assert!(schema.indexes.is_empty());
+        }
+    }
+
     // Test model with sql_type_override
     struct TestWithSqlTypeOverride;
 
@@ -1162,6 +1218,8 @@ mod tests {
                 FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
                 FieldInfo::new("name", "name", SqlType::Text),
                 FieldInfo::new("type_", "type_", SqlType::Text), // Discriminator column
+                // A virtual base property must not hide the child's real column.
+                FieldInfo::new("department", "department", SqlType::Text).computed(true),
             ];
             FIELDS
         }
@@ -1205,6 +1263,7 @@ mod tests {
             static FIELDS: &[FieldInfo] = &[
                 FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
                 FieldInfo::new("department", "department", SqlType::Text),
+                FieldInfo::new("display_label", "display_label", SqlType::Text).computed(true),
             ];
             FIELDS
         }
@@ -1231,7 +1290,7 @@ mod tests {
             InheritanceInfo {
                 strategy: sqlmodel_core::InheritanceStrategy::None,
                 parent: Some("employees"),
-                parent_fields_fn: None,
+                parent_fields_fn: Some(SingleTableBase::fields),
                 discriminator_column: Some("type_"),
                 discriminator_value: Some("manager"),
             }
@@ -1388,6 +1447,12 @@ mod tests {
         );
         assert!(statements[0].contains("CREATE TABLE IF NOT EXISTS \"employees\""));
         assert!(statements[1].contains("ALTER TABLE \"employees\" ADD COLUMN \"department\""));
+        assert!(!statements[0].contains("department"));
+        assert!(
+            !statements
+                .iter()
+                .any(|statement| statement.contains("display_label"))
+        );
     }
 
     #[test]
@@ -1465,14 +1530,14 @@ impl SchemaBuilder {
             // that redeclares them (the natural way to give a child model access to
             // inherited columns such as `name`) must not try to ADD them again.
             let parent_columns: &[FieldInfo] = inheritance.parent_fields_fn.map_or(&[], |f| f());
-            for field in M::fields() {
+            for field in M::fields().iter().filter(|field| !field.computed) {
                 // Avoid trying to re-add PK columns that are expected to be on the base table.
                 if field.primary_key || pk_cols.contains(&field.column_name) {
                     continue;
                 }
                 if parent_columns
                     .iter()
-                    .any(|p| p.column_name == field.column_name)
+                    .any(|p| !p.computed && p.column_name == field.column_name)
                 {
                     continue;
                 }
@@ -1491,7 +1556,7 @@ impl SchemaBuilder {
         // PostgreSQL column comments are separate statements (MySQL takes
         // them inline in the column definition; SQLite has none).
         if self.dialect == Dialect::Postgres {
-            for field in M::fields() {
+            for field in M::fields().iter().filter(|field| !field.computed) {
                 if let Some(comment) = field.column_comment {
                     self.statements.push(format!(
                         "COMMENT ON COLUMN {}.{} IS '{}'",
@@ -1505,7 +1570,7 @@ impl SchemaBuilder {
         // `#[sqlmodel(index = "name")]` declares a single-column index; it is
         // part of the model's schema (the differ expects it), so create it here
         // rather than leaving every caller to repeat `create_index`.
-        for field in M::fields() {
+        for field in M::fields().iter().filter(|field| !field.computed) {
             if let Some(index_name) = field.index {
                 self = self.create_index(index_name, M::TABLE_NAME, &[field.column_name], false);
             }

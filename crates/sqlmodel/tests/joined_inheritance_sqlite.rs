@@ -716,6 +716,70 @@ fn schema_qualified_inheritance_and_eager_queries_omit_computed_columns() {
         assert!(matches!(&variants[3], PolymorphicJoined::Base(record)
             if record.id == 4 && record.display.is_empty()));
 
+        // Mutation RETURNING uses a separate joined readback projection. Both
+        // the child and embedded parent have virtual fields absent from SQL.
+        let member = |id| ScopedMember {
+            record: ScopedRecord {
+                id,
+                name: format!("Member {id}"),
+                display: "virtual parent value".into(),
+            },
+            id,
+            team_id: Some(10),
+            description: "virtual child value".into(),
+            team: Lazy::from_fk(10_i64),
+        };
+        let batch = [member(5), member(6)];
+        let inserted = unwrap_outcome(insert_many!(&batch).execute_returning(&cx, &conn).await);
+        assert_eq!(inserted.len(), 2);
+        for row in &inserted {
+            let inserted = ScopedMember::from_row(row).unwrap();
+            assert!([5, 6].contains(&inserted.id));
+            assert_eq!(inserted.record.name, format!("Member {}", inserted.id));
+            assert!(inserted.record.display.is_empty());
+            assert!(inserted.description.is_empty());
+        }
+        let single = member(7);
+        let inserted = unwrap_outcome(insert!(&single).execute_returning(&cx, &conn).await).unwrap();
+        let inserted = ScopedMember::from_row(&inserted).unwrap();
+        assert_eq!((inserted.id, inserted.record.name.as_str()), (7, "Member 7"));
+        assert!(inserted.record.display.is_empty());
+        assert!(inserted.description.is_empty());
+
+        let updated = unwrap_outcome(
+            sqlmodel_query::UpdateBuilder::<ScopedMember>::empty()
+                .set_expr("name", Expr::col("name").concat(" updated"))
+                .set("team_id", 20_i64)
+                .filter(Expr::table_column(ScopedMember::TABLE_NAME, "id").ge(5_i64))
+                .execute_returning(&cx, &conn)
+                .await,
+        );
+        assert_eq!(updated.len(), 3);
+        for row in &updated {
+            let updated = ScopedMember::from_row(row).unwrap();
+            assert_eq!(updated.record.name, format!("Member {} updated", updated.id));
+            assert_eq!(updated.team_id, Some(20));
+            assert!(updated.record.display.is_empty());
+            assert!(updated.description.is_empty());
+        }
+
+        let deleted = unwrap_outcome(
+            sqlmodel_query::DeleteBuilder::<ScopedMember>::new()
+                .filter(Expr::table_column(ScopedMember::TABLE_NAME, "id").ge(5_i64))
+                .execute_returning(&cx, &conn)
+                .await,
+        );
+        assert_eq!(deleted.len(), 3);
+        for row in &deleted {
+            let deleted = ScopedMember::from_row(row).unwrap();
+            assert_eq!(deleted.record.name, format!("Member {} updated", deleted.id));
+            assert_eq!(deleted.team_id, Some(20));
+            assert!(deleted.record.display.is_empty());
+            assert!(deleted.description.is_empty());
+        }
+        assert_eq!(unwrap_outcome(select!(ScopedRecord).count(&cx, &conn).await), 4);
+        assert_eq!(unwrap_outcome(select!(ScopedMember).count(&cx, &conn).await), 3);
+
         let active = unwrap_outcome(select!(ActiveTeam).all(&cx, &conn).await);
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, 10);
