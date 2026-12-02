@@ -693,8 +693,11 @@ fn model_lookup_query<M: Model>(
     {
         let mut query = sqlmodel_query::Select::<M>::new().limit(1);
         for (column, value) in M::PRIMARY_KEY.iter().zip(pk_values) {
-            query = query
-                .filter(sqlmodel_query::Expr::qualified(M::TABLE_NAME, *column).eq(value.clone()));
+            // The typed projection retains its physical table reference. A
+            // schema-qualified model name is not one literal SQL alias.
+            query = query.filter(
+                sqlmodel_query::Expr::table_column(M::TABLE_NAME, *column).eq(value.clone()),
+            );
         }
         let (sql, params) = query.build_with_dialect(dialect);
         return (sql, Cow::Owned(params));
