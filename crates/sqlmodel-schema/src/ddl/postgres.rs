@@ -372,6 +372,7 @@ mod tests {
             parsed_type: ParsedSqlType::parse(sql_type),
             sqlite_collation: None,
             sqlite_generated: None,
+            mysql: None,
             nullable,
             default: None,
             primary_key: false,

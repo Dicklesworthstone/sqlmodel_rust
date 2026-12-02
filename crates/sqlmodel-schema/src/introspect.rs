@@ -294,6 +294,10 @@ pub struct ColumnInfo {
     /// and storage mode. Generated columns are readable but cannot be copied
     /// into a new table by INSERT.
     pub sqlite_generated: Option<String>,
+    /// Native MySQL/MariaDB attributes that must survive a full-column MODIFY.
+    /// Model-derived snapshots leave this unset, preserving the live column's
+    /// attributes when changing its type, nullability, or default.
+    pub mysql: Option<MysqlColumnInfo>,
     /// Whether the column is nullable
     pub nullable: bool,
     /// Default value expression
@@ -304,6 +308,20 @@ pub struct ColumnInfo {
     pub auto_increment: bool,
     /// Column comment (if any)
     pub comment: Option<String>,
+}
+
+/// MySQL/MariaDB attributes outside the portable column definition.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MysqlColumnInfo {
+    /// Character set and collation are both retained, including column overrides.
+    pub character_set: Option<String>,
+    pub collation: Option<String>,
+    /// Native automatic update expression, currently CURRENT_TIMESTAMP[(n)].
+    pub on_update: Option<String>,
+    /// Complete GENERATED ALWAYS AS (...) VIRTUAL/STORED clause.
+    pub generated: Option<String>,
+    /// Invisible columns remain excluded from implicit projections/inserts.
+    pub invisible: bool,
 }
 
 /// Information about a foreign key constraint.
@@ -784,6 +802,7 @@ impl Introspector {
                     parsed_type,
                     sqlite_collation: None,
                     sqlite_generated,
+                    mysql: None,
                     // Ordinary rowid tables permit NULL in non-alias primary
                     // keys unless explicitly forbidden. Fix up actual rowid
                     // aliases once the table definition is available.
@@ -878,6 +897,7 @@ impl Introspector {
                     parsed_type,
                     sqlite_collation: None,
                     sqlite_generated: None,
+                    mysql: None,
                     nullable: nullable_str == "YES",
                     default,
                     primary_key: false, // filled in by table_info
@@ -932,46 +952,32 @@ impl Introspector {
         conn: &C,
         table_name: &str,
     ) -> Outcome<Vec<ColumnInfo>, Error> {
-        // Use SHOW FULL COLUMNS to get comments
-        let sql = format!(
-            "SHOW FULL COLUMNS FROM {}",
-            quote_table_reference(table_name, self.dialect)
-        );
-        let rows = match conn.query(cx, &sql, &[]).await {
+        // MariaDB's catalog quotes literal defaults; SHOW COLUMNS loses that
+        // distinction. MySQL identifies expressions through DEFAULT_GENERATED.
+        let sql = "SELECT COLUMN_NAME AS column_name, COLUMN_TYPE AS column_type,
+                   IS_NULLABLE AS is_nullable, COLUMN_DEFAULT AS column_default,
+                   COLUMN_KEY AS column_key, EXTRA AS extra,
+                   COLUMN_COMMENT AS column_comment,
+                   CHARACTER_SET_NAME AS character_set, COLLATION_NAME AS collation,
+                   GENERATION_EXPRESSION AS generation_expression,
+                   VERSION() AS server_version
+                   FROM information_schema.COLUMNS
+                   WHERE TABLE_NAME = ? AND TABLE_SCHEMA = COALESCE(?, DATABASE())
+                   ORDER BY ORDINAL_POSITION";
+        let rows = match conn
+            .query(cx, sql, &native_table_params(table_name, self.dialect))
+            .await
+        {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let columns: Vec<ColumnInfo> = rows
-            .iter()
-            .filter_map(|row| {
-                let name = row.get_named::<String>("Field").ok()?;
-                let sql_type = row.get_named::<String>("Type").ok()?;
-                let null = row.get_named::<String>("Null").ok()?;
-                let key = row.get_named::<String>("Key").ok()?;
-                let default = row.get_named::<String>("Default").ok();
-                let extra = row.get_named::<String>("Extra").ok().unwrap_or_default();
-                let comment = row.get_named::<String>("Comment").ok();
-                let parsed_type = ParsedSqlType::parse(&sql_type);
-
-                Some(ColumnInfo {
-                    name,
-                    sql_type,
-                    parsed_type,
-                    sqlite_collation: None,
-                    sqlite_generated: None,
-                    nullable: null == "YES",
-                    default,
-                    primary_key: key == "PRI",
-                    auto_increment: extra.contains("auto_increment"),
-                    comment: comment.filter(|s| !s.is_empty()),
-                })
-            })
-            .collect();
-
-        Outcome::Ok(columns)
+        match decode_mysql_columns(&rows) {
+            Ok(columns) => Outcome::Ok(columns),
+            Err(error) => Outcome::Err(error),
+        }
     }
 
     // ========================================================================
@@ -1778,6 +1784,230 @@ fn normalize_check_expression(definition: &str) -> String {
     crate::ddl::model_check_expression(definition).to_owned()
 }
 
+/// Quote a decoded native string without depending on NO_BACKSLASH_ESCAPES.
+/// Hexadecimal character literals also preserve NUL/control bytes in defaults.
+pub(crate) fn mysql_string_literal(value: &str) -> String {
+    if value.contains(['\\', '\0']) {
+        use std::fmt::Write;
+        let mut sql = String::from("_utf8mb4 X'");
+        for byte in value.as_bytes() {
+            write!(&mut sql, "{byte:02X}").expect("writing to a String cannot fail");
+        }
+        sql.push('\'');
+        sql
+    } else {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+}
+
+// MariaDB escapes COLUMN_DEFAULT catalog literals independently of the
+// connection's NO_BACKSLASH_ESCAPES setting.
+fn mysql_quoted_literal(sql: &str) -> Option<String> {
+    let mut chars = sql.strip_prefix('\'')?.chars().peekable();
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                value.push('\'');
+            }
+            '\'' => return chars.next().is_none().then_some(value),
+            '\\' => {
+                let escaped = chars.next()?;
+                match escaped {
+                    '0' => value.push('\0'),
+                    'b' => value.push('\u{0008}'),
+                    'n' => value.push('\n'),
+                    'r' => value.push('\r'),
+                    't' => value.push('\t'),
+                    'Z' => value.push('\u{001a}'),
+                    '%' | '_' => {
+                        value.push('\\');
+                        value.push(escaped);
+                    }
+                    other => value.push(other),
+                }
+            }
+            other => value.push(other),
+        }
+    }
+    None
+}
+
+fn mysql_numeric_literal(value: &str) -> bool {
+    let value = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let mut parts = value.split(['e', 'E']);
+    let mantissa = parts.next().unwrap_or_default();
+    let mut digits = 0;
+    let mut points = 0;
+    for ch in mantissa.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if ch == '.' {
+            points += 1;
+        } else {
+            return false;
+        }
+    }
+    if digits == 0 || points > 1 {
+        return false;
+    }
+    if let Some(exponent) = parts.next() {
+        let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        if exponent.is_empty() || !exponent.bytes().all(|ch| ch.is_ascii_digit()) {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
+
+pub(crate) fn mysql_current_timestamp(sql: &str) -> Option<String> {
+    let upper = sql.trim().to_ascii_uppercase();
+    let precision = upper.strip_prefix("CURRENT_TIMESTAMP")?;
+    if precision.is_empty() || precision == "()" || precision == "(0)" {
+        return Some("CURRENT_TIMESTAMP".into());
+    }
+    let digits = precision.strip_prefix('(')?.strip_suffix(')')?;
+    (digits.len() == 1 && matches!(digits.as_bytes()[0], b'0'..=b'6'))
+        .then(|| format!("CURRENT_TIMESTAMP({digits})"))
+}
+
+fn mysql_expression_default(sql: &str) -> Result<String, Error> {
+    let sql = sql.trim();
+    if sql.is_empty() || sql.contains(['\\', '\0']) {
+        return Err(Error::Custom(
+            "MySQL default contains a mode-dependent or incomplete expression; use an explicit migration".into(),
+        ));
+    }
+    if mysql_numeric_literal(sql) {
+        return Ok(sql.to_owned());
+    }
+    if let Some(timestamp) = mysql_current_timestamp(sql) {
+        return Ok(timestamp);
+    }
+    // Both engines accept parenthesized expression defaults. Preserve the
+    // catalog expression exactly; interpreting it as a literal changes meaning.
+    Ok(format!("({sql})"))
+}
+
+fn decode_mysql_columns(rows: &[sqlmodel_core::Row]) -> Result<Vec<ColumnInfo>, Error> {
+    let mut names = std::collections::HashSet::new();
+    rows.iter()
+        .map(|row| {
+            let name = row.get_named::<String>("column_name")?;
+            let sql_type = row.get_named::<String>("column_type")?;
+            let nullable = match row.get_named::<String>("is_nullable")?.as_str() {
+                "YES" => true,
+                "NO" => false,
+                _ => return Err(Error::Custom("Invalid native column nullability".into())),
+            };
+            if name.is_empty() || sql_type.is_empty() || !names.insert(name.clone()) {
+                return Err(Error::Custom("Incomplete or duplicate native column metadata".into()));
+            }
+            let key = row.get_named::<String>("column_key")?;
+            if !matches!(key.as_str(), "" | "PRI" | "UNI" | "MUL") {
+                return Err(Error::Custom(format!("Unknown MySQL column key role on {name}")));
+            }
+            let comment = row.get_named::<String>("column_comment")?;
+            let mut mysql = MysqlColumnInfo {
+                character_set: row.get_named("character_set")?,
+                collation: row.get_named("collation")?,
+                ..MysqlColumnInfo::default()
+            };
+            if mysql.character_set.is_some() != mysql.collation.is_some() {
+                return Err(Error::Custom(format!("Incomplete MySQL collation on {name}")));
+            }
+            let generation = row
+                .get_named::<Option<String>>("generation_expression")?
+                .filter(|s| !s.is_empty());
+            let extra = row.get_named::<String>("extra")?.to_ascii_uppercase();
+            let mut tokens = extra.split_whitespace();
+            let mut auto_increment = false;
+            let mut expression_default = false;
+            let mut generation_mode = None;
+            while let Some(token) = tokens.next() {
+                match token {
+                    "AUTO_INCREMENT" if !auto_increment => auto_increment = true,
+                    "DEFAULT_GENERATED" if !expression_default => expression_default = true,
+                    "INVISIBLE" if !mysql.invisible => mysql.invisible = true,
+                    "ON" if mysql.on_update.is_none() && tokens.next() == Some("UPDATE") => {
+                        mysql.on_update = tokens.next().and_then(mysql_current_timestamp);
+                        if mysql.on_update.is_none() {
+                            return Err(Error::Custom(format!("Unsupported MySQL ON UPDATE on {name}")));
+                        }
+                    }
+                    "VIRTUAL" | "STORED" if generation_mode.is_none()
+                        && tokens.next() == Some("GENERATED") => generation_mode = Some(token),
+                    _ => return Err(Error::Custom(format!(
+                        "MySQL column {name} has unsupported EXTRA attributes: {extra}"
+                    ))),
+                }
+            }
+            mysql.generated = match (generation, generation_mode) {
+                (None, None) => None,
+                (Some(expression), Some(mode)) if !expression.contains(['\\', '\0']) => {
+                    Some(format!("GENERATED ALWAYS AS ({expression}) {mode}"))
+                }
+                _ => return Err(Error::Custom(format!("Incomplete or mode-dependent MySQL generated column {name}"))),
+            };
+
+            let parsed_type = ParsedSqlType::parse(&sql_type);
+            let maria = row.get_named::<String>("server_version")?.contains("MariaDB");
+            let default = row.get_named::<Option<String>>("column_default")?;
+            let default = match default {
+                None => None,
+                Some(value) if maria && value.eq_ignore_ascii_case("NULL") => None,
+                Some(value) => {
+                    let literal = if maria {
+                        mysql_quoted_literal(&value)
+                    } else if expression_default
+                        || (matches!(parsed_type.base_type.as_str(), "TIMESTAMP" | "DATETIME")
+                            && mysql_current_timestamp(&value).is_some())
+                    {
+                        None
+                    } else {
+                        Some(value.clone())
+                    };
+                    Some(if let Some(value) = literal {
+                        if parsed_type.is_numeric() && mysql_numeric_literal(&value) {
+                            value
+                        } else if parsed_type.base_type == "BIT"
+                            && value.strip_prefix("b'").and_then(|s| s.strip_suffix('\''))
+                                .is_some_and(|s| !s.is_empty() && s.bytes().all(|ch| matches!(ch, b'0' | b'1')))
+                        {
+                            value
+                        } else {
+                            mysql_string_literal(&value)
+                        }
+                    } else {
+                        mysql_expression_default(&value)?
+                    })
+                }
+            };
+            let column = ColumnInfo {
+                name,
+                sql_type,
+                parsed_type,
+                sqlite_collation: None,
+                sqlite_generated: None,
+                mysql: Some(mysql),
+                nullable,
+                default,
+                primary_key: key == "PRI",
+                auto_increment,
+                comment: (!comment.is_empty()).then_some(comment),
+            };
+            if !crate::ddl::mysql_column_is_supported(&column) {
+                return Err(Error::Custom(format!(
+                    "MySQL column {} contains attributes automatic migrations cannot preserve; use an explicit migration",
+                    column.name
+                )));
+            }
+            Ok(column)
+        })
+        .collect()
+}
+
 fn mysql_check_catalog_sql(has_enforced: bool, has_table_name: bool) -> Option<String> {
     if !has_enforced && !has_table_name {
         return None;
@@ -2307,6 +2537,205 @@ pub(crate) fn sqlite_constraint_name(token: &str) -> String {
 mod tests {
     use super::*;
 
+    fn mysql_catalog_row(
+        sql_type: &str,
+        default: Option<&str>,
+        extra: &str,
+        maria: bool,
+        overrides: &[(&str, sqlmodel_core::Value)],
+    ) -> sqlmodel_core::Row {
+        use sqlmodel_core::{Row, Value};
+        let mut fields = vec![
+            ("column_name", Value::Text("value".into())),
+            ("column_type", Value::Text(sql_type.into())),
+            ("is_nullable", Value::Text("NO".into())),
+            (
+                "column_default",
+                default.map_or(Value::Null, |s| Value::Text(s.into())),
+            ),
+            ("column_key", Value::Text(String::new())),
+            ("extra", Value::Text(extra.into())),
+            ("column_comment", Value::Text("owner's value".into())),
+            ("character_set", Value::Null),
+            ("collation", Value::Null),
+            ("generation_expression", Value::Null),
+            (
+                "server_version",
+                Value::Text(if maria { "11.8.9-MariaDB" } else { "8.4.5" }.into()),
+            ),
+        ];
+        for (name, value) in overrides {
+            fields
+                .iter_mut()
+                .find(|(field, _)| field == name)
+                .unwrap()
+                .1 = value.clone();
+        }
+        Row::new(
+            fields.iter().map(|(name, _)| (*name).to_owned()).collect(),
+            fields.into_iter().map(|(_, value)| value).collect(),
+        )
+    }
+
+    #[test]
+    fn mysql_catalog_defaults_retain_literal_and_expression_meaning() {
+        for (maria, raw, extra, sql_type, expected) in [
+            (false, "NULL", "", "varchar(24)", "'NULL'"),
+            (true, "'NULL'", "", "varchar(24)", "'NULL'"),
+            (
+                false,
+                "CURRENT_TIMESTAMP",
+                "",
+                "varchar(24)",
+                "'CURRENT_TIMESTAMP'",
+            ),
+            (false, "draft", "", "varchar(24)", "'draft'"),
+            (true, "'draft'", "", "varchar(24)", "'draft'"),
+            (false, "O'Brien", "", "varchar(24)", "'O''Brien'"),
+            (true, "'O''Brien'", "", "varchar(24)", "'O''Brien'"),
+            (false, "7", "", "int(11)", "7"),
+            (true, "7", "", "int(11)", "7"),
+            (
+                false,
+                "current_timestamp(6)",
+                "DEFAULT_GENERATED",
+                "timestamp(6)",
+                "CURRENT_TIMESTAMP(6)",
+            ),
+            (
+                true,
+                "current_timestamp(6)",
+                "",
+                "timestamp(6)",
+                "CURRENT_TIMESTAMP(6)",
+            ),
+            (false, "(1 + 2)", "DEFAULT_GENERATED", "int", "((1 + 2))"),
+            (
+                true,
+                "concat('a','b')",
+                "",
+                "varchar(24)",
+                "(concat('a','b'))",
+            ),
+        ] {
+            let columns =
+                decode_mysql_columns(&[mysql_catalog_row(sql_type, Some(raw), extra, maria, &[])])
+                    .unwrap();
+            assert_eq!(
+                columns[0].default.as_deref(),
+                Some(expected),
+                "MariaDB={maria}, raw={raw}"
+            );
+            assert_eq!(columns[0].comment.as_deref(), Some("owner's value"));
+        }
+        for (maria, raw) in [(false, None), (true, None), (true, Some("NULL"))] {
+            let columns =
+                decode_mysql_columns(&[mysql_catalog_row("int", raw, "", maria, &[])]).unwrap();
+            assert_eq!(columns[0].default, None);
+        }
+    }
+
+    #[test]
+    fn mysql_literal_defaults_are_safe_in_both_backslash_modes() {
+        // MariaDB uses the same catalog spelling in both execution modes.
+        for (maria, raw) in [(false, r"a\b"), (true, r"'a\\b'")] {
+            let row = mysql_catalog_row("varchar(24)", Some(raw), "", maria, &[]);
+            let columns = decode_mysql_columns(&[row]).unwrap();
+            assert_eq!(columns[0].default.as_deref(), Some("_utf8mb4 X'615C62'"));
+        }
+        // Observed catalog spelling in both MariaDB SQL modes: apostrophes,
+        // backslashes, escaped newlines and multibyte text retain their bytes.
+        let row = mysql_catalog_row("varchar(24)", Some(r"'a''b\\c\ndé'"), "", true, &[]);
+        assert_eq!(
+            decode_mysql_columns(&[row]).unwrap()[0].default.as_deref(),
+            Some("_utf8mb4 X'6127625C630A64C3A9'")
+        );
+        assert_eq!(mysql_string_literal("a\0b"), "_utf8mb4 X'610062'");
+    }
+
+    #[test]
+    fn mysql_native_column_attributes_survive_catalog_decoding() {
+        use sqlmodel_core::Value;
+        let row = mysql_catalog_row(
+            "varchar(24)",
+            Some("draft"),
+            "INVISIBLE",
+            false,
+            &[
+                ("character_set", Value::Text("utf8mb4".into())),
+                ("collation", Value::Text("utf8mb4_bin".into())),
+            ],
+        );
+        let columns = decode_mysql_columns(&[row]).unwrap();
+        let native = columns[0].mysql.as_ref().unwrap();
+        assert_eq!(native.character_set.as_deref(), Some("utf8mb4"));
+        assert_eq!(native.collation.as_deref(), Some("utf8mb4_bin"));
+        assert!(native.invisible);
+
+        let row = mysql_catalog_row(
+            "bigint(20)",
+            None,
+            "STORED GENERATED",
+            true,
+            &[("generation_expression", Value::Text("`qty` * 2".into()))],
+        );
+        let columns = decode_mysql_columns(&[row]).unwrap();
+        assert_eq!(
+            columns[0].mysql.as_ref().unwrap().generated.as_deref(),
+            Some("GENERATED ALWAYS AS (`qty` * 2) STORED")
+        );
+
+        let row = mysql_catalog_row(
+            "timestamp(6)",
+            Some("current_timestamp(6)"),
+            "on update current_timestamp(6)",
+            true,
+            &[],
+        );
+        let columns = decode_mysql_columns(&[row]).unwrap();
+        assert_eq!(
+            columns[0].mysql.as_ref().unwrap().on_update.as_deref(),
+            Some("CURRENT_TIMESTAMP(6)")
+        );
+    }
+
+    #[test]
+    fn malformed_or_unrepresented_mysql_columns_reject_the_complete_batch() {
+        use sqlmodel_core::Value;
+        let first = mysql_catalog_row("int", None, "", false, &[]);
+        for (field, bad_value) in [
+            ("column_type", Value::Null),
+            ("column_type", Value::Text("point".into())),
+            ("column_comment", Value::Null),
+            ("column_comment", Value::Text(r"unsafe\comment".into())),
+            ("is_nullable", Value::Text("UNKNOWN".into())),
+            ("extra", Value::Text("STORAGE DISK".into())),
+            ("extra", Value::Text("on update other_function()".into())),
+            ("extra", Value::Text("VIRTUAL GENERATED".into())),
+            ("generation_expression", Value::Text("1 + 2".into())),
+            ("collation", Value::Text("utf8mb4_bin".into())),
+        ] {
+            let bad = mysql_catalog_row(
+                "int",
+                None,
+                "",
+                false,
+                &[
+                    ("column_name", Value::Text("second".into())),
+                    (field, bad_value),
+                ],
+            );
+            assert!(
+                decode_mysql_columns(&[first.clone(), bad]).is_err(),
+                "accepted malformed {field}"
+            );
+        }
+        assert!(
+            decode_mysql_columns(&[first.clone(), first]).is_err(),
+            "duplicate columns must not publish a partial snapshot"
+        );
+    }
+
     #[test]
     fn test_parsed_sql_type_varchar() {
         let t = ParsedSqlType::parse("VARCHAR(255)");
@@ -2397,6 +2826,7 @@ mod tests {
                 parsed_type: ParsedSqlType::parse("INTEGER"),
                 sqlite_collation: None,
                 sqlite_generated: None,
+                mysql: None,
                 nullable: false,
                 default: None,
                 primary_key: true,
@@ -2789,6 +3219,7 @@ mod tests {
             parsed_type: ParsedSqlType::parse(ty),
             sqlite_collation: None,
             sqlite_generated: None,
+            mysql: None,
             nullable: !pk,
             default: None,
             primary_key: pk,

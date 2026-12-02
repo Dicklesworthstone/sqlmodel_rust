@@ -32,6 +32,8 @@ pub(crate) const UNSUPPORTED_SQLITE_GENERATED_KEY: &str =
 
 pub(crate) const UNSUPPORTED_PK_REORDER: &str =
     "SELECT __sqlmodel_unsupported_primary_key_reorder__()";
+pub(crate) const UNSUPPORTED_MYSQL_COLUMN: &str =
+    "SELECT __sqlmodel_unsupported_mysql_column_definition__()";
 
 use crate::diff::{SchemaOperation, named_composite_keys};
 use crate::introspect::{
@@ -68,6 +70,7 @@ pub trait DdlGenerator {
                         | UNSUPPORTED_TABLE_IDENTITY
                         | UNSUPPORTED_PK_REORDER
                         | UNSUPPORTED_SQLITE_GENERATED_KEY
+                        | UNSUPPORTED_MYSQL_COLUMN
                 )
             }) {
                 return vec![refusal.clone()];
@@ -134,6 +137,9 @@ fn mysql_combined_check_change<G: DdlGenerator + ?Sized>(
         let Some(before) = source.column(name) else {
             return vec![UNSUPPORTED_CHECK_CONSTRAINTS.to_owned()];
         };
+        if !mysql_column_is_supported(before) {
+            return vec![UNSUPPORTED_MYSQL_COLUMN.to_owned()];
+        }
         let column = modified
             .entry(name.to_owned())
             .or_insert_with(|| before.clone());
@@ -185,6 +191,9 @@ fn mysql_combined_check_change<G: DdlGenerator + ?Sized>(
         }
         if let Some(name) = modified_column_name(op) {
             if emitted.insert(name) {
+                if !mysql_column_is_supported(&modified[name]) {
+                    return vec![UNSUPPORTED_MYSQL_COLUMN.to_owned()];
+                }
                 clauses.push(format!(
                     "MODIFY COLUMN {}",
                     format_column_def(&modified[name], Dialect::Mysql)
@@ -391,9 +400,36 @@ fn format_column_def(col: &ColumnInfo, dialect: Dialect) -> String {
     {
         parts.push(format!("COLLATE {}", quote_identifier(collation, dialect)));
     }
+    if dialect == Dialect::Mysql
+        && let Some(mysql) = &col.mysql
+    {
+        if mysql_character_type(&col.sql_type) {
+            if let Some(charset) = &mysql.character_set {
+                parts.push(format!(
+                    "CHARACTER SET {}",
+                    quote_identifier(charset, dialect)
+                ));
+            }
+            if let Some(collation) = &mysql.collation {
+                parts.push(format!("COLLATE {}", quote_identifier(collation, dialect)));
+            }
+        }
+        if let Some(generated) = &mysql.generated {
+            parts.push(generated.clone());
+        }
+    }
 
     if !col.nullable {
         parts.push("NOT NULL".to_string());
+    } else if dialect == Dialect::Mysql
+        && col
+            .mysql
+            .as_ref()
+            .is_none_or(|mysql| mysql.generated.is_none())
+    {
+        // Otherwise a TIMESTAMP can become implicitly NOT NULL when the
+        // connection disables explicit_defaults_for_timestamp.
+        parts.push("NULL".to_owned());
     }
 
     if let Some(ref default) = col.default {
@@ -416,6 +452,20 @@ fn format_column_def(col: &ColumnInfo, dialect: Dialect) -> String {
             if col.auto_increment {
                 parts.push("AUTO_INCREMENT".to_string());
             }
+            if let Some(mysql) = &col.mysql {
+                if let Some(on_update) = &mysql.on_update {
+                    parts.push(format!("ON UPDATE {on_update}"));
+                }
+                if mysql.invisible {
+                    parts.push("INVISIBLE".to_owned());
+                }
+            }
+            if let Some(comment) = &col.comment {
+                parts.push(format!(
+                    "COMMENT {}",
+                    crate::introspect::mysql_string_literal(comment)
+                ));
+            }
         }
         Dialect::Postgres => {
             if col.auto_increment && col.default.is_none() && !postgres_is_serial(&col.sql_type) {
@@ -425,6 +475,83 @@ fn format_column_def(col: &ColumnInfo, dialect: Dialect) -> String {
     }
 
     parts.join(" ")
+}
+
+fn mysql_character_type(sql_type: &str) -> bool {
+    matches!(
+        sql_type
+            .split('(')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase()
+            .as_str(),
+        "CHAR"
+            | "VARCHAR"
+            | "NCHAR"
+            | "NVARCHAR"
+            | "TINYTEXT"
+            | "TEXT"
+            | "MEDIUMTEXT"
+            | "LONGTEXT"
+            | "ENUM"
+            | "SET"
+    )
+}
+
+pub(crate) fn mysql_column_is_supported(column: &ColumnInfo) -> bool {
+    // MySQL stores spatial SRID restrictions outside COLUMN_TYPE/EXTRA, in
+    // SRS_ID. The shared MariaDB catalog has no equivalent field. Until we
+    // capture that metadata, automatic MODIFY must not erase the restriction.
+    let base_type = column
+        .sql_type
+        .trim()
+        .split(|ch: char| ch.is_whitespace() || ch == '(')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(
+        base_type.as_str(),
+        "GEOMETRY"
+            | "POINT"
+            | "LINESTRING"
+            | "POLYGON"
+            | "MULTIPOINT"
+            | "MULTILINESTRING"
+            | "MULTIPOLYGON"
+            | "GEOMETRYCOLLECTION"
+    ) {
+        return false;
+    }
+    // COMMENT accepts a text token, not a default expression. Backslash/NUL
+    // comments cannot be exported safely across SQL modes, so refuse them
+    // rather than change their value during a MODIFY.
+    if column.sql_type.contains(['\\', '\0'])
+        || column
+            .comment
+            .as_ref()
+            .is_some_and(|s| s.contains(['\\', '\0']))
+    {
+        return false;
+    }
+    column.mysql.as_ref().is_none_or(|mysql| {
+        mysql.character_set.is_some() == mysql.collation.is_some()
+            && [&mysql.character_set, &mysql.collation]
+                .into_iter()
+                .flatten()
+                .all(|s| !s.is_empty() && !s.contains('\0'))
+            && mysql
+                .on_update
+                .as_deref()
+                .is_none_or(|s| crate::introspect::mysql_current_timestamp(s).is_some())
+            && mysql.generated.as_ref().is_none_or(|generated| {
+                !generated.is_empty()
+                    && !generated.contains(['\\', '\0'])
+                    && column.default.is_none()
+                    && !column.auto_increment
+                    && mysql.on_update.is_none()
+            })
+    })
 }
 
 /// Format the ON DELETE/UPDATE action for foreign keys.
@@ -866,6 +993,7 @@ mod tests {
             parsed_type: ParsedSqlType::parse(sql_type),
             sqlite_collation: None,
             sqlite_generated: None,
+            mysql: None,
             nullable,
             default: None,
             primary_key: false,

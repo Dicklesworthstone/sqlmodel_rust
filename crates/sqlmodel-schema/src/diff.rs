@@ -206,7 +206,7 @@ impl SchemaOperation {
     /// (found by the e2e schema fixpoint scenario, 2026-09).
     pub(crate) fn table_info_after(&self) -> Option<TableInfo> {
         let mut after = self.table_info_before()?.clone();
-        sqlite_apply_op_to_table_info(&mut after, self);
+        apply_op_to_table_info(&mut after, self);
         Some(after)
     }
 
@@ -619,15 +619,16 @@ impl SchemaDiff {
         self.operations.sort_by_key(|op| op.priority());
     }
 
-    /// SQLite-only: refresh `table_info` snapshots for operations that require table recreation.
+    /// Refresh each operation's snapshot to the table immediately before it runs.
     ///
     /// The diff can contain multiple SQLite operations for the same table that each require
     /// recreation (DROP COLUMN / ALTER COLUMN / ADD/DROP PK/FK/UNIQUE). If each op carries the
     /// original `TableInfo`, later ops become stale once the first recreation is applied.
     ///
-    /// This pass simulates the operations against an in-memory `TableInfo` per table and updates
-    /// each op's `table_info` to the schema state immediately before that op executes.
-    fn sqlite_refresh_table_infos(&mut self, current: &DatabaseSchema) {
+    /// MySQL full-column MODIFY and native rollback have the same requirement:
+    /// a nullability change after a type/default change must retain those edits.
+    /// This pass simulates the operations against an in-memory `TableInfo` per table.
+    fn refresh_table_infos(&mut self, current: &DatabaseSchema) {
         let mut state: HashMap<String, TableInfo> = current
             .tables
             .iter()
@@ -685,7 +686,7 @@ impl SchemaDiff {
             }
 
             if let Some(table_state) = state.get_mut(&table) {
-                sqlite_apply_op_to_table_info(table_state, op);
+                apply_op_to_table_info(table_state, op);
             }
         }
     }
@@ -951,9 +952,7 @@ impl SchemaDiffer {
         // Order operations for safe execution
         diff.order_operations();
 
-        if expected.dialect == Dialect::Sqlite {
-            diff.sqlite_refresh_table_infos(current);
-        }
+        diff.refresh_table_infos(current);
 
         diff
     }
@@ -1023,7 +1022,7 @@ fn ambiguous_native_identity(
     None
 }
 
-fn sqlite_apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
+fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
     match op {
         SchemaOperation::AlterCheckConstraints { remove, add, .. } => {
             if let Some(checks) = check_constraints_after(table, remove, add) {
@@ -2099,7 +2098,12 @@ fn diff_column_details(
             .default
             .as_deref()
             .is_some_and(|d| d.starts_with("nextval("));
-    if current.default != expected.default && !sequence_supplies_key {
+    if !column_defaults_equal(
+        current.default.as_deref(),
+        expected.default.as_deref(),
+        dialect,
+    ) && !sequence_supplies_key
+    {
         diff.add_op(SchemaOperation::AlterColumnDefault {
             table: table.to_string(),
             column: col.clone(),
@@ -2784,6 +2788,100 @@ fn detect_table_renames(
 // Type Normalization
 // ============================================================================
 
+fn mysql_default_body(mut value: &str) -> &str {
+    value = value.trim();
+    // Comment and backslash rules depend on SQL mode. Only peel unambiguous
+    // complete parentheses; keep all bytes inside an expression significant.
+    if value.contains(['\\', '#']) || value.contains("--") || value.contains("/*") {
+        return value;
+    }
+    loop {
+        let tokens: Vec<_> = crate::introspect::expression_tokens(value, Dialect::Mysql).collect();
+        if tokens.first().is_none_or(|(_, token)| *token != "(")
+            || tokens.last().is_none_or(|(_, token)| *token != ")")
+        {
+            return value;
+        }
+        let mut depth = 0_i64;
+        if !tokens.iter().enumerate().all(|(index, (_, token))| {
+            match *token {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+            depth > 0 || (depth == 0 && index + 1 == tokens.len())
+        }) {
+            return value;
+        }
+        value = value[1..tokens.last().unwrap().0].trim();
+    }
+}
+
+fn column_defaults_equal(current: Option<&str>, expected: Option<&str>, dialect: Dialect) -> bool {
+    if current == expected {
+        return true;
+    }
+    if dialect != Dialect::Mysql {
+        return false;
+    }
+    let current = mysql_default_body(current.unwrap_or("NULL"));
+    let expected = mysql_default_body(expected.unwrap_or("NULL"));
+    current == expected
+        || (current.eq_ignore_ascii_case("NULL") && expected.eq_ignore_ascii_case("NULL"))
+        || crate::introspect::mysql_current_timestamp(current).is_some_and(|value| {
+            crate::introspect::mysql_current_timestamp(expected).as_ref() == Some(&value)
+        })
+}
+
+fn normalize_mysql_type(sql_type: &str) -> String {
+    // Preserve ENUM/SET labels exactly. Uppercasing the entire definition
+    // would mistake ENUM('draft') and ENUM('DRAFT') for the same type.
+    let tokens: Vec<_> = crate::introspect::expression_tokens(sql_type.trim(), Dialect::Mysql)
+        .map(|(_, token)| {
+            if token.starts_with(['\'', '"', '`']) {
+                token.to_owned()
+            } else {
+                token.to_ascii_uppercase()
+            }
+        })
+        .collect();
+    let Some(first) = tokens.first() else {
+        return String::new();
+    };
+    let integer = match first.as_str() {
+        "INTEGER" | "INT" => "INT",
+        "BOOL" | "BOOLEAN" | "TINYINT" => "TINYINT",
+        "SMALLINT" | "MEDIUMINT" | "BIGINT" => first.as_str(),
+        _ => {
+            let mut normalized = String::new();
+            for (index, token) in tokens.iter().enumerate() {
+                if index > 0
+                    && !matches!(token.as_str(), "(" | ")" | ",")
+                    && !matches!(tokens[index - 1].as_str(), "(" | ",")
+                {
+                    normalized.push(' ');
+                }
+                normalized.push_str(token);
+            }
+            return normalized;
+        }
+    };
+    let modifiers = if tokens.get(1).is_some_and(|token| token == "(")
+        && tokens
+            .get(2)
+            .is_some_and(|token| !token.is_empty() && token.bytes().all(|ch| ch.is_ascii_digit()))
+        && tokens.get(3).is_some_and(|token| token == ")")
+    {
+        &tokens[4..]
+    } else {
+        &tokens[1..]
+    };
+    std::iter::once(integer)
+        .chain(modifiers.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Normalize a SQL type for comparison.
 fn normalize_type(sql_type: &str, dialect: Dialect) -> String {
     let upper = sql_type.to_uppercase();
@@ -2804,18 +2902,7 @@ fn normalize_type(sql_type: &str, dialect: Dialect) -> String {
             }
         }
         Dialect::Postgres => crate::expected::normalize_postgres_type(sql_type, &upper),
-        Dialect::Mysql => {
-            // Integer display widths (`TINYINT(1)`, `INT(11)`) are presentation
-            // hints MySQL 8 still reports for `BOOLEAN` and legacy DDL; they
-            // never change the type, so they must not read as a difference.
-            let base = upper.split('(').next().unwrap_or("").trim().to_string();
-            match base.as_str() {
-                "INTEGER" | "INT" => "INT".to_string(),
-                "BOOL" | "BOOLEAN" | "TINYINT" => "TINYINT".to_string(),
-                "SMALLINT" | "MEDIUMINT" | "BIGINT" => base,
-                _ => upper,
-            }
-        }
+        Dialect::Mysql => normalize_mysql_type(sql_type),
     }
 }
 
@@ -2835,6 +2922,7 @@ mod tests {
             parsed_type: ParsedSqlType::parse(sql_type),
             sqlite_collation: None,
             sqlite_generated: None,
+            mysql: None,
             nullable,
             default: None,
             primary_key: false,
@@ -3513,12 +3601,109 @@ mod tests {
         let up = ddl.generate_all(&changes.operations);
         assert_eq!(up.len(), 1);
         assert_eq!(up[0].matches("MODIFY COLUMN `qty`").count(), 1);
-        assert!(up[0].contains("MODIFY COLUMN `qty` BIGINT DEFAULT 8"));
+        assert!(up[0].contains("MODIFY COLUMN `qty` BIGINT NULL DEFAULT 8"));
         let down = ddl.generate_rollback(&changes.operations);
         assert_eq!(down.len(), 1);
         assert_eq!(down[0].matches("MODIFY COLUMN `qty`").count(), 1);
         assert!(down[0].contains("MODIFY COLUMN `qty` INTEGER NOT NULL"));
         assert!(!down[0].contains("DEFAULT 8"));
+    }
+
+    #[test]
+    fn mysql_sequential_column_changes_and_rollback_keep_complete_definitions() {
+        let mut column = make_column("qty", "INT", false);
+        column.default = Some("7".into());
+        column.comment = Some("retained comment".into());
+        let mut current = DatabaseSchema::new(Dialect::Mysql);
+        current
+            .tables
+            .insert("inventory".into(), make_table("inventory", vec![column]));
+        let mut expected = current.clone();
+        let next = &mut expected.tables.get_mut("inventory").unwrap().columns[0];
+        next.sql_type = "BIGINT".into();
+        next.parsed_type = ParsedSqlType::parse("BIGINT");
+        next.nullable = true;
+        next.default = Some("9".into());
+        let changes = schema_diff(&current, &expected);
+        assert!(matches!(
+            changes.operations.as_slice(),
+            [
+                SchemaOperation::AlterColumnType { .. },
+                SchemaOperation::AlterColumnNullable { .. },
+                SchemaOperation::AlterColumnDefault { .. },
+            ]
+        ));
+        let ddl = crate::ddl::generator_for_dialect(Dialect::Mysql);
+        assert_eq!(
+            ddl.generate_all(&changes.operations),
+            [
+                "ALTER TABLE `inventory` MODIFY COLUMN `qty` BIGINT NOT NULL DEFAULT 7 COMMENT 'retained comment'",
+                "ALTER TABLE `inventory` MODIFY COLUMN `qty` BIGINT NULL DEFAULT 7 COMMENT 'retained comment'",
+                "ALTER TABLE `inventory` ALTER COLUMN `qty` SET DEFAULT 9",
+            ]
+        );
+        assert_eq!(
+            ddl.generate_rollback(&changes.operations),
+            [
+                "ALTER TABLE `inventory` ALTER COLUMN `qty` SET DEFAULT 7",
+                "ALTER TABLE `inventory` MODIFY COLUMN `qty` BIGINT NOT NULL DEFAULT 7 COMMENT 'retained comment'",
+                "ALTER TABLE `inventory` MODIFY COLUMN `qty` INT NOT NULL DEFAULT 7 COMMENT 'retained comment'",
+            ]
+        );
+    }
+
+    #[test]
+    fn mysql_type_comparison_preserves_unsigned_and_enum_label_semantics() {
+        for (left, right) in [
+            ("int(11) unsigned", "INT UNSIGNED"),
+            ("bigint(20)", "BIGINT"),
+            ("integer(8)", "INT"),
+            ("enum('draft', 'paid')", "ENUM('draft','paid')"),
+        ] {
+            assert_eq!(normalize_mysql_type(left), normalize_mysql_type(right));
+        }
+        for (left, right) in [
+            ("int(11) unsigned", "INT"),
+            ("INT UNSIGNED", "INT"),
+            ("BIGINT(20) UNSIGNED ZEROFILL", "BIGINT"),
+            ("ENUM('draft')", "ENUM('DRAFT')"),
+            ("SET('paid','new')", "SET('new','paid')"),
+        ] {
+            let mut current = DatabaseSchema::new(Dialect::Mysql);
+            current.tables.insert(
+                "inventory".into(),
+                make_table("inventory", vec![make_column("qty", left, false)]),
+            );
+            let mut expected = current.clone();
+            expected.tables.get_mut("inventory").unwrap().columns[0].sql_type = right.into();
+            assert!(
+                matches!(
+                    schema_diff(&current, &expected).operations.as_slice(),
+                    [SchemaOperation::AlterColumnType { .. }]
+                ),
+                "{left} must differ from {right}"
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_default_comparison_only_removes_complete_outer_grouping() {
+        for (left, right) in [
+            (Some("current_timestamp()"), Some("CURRENT_TIMESTAMP")),
+            (Some("((7 + 2))"), Some("(7 + 2)")),
+            (Some("NULL"), None),
+            (Some("('NULL')"), Some("'NULL'")),
+        ] {
+            assert!(column_defaults_equal(left, right, Dialect::Mysql));
+        }
+        for (left, right) in [
+            (Some("'NULL'"), None),
+            (Some("(7) + (2)"), Some("7 + 2")),
+            (Some("CURRENT_TIMESTAMP(6)"), Some("CURRENT_TIMESTAMP")),
+            (Some("'Draft'"), Some("'draft'")),
+        ] {
+            assert!(!column_defaults_equal(left, right, Dialect::Mysql));
+        }
     }
 
     #[test]
@@ -3736,7 +3921,7 @@ mod tests {
         assert_eq!(added.operations.len(), 3);
         let mut state = target.tables["links"].clone();
         for op in &added.operations {
-            sqlite_apply_op_to_table_info(&mut state, op);
+            apply_op_to_table_info(&mut state, op);
         }
         assert_eq!(state.foreign_keys.len(), 3);
     }

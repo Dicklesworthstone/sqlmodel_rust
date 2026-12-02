@@ -8,8 +8,8 @@
 
 use crate::ddl::{
     DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN, UNSUPPORTED_CHECK_CONSTRAINTS,
-    UNSUPPORTED_COMPOSITE_FK, UNSUPPORTED_PK_REORDER, UNSUPPORTED_SQLITE_GENERATED_KEY,
-    UNSUPPORTED_TABLE_IDENTITY,
+    UNSUPPORTED_COMPOSITE_FK, UNSUPPORTED_MYSQL_COLUMN, UNSUPPORTED_PK_REORDER,
+    UNSUPPORTED_SQLITE_GENERATED_KEY, UNSUPPORTED_TABLE_IDENTITY,
 };
 use crate::diff::SchemaOperation;
 use asupersync::{Cx, Outcome};
@@ -1467,6 +1467,13 @@ impl MigrationRunner {
         let direction = direction.name();
         let dialect = conn.dialect();
         let statements = split_statements_with_dialect(script, dialect);
+        if statements.iter().any(|statement| {
+            without_leading_comments(statement, dialect).trim() == UNSUPPORTED_MYSQL_COLUMN
+        }) {
+            return Outcome::Err(Error::Custom(format!(
+                "migration `{id}` {direction} cannot safely reconstruct a MySQL column; supply its complete source snapshot and supported native attributes"
+            )));
+        }
         if statements
             .iter()
             .any(|s| without_leading_comments(s, dialect).trim() == UNSUPPORTED_CHECK_CONSTRAINTS)
@@ -2112,6 +2119,7 @@ mod tests {
                     parsed_type: ParsedSqlType::parse("INTEGER"),
                     sqlite_collation: None,
                     sqlite_generated: None,
+                    mysql: None,
                     nullable: false,
                     default: None,
                     primary_key: true,
@@ -2124,6 +2132,7 @@ mod tests {
                     parsed_type: ParsedSqlType::parse("TEXT"),
                     sqlite_collation: None,
                     sqlite_generated: None,
+                    mysql: None,
                     nullable: false,
                     default: None,
                     primary_key: false,

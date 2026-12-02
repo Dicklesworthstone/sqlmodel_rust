@@ -21,202 +21,237 @@ impl DdlGenerator for MysqlDdlGenerator {
     fn generate(&self, op: &SchemaOperation) -> Vec<String> {
         tracing::debug!(dialect = "mysql", op = ?op, "Generating DDL");
 
-        let statements = match op {
-            SchemaOperation::AlterCheckConstraints {
-                table_info,
-                remove,
-                add,
-            } => super::alter_check_constraints(table_info, remove, add, Dialect::Mysql),
-            SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => {
-                vec![super::UNSUPPORTED_SQLITE_GENERATED_KEY.to_owned()]
-            }
-            SchemaOperation::UnsupportedTableIdentity { .. } => {
-                vec![super::UNSUPPORTED_TABLE_IDENTITY.to_owned()]
-            }
-            SchemaOperation::SetCompositeForeignKey {
-                replaces,
-                members,
-                table_info,
-            } => super::alter_composite_fk(
-                &table_info.name,
-                replaces.as_deref(),
-                members,
-                Dialect::Mysql,
-            ),
-            SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
-                vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
-            }
-            SchemaOperation::AlterSqliteGeneratedColumn { .. } => {
-                vec!["SELECT __sqlmodel_sqlite_generated_column_requires_sqlite__()".to_owned()]
-            }
-            // Tables
-            SchemaOperation::CreateTable(table) => {
-                let mut stmts = vec![generate_create_table(table, Dialect::Mysql)];
-                for idx in &table.indexes {
-                    if idx.primary {
-                        continue;
-                    }
-                    stmts.push(generate_create_index(&table.name, idx, Dialect::Mysql));
+        let statements =
+            match op {
+                SchemaOperation::AlterCheckConstraints {
+                    table_info,
+                    remove,
+                    add,
+                } => super::alter_check_constraints(table_info, remove, add, Dialect::Mysql),
+                SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => {
+                    vec![super::UNSUPPORTED_SQLITE_GENERATED_KEY.to_owned()]
                 }
-                stmts
-            }
-            SchemaOperation::DropTable(name) => {
-                vec![generate_drop_table(name, Dialect::Mysql)]
-            }
-            SchemaOperation::RenameTable { from, to } => {
-                vec![generate_rename_table(from, to, Dialect::Mysql)]
-            }
+                SchemaOperation::UnsupportedTableIdentity { .. } => {
+                    vec![super::UNSUPPORTED_TABLE_IDENTITY.to_owned()]
+                }
+                SchemaOperation::SetCompositeForeignKey {
+                    replaces,
+                    members,
+                    table_info,
+                } => super::alter_composite_fk(
+                    &table_info.name,
+                    replaces.as_deref(),
+                    members,
+                    Dialect::Mysql,
+                ),
+                SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
+                    vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
+                }
+                SchemaOperation::AlterSqliteGeneratedColumn { .. } => {
+                    vec!["SELECT __sqlmodel_sqlite_generated_column_requires_sqlite__()".to_owned()]
+                }
+                // Tables
+                SchemaOperation::CreateTable(table) => {
+                    if !table.columns.iter().all(super::mysql_column_is_supported) {
+                        return vec![super::UNSUPPORTED_MYSQL_COLUMN.to_owned()];
+                    }
+                    let mut stmts = vec![generate_create_table(table, Dialect::Mysql)];
+                    for idx in &table.indexes {
+                        if idx.primary {
+                            continue;
+                        }
+                        stmts.push(generate_create_index(&table.name, idx, Dialect::Mysql));
+                    }
+                    stmts
+                }
+                SchemaOperation::DropTable(name) => {
+                    vec![generate_drop_table(name, Dialect::Mysql)]
+                }
+                SchemaOperation::RenameTable { from, to } => {
+                    vec![generate_rename_table(from, to, Dialect::Mysql)]
+                }
 
-            // Columns
-            SchemaOperation::AddColumn { table, column } => {
-                vec![generate_add_column(table, column, Dialect::Mysql)]
-            }
-            SchemaOperation::DropColumn { table, column, .. } => {
-                vec![format!(
-                    "ALTER TABLE {} DROP COLUMN {}",
-                    quote_table_reference(table, Dialect::Mysql),
-                    quote_identifier(column, Dialect::Mysql)
-                )]
-            }
-            SchemaOperation::AlterColumnType {
-                table,
-                column,
-                to_type,
-                ..
-            } => {
-                // MySQL uses MODIFY COLUMN for type changes
-                vec![format!(
-                    "ALTER TABLE {} MODIFY COLUMN {} {}",
-                    quote_table_reference(table, Dialect::Mysql),
-                    quote_identifier(column, Dialect::Mysql),
-                    to_type
-                )]
-            }
-            SchemaOperation::AlterColumnNullable {
-                table,
-                column,
-                to_nullable,
-                ..
-            } => {
-                // MySQL uses MODIFY COLUMN and requires a full column definition.
-                // We carry `ColumnInfo` on this operation so we can generate a correct statement.
-                let mut col = column.clone();
-                col.nullable = *to_nullable;
-                vec![format!(
-                    "ALTER TABLE {} MODIFY COLUMN {}",
-                    quote_table_reference(table, Dialect::Mysql),
-                    format_column_def(&col, Dialect::Mysql)
-                )]
-            }
-            SchemaOperation::AlterColumnDefault {
-                table,
-                column,
-                to_default,
-                ..
-            } => {
-                // MySQL supports ALTER COLUMN ... SET DEFAULT / DROP DEFAULT
-                if let Some(default) = to_default {
+                // Columns
+                SchemaOperation::AddColumn { table, column } => {
+                    if !super::mysql_column_is_supported(column) {
+                        return vec![super::UNSUPPORTED_MYSQL_COLUMN.to_owned()];
+                    }
+                    vec![generate_add_column(table, column, Dialect::Mysql)]
+                }
+                SchemaOperation::DropColumn { table, column, .. } => {
                     vec![format!(
-                        "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}",
-                        quote_table_reference(table, Dialect::Mysql),
-                        quote_identifier(column, Dialect::Mysql),
-                        default
-                    )]
-                } else {
-                    vec![format!(
-                        "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT",
+                        "ALTER TABLE {} DROP COLUMN {}",
                         quote_table_reference(table, Dialect::Mysql),
                         quote_identifier(column, Dialect::Mysql)
                     )]
                 }
-            }
-            SchemaOperation::RenameColumn { table, from, to } => {
-                vec![generate_rename_column(table, from, to, Dialect::Mysql)]
-            }
+                SchemaOperation::AlterColumnType {
+                    table,
+                    column,
+                    from_type,
+                    to_type,
+                    table_info,
+                } => {
+                    // MODIFY replaces the entire definition. Omitting attributes
+                    // silently removes defaults, NOT NULL and AUTO_INCREMENT.
+                    let Some(before) = table_info
+                        .as_ref()
+                        .filter(|info| info.name == *table)
+                        .and_then(|info| info.column(column))
+                    else {
+                        return vec![super::UNSUPPORTED_MYSQL_COLUMN.to_owned()];
+                    };
+                    if before.sql_type != *from_type || !super::mysql_column_is_supported(before) {
+                        return vec![super::UNSUPPORTED_MYSQL_COLUMN.to_owned()];
+                    }
+                    let mut after = before.clone();
+                    after.sql_type.clone_from(to_type);
+                    if !super::mysql_column_is_supported(&after) {
+                        return vec![super::UNSUPPORTED_MYSQL_COLUMN.to_owned()];
+                    }
+                    vec![format!(
+                        "ALTER TABLE {} MODIFY COLUMN {}",
+                        quote_table_reference(table, Dialect::Mysql),
+                        format_column_def(&after, Dialect::Mysql)
+                    )]
+                }
+                SchemaOperation::AlterColumnNullable {
+                    table,
+                    column,
+                    from_nullable,
+                    to_nullable,
+                    table_info,
+                } => {
+                    // MySQL uses MODIFY COLUMN and requires a full column definition.
+                    // We carry `ColumnInfo` on this operation so we can generate a correct statement.
+                    let mut col = if let Some(info) = table_info {
+                        let Some(before) = info.column(&column.name).filter(|before| {
+                            info.name == *table && before.nullable == *from_nullable
+                        }) else {
+                            return vec![super::UNSUPPORTED_MYSQL_COLUMN.to_owned()];
+                        };
+                        before.clone()
+                    } else {
+                        column.clone()
+                    };
+                    col.nullable = *to_nullable;
+                    if !super::mysql_column_is_supported(&col) {
+                        return vec![super::UNSUPPORTED_MYSQL_COLUMN.to_owned()];
+                    }
+                    vec![format!(
+                        "ALTER TABLE {} MODIFY COLUMN {}",
+                        quote_table_reference(table, Dialect::Mysql),
+                        format_column_def(&col, Dialect::Mysql)
+                    )]
+                }
+                SchemaOperation::AlterColumnDefault {
+                    table,
+                    column,
+                    to_default,
+                    ..
+                } => {
+                    // MySQL supports ALTER COLUMN ... SET DEFAULT / DROP DEFAULT
+                    if let Some(default) = to_default {
+                        vec![format!(
+                            "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}",
+                            quote_table_reference(table, Dialect::Mysql),
+                            quote_identifier(column, Dialect::Mysql),
+                            default
+                        )]
+                    } else {
+                        vec![format!(
+                            "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT",
+                            quote_table_reference(table, Dialect::Mysql),
+                            quote_identifier(column, Dialect::Mysql)
+                        )]
+                    }
+                }
+                SchemaOperation::RenameColumn { table, from, to } => {
+                    vec![generate_rename_column(table, from, to, Dialect::Mysql)]
+                }
 
-            // Primary Keys
-            // MariaDB can accept an index reorder while orphaning rows in a
-            // referencing table. A qualified name can also target a temporary
-            // table invisible to information_schema.
-            SchemaOperation::ReorderPrimaryKey { .. } => {
-                vec![super::UNSUPPORTED_PK_REORDER.to_owned()]
-            }
-            SchemaOperation::AddPrimaryKey { table, columns, .. } => {
-                let cols: Vec<String> = columns
-                    .iter()
-                    .map(|c| quote_identifier(c, Dialect::Mysql))
-                    .collect();
-                vec![format!(
-                    "ALTER TABLE {} ADD PRIMARY KEY ({})",
-                    quote_table_reference(table, Dialect::Mysql),
-                    cols.join(", ")
-                )]
-            }
-            SchemaOperation::DropPrimaryKey { table, .. } => {
-                vec![format!(
-                    "ALTER TABLE {} DROP PRIMARY KEY",
-                    quote_table_reference(table, Dialect::Mysql)
-                )]
-            }
+                // Primary Keys
+                // MariaDB can accept an index reorder while orphaning rows in a
+                // referencing table. A qualified name can also target a temporary
+                // table invisible to information_schema.
+                SchemaOperation::ReorderPrimaryKey { .. } => {
+                    vec![super::UNSUPPORTED_PK_REORDER.to_owned()]
+                }
+                SchemaOperation::AddPrimaryKey { table, columns, .. } => {
+                    let cols: Vec<String> = columns
+                        .iter()
+                        .map(|c| quote_identifier(c, Dialect::Mysql))
+                        .collect();
+                    vec![format!(
+                        "ALTER TABLE {} ADD PRIMARY KEY ({})",
+                        quote_table_reference(table, Dialect::Mysql),
+                        cols.join(", ")
+                    )]
+                }
+                SchemaOperation::DropPrimaryKey { table, .. } => {
+                    vec![format!(
+                        "ALTER TABLE {} DROP PRIMARY KEY",
+                        quote_table_reference(table, Dialect::Mysql)
+                    )]
+                }
 
-            // Foreign Keys
-            SchemaOperation::AddForeignKey { table, fk, .. } => {
-                let constraint_name = fk
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("fk_{}_{}", table, fk.column));
-                vec![format!(
-                    "ALTER TABLE {} ADD CONSTRAINT {} {}",
-                    quote_table_reference(table, Dialect::Mysql),
-                    quote_identifier(&constraint_name, Dialect::Mysql),
-                    format_fk_constraint(table, fk, Dialect::Mysql)
-                )]
-            }
-            SchemaOperation::DropForeignKey { table, name, .. } => {
-                vec![format!(
-                    "ALTER TABLE {} DROP FOREIGN KEY {}",
-                    quote_table_reference(table, Dialect::Mysql),
-                    quote_identifier(name, Dialect::Mysql)
-                )]
-            }
+                // Foreign Keys
+                SchemaOperation::AddForeignKey { table, fk, .. } => {
+                    let constraint_name = fk
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("fk_{}_{}", table, fk.column));
+                    vec![format!(
+                        "ALTER TABLE {} ADD CONSTRAINT {} {}",
+                        quote_table_reference(table, Dialect::Mysql),
+                        quote_identifier(&constraint_name, Dialect::Mysql),
+                        format_fk_constraint(table, fk, Dialect::Mysql)
+                    )]
+                }
+                SchemaOperation::DropForeignKey { table, name, .. } => {
+                    vec![format!(
+                        "ALTER TABLE {} DROP FOREIGN KEY {}",
+                        quote_table_reference(table, Dialect::Mysql),
+                        quote_identifier(name, Dialect::Mysql)
+                    )]
+                }
 
-            // Unique Constraints
-            SchemaOperation::AddUnique {
-                table, constraint, ..
-            } => {
-                let cols: Vec<String> = constraint
-                    .columns
-                    .iter()
-                    .map(|c| quote_identifier(c, Dialect::Mysql))
-                    .collect();
-                let name = constraint
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("uk_{}_{}", table, constraint.columns.join("_")));
-                vec![format!(
-                    "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({})",
-                    quote_table_reference(table, Dialect::Mysql),
-                    quote_identifier(&name, Dialect::Mysql),
-                    cols.join(", ")
-                )]
-            }
-            SchemaOperation::DropUnique { table, name, .. } => {
-                // MySQL drops unique constraints via DROP INDEX
-                vec![format!(
-                    "ALTER TABLE {} DROP INDEX {}",
-                    quote_table_reference(table, Dialect::Mysql),
-                    quote_identifier(name, Dialect::Mysql)
-                )]
-            }
+                // Unique Constraints
+                SchemaOperation::AddUnique {
+                    table, constraint, ..
+                } => {
+                    let cols: Vec<String> = constraint
+                        .columns
+                        .iter()
+                        .map(|c| quote_identifier(c, Dialect::Mysql))
+                        .collect();
+                    let name = constraint.name.clone().unwrap_or_else(|| {
+                        format!("uk_{}_{}", table, constraint.columns.join("_"))
+                    });
+                    vec![format!(
+                        "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({})",
+                        quote_table_reference(table, Dialect::Mysql),
+                        quote_identifier(&name, Dialect::Mysql),
+                        cols.join(", ")
+                    )]
+                }
+                SchemaOperation::DropUnique { table, name, .. } => {
+                    // MySQL drops unique constraints via DROP INDEX
+                    vec![format!(
+                        "ALTER TABLE {} DROP INDEX {}",
+                        quote_table_reference(table, Dialect::Mysql),
+                        quote_identifier(name, Dialect::Mysql)
+                    )]
+                }
 
-            // Indexes
-            SchemaOperation::CreateIndex { table, index } => {
-                vec![generate_create_index(table, index, Dialect::Mysql)]
-            }
-            SchemaOperation::DropIndex { table, name } => {
-                vec![generate_drop_index(table, name, Dialect::Mysql)]
-            }
-        };
+                // Indexes
+                SchemaOperation::CreateIndex { table, index } => {
+                    vec![generate_create_index(table, index, Dialect::Mysql)]
+                }
+                SchemaOperation::DropIndex { table, name } => {
+                    vec![generate_drop_index(table, name, Dialect::Mysql)]
+                }
+            };
 
         for stmt in &statements {
             tracing::trace!(sql = %stmt, "Generated MySQL DDL statement");
@@ -245,6 +280,7 @@ mod tests {
             parsed_type: ParsedSqlType::parse(sql_type),
             sqlite_collation: None,
             sqlite_generated: None,
+            mysql: None,
             nullable,
             default: None,
             primary_key: false,
@@ -374,18 +410,194 @@ mod tests {
     #[test]
     fn test_alter_column_type() {
         let ddl = MysqlDdlGenerator;
+        let mut column = make_column("age", "INT", false);
+        column.default = Some("7".into());
+        column.comment = Some("owner's age".into());
         let op = SchemaOperation::AlterColumnType {
             table: "heroes".to_string(),
             column: "age".to_string(),
             from_type: "INT".to_string(),
             to_type: "BIGINT".to_string(),
-            table_info: None,
+            table_info: Some(make_table("heroes", vec![column], vec![])),
         };
         let stmts = ddl.generate(&op);
 
         assert_eq!(stmts.len(), 1);
-        assert!(stmts[0].contains("MODIFY COLUMN"));
-        assert!(stmts[0].contains("BIGINT"));
+        assert_eq!(
+            stmts[0],
+            "ALTER TABLE `heroes` MODIFY COLUMN `age` BIGINT NOT NULL DEFAULT 7 COMMENT 'owner''s age'"
+        );
+    }
+
+    #[test]
+    fn incomplete_mysql_type_changes_refuse_the_complete_script() {
+        let ddl = MysqlDdlGenerator;
+        let mut op = SchemaOperation::AlterColumnType {
+            table: "heroes".into(),
+            column: "age".into(),
+            from_type: "INT".into(),
+            to_type: "BIGINT".into(),
+            table_info: None,
+        };
+        assert_eq!(ddl.generate(&op), [super::super::UNSUPPORTED_MYSQL_COLUMN]);
+        if let SchemaOperation::AlterColumnType { table_info, .. } = &mut op {
+            *table_info = Some(make_table(
+                "heroes",
+                vec![make_column("age", "SMALLINT", false)],
+                vec![],
+            ));
+        }
+        assert_eq!(ddl.generate(&op), [super::super::UNSUPPORTED_MYSQL_COLUMN]);
+        assert_eq!(
+            ddl.generate_all(&[SchemaOperation::DropTable("keep_me".into()), op.clone()]),
+            [super::super::UNSUPPORTED_MYSQL_COLUMN],
+        );
+        let SchemaOperation::AlterColumnType { table_info, .. } = &mut op else {
+            unreachable!()
+        };
+        *table_info = None;
+        assert_eq!(
+            ddl.generate_rollback(&[op]),
+            [super::super::UNSUPPORTED_MYSQL_COLUMN]
+        );
+    }
+
+    #[test]
+    fn spatial_columns_without_srid_metadata_refuse_before_any_ddl() {
+        let ddl = MysqlDdlGenerator;
+        for (from_type, to_type) in [
+            ("POINT", "BLOB"),
+            ("BLOB", "POINT"),
+            ("GEOMETRY", "GEOMETRYCOLLECTION"),
+        ] {
+            let op = SchemaOperation::AlterColumnType {
+                table: "places".into(),
+                column: "location".into(),
+                from_type: from_type.into(),
+                to_type: to_type.into(),
+                table_info: Some(make_table(
+                    "places",
+                    vec![make_column("location", from_type, true)],
+                    vec![],
+                )),
+            };
+            assert_eq!(
+                ddl.generate_all(&[SchemaOperation::DropTable("keep_me".into()), op]),
+                [super::super::UNSUPPORTED_MYSQL_COLUMN],
+                "{from_type} -> {to_type} must not lose an unrepresented SRID"
+            );
+        }
+    }
+
+    #[test]
+    fn combined_check_changes_refuse_unrepresented_source_srid() {
+        let ddl = MysqlDdlGenerator;
+        let mut source = make_table(
+            "places",
+            vec![make_column("location", "POINT", true)],
+            vec![],
+        );
+        source
+            .check_constraints
+            .push(crate::introspect::CheckConstraintInfo {
+                name: Some("location_present".into()),
+                expression: "location IS NOT NULL".into(),
+            });
+        let changes = [
+            SchemaOperation::AlterCheckConstraints {
+                table_info: source.clone(),
+                remove: source.check_constraints.clone(),
+                add: vec![],
+            },
+            SchemaOperation::AlterColumnType {
+                table: "places".into(),
+                column: "location".into(),
+                from_type: "POINT".into(),
+                to_type: "BLOB".into(),
+                table_info: Some(source),
+            },
+        ];
+        assert_eq!(
+            ddl.generate_all(&changes),
+            [super::super::UNSUPPORTED_MYSQL_COLUMN],
+            "combining CHECK edits must still validate the original spatial definition"
+        );
+    }
+
+    #[test]
+    fn mysql_type_changes_keep_native_collation_generated_ids_and_comments() {
+        use crate::introspect::MysqlColumnInfo;
+        let ddl = MysqlDdlGenerator;
+        let mut code = make_column("code", "VARCHAR(24)", false);
+        code.default = Some("'draft'".into());
+        code.comment = Some("owner's code".into());
+        code.mysql = Some(MysqlColumnInfo {
+            character_set: Some("utf8mb4".into()),
+            collation: Some("utf8mb4_bin".into()),
+            invisible: true,
+            ..MysqlColumnInfo::default()
+        });
+        let op = SchemaOperation::AlterColumnType {
+            table: "heroes".into(),
+            column: "code".into(),
+            from_type: "VARCHAR(24)".into(),
+            to_type: "VARCHAR(48)".into(),
+            table_info: Some(make_table("heroes", vec![code], vec![])),
+        };
+        let sql = ddl.generate(&op).join(" ");
+        assert!(sql.contains("VARCHAR(48) CHARACTER SET `utf8mb4` COLLATE `utf8mb4_bin` NOT NULL DEFAULT 'draft' INVISIBLE COMMENT 'owner''s code'"));
+
+        let mut id = make_column("id", "INT UNSIGNED", false);
+        id.auto_increment = true;
+        id.primary_key = true;
+        let op = SchemaOperation::AlterColumnType {
+            table: "heroes".into(),
+            column: "id".into(),
+            from_type: "INT UNSIGNED".into(),
+            to_type: "BIGINT UNSIGNED".into(),
+            table_info: Some(make_table("heroes", vec![id], vec!["id"])),
+        };
+        assert_eq!(
+            ddl.generate(&op),
+            ["ALTER TABLE `heroes` MODIFY COLUMN `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT"]
+        );
+        assert_eq!(
+            ddl.generate_rollback(&[op]),
+            ["ALTER TABLE `heroes` MODIFY COLUMN `id` INT UNSIGNED NOT NULL AUTO_INCREMENT"]
+        );
+    }
+
+    #[test]
+    fn mysql_nullability_retains_current_type_default_and_update_expression() {
+        use crate::introspect::MysqlColumnInfo;
+        let mut source = make_column("stamp", "TIMESTAMP(6)", false);
+        source.default = Some("CURRENT_TIMESTAMP(6)".into());
+        source.mysql = Some(MysqlColumnInfo {
+            on_update: Some("CURRENT_TIMESTAMP(6)".into()),
+            ..MysqlColumnInfo::default()
+        });
+        let op = SchemaOperation::AlterColumnNullable {
+            table: "heroes".into(),
+            // A model snapshot intentionally omits the database's default and
+            // ON UPDATE attributes. The live pre-operation snapshot owns them.
+            column: make_column("stamp", "TIMESTAMP", true),
+            from_nullable: false,
+            to_nullable: true,
+            table_info: Some(make_table("heroes", vec![source], vec![])),
+        };
+        let ddl = MysqlDdlGenerator;
+        assert_eq!(
+            ddl.generate(&op),
+            [
+                "ALTER TABLE `heroes` MODIFY COLUMN `stamp` TIMESTAMP(6) NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"
+            ]
+        );
+        assert_eq!(
+            ddl.generate_rollback(&[op]),
+            [
+                "ALTER TABLE `heroes` MODIFY COLUMN `stamp` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"
+            ]
+        );
     }
 
     #[test]

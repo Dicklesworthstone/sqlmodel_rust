@@ -3503,3 +3503,285 @@ fn postgres_varchar_and_compound_check_migrations_reach_catalog_fixpoints() {
     }
     run_on_drivers(&Cx::for_testing(), &drivers, &PostgresCheckCatalogFixpoint);
 }
+
+struct MysqlCompleteColumnMigrations;
+
+impl Scenario for MysqlCompleteColumnMigrations {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let table = unique_table("e2e_mysql_columns");
+        let history = unique_table("e2e_mysql_column_history");
+        let quoted = dialect.quote_identifier(&table);
+        let quoted_history = dialect.quote_identifier(&history);
+        let create = format!(
+            "CREATE TABLE {quoted} (
+                id INT NOT NULL AUTO_INCREMENT PRIMARY KEY COMMENT 'allocated id',
+                code VARCHAR(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+                    NOT NULL DEFAULT 'draft' COMMENT 'owner''s code',
+                path VARCHAR(24) NOT NULL DEFAULT _utf8mb4 X'615C62',
+                qty INT NOT NULL DEFAULT 7 COMMENT 'retained quantity',
+                stamp TIMESTAMP(6) NULL DEFAULT CURRENT_TIMESTAMP(6)
+                    ON UPDATE CURRENT_TIMESTAMP(6),
+                doubled BIGINT GENERATED ALWAYS AS (qty * 2) STORED,
+                hidden INT NULL DEFAULT 9 INVISIBLE
+            )"
+        );
+        expect_outcome(conn.execute(cx, &create, &[]).await, d);
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {quoted}(qty,stamp) VALUES (8,'2001-01-01 00:00:00')"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        let original = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        let source = &original.tables[&table];
+        assert_eq!(
+            source.column("code").unwrap().default.as_deref(),
+            Some("'draft'")
+        );
+        assert_eq!(
+            source.column("path").unwrap().default.as_deref(),
+            Some("_utf8mb4 X'615C62'")
+        );
+        assert!(source.column("id").unwrap().auto_increment);
+        assert!(
+            source
+                .column("hidden")
+                .unwrap()
+                .mysql
+                .as_ref()
+                .unwrap()
+                .invisible
+        );
+        assert!(
+            source
+                .column("doubled")
+                .unwrap()
+                .mysql
+                .as_ref()
+                .unwrap()
+                .generated
+                .is_some()
+        );
+
+        let mut desired = original.clone();
+        let target = desired.tables.get_mut(&table).unwrap();
+        for (name, sql_type) in [
+            ("id", "BIGINT"),
+            ("code", "VARCHAR(48)"),
+            ("path", "VARCHAR(48)"),
+            ("qty", "BIGINT"),
+            ("doubled", "DECIMAL(20,0)"),
+            ("hidden", "BIGINT"),
+        ] {
+            let column = target
+                .columns
+                .iter_mut()
+                .find(|column| column.name == name)
+                .unwrap();
+            column.sql_type = sql_type.into();
+            column.parsed_type = sqlmodel_schema::ParsedSqlType::parse(sql_type);
+        }
+        let code = target
+            .columns
+            .iter_mut()
+            .find(|column| column.name == "code")
+            .unwrap();
+        code.nullable = true;
+        code.default = Some("'approved'".into());
+        target
+            .columns
+            .iter_mut()
+            .find(|column| column.name == "stamp")
+            .unwrap()
+            .nullable = false;
+
+        let ddl = generator_for_dialect(dialect);
+        let changes = schema_diff(&original, &desired);
+        let mut migration = Migration::from_operations(
+            &changes.operations,
+            &*ddl,
+            "preserve complete native column definitions",
+        );
+        migration.id = "0001_complete_columns".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        let applied = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        let remaining = schema_diff(&applied, &desired);
+        assert!(remaining.is_empty(), "{d}: {:?}", remaining.operations);
+        for name in ["code", "path", "stamp", "hidden", "doubled"] {
+            assert_eq!(
+                applied.tables[&table].column(name).unwrap().mysql,
+                source.column(name).unwrap().mysql,
+                "{d}: native attributes changed on {name}"
+            );
+            assert_eq!(
+                applied.tables[&table].column(name).unwrap().comment,
+                source.column(name).unwrap().comment,
+                "{d}: comment changed on {name}"
+            );
+        }
+        assert!(applied.tables[&table].column("id").unwrap().auto_increment);
+        assert!(
+            matches!(
+                conn.execute(cx, &format!("INSERT INTO {quoted}(qty) VALUES (NULL)"), &[])
+                    .await,
+                Outcome::Err(_)
+            ),
+            "{d}: widening qty must retain NOT NULL"
+        );
+        expect_outcome(
+            conn.execute(cx, &format!("INSERT INTO {quoted}(qty) VALUES (5)"), &[])
+                .await,
+            d,
+        );
+        let rows = expect_outcome(
+            conn.query(cx, &format!("SELECT id,code,path,qty,CAST(doubled AS SIGNED) AS doubled,hidden FROM {quoted} ORDER BY id"), &[]).await,
+            d,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get_named::<String>("code").unwrap(), "draft");
+        assert_eq!(rows[1].get_named::<String>("code").unwrap(), "approved");
+        for (row, quantity) in rows.iter().zip([8, 5]) {
+            assert_eq!(row.get_named::<String>("path").unwrap(), r"a\b");
+            assert_eq!(row.get_named::<i64>("qty").unwrap(), quantity);
+            assert_eq!(row.get_named::<i64>("doubled").unwrap(), quantity * 2);
+            assert_eq!(row.get_named::<i64>("hidden").unwrap(), 9);
+        }
+        let projected = expect_outcome(
+            conn.query(cx, &format!("SELECT * FROM {quoted}"), &[])
+                .await,
+            d,
+        );
+        assert!(
+            !projected[0].column_names().any(|name| name == "hidden"),
+            "{d}: INVISIBLE must survive MODIFY"
+        );
+        let insensitive = expect_outcome(
+            conn.query(
+                cx,
+                &format!("SELECT id FROM {quoted} WHERE code='DRAFT'"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        assert!(
+            insensitive.is_empty(),
+            "{d}: binary collation must survive MODIFY"
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("UPDATE {quoted} SET stamp='2001-01-01 00:00:00' WHERE id=1"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("UPDATE {quoted} SET code=NULL WHERE id=1"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("UPDATE {quoted} SET code='draft',qty=9 WHERE id=1"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        let updated = expect_outcome(
+            conn.query(cx, &format!("SELECT CAST(doubled AS SIGNED) AS doubled,CAST(stamp <> '2001-01-01 00:00:00' AS SIGNED) AS touched FROM {quoted} WHERE id=1"), &[]).await,
+            d,
+        );
+        assert_eq!(updated[0].get_named::<i64>("doubled").unwrap(), 18);
+        assert_eq!(
+            updated[0].get_named::<i64>("touched").unwrap(),
+            1,
+            "{d}: ON UPDATE must survive nullability changes"
+        );
+
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        let remaining = schema_diff(&restored, &original);
+        assert!(
+            remaining.is_empty(),
+            "{d}: rollback drift: {:?}",
+            remaining.operations
+        );
+        assert_eq!(count(cx, conn, &quoted, d).await, 2);
+        expect_outcome(
+            conn.execute(cx, &format!("INSERT INTO {quoted}(qty) VALUES (6)"), &[])
+                .await,
+            d,
+        );
+        let defaults = expect_outcome(
+            conn.query(
+                cx,
+                &format!("SELECT code,path FROM {quoted} ORDER BY id DESC LIMIT 1"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        assert_eq!(defaults[0].get_named::<String>("code").unwrap(), "draft");
+        assert_eq!(defaults[0].get_named::<String>("path").unwrap(), r"a\b");
+
+        let incomplete = SchemaOperation::AlterColumnType {
+            table: table.clone(),
+            column: "code".into(),
+            from_type: "VARCHAR(24)".into(),
+            to_type: "VARCHAR(96)".into(),
+            table_info: None,
+        };
+        let mut refused =
+            Migration::from_operations(&[incomplete], &*ddl, "refuse incomplete native metadata");
+        refused.id = "0002_refused_columns".into();
+        refused
+            .up
+            .insert_str(0, &format!("DELETE FROM {quoted};\n"));
+        let refused_runner = MigrationRunner::new(vec![refused]).table_name(&history);
+        assert!(matches!(
+            refused_runner.migrate(cx, conn).await,
+            Outcome::Err(_)
+        ));
+        assert_eq!(
+            count(cx, conn, &quoted, d).await,
+            3,
+            "{d}: preflight must precede every mutation"
+        );
+        assert_eq!(count(cx, conn, &quoted_history, d).await, 0);
+        for name in [quoted, quoted_history] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {name}"), &[]).await,
+                d,
+            );
+        }
+    }
+}
+
+#[test]
+fn mysql_column_modifications_preserve_native_attributes_and_rollback() {
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() == Dialect::Mysql)
+        .collect();
+    if drivers.is_empty() {
+        eprintln!(
+            "sqlmodel-e2e: complete MySQL column migration scenario requires SQLMODEL_TEST_MYSQL_URL or SQLMODEL_TEST_MARIADB_URL"
+        );
+        return;
+    }
+    run_on_drivers(&Cx::for_testing(), &drivers, &MysqlCompleteColumnMigrations);
+}
