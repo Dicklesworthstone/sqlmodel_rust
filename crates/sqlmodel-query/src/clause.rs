@@ -15,6 +15,11 @@ impl Where {
         Self { expr }
     }
 
+    /// Inspect the predicate before rendering a statement that embeds it.
+    pub(crate) fn expression(&self) -> &Expr {
+        &self.expr
+    }
+
     /// Add an AND condition.
     pub fn and(self, expr: Expr) -> Self {
         Self {

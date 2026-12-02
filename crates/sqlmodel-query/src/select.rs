@@ -223,6 +223,17 @@ pub struct ModelSubquery {
 }
 
 impl ModelSubquery {
+    /// Inspect the scalar projection and query predicates before rendering.
+    pub(crate) fn visit_expressions<E>(
+        &self,
+        visit: &mut impl FnMut(&Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(value) = &self.value {
+            visit(value)?;
+        }
+        self.query.visit_expressions(visit)
+    }
+
     pub(crate) fn value_arity(&self) -> Option<usize> {
         self.value.as_ref().map_or(Some(1), Expr::value_arity)
     }

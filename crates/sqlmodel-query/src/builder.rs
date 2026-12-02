@@ -109,6 +109,7 @@ fn joined_parent_meta<M: Model>()
 
 #[allow(clippy::result_large_err)]
 fn classify_joined_column<M: Model>(
+    dialect: Dialect,
     column: &str,
     parent_table: &'static str,
     parent_fields: &'static [FieldInfo],
@@ -118,41 +119,15 @@ fn classify_joined_column<M: Model>(
     let child_lookup = |name: &str| -> Option<&'static str> {
         child_fields
             .iter()
-            .find(|f| f.column_name == name)
+            .find(|f| f.column_name == name && !f.computed)
             .map(|f| f.column_name)
     };
     let parent_lookup = |name: &str| -> Option<&'static str> {
         parent_fields
             .iter()
-            .find(|f| f.column_name == name)
+            .find(|f| f.column_name == name && !f.computed)
             .map(|f| f.column_name)
     };
-
-    if let Some((table, col)) = column.split_once('.') {
-        if table == parent_table {
-            return parent_lookup(col)
-                .map(|c| (JoinedTableTarget::Parent, c))
-                .ok_or_else(|| {
-                    sqlmodel_core::Error::Custom(format!(
-                        "unknown parent column '{col}' for joined-table inheritance child"
-                    ))
-                });
-        }
-        if table == M::TABLE_NAME {
-            return child_lookup(col)
-                .map(|c| (JoinedTableTarget::Child, c))
-                .ok_or_else(|| {
-                    sqlmodel_core::Error::Custom(format!(
-                        "unknown child column '{col}' for joined-table inheritance child"
-                    ))
-                });
-        }
-        return Err(sqlmodel_core::Error::Custom(format!(
-            "unknown table qualifier '{table}' for joined-table inheritance DML; expected '{}' or '{}'",
-            parent_table,
-            M::TABLE_NAME
-        )));
-    }
 
     let in_parent = parent_lookup(column);
     let in_child = child_lookup(column);
@@ -163,9 +138,37 @@ fn classify_joined_column<M: Model>(
             "ambiguous joined-table inheritance column '{column}' exists in both parent and child tables; qualify as '{parent_table}.{column}' or '{}.{column}'",
             M::TABLE_NAME
         ))),
-        (None, None) => Err(sqlmodel_core::Error::Custom(format!(
-            "unknown joined-table inheritance column '{column}'"
-        ))),
+        (None, None) => {
+            // Match the complete known table name. Splitting at the first dot
+            // mistakes the schema for a table and loses dotted quoted names.
+            for (table, fields, target) in [
+                (parent_table, parent_fields, JoinedTableTarget::Parent),
+                (M::TABLE_NAME, child_fields, JoinedTableTarget::Child),
+            ] {
+                for prefix in [table.to_string(), dialect.quote_table(table)] {
+                    if let Some(name) = column
+                        .strip_prefix(&prefix)
+                        .and_then(|s| s.strip_prefix('.'))
+                    {
+                        return fields
+                            .iter()
+                            .find(|field| {
+                                !field.computed
+                                    && (name == field.column_name
+                                        || name == dialect.quote_identifier(field.column_name))
+                            })
+                            .map(|field| (target, field.column_name))
+                            .ok_or_else(|| sqlmodel_core::Error::Custom(format!(
+                                "unknown column '{name}' of {table} for joined-table inheritance update"
+                            )));
+                    }
+                }
+            }
+            Err(sqlmodel_core::Error::Custom(format!(
+                "unknown joined-table inheritance column '{column}'; qualify with '{parent_table}' or '{}'",
+                M::TABLE_NAME
+            )))
+        }
     }
 }
 
@@ -277,23 +280,38 @@ async fn select_joined_pk_values_in_tx<Tx: TransactionOps, M: Model>(
 
 #[allow(clippy::result_large_err)]
 fn split_explicit_joined_sets<M: Model>(
+    dialect: Dialect,
     explicit_sets: &[SetClause],
     parent_table: &'static str,
     parent_fields: &'static [FieldInfo],
-) -> Result<(JoinedSetPairs, JoinedSetPairs), sqlmodel_core::Error> {
+) -> Result<(Vec<SetClause>, Vec<SetClause>), sqlmodel_core::Error> {
     let mut parent_sets = Vec::new();
     let mut child_sets = Vec::new();
 
     for set in explicit_sets {
-        let (target, col) = classify_joined_column::<M>(&set.column, parent_table, parent_fields)?;
+        let (target, col) =
+            classify_joined_column::<M>(dialect, &set.column, parent_table, parent_fields)?;
         if M::PRIMARY_KEY.contains(&col) {
             return Err(sqlmodel_core::Error::Custom(format!(
                 "joined-table inheritance update does not support setting primary key column '{col}'"
             )));
         }
-        match target {
-            JoinedTableTarget::Parent => parent_sets.push((col, set.value.clone())),
-            JoinedTableTarget::Child => child_sets.push((col, set.value.clone())),
+        let (table, fields, sets) = match target {
+            JoinedTableTarget::Parent => (parent_table, parent_fields, &mut parent_sets),
+            JoinedTableTarget::Child => (M::TABLE_NAME, M::fields(), &mut child_sets),
+        };
+        validate_assignment_expression(&set.expression, dialect, Some((table, fields)), true)?;
+        sets.push(SetClause {
+            column: col.to_string(),
+            expression: set.expression.clone(),
+        });
+    }
+    // Preflight every expression and its real bind cost before opening a
+    // transaction; multiple literals in one expression occupy multiple slots.
+    for sets in [&parent_sets, &child_sets] {
+        if !sets.is_empty() {
+            let (_, params) = build_set_clauses(dialect, sets)?;
+            keys_per_statement(dialect, M::PRIMARY_KEY.len(), params.len())?;
         }
     }
 
@@ -548,18 +566,10 @@ fn build_update_sql_for_table_pk_in(
     table: &str,
     pk_cols: &[&'static str],
     pk_values: &[Vec<Value>],
-    set_pairs: &[(&'static str, Value)],
+    assignments: &[SetClause],
 ) -> (String, Vec<Value>) {
-    let mut params = Vec::new();
-    let mut set_clauses = Vec::new();
-    for (col, value) in set_pairs {
-        set_clauses.push(format!(
-            "{} = {}",
-            dialect.quote_identifier(col),
-            dialect.placeholder(params.len() + 1)
-        ));
-        params.push(value.clone());
-    }
+    let (set_clauses, mut params) =
+        build_set_clauses(dialect, assignments).expect("joined assignments were preflighted");
     if set_clauses.is_empty() {
         return (String::new(), Vec::new());
     }
@@ -572,7 +582,7 @@ fn build_update_sql_for_table_pk_in(
     let sql = format!(
         "UPDATE {} SET {} WHERE {}",
         dialect.quote_table(table),
-        set_clauses.join(", "),
+        set_clauses,
         pk_where
     );
     params.extend(pk_params);
@@ -690,7 +700,7 @@ async fn read_joined_rows<Tx: TransactionOps, M: Model>(
 }
 
 enum JoinedWrite<'a> {
-    Update(&'a [(&'static str, Value)]),
+    Update(&'a [SetClause]),
     Delete,
 }
 
@@ -710,7 +720,13 @@ async fn write_joined_rows<Tx: TransactionOps, M: Model>(
     for (table, write) in writes {
         let (reserved, operation) = match write {
             JoinedWrite::Update(sets) if sets.is_empty() => continue,
-            JoinedWrite::Update(sets) => (sets.len(), "update"),
+            JoinedWrite::Update(sets) => {
+                let params = match build_set_clauses(dialect, sets) {
+                    Ok((_, params)) => params,
+                    Err(error) => return Outcome::Err(error),
+                };
+                (params.len(), "update")
+            }
             JoinedWrite::Delete => (0, "delete"),
         };
         let size = match keys_per_statement(dialect, M::PRIMARY_KEY.len(), reserved) {
@@ -1487,26 +1503,25 @@ fn build_insert_sql_for_table_with_columns(
     (sql, params, columns)
 }
 
+#[allow(clippy::result_large_err)]
 fn build_update_sql_for_table(
     dialect: Dialect,
     table: &str,
     pk_cols: &[&'static str],
     pk_vals: &[Value],
     set_pairs: &[(&'static str, Value)],
-) -> (String, Vec<Value>) {
-    let mut params = Vec::new();
-    let mut set_clauses = Vec::new();
-    for (col, value) in set_pairs {
-        set_clauses.push(format!(
-            "{} = {}",
-            dialect.quote_identifier(col),
-            dialect.placeholder(params.len() + 1)
-        ));
-        params.push(value.clone());
-    }
+) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+    let assignments: Vec<_> = set_pairs
+        .iter()
+        .map(|(column, value)| SetClause {
+            column: (*column).to_string(),
+            expression: Expr::lit(value.clone()),
+        })
+        .collect();
+    let (set_clauses, mut params) = build_set_clauses(dialect, &assignments)?;
 
     if set_clauses.is_empty() {
-        return (String::new(), Vec::new());
+        return Ok((String::new(), Vec::new()));
     }
 
     let (predicate, key_params) = Where::new(model_key_predicate(pk_cols, pk_vals.to_vec(), None))
@@ -1514,11 +1529,11 @@ fn build_update_sql_for_table(
     let sql = format!(
         "UPDATE {} SET {} WHERE {predicate}",
         dialect.quote_table(table),
-        set_clauses.join(", ")
+        set_clauses
     );
     params.extend(key_params);
 
-    (sql, params)
+    Ok((sql, params))
 }
 
 fn extract_single_pk_i64(pk_vals: &[Value]) -> Option<i64> {
@@ -3272,30 +3287,203 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     }
 }
 
-/// A column-value pair for explicit UPDATE SET operations.
+/// A column assignment for explicit UPDATE SET operations.
 #[derive(Debug, Clone)]
 pub struct SetClause {
     column: String,
-    value: Value,
+    expression: Expr,
 }
 
-fn build_set_clauses(dialect: Dialect, assignments: &[SetClause]) -> (String, Vec<Value>) {
-    let sql = assignments
-        .iter()
-        .enumerate()
-        .map(|(i, set)| {
-            format!(
-                "{} = {}",
-                dialect.quote_identifier(&set.column),
-                dialect.placeholder(i + 1)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    (
-        sql,
-        assignments.iter().map(|set| set.value.clone()).collect(),
-    )
+fn assignment_literal(expression: &Expr) -> Option<&Value> {
+    match expression {
+        Expr::Literal(value) => Some(value),
+        Expr::Paren(inner) => assignment_literal(inner),
+        _ => None,
+    }
+}
+
+/// A joined assignment executes against one physical table. Validate every
+/// referenced column before taking locks, rather than allowing a sibling
+/// table's similarly named column to change the expression's meaning.
+#[allow(clippy::result_large_err)]
+fn validate_assignment_expression(
+    expression: &Expr,
+    dialect: Dialect,
+    joined_table: Option<(&str, &[FieldInfo])>,
+    whole_assignment: bool,
+) -> sqlmodel_core::Result<()> {
+    let invalid = |message: &str| sqlmodel_core::Error::Custom(message.to_string());
+    let mut visit = |expression: &Expr| {
+        validate_assignment_expression(expression, dialect, joined_table, false)
+    };
+    let column = |qualifier: Option<(&str, bool)>, name: &str| {
+        let Some((table, fields)) = joined_table else {
+            return Ok(());
+        };
+        let correct_table = qualifier.is_none_or(|(qualifier, physical)| {
+            let qualifier = if physical {
+                dialect.quote_table(qualifier)
+            } else {
+                dialect.quote_identifier(qualifier)
+            };
+            qualifier == dialect.quote_table(table)
+        });
+        if !correct_table
+            || !fields
+                .iter()
+                .any(|field| field.column_name == name && !field.computed)
+        {
+            return Err(sqlmodel_core::Error::Custom(format!(
+                "joined UPDATE expression must reference only stored columns of {table}; invalid reference to {name}"
+            )));
+        }
+        Ok(())
+    };
+    match expression {
+        Expr::Literal(Value::Default) => {
+            if !whole_assignment {
+                return Err(invalid("DEFAULT must be the complete UPDATE assignment"));
+            }
+            if dialect == Dialect::Sqlite {
+                return Err(invalid(
+                    "SQLite does not support UPDATE SET DEFAULT; supply an explicit value or expression",
+                ));
+            }
+            Ok(())
+        }
+        Expr::Literal(_) => Ok(()),
+        Expr::Column { table, name } => column(table.as_deref().map(|table| (table, false)), name),
+        Expr::TableColumn { table, name } => column(Some((table, true)), name),
+        Expr::Paren(inner) => {
+            validate_assignment_expression(inner, dialect, joined_table, whole_assignment)
+        }
+        Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+            visit(left)?;
+            visit(right)
+        }
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Like { expr, .. }
+        | Expr::JsonExtract { expr, .. }
+        | Expr::JsonExtractText { expr, .. }
+        | Expr::JsonExtractPath { expr, .. }
+        | Expr::JsonExtractPathText { expr, .. }
+        | Expr::JsonHasKey { expr, .. }
+        | Expr::JsonHasAnyKey { expr, .. }
+        | Expr::JsonHasAllKeys { expr, .. }
+        | Expr::JsonArrayLength { expr }
+        | Expr::JsonTypeof { expr } => visit(expr),
+        Expr::Tuple(fields) | Expr::Function { args: fields, .. } => {
+            fields.iter().try_for_each(visit)
+        }
+        Expr::Case {
+            when_clauses,
+            else_clause,
+        } => {
+            for (condition, result) in when_clauses {
+                visit(condition)?;
+                visit(result)?;
+            }
+            if let Some(otherwise) = else_clause {
+                visit(otherwise)?;
+            }
+            Ok(())
+        }
+        Expr::In { expr, values, .. } => {
+            visit(expr)?;
+            values.iter().try_for_each(visit)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            visit(expr)?;
+            visit(low)?;
+            visit(high)
+        }
+        Expr::JsonContains { expr, other } | Expr::JsonContainedBy { expr, other } => {
+            visit(expr)?;
+            visit(other)
+        }
+        Expr::Window {
+            function,
+            partition_by,
+            order_by,
+            ..
+        } if joined_table.is_none() => {
+            visit(function)?;
+            partition_by.iter().try_for_each(visit)?;
+            order_by.iter().try_for_each(|order| visit(&order.expr))
+        }
+        Expr::InQuery { expr, subquery, .. } if joined_table.is_none() => {
+            visit(expr)?;
+            subquery.visit_expressions(&mut visit)
+        }
+        Expr::InModelSelect { expr, subquery, .. } if joined_table.is_none() => {
+            visit(expr)?;
+            subquery.visit_expressions(&mut visit)
+        }
+        Expr::ExistsQuery { subquery, .. } if joined_table.is_none() => {
+            subquery.visit_expressions(&mut visit)
+        }
+        Expr::ModelScalar(subquery) | Expr::EagerExists { subquery, .. }
+            if joined_table.is_none() =>
+        {
+            subquery.visit_expressions(&mut visit)
+        }
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::ExistsQuery { .. }
+        | Expr::ModelScalar(_)
+        | Expr::EagerExists { .. }
+        | Expr::InQuery { .. }
+        | Expr::InModelSelect { .. }
+        | Expr::Raw(_)
+        | Expr::Placeholder(_)
+        | Expr::CountStar
+        | Expr::Window { .. } => {
+            if joined_table.is_some() {
+                Err(invalid(
+                    "joined UPDATE expressions cannot contain raw SQL, placeholders, subqueries or windows; use expressions over the receiving table's columns",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn build_set_clauses(
+    dialect: Dialect,
+    assignments: &[SetClause],
+) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+    let mut params = Vec::new();
+    let mut clauses = Vec::with_capacity(assignments.len());
+    for set in assignments {
+        validate_assignment_expression(&set.expression, dialect, None, true)?;
+        let parameter_start = params.len();
+        let value = if matches!(assignment_literal(&set.expression), Some(Value::Default)) {
+            "DEFAULT".to_string()
+        } else {
+            set.expression.build_with_dialect(dialect, &mut params, 0)
+        };
+        // Deferred subqueries own their parameters outside this expression's
+        // visible tree. DEFAULT is syntax only, never a value to bind there.
+        if params[parameter_start..]
+            .iter()
+            .any(|value| matches!(value, Value::Default))
+        {
+            return Err(sqlmodel_core::Error::Custom(
+                "DEFAULT must be the complete UPDATE assignment".to_string(),
+            ));
+        }
+        clauses.push(format!(
+            "{} = {value}",
+            dialect.quote_identifier(&set.column),
+        ));
+    }
+    Ok((clauses.join(", "), params))
 }
 
 #[allow(clippy::result_large_err)]
@@ -3309,12 +3497,14 @@ fn mysql_returning_key_updates<M: Model>(
             // are case-insensitive. The last explicit assignment determines
             // the key used for readback.
             match assignments.iter().rev().find(|set| set.column.eq_ignore_ascii_case(column)) {
-                Some(set) if matches!(set.value, Value::Null | Value::Default) => {
-                    Err(sqlmodel_core::Error::Custom(format!(
-                        "MySQL UPDATE RETURNING requires an explicit non-null value for primary key {column}"
-                    )))
-                }
-                Some(set) => Ok(Some(set.value.clone())),
+                Some(set) => match assignment_literal(&set.expression) {
+                    Some(Value::Null | Value::Default) | None => {
+                        Err(sqlmodel_core::Error::Custom(format!(
+                            "MySQL UPDATE RETURNING requires an explicit non-null literal for primary key {column}; expression-generated keys cannot be read back safely"
+                        )))
+                    }
+                    Some(value) => Ok(Some(value.clone())),
+                },
                 None => Ok(None),
             }
         })
@@ -3331,7 +3521,10 @@ async fn mysql_update_returning_rows<Tx: TransactionOps, M: Model>(
     key_updates: &[Option<Value>],
 ) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
     let dialect = Dialect::Mysql;
-    let (set_sql, set_params) = build_set_clauses(dialect, assignments);
+    let (set_sql, set_params) = match build_set_clauses(dialect, assignments) {
+        Ok(sets) => sets,
+        Err(error) => return Outcome::Err(error),
+    };
     let size = match keys_per_statement(dialect, M::PRIMARY_KEY.len(), set_params.len()) {
         Ok(size) => size,
         Err(error) => return Outcome::Err(error),
@@ -3508,10 +3701,43 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
     ///
     /// This can be used with or without a model instance.
     /// When used with a model, these explicit sets override the model values.
+    /// `Value::Default` renders the database DEFAULT keyword on PostgreSQL and
+    /// MySQL; SQLite rejects it before execution because its UPDATE syntax has
+    /// no DEFAULT assignment.
     pub fn set<V: Into<Value>>(mut self, column: &str, value: V) -> Self {
         self.explicit_sets.push(SetClause {
             column: column.to_string(),
-            value: value.into(),
+            expression: Expr::lit(value.into()),
+        });
+        self
+    }
+
+    /// Assign a SQL expression, evaluated by the database for each matching row.
+    ///
+    /// Use this for atomic increments, column copies, CASE expressions, and
+    /// database functions without reading and replacing values in application
+    /// code. Expression parameters precede the WHERE parameters. Like [`Self::set`],
+    /// explicit assignments override model values and retain their call order.
+    /// MySQL evaluates assignments from left to right; PostgreSQL and SQLite
+    /// evaluate them against the original row.
+    ///
+    /// For joined-table inheritance, use an empty builder and reference only
+    /// stored columns of the table receiving that assignment. Cross-table
+    /// references and opaque SQL/subqueries are rejected before mutation.
+    /// MySQL `execute_returning` requires literal primary-key assignments so
+    /// it can identify every updated row; other columns accept expressions.
+    ///
+    /// ```ignore
+    /// UpdateBuilder::<Account>::empty()
+    ///     .set_expr("balance", Expr::col("balance").add(25))
+    ///     .filter(Expr::col("id").eq(7))
+    ///     .execute(cx, &conn)
+    ///     .await?;
+    /// ```
+    pub fn set_expr(mut self, column: &str, expression: Expr) -> Self {
+        self.explicit_sets.push(SetClause {
+            column: column.to_string(),
+            expression,
         });
         self
     }
@@ -3545,7 +3771,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
     /// Resolve explicit assignments and model values once. The MySQL RETURNING
     /// path shares these assignments with ordinary UPDATE, but replaces the
     /// original predicate with locked identities before dispatching writes.
-    fn assignments(&self) -> Vec<SetClause> {
+    fn assignments(&self, dialect: Dialect) -> Vec<SetClause> {
         let pk = M::PRIMARY_KEY;
         let mut assignments = self.explicit_sets.clone();
 
@@ -3570,7 +3796,13 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                         return false;
                     }
                     // Skip columns that have explicit sets
-                    if self.explicit_sets.iter().any(|s| s.column == *name) {
+                    if self.explicit_sets.iter().any(|set| {
+                        if dialect != Dialect::Postgres {
+                            set.column.eq_ignore_ascii_case(name)
+                        } else {
+                            set.column == *name
+                        }
+                    }) {
                         return false;
                     }
                     // If set_only specified, only include those fields
@@ -3584,7 +3816,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             for (name, value) in update_fields {
                 assignments.push(SetClause {
                     column: (*name).to_string(),
-                    value: value.clone(),
+                    expression: Expr::lit(value.clone()),
                 });
             }
         }
@@ -3592,13 +3824,27 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
     }
 
     /// Build the UPDATE SQL and parameters with specific dialect.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a DEFAULT assignment on SQLite or DEFAULT nested inside an
+    /// expression. Execution methods report these as errors before SQL.
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
-        let assignments = self.assignments();
-        let (set_clauses, mut params) = build_set_clauses(dialect, &assignments);
+        self.try_build_with_dialect(dialect)
+            .expect("invalid UPDATE assignment")
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn try_build_with_dialect(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        let assignments = self.assignments(dialect);
+        let (set_clauses, mut params) = build_set_clauses(dialect, &assignments)?;
 
         if set_clauses.is_empty() {
             // Nothing to update - return empty SQL
-            return (String::new(), Vec::new());
+            return Ok((String::new(), Vec::new()));
         }
 
         let mut sql = format!(
@@ -3625,7 +3871,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             sql.push_str(" RETURNING *");
         }
 
-        (sql, params)
+        Ok((sql, params))
     }
 
     #[allow(clippy::result_large_err)]
@@ -3673,7 +3919,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         let mut statements = Vec::new();
         for (table, sets) in [(parent_table, parent_sets), (M::TABLE_NAME, child_sets)] {
             let (sql, params) =
-                build_update_sql_for_table(dialect, table, pk_cols, &pk_vals, &sets);
+                build_update_sql_for_table(dialect, table, pk_cols, &pk_vals, &sets)?;
             if !sql.is_empty() {
                 statements.push((sql, params));
             }
@@ -3712,7 +3958,10 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 Err(error) => Outcome::Err(error),
             };
         }
-        let (sql, params) = self.build_with_dialect(dialect);
+        let (sql, params) = match self.try_build_with_dialect(dialect) {
+            Ok(statement) => statement,
+            Err(error) => return Outcome::Err(error),
+        };
         if sql.is_empty() {
             return Outcome::Ok(0);
         }
@@ -3745,6 +3994,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                     Err(e) => return Outcome::Err(e),
                 };
                 let (parent_sets, child_sets) = match split_explicit_joined_sets::<M>(
+                    dialect,
                     &self.explicit_sets,
                     parent_table,
                     parent_fields,
@@ -3815,7 +4065,10 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             let result = update.apply(cx, &tx).await.map(Option::unwrap_or_default);
             finish_dml_transaction(tx, cx, result).await
         } else {
-            let (sql, params) = self.build_with_dialect(conn.dialect());
+            let (sql, params) = match self.try_build_with_dialect(conn.dialect()) {
+                Ok(statement) => statement,
+                Err(error) => return Outcome::Err(error),
+            };
             if sql.is_empty() {
                 return Outcome::Ok(0);
             }
@@ -3852,6 +4105,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                     Err(e) => return Outcome::Err(e),
                 };
                 let (parent_sets, child_sets) = match split_explicit_joined_sets::<M>(
+                    dialect,
                     &self.explicit_sets,
                     parent_table,
                     parent_fields,
@@ -3948,9 +4202,20 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             };
             finish_dml_transaction(tx, cx, result).await
         } else if conn.dialect() == Dialect::Mysql {
-            let assignments = self.assignments();
+            let assignments = self.assignments(Dialect::Mysql);
             if assignments.is_empty() {
                 return Outcome::Ok(Vec::new());
+            }
+            // Validate before BEGIN, including DEFAULT placement and the real
+            // number of expression bindings reserved by every UPDATE batch.
+            let set_params = match build_set_clauses(Dialect::Mysql, &assignments) {
+                Ok((_, params)) => params,
+                Err(error) => return Outcome::Err(error),
+            };
+            if let Err(error) =
+                keys_per_statement(Dialect::Mysql, M::PRIMARY_KEY.len(), set_params.len())
+            {
+                return Outcome::Err(error);
             }
             let (select, params) =
                 match mysql_returning_target::<M>(self.where_clause.as_ref(), self.model, false) {
@@ -3990,7 +4255,10 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             .await;
             finish_dml_transaction(tx, cx, result).await
         } else {
-            let (sql, params) = self.build_with_dialect(conn.dialect());
+            let (sql, params) = match self.try_build_with_dialect(conn.dialect()) {
+                Ok(statement) => statement,
+                Err(error) => return Outcome::Err(error),
+            };
             if sql.is_empty() {
                 return Outcome::Ok(Vec::new());
             }
@@ -4734,17 +5002,20 @@ mod tests {
             .set("id", 1_i64)
             .set("ID", 2_i64);
         assert_eq!(
-            mysql_returning_key_updates::<TestHero>(&builder.assignments()).unwrap(),
+            mysql_returning_key_updates::<TestHero>(&builder.assignments(Dialect::Mysql)).unwrap(),
             vec![Some(Value::BigInt(2))]
         );
         let builder = UpdateBuilder::<TestHero>::empty().set("name", "unchanged key");
         assert_eq!(
-            mysql_returning_key_updates::<TestHero>(&builder.assignments()).unwrap(),
+            mysql_returning_key_updates::<TestHero>(&builder.assignments(Dialect::Mysql)).unwrap(),
             vec![None]
         );
         for value in [Value::Null, Value::Default] {
             let builder = UpdateBuilder::<TestHero>::empty().set("id", value);
-            assert!(mysql_returning_key_updates::<TestHero>(&builder.assignments()).is_err());
+            assert!(
+                mysql_returning_key_updates::<TestHero>(&builder.assignments(Dialect::Mysql))
+                    .is_err()
+            );
         }
     }
 
@@ -5293,6 +5564,311 @@ mod tests {
         assert!(sql.starts_with("UPDATE \"heroes\" SET"));
         assert!(sql.contains("WHERE \"id\" = "));
         assert!(params.len() >= 2); // At least name, age, and id
+    }
+
+    #[test]
+    fn update_expressions_preserve_model_overrides_and_binding_order() {
+        let hero = TestHero {
+            id: Some(7),
+            name: "stale".into(),
+            age: 99,
+        };
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let (sql, params) = UpdateBuilder::new(&hero)
+                .set_expr("age", Expr::col("age").add(2).mul(3))
+                .set_expr(
+                    "name",
+                    Expr::case()
+                        .when(Expr::col("id").eq(7), Expr::lit("updated").upper())
+                        .otherwise(Expr::col("name")),
+                )
+                .filter(Expr::col("age").lt(50))
+                .build_with_dialect(dialect);
+            let quote = |name| dialect.quote_identifier(name);
+            let bind = |index| dialect.placeholder(index);
+            assert_eq!(
+                sql,
+                format!(
+                    "UPDATE {} SET {} = ({} + {}) * {}, {} = CASE WHEN {} = {} THEN UPPER({}) ELSE {} END WHERE ({} < {}) AND {} = {}",
+                    quote("heroes"),
+                    quote("age"),
+                    quote("age"),
+                    bind(1),
+                    bind(2),
+                    quote("name"),
+                    quote("id"),
+                    bind(3),
+                    bind(4),
+                    quote("name"),
+                    quote("age"),
+                    bind(5),
+                    quote("id"),
+                    bind(6),
+                )
+            );
+            assert_eq!(
+                params,
+                [
+                    Value::Int(2),
+                    Value::Int(3),
+                    Value::Int(7),
+                    Value::from("updated"),
+                    Value::Int(50),
+                    Value::BigInt(7)
+                ]
+            );
+        }
+        for dialect in [Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, params) = UpdateBuilder::new(&hero)
+                .set_expr("AGE", Expr::col("age").add(2))
+                .set_only(&["age"])
+                .build_with_dialect(dialect);
+            assert_eq!(
+                sql,
+                format!(
+                    "UPDATE {} SET {} = {} + {} WHERE {} = {}",
+                    dialect.quote_identifier("heroes"),
+                    dialect.quote_identifier("AGE"),
+                    dialect.quote_identifier("age"),
+                    dialect.placeholder(1),
+                    dialect.quote_identifier("id"),
+                    dialect.placeholder(2)
+                )
+            );
+            assert_eq!(params, [Value::Int(2), Value::BigInt(7)]);
+        }
+    }
+
+    #[test]
+    fn update_default_is_sql_syntax_and_invalid_placement_is_rejected() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let (sql, params) = UpdateBuilder::<TestHero>::empty()
+                .set("name", Value::Default)
+                .set_expr("age", Expr::col("age").add(4))
+                .filter(Expr::col("id").eq(9_i64))
+                .try_build_with_dialect(dialect)
+                .unwrap();
+            assert!(sql.contains(&format!("{} = DEFAULT", dialect.quote_identifier("name"))));
+            assert_eq!(params, [Value::Int(4), Value::BigInt(9)]);
+        }
+        assert!(
+            UpdateBuilder::<TestHero>::empty()
+                .set("name", Value::Default)
+                .try_build_with_dialect(Dialect::Sqlite)
+                .is_err()
+        );
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            assert!(
+                UpdateBuilder::<TestHero>::empty()
+                    .set_expr("age", Expr::lit(Value::Default).add(1))
+                    .try_build_with_dialect(dialect)
+                    .is_err()
+            );
+            assert!(
+                UpdateBuilder::<TestHero>::empty()
+                    .set_expr(
+                        "age",
+                        Expr::exists(
+                            format!("SELECT 1 WHERE 1 = {}", dialect.placeholder(1)),
+                            vec![Value::Default],
+                        ),
+                    )
+                    .try_build_with_dialect(dialect)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_returning_allows_value_expressions_but_requires_resolvable_keys() {
+        let ordinary = UpdateBuilder::<TestHero>::empty().set_expr("age", Expr::col("age").add(2));
+        assert_eq!(
+            mysql_returning_key_updates::<TestHero>(&ordinary.assignments(Dialect::Mysql)).unwrap(),
+            [None]
+        );
+        let expression_key =
+            UpdateBuilder::<TestHero>::empty().set_expr("ID", Expr::col("id").add(10));
+        assert!(
+            mysql_returning_key_updates::<TestHero>(&expression_key.assignments(Dialect::Mysql))
+                .is_err()
+        );
+        let literal_key = expression_key.set_expr("id", Expr::lit(42_i64).paren());
+        assert_eq!(
+            mysql_returning_key_updates::<TestHero>(&literal_key.assignments(Dialect::Mysql))
+                .unwrap(),
+            [Some(Value::BigInt(42))]
+        );
+    }
+
+    #[test]
+    fn update_defaults_inside_deferred_queries_are_rejected_before_rendering() {
+        use crate::clause::OrderBy;
+        use crate::join::{Join, JoinType};
+        use crate::select::Select;
+
+        let default = || Expr::lit(Value::Default);
+        let nested = Select::<TestHero>::new()
+            .filter(Expr::col("age").eq(default()))
+            .into_query();
+        let expressions = [
+            Select::<TestHero>::new().into_scalar(default()),
+            Select::<TestHero>::new()
+                .filter(Expr::col("age").eq(default()))
+                .into_scalar(Expr::col("age")),
+            Expr::col("age").in_select(Select::<TestHero>::new(), default()),
+            Expr::EagerExists {
+                subquery: Box::new(
+                    Select::<TestHero>::new()
+                        .having(Expr::col("age").eq(default()))
+                        .model_subquery(None),
+                ),
+                negated: false,
+            },
+            Select::<TestHero>::new()
+                .filter(Expr::col("age").eq(default()))
+                .into_exists(),
+            Expr::col("age").in_query(nested.clone()),
+            Select::<TestHero>::new()
+                .order_by(OrderBy::asc(default()))
+                .into_scalar(Expr::col("age")),
+            Select::<TestHero>::new()
+                .join(Join::inner("other", Expr::col("id").eq(default())))
+                .into_scalar(Expr::col("age")),
+            Select::<TestHero>::new()
+                .join(Join::lateral_query(
+                    JoinType::Inner,
+                    nested,
+                    "nested",
+                    Expr::lit(true),
+                ))
+                .into_scalar(Expr::col("age")),
+        ];
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            for expression in &expressions {
+                let error = UpdateBuilder::<TestHero>::empty()
+                    .set_expr("age", expression.clone())
+                    .try_build_with_dialect(dialect)
+                    .expect_err("nested DEFAULT must be rejected before subquery rendering");
+                assert!(error.to_string().contains("complete UPDATE assignment"));
+            }
+        }
+        // Identifiers and raw SQL escape hatches are not searched as text.
+        assert!(
+            UpdateBuilder::<TestHero>::empty()
+                .set_expr("name", Expr::lit("DEFAULT"))
+                .try_build_with_dialect(Dialect::Sqlite)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn joined_expression_assignments_route_native_names_and_reserve_every_binding() {
+        static PARENT: &[FieldInfo] = &[
+            FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+            FieldInfo::new("points", "points", SqlType::Integer),
+        ];
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let builder = UpdateBuilder::<TestSubtype>::empty()
+                .set_expr(
+                    "tenant.people.points",
+                    Expr::table_column("tenant.people", "points").add(2).mul(3),
+                )
+                .set_expr("tenant.records.name", Expr::col("name").concat("!"));
+            let (parent, child) = split_explicit_joined_sets::<TestSubtype>(
+                dialect,
+                &builder.explicit_sets,
+                "tenant.people",
+                PARENT,
+            )
+            .unwrap();
+            let (parent_sql, params) = build_update_sql_for_table_pk_in(
+                dialect,
+                "tenant.people",
+                &["id"],
+                &[vec![Value::BigInt(7)]],
+                &parent,
+            );
+            assert!(parent_sql.contains(&format!(
+                "({}.{} + {}) * {}",
+                dialect.quote_table("tenant.people"),
+                dialect.quote_identifier("points"),
+                dialect.placeholder(1),
+                dialect.placeholder(2)
+            )));
+            assert_eq!(params, [Value::Int(2), Value::Int(3), Value::BigInt(7)]);
+            let (_, child_params) = build_set_clauses(dialect, &child).unwrap();
+            assert_eq!(child_params, [Value::from("!")]);
+            assert_eq!(
+                keys_per_statement(dialect, 2, params.len() - 1).unwrap(),
+                (bind_limit(dialect) - 2) / 2
+            );
+            let qualified = format!(
+                "{}.{}",
+                dialect.quote_table("tenant.people"),
+                dialect.quote_identifier("points")
+            );
+            assert_eq!(
+                classify_joined_column::<TestSubtype>(dialect, &qualified, "tenant.people", PARENT)
+                    .unwrap(),
+                (JoinedTableTarget::Parent, "points")
+            );
+        }
+    }
+
+    #[test]
+    fn joined_expressions_reject_cross_table_and_opaque_references_before_writes() {
+        static PARENT: &[FieldInfo] = &[
+            FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+            FieldInfo::new("points", "points", SqlType::Integer),
+            FieldInfo::new("display", "display", SqlType::Text).computed(true),
+        ];
+        for expression in [
+            Expr::col("name"),
+            Expr::table_column("tenant.records", "name"),
+            Expr::qualified("tenant.people", "points"),
+            Expr::raw("points + 1"),
+            Expr::subquery("SELECT 1"),
+            Expr::case()
+                .when(Expr::lit(true), Expr::lit(1))
+                .otherwise(Expr::col("name")),
+        ] {
+            let builder =
+                UpdateBuilder::<TestSubtype>::empty().set_expr("tenant.people.points", expression);
+            for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+                assert!(
+                    split_explicit_joined_sets::<TestSubtype>(
+                        dialect,
+                        &builder.explicit_sets,
+                        "tenant.people",
+                        PARENT
+                    )
+                    .is_err()
+                );
+            }
+        }
+        let key = UpdateBuilder::<TestSubtype>::empty()
+            .set_expr("tenant.records.id", Expr::col("id").add(1));
+        assert!(
+            split_explicit_joined_sets::<TestSubtype>(
+                Dialect::Sqlite,
+                &key.explicit_sets,
+                "tenant.people",
+                PARENT
+            )
+            .is_err()
+        );
+        for column in ["display", "tenant.people.display"] {
+            let computed = UpdateBuilder::<TestSubtype>::empty().set(column, "never stored");
+            assert!(
+                split_explicit_joined_sets::<TestSubtype>(
+                    Dialect::Sqlite,
+                    &computed.explicit_sets,
+                    "tenant.people",
+                    PARENT
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

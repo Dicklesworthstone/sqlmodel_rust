@@ -1,7 +1,7 @@
 //! Dialect-aware subquery builders.
 
 use crate::clause::{Limit, Offset, OrderBy, Where, append_pagination};
-use crate::expr::Dialect;
+use crate::expr::{Dialect, Expr};
 use crate::join::Join;
 use sqlmodel_core::Value;
 
@@ -36,6 +36,27 @@ pub struct SelectQuery {
 }
 
 impl SelectQuery {
+    /// Visit structured expressions, including recursively deferred JOINs.
+    /// Raw SQL projections and fragments have no expression tree to inspect.
+    pub(crate) fn visit_expressions<E>(
+        &self,
+        visit: &mut impl FnMut(&Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for predicate in [&self.where_clause, &self.having].into_iter().flatten() {
+            visit(predicate.expression())?;
+        }
+        for order in &self.order_by {
+            visit(&order.expr)?;
+        }
+        for join in &self.joins {
+            visit(&join.on)?;
+            if let Some(subquery) = &join.subquery {
+                subquery.visit_expressions(visit)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Build the SQL query and parameters with a specific dialect.
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
         self.build_query(dialect, false)
