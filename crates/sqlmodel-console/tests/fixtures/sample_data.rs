@@ -55,6 +55,7 @@ pub fn user_table_info() -> TableInfo {
         indexes: vec![IndexInfo {
             sqlite_key_collations: Vec::new(),
             name: "idx_users_email".to_string(),
+            native_terms: None,
             sqlite_terms: None,
             columns: vec!["email".to_string()],
             unique: true,
@@ -93,6 +94,7 @@ pub fn posts_table_info() -> TableInfo {
         indexes: vec![IndexInfo {
             sqlite_key_collations: Vec::new(),
             name: "idx_posts_user".to_string(),
+            native_terms: None,
             sqlite_terms: None,
             columns: vec!["user_id".to_string()],
             unique: false,

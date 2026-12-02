@@ -162,8 +162,13 @@ pub enum SchemaOperation {
     // Indexes
     /// Create an index.
     CreateIndex { table: String, index: IndexInfo },
-    /// Drop an index.
-    DropIndex { table: String, name: String },
+    /// Drop an index, retaining its complete definition when known so rollback
+    /// can restore its expressions, predicate and native options.
+    DropIndex {
+        table: String,
+        name: String,
+        index: Option<IndexInfo>,
+    },
 }
 
 impl SchemaOperation {
@@ -421,8 +426,15 @@ impl SchemaOperation {
             SchemaOperation::CreateIndex { table, index } => Some(SchemaOperation::DropIndex {
                 table: table.clone(),
                 name: index.name.clone(),
+                index: Some(index.clone()),
             }),
-            SchemaOperation::DropIndex { .. } => None,
+            SchemaOperation::DropIndex { table, name, index } => index
+                .as_ref()
+                .filter(|index| index.name == *name)
+                .map(|index| SchemaOperation::CreateIndex {
+                    table: table.clone(),
+                    index: index.clone(),
+                }),
         }
     }
 
@@ -2488,6 +2500,15 @@ fn diff_unique_constraints(
     }
 }
 
+/// An omitted native access method means the database's ordinary B-tree.
+fn index_type(index: &IndexInfo, dialect: Dialect) -> &str {
+    if dialect == Dialect::Sqlite {
+        ""
+    } else {
+        index.index_type.as_deref().unwrap_or("btree")
+    }
+}
+
 /// Compare indexes.
 ///
 /// `foreign_keys` are the current table's keys: MySQL creates an index for
@@ -2506,6 +2527,7 @@ fn diff_indexes(
     let implicit_fk_index = |index: &IndexInfo| {
         dialect == Dialect::Mysql
             && !index.unique
+            && index.native_terms.is_none()
             && !expected.iter().any(|declared| declared.name == index.name)
             && ((index.columns.len() == 1
                 && foreign_keys.iter().any(|fk| {
@@ -2550,20 +2572,25 @@ fn diff_indexes(
     }
 
     // Dropped indexes
-    for name in current_map.keys() {
+    for (name, index) in &current_map {
         if !expected_map.contains_key(name) {
             diff.add_op(SchemaOperation::DropIndex {
                 table: table.to_string(),
                 name: (*name).to_string(),
+                index: Some((**index).clone()),
             });
         }
     }
 
-    // Changed indexes (check columns and unique flag)
+    // A native predicate, expression, access method or INCLUDE list is part of
+    // the index contract, even when its named columns have not changed.
     for (name, expected_idx) in &expected_map {
         if let Some(current_idx) = current_map.get(name)
             && (current_idx.columns != expected_idx.columns
                 || current_idx.unique != expected_idx.unique
+                || !index_type(current_idx, dialect)
+                    .eq_ignore_ascii_case(index_type(expected_idx, dialect))
+                || current_idx.native_terms != expected_idx.native_terms
                 || (dialect == Dialect::Sqlite
                     && current_idx.sqlite_terms != expected_idx.sqlite_terms))
         {
@@ -2571,6 +2598,7 @@ fn diff_indexes(
             diff.add_op(SchemaOperation::DropIndex {
                 table: table.to_string(),
                 name: (*name).to_string(),
+                index: Some((**current_idx).clone()),
             });
             diff.add_op(SchemaOperation::CreateIndex {
                 table: table.to_string(),
@@ -2713,14 +2741,15 @@ fn table_signature(table: &TableInfo, dialect: Dialect) -> String {
         .indexes
         .iter()
         .map(|i| {
-            let ty = i.index_type.as_deref().unwrap_or("");
+            let ty = index_type(i, dialect).to_ascii_lowercase();
             format!(
-                "{}:{}:{}:{}:{:?}",
+                "{}:{}:{}:{}:{:?}:{:?}",
                 i.columns.join(","),
                 i.unique,
                 i.primary,
                 ty,
-                i.sqlite_terms
+                i.sqlite_terms,
+                i.native_terms
             )
         })
         .collect();
@@ -3999,6 +4028,7 @@ mod tests {
                     .push(IndexInfo {
                         sqlite_key_collations: Vec::new(),
                         name: "pair_fk".into(),
+                        native_terms: None,
                         sqlite_terms: None,
                         columns: vec!["y".into(), "x".into()],
                         unique: false,
@@ -4588,6 +4618,7 @@ mod tests {
         let fk_index = IndexInfo {
             sqlite_key_collations: Vec::new(),
             name: "team_id".to_string(),
+            native_terms: None,
             sqlite_terms: None,
             columns: vec!["team_id".to_string()],
             unique: false,
@@ -5113,6 +5144,7 @@ mod tests {
         heroes.indexes.push(IndexInfo {
             sqlite_key_collations: Vec::new(),
             name: "idx_heroes_name".to_string(),
+            native_terms: None,
             sqlite_terms: None,
             columns: vec!["name".to_string()],
             unique: false,
@@ -5125,6 +5157,140 @@ mod tests {
         assert!(diff.operations.iter().any(
             |op| matches!(op, SchemaOperation::CreateIndex { table, index } if table == "heroes" && index.name == "idx_heroes_name")
         ));
+    }
+
+    #[test]
+    fn native_index_changes_retain_complete_definitions_for_rollback() {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let mut table = make_table("items", vec![make_column("name", "TEXT", false)]);
+            let (before, after) = match dialect {
+                Dialect::Sqlite | Dialect::Postgres => (
+                    "(lower(name)) WHERE name <> 'Archived'",
+                    "(lower(name)) WHERE name <> 'archived'",
+                ),
+                Dialect::Mysql => ("(`name`(8) DESC)", "(`name`(12) DESC)"),
+            };
+            table.indexes.push(IndexInfo {
+                name: "by_name".into(),
+                columns: vec!["name".into()],
+                native_terms: (dialect != Dialect::Sqlite).then(|| crate::NativeIndexTerms {
+                    dialect,
+                    sql: before.into(),
+                }),
+                sqlite_terms: (dialect == Dialect::Sqlite).then(|| before.into()),
+                sqlite_key_collations: vec![],
+                unique: true,
+                primary: false,
+                index_type: None,
+            });
+            let mut current = DatabaseSchema::new(dialect);
+            current.tables.insert(table.name.clone(), table);
+            let mut expected = current.clone();
+            let replacement = &mut expected.tables.get_mut("items").unwrap().indexes[0];
+            if dialect == Dialect::Sqlite {
+                replacement.sqlite_terms = Some(after.into());
+            } else {
+                replacement.native_terms.as_mut().unwrap().sql = after.into();
+            }
+            let operations = schema_diff(&current, &expected).operations;
+            assert!(matches!(
+                operations.as_slice(),
+                [
+                    SchemaOperation::DropIndex { index: Some(_), .. },
+                    SchemaOperation::CreateIndex { .. }
+                ]
+            ));
+            let ddl = crate::generator_for_dialect(dialect);
+            let up = ddl.generate_all(&operations);
+            assert!(up.iter().any(|sql| sql.contains(after)), "{up:?}");
+            let down = ddl.generate_rollback(&operations);
+            assert!(down.iter().any(|sql| sql.contains(before)), "{down:?}");
+            assert_eq!(down.len(), 2);
+
+            let mut applied = current.clone();
+            for operation in &operations {
+                apply_op_to_table_info(applied.tables.get_mut("items").unwrap(), operation);
+            }
+            assert!(schema_diff(&applied, &expected).is_empty());
+            for operation in operations.iter().rev() {
+                apply_op_to_table_info(
+                    applied.tables.get_mut("items").unwrap(),
+                    &operation.inverse().unwrap(),
+                );
+            }
+            assert!(schema_diff(&applied, &current).is_empty());
+
+            let mut removed = current.clone();
+            removed.tables.get_mut("items").unwrap().indexes.clear();
+            let drop = schema_diff(&current, &removed);
+            assert_eq!(drop.operations.len(), 1);
+            assert!(
+                ddl.generate_rollback(&drop.operations)
+                    .iter()
+                    .any(|sql| sql.contains(before))
+            );
+        }
+    }
+
+    #[test]
+    fn native_index_access_methods_compare_defaults_and_detect_real_changes() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let mut table = make_table("items", vec![make_column("id", "INTEGER", false)]);
+            table.indexes.push(IndexInfo {
+                name: "lookup".into(),
+                columns: vec!["id".into()],
+                native_terms: None,
+                sqlite_terms: None,
+                sqlite_key_collations: vec![],
+                unique: false,
+                primary: false,
+                index_type: Some("BTREE".into()),
+            });
+            let mut current = DatabaseSchema::new(dialect);
+            current.tables.insert(table.name.clone(), table);
+            let mut expected = current.clone();
+            expected.tables.get_mut("items").unwrap().indexes[0].index_type = None;
+            assert!(schema_diff(&current, &expected).is_empty());
+            expected.tables.get_mut("items").unwrap().indexes[0].index_type = Some("HASH".into());
+            let changes = schema_diff(&current, &expected);
+            assert_eq!(changes.operations.len(), 2);
+            let ddl = crate::generator_for_dialect(dialect);
+            assert!(
+                ddl.generate_all(&changes.operations)
+                    .join("\n")
+                    .contains("USING HASH")
+            );
+        }
+    }
+
+    #[test]
+    fn index_drop_without_matching_metadata_keeps_rollback_refusal() {
+        let unknown = SchemaOperation::DropIndex {
+            table: "items".into(),
+            name: "lookup".into(),
+            index: None,
+        };
+        assert!(unknown.inverse().is_none());
+        let wrong = SchemaOperation::DropIndex {
+            table: "items".into(),
+            name: "lookup".into(),
+            index: Some(IndexInfo {
+                name: "other".into(),
+                columns: vec!["id".into()],
+                native_terms: None,
+                sqlite_terms: None,
+                sqlite_key_collations: vec![],
+                unique: false,
+                primary: false,
+                index_type: None,
+            }),
+        };
+        assert!(wrong.inverse().is_none());
+        let ddl = crate::generator_for_dialect(Dialect::Postgres);
+        assert_eq!(
+            ddl.generate_rollback(&[unknown, wrong]),
+            [crate::ddl::IRREVERSIBLE_DOWN]
+        );
     }
 
     #[test]

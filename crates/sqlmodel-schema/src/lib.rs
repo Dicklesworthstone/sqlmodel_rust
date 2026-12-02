@@ -31,7 +31,8 @@ pub use expected::{
 };
 pub use introspect::{
     CheckConstraintInfo, ColumnInfo, DatabaseSchema, Dialect, ForeignKeyInfo, IndexInfo,
-    Introspector, MysqlColumnInfo, ParsedSqlType, TableInfo, UniqueConstraintInfo,
+    Introspector, MysqlColumnInfo, NativeIndexTerms, ParsedSqlType, TableInfo,
+    UniqueConstraintInfo,
 };
 pub use migrate::{
     DEFAULT_LOCK_TIMEOUT, Migration, MigrationFormat, MigrationRunner, MigrationStatus,

@@ -1873,6 +1873,7 @@ impl Scenario for NativeNamespaceMigrations {
         for sql in generator.generate(&SchemaOperation::DropIndex {
             table: names[2].clone(),
             name: "same_child_idx".into(),
+            index: None,
         }) {
             expect_outcome(conn.execute(cx, &sql, &[]).await, d);
         }
@@ -3504,6 +3505,289 @@ fn postgres_varchar_and_compound_check_migrations_reach_catalog_fixpoints() {
     run_on_drivers(&Cx::for_testing(), &drivers, &PostgresCheckCatalogFixpoint);
 }
 
+async fn postgres_index_schema<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    table: &str,
+    label: &str,
+) -> DatabaseSchema {
+    let mut schema = DatabaseSchema::new(Dialect::Postgres);
+    let info = expect_outcome(
+        Introspector::new(Dialect::Postgres)
+            .table_info(cx, conn, table)
+            .await,
+        label,
+    );
+    schema.tables.insert(table.to_owned(), info);
+    schema
+}
+
+async fn assert_postgres_index_semantics<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    table: &str,
+    phase: &str,
+) {
+    for values in [
+        "(10, 1, 'FIRST', true, 'different payload', NULL)",
+        "(11, 1, NULL, true, 'different null payload', NULL)",
+        "(12, NULL, 'UNKNOWN', true, 'different tenant payload', NULL)",
+    ] {
+        assert!(
+            matches!(
+                conn.execute(cx, &format!("INSERT INTO {table} VALUES {values}"), &[])
+                    .await,
+                Outcome::Err(_)
+            ),
+            "{phase}: expression uniqueness must ignore INCLUDE payloads and treat NULL keys as equal: {values}",
+        );
+    }
+    expect_outcome(
+        conn.execute(
+            cx,
+            &format!(
+                "INSERT INTO {table} VALUES (13, 1, 'FIRST', false, 'outside predicate', NULL)"
+            ),
+            &[],
+        )
+        .await,
+        &format!("{phase}: partial uniqueness must allow inactive duplicates"),
+    );
+    expect_outcome(
+        conn.execute(cx, &format!("DELETE FROM {table} WHERE id = 13"), &[])
+            .await,
+        phase,
+    );
+}
+
+/// PostgreSQL 15+ native index metadata must survive removal, replacement and
+/// rollback, including semantics that cannot be reconstructed from columns.
+struct PostgresNativeIndexLifecycle;
+
+impl Scenario for PostgresNativeIndexLifecycle {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = Dialect::Postgres;
+        let q = |name: &str| dialect.quote_identifier(name);
+        let namespace = unique_table("e2e_native_indexes");
+        let table = format!("{}.{}", q(&namespace), q("accounts(rows)"));
+        let history = unique_table("e2e_native_index_history");
+        let advanced = "active_email(expr)";
+        let expression_only = "payload_expression";
+        let plain = "plain_payload";
+        let hashed = "hashed_tenant";
+        for sql in [
+            format!("CREATE SCHEMA {}", q(&namespace)),
+            format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, tenant INTEGER, email TEXT, active BOOLEAN NOT NULL, payload TEXT NOT NULL, note TEXT)"
+            ),
+            format!(
+                "CREATE UNIQUE INDEX {} ON {table} USING btree (tenant, lower(email) COLLATE \"C\" text_pattern_ops DESC NULLS LAST) INCLUDE (payload) NULLS NOT DISTINCT WITH (fillfactor=70) WHERE active",
+                q(advanced),
+            ),
+            format!(
+                "CREATE INDEX {} ON {table} ((length(payload))) WHERE active",
+                q(expression_only)
+            ),
+            format!("CREATE INDEX {} ON {table} (payload, tenant)", q(plain)),
+            format!("CREATE INDEX {} ON {table} USING hash (tenant)", q(hashed)),
+            format!(
+                "INSERT INTO {table} VALUES (1, 1, 'First', true, 'active', NULL), (2, 1, NULL, true, 'null email', NULL), (3, NULL, 'Unknown', true, 'null tenant', NULL), (4, 1, 'First', false, 'archived', NULL), (5, 1, 'First', false, 'another archive', NULL), (6, 1, NULL, false, 'archived null', NULL)"
+            ),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, &format!("{d}: {sql}"));
+        }
+        let original = postgres_index_schema(cx, conn, &table, d).await;
+        let captured = &original.tables[&table];
+        assert_eq!(
+            captured.indexes.len(),
+            4,
+            "{d}: expression-only indexes must not disappear"
+        );
+        assert!(captured.unique_constraints.is_empty());
+        let index = |name: &str| {
+            captured
+                .indexes
+                .iter()
+                .find(|index| index.name == name)
+                .unwrap()
+        };
+        assert_eq!(index(advanced).columns, ["tenant"]);
+        assert!(index(advanced).unique);
+        let terms = &index(advanced).native_terms.as_ref().unwrap().sql;
+        for clause in [
+            "lower(email)",
+            "COLLATE \"C\"",
+            "text_pattern_ops",
+            "DESC NULLS LAST",
+            "INCLUDE (payload)",
+            "NULLS NOT DISTINCT",
+            "fillfactor",
+            "WHERE active",
+        ] {
+            assert!(terms.contains(clause), "{d}: missing {clause}: {terms}");
+        }
+        assert!(index(expression_only).columns.is_empty());
+        assert!(index(expression_only).native_terms.is_some());
+        assert_eq!(index(plain).columns, ["payload", "tenant"]);
+        assert!(index(plain).native_terms.is_none());
+        assert_eq!(index(plain).index_type.as_deref(), Some("btree"));
+        assert!(index(hashed).native_terms.is_none());
+        assert_eq!(index(hashed).index_type.as_deref(), Some("hash"));
+        assert_postgres_index_semantics(cx, conn, &table, "original indexes").await;
+
+        // Default method spelling is immaterial, while predicate, INCLUDE and
+        // access-method changes must each replace precisely the affected index.
+        for method in [None, Some("BTREE".to_owned())] {
+            let mut same = original.clone();
+            same.tables
+                .get_mut(&table)
+                .unwrap()
+                .indexes
+                .iter_mut()
+                .find(|index| index.name == plain)
+                .unwrap()
+                .index_type = method;
+            assert!(
+                schema_diff(&original, &same).is_empty(),
+                "{d}: default btree normalization"
+            );
+        }
+        let mut changed = original.clone();
+        for (change, name) in [
+            ("predicate", advanced),
+            ("include", advanced),
+            ("method", hashed),
+        ] {
+            let mut alternative = original.clone();
+            let target = alternative
+                .tables
+                .get_mut(&table)
+                .unwrap()
+                .indexes
+                .iter_mut()
+                .find(|index| index.name == name)
+                .unwrap();
+            match change {
+                "predicate" => {
+                    let sql = &mut target.native_terms.as_mut().unwrap().sql;
+                    let (prefix, _) = sql.rsplit_once(" WHERE ").unwrap();
+                    *sql = format!("{prefix} WHERE (NOT active)");
+                }
+                "include" => {
+                    let sql = &mut target.native_terms.as_mut().unwrap().sql;
+                    *sql = sql.replacen("INCLUDE (payload)", "INCLUDE (payload, note)", 1);
+                }
+                "method" => target.index_type = None,
+                _ => unreachable!(),
+            }
+            let updated = target.clone();
+            let difference = schema_diff(&original, &alternative);
+            assert!(
+                matches!(
+                    difference.operations.as_slice(),
+                    [SchemaOperation::DropIndex { name: dropped, .. }, SchemaOperation::CreateIndex { index, .. }]
+                        if dropped == name && index.name == name
+                ),
+                "{d}: {change} drift must replace one index: {:?}",
+                difference.operations,
+            );
+            if change != "predicate" {
+                *changed
+                    .tables
+                    .get_mut(&table)
+                    .unwrap()
+                    .indexes
+                    .iter_mut()
+                    .find(|index| index.name == name)
+                    .unwrap() = updated;
+            }
+        }
+
+        let ddl = generator_for_dialect(dialect);
+        let mut without_indexes = original.clone();
+        without_indexes
+            .tables
+            .get_mut(&table)
+            .unwrap()
+            .indexes
+            .clear();
+        let removal = schema_diff(&original, &without_indexes);
+        assert_eq!(removal.operations.len(), 4);
+        assert!(removal.operations.iter().all(|operation| matches!(
+            operation,
+            SchemaOperation::DropIndex { index: Some(_), .. }
+        )));
+        let mut migration = Migration::from_operations(
+            &removal.operations,
+            &*ddl,
+            "remove captured native indexes",
+        );
+        migration.id = "0001_native_index_removal".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        let removed = postgres_index_schema(cx, conn, &table, d).await;
+        assert!(schema_diff(&removed, &without_indexes).is_empty());
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {table} VALUES (20, 1, 'FIRST', true, 'no index', NULL)"),
+                &[],
+            )
+            .await,
+            "removed index must no longer enforce uniqueness",
+        );
+        expect_outcome(
+            conn.execute(cx, &format!("DELETE FROM {table} WHERE id = 20"), &[])
+                .await,
+            d,
+        );
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored = postgres_index_schema(cx, conn, &table, d).await;
+        let restored_difference = schema_diff(&restored, &original);
+        assert!(
+            restored_difference.is_empty(),
+            "{d}: native index rollback fixpoint: {:?}",
+            restored_difference.operations
+        );
+        assert_postgres_index_semantics(cx, conn, &table, "restored indexes").await;
+
+        let replacement = schema_diff(&restored, &changed);
+        assert_eq!(replacement.operations.len(), 4);
+        let mut migration = Migration::from_operations(
+            &replacement.operations,
+            &*ddl,
+            "change covering columns and index method",
+        );
+        migration.id = "0002_native_index_replacement".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        let replaced = postgres_index_schema(cx, conn, &table, d).await;
+        let replacement_difference = schema_diff(&replaced, &changed);
+        assert!(
+            replacement_difference.is_empty(),
+            "{d}: changed native index fixpoint: {:?}",
+            replacement_difference.operations
+        );
+        assert_postgres_index_semantics(cx, conn, &table, "replaced indexes").await;
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored = postgres_index_schema(cx, conn, &table, d).await;
+        assert!(
+            schema_diff(&restored, &original).is_empty(),
+            "{d}: replacement rollback must restore INCLUDE and hash method"
+        );
+        assert_postgres_index_semantics(cx, conn, &table, "rolled-back replacements").await;
+        assert_eq!(count(cx, conn, &table, d).await, 6);
+        for sql in [
+            format!("DROP TABLE {table}"),
+            format!("DROP TABLE {}", q(&history)),
+            format!("DROP SCHEMA {}", q(&namespace)),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+    }
+}
+
 struct MysqlCompleteColumnMigrations;
 
 impl Scenario for MysqlCompleteColumnMigrations {
@@ -3769,6 +4053,21 @@ impl Scenario for MysqlCompleteColumnMigrations {
             );
         }
     }
+}
+
+#[test]
+fn postgres_native_indexes_preserve_semantics_and_rollback() {
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() == Dialect::Postgres)
+        .collect();
+    if drivers.is_empty() {
+        eprintln!(
+            "sqlmodel-e2e: PostgreSQL native index scenario requires SQLMODEL_TEST_POSTGRES_URL"
+        );
+        return;
+    }
+    run_on_drivers(&Cx::for_testing(), &drivers, &PostgresNativeIndexLifecycle);
 }
 
 #[test]

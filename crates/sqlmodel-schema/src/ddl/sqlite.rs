@@ -369,7 +369,7 @@ impl DdlGenerator for SqliteDdlGenerator {
             SchemaOperation::CreateIndex { table, index } => {
                 vec![generate_create_index(table, index, Dialect::Sqlite)]
             }
-            SchemaOperation::DropIndex { table, name } => {
+            SchemaOperation::DropIndex { table, name, .. } => {
                 vec![generate_drop_index(table, name, Dialect::Sqlite)]
             }
         };
@@ -378,7 +378,7 @@ impl DdlGenerator for SqliteDdlGenerator {
             tracing::trace!(sql = %stmt, "Generated SQLite DDL statement");
         }
 
-        statements
+        super::preflight_index_statements(statements)
     }
 }
 
@@ -896,6 +896,7 @@ mod tests {
             vec!["id"],
         );
         table.indexes.push(IndexInfo {
+            native_terms: None,
             sqlite_key_collations: Vec::new(),
             name: "idx_heroes_name".to_string(),
             sqlite_terms: None,
@@ -966,6 +967,7 @@ mod tests {
         );
         table.indexes = vec![
             IndexInfo {
+                native_terms: None,
                 sqlite_key_collations: Vec::new(),
                 name: "idx_name".to_string(),
                 sqlite_terms: None,
@@ -977,6 +979,7 @@ mod tests {
             IndexInfo {
                 sqlite_key_collations: Vec::new(),
                 name: "idx_old_field".to_string(),
+                native_terms: None,
                 sqlite_terms: None,
                 columns: vec!["old_field".to_string()],
                 unique: false,
@@ -1114,6 +1117,7 @@ mod tests {
         let op = SchemaOperation::CreateIndex {
             table: "heroes".to_string(),
             index: IndexInfo {
+                native_terms: None,
                 sqlite_key_collations: Vec::new(),
                 name: "idx_heroes_name".to_string(),
                 sqlite_terms: None,
@@ -1136,6 +1140,7 @@ mod tests {
         let op = SchemaOperation::CreateIndex {
             table: "heroes".to_string(),
             index: IndexInfo {
+                native_terms: None,
                 sqlite_key_collations: Vec::new(),
                 name: "idx_heroes_name_unique".to_string(),
                 sqlite_terms: None,
@@ -1157,6 +1162,7 @@ mod tests {
         let op = SchemaOperation::DropIndex {
             table: "heroes".to_string(),
             name: "idx_heroes_name".to_string(),
+            index: None,
         };
         let stmts = ddl.generate(&op);
 
@@ -1222,6 +1228,7 @@ mod tests {
             SchemaOperation::CreateIndex {
                 table: "heroes".to_string(),
                 index: IndexInfo {
+                    native_terms: None,
                     sqlite_key_collations: Vec::new(),
                     name: "idx_heroes_name".to_string(),
                     sqlite_terms: None,

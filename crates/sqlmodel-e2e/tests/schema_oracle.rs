@@ -624,6 +624,7 @@ fn generate_table(rng: &mut Lcg, _case: usize, name: &str) -> TableInfo {
         let col_name = format!("{name}_c{c}");
         if indexable && rng.below(3) == 0 {
             indexes.push(IndexInfo {
+                native_terms: None,
                 sqlite_key_collations: Vec::new(),
                 name: format!("idx_{col_name}"),
                 sqlite_terms: None,
@@ -727,6 +728,7 @@ async fn run_generated_batch<C: Connection>(
                 comment: None,
             });
             widened.indexes.push(sqlmodel_schema::IndexInfo {
+                native_terms: None,
                 sqlite_key_collations: Vec::new(),
                 name: format!("idx_{}_extra", table.name),
                 sqlite_terms: None,

@@ -8,8 +8,8 @@
 
 use crate::ddl::{
     DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN, UNSUPPORTED_CHECK_CONSTRAINTS,
-    UNSUPPORTED_COMPOSITE_FK, UNSUPPORTED_MYSQL_COLUMN, UNSUPPORTED_PK_REORDER,
-    UNSUPPORTED_SQLITE_GENERATED_KEY, UNSUPPORTED_TABLE_IDENTITY,
+    UNSUPPORTED_COMPOSITE_FK, UNSUPPORTED_INDEX_DEFINITION, UNSUPPORTED_MYSQL_COLUMN,
+    UNSUPPORTED_PK_REORDER, UNSUPPORTED_SQLITE_GENERATED_KEY, UNSUPPORTED_TABLE_IDENTITY,
 };
 use crate::diff::SchemaOperation;
 use asupersync::{Cx, Outcome};
@@ -1472,6 +1472,14 @@ impl MigrationRunner {
         }) {
             return Outcome::Err(Error::Custom(format!(
                 "migration `{id}` {direction} cannot safely reconstruct a MySQL column; supply its complete source snapshot and supported native attributes"
+            )));
+        }
+        if statements
+            .iter()
+            .any(|s| without_leading_comments(s, dialect).trim() == UNSUPPORTED_INDEX_DEFINITION)
+        {
+            return Outcome::Err(Error::Custom(format!(
+                "migration `{id}` {direction} contains an index definition for another dialect or incomplete index metadata"
             )));
         }
         if statements

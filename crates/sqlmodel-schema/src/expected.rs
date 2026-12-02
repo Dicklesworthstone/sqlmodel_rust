@@ -142,6 +142,7 @@ pub fn table_schema_from_fields(
         // Extract index if present
         if let Some(idx_name) = field.index {
             indexes.push(IndexInfo {
+                native_terms: None,
                 sqlite_key_collations: Vec::new(),
                 name: idx_name.to_string(),
                 sqlite_terms: None,

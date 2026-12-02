@@ -26,6 +26,8 @@ pub(crate) const UNSUPPORTED_CHECK_CONSTRAINTS: &str =
     "SELECT __sqlmodel_unsupported_check_constraints__()";
 pub(crate) const UNSUPPORTED_TABLE_IDENTITY: &str =
     "SELECT __sqlmodel_unsupported_table_identity__()";
+pub(crate) const UNSUPPORTED_INDEX_DEFINITION: &str =
+    "SELECT __sqlmodel_unsupported_index_definition__()";
 
 pub(crate) const UNSUPPORTED_SQLITE_GENERATED_KEY: &str =
     "SELECT __sqlmodel_unsupported_sqlite_generated_key__()";
@@ -68,6 +70,7 @@ pub trait DdlGenerator {
                     UNSUPPORTED_COMPOSITE_FK
                         | UNSUPPORTED_CHECK_CONSTRAINTS
                         | UNSUPPORTED_TABLE_IDENTITY
+                        | UNSUPPORTED_INDEX_DEFINITION
                         | UNSUPPORTED_PK_REORDER
                         | UNSUPPORTED_SQLITE_GENERATED_KEY
                         | UNSUPPORTED_MYSQL_COLUMN
@@ -890,6 +893,18 @@ fn generate_rename_column(table: &str, from: &str, to: &str, dialect: Dialect) -
     }
 }
 
+/// Refuse a complete operation before exposing any partial CREATE/rebuild SQL.
+fn preflight_index_statements(statements: Vec<String>) -> Vec<String> {
+    if statements
+        .iter()
+        .any(|sql| sql == UNSUPPORTED_INDEX_DEFINITION)
+    {
+        vec![UNSUPPORTED_INDEX_DEFINITION.to_owned()]
+    } else {
+        statements
+    }
+}
+
 /// Generate CREATE INDEX SQL.
 fn generate_create_index(table: &str, index: &IndexInfo, dialect: Dialect) -> String {
     tracing::debug!(
@@ -901,6 +916,17 @@ fn generate_create_index(table: &str, index: &IndexInfo, dialect: Dialect) -> St
     );
 
     let unique = if index.unique { "UNIQUE " } else { "" };
+    if dialect != Dialect::Sqlite && index.sqlite_terms.is_some() {
+        return UNSUPPORTED_INDEX_DEFINITION.to_owned();
+    }
+    if let Some(terms) = &index.native_terms
+        && (terms.dialect != dialect
+            || dialect == Dialect::Sqlite
+            || index.sqlite_terms.is_some()
+            || !terms.sql.trim_start().starts_with('('))
+    {
+        return UNSUPPORTED_INDEX_DEFINITION.to_owned();
+    }
     if dialect == Dialect::Sqlite
         && let Some(terms) = &index.sqlite_terms
     {
@@ -939,6 +965,15 @@ fn generate_create_index(table: &str, index: &IndexInfo, dialect: Dialect) -> St
         }
         Dialect::Sqlite => String::new(),
     };
+
+    if let Some(terms) = &index.native_terms {
+        return format!(
+            "CREATE {unique}INDEX {} ON {}{using}{}\n",
+            quote_identifier(&index.name, dialect),
+            quote_table_reference(table, dialect),
+            terms.sql,
+        );
+    }
 
     format!(
         "CREATE {}INDEX {} ON {}{}({})",
@@ -1460,6 +1495,7 @@ mod tests {
         let index = IndexInfo {
             sqlite_key_collations: Vec::new(),
             name: "idx_heroes_name".to_string(),
+            native_terms: None,
             sqlite_terms: None,
             columns: vec!["name".to_string()],
             unique: false,
@@ -1477,6 +1513,7 @@ mod tests {
         let index = IndexInfo {
             sqlite_key_collations: Vec::new(),
             name: "idx_heroes_name_unique".to_string(),
+            native_terms: None,
             sqlite_terms: None,
             columns: vec!["name".to_string()],
             unique: true,
@@ -1485,6 +1522,65 @@ mod tests {
         };
         let sql = generate_create_index("heroes", &index, Dialect::Sqlite);
         assert!(sql.contains("CREATE UNIQUE INDEX"));
+    }
+
+    #[test]
+    fn native_index_ddl_preserves_terms_and_qualified_table_names() {
+        let terms = "(lower(name) COLLATE \"C\" DESC NULLS LAST, tenant) \
+                     INCLUDE (payload) NULLS NOT DISTINCT WHERE active";
+        let index = IndexInfo {
+            name: "per_tenant\"active".into(),
+            columns: vec!["tenant".into()],
+            native_terms: Some(crate::NativeIndexTerms {
+                dialect: Dialect::Postgres,
+                sql: terms.into(),
+            }),
+            sqlite_terms: None,
+            sqlite_key_collations: vec![],
+            unique: true,
+            index_type: Some("btree".into()),
+            primary: false,
+        };
+        assert_eq!(
+            generate_create_index("tenant.items", &index, Dialect::Postgres),
+            format!(
+                "CREATE UNIQUE INDEX \"per_tenant\"\"active\" ON \"tenant\".\"items\" USING btree{terms}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn mismatched_native_index_definitions_refuse_complete_ddl_batches() {
+        let index = IndexInfo {
+            name: "advanced".into(),
+            columns: vec!["name".into()],
+            native_terms: Some(crate::NativeIndexTerms {
+                dialect: Dialect::Postgres,
+                sql: "(lower(name)) WHERE active".into(),
+            }),
+            sqlite_terms: None,
+            sqlite_key_collations: vec![],
+            unique: true,
+            index_type: None,
+            primary: false,
+        };
+        for dialect in [Dialect::Mysql, Dialect::Sqlite] {
+            let ddl = generator_for_dialect(dialect);
+            let create = SchemaOperation::CreateIndex {
+                table: "items".into(),
+                index: index.clone(),
+            };
+            assert_eq!(
+                ddl.generate_all(&[SchemaOperation::DropTable("keep_me".into()), create]),
+                [UNSUPPORTED_INDEX_DEFINITION]
+            );
+            let mut table = make_table("items", vec![make_column("name", "TEXT", false)], vec![]);
+            table.indexes.push(index.clone());
+            assert_eq!(
+                ddl.generate(&SchemaOperation::CreateTable(table)),
+                [UNSUPPORTED_INDEX_DEFINITION]
+            );
+        }
     }
 
     #[test]
