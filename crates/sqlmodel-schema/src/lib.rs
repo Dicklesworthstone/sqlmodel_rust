@@ -31,7 +31,7 @@ pub use expected::{
 };
 pub use introspect::{
     CheckConstraintInfo, ColumnInfo, DatabaseSchema, Dialect, ForeignKeyInfo, IndexInfo,
-    Introspector, MysqlColumnInfo, NativeIndexTerms, ParsedSqlType, TableInfo,
+    Introspector, MysqlColumnInfo, NativeIndexTerms, ParsedSqlType, PostgresUniqueInfo, TableInfo,
     UniqueConstraintInfo,
 };
 pub use migrate::{

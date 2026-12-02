@@ -20,6 +20,9 @@ impl DdlGenerator for MysqlDdlGenerator {
 
     fn generate(&self, op: &SchemaOperation) -> Vec<String> {
         tracing::debug!(dialect = "mysql", op = ?op, "Generating DDL");
+        if !super::unique_operation_is_supported(op, Dialect::Mysql) {
+            return vec![super::UNSUPPORTED_UNIQUE_DEFINITION.to_owned()];
+        }
 
         let statements =
             match op {
@@ -718,6 +721,7 @@ mod tests {
         let op = SchemaOperation::AddUnique {
             table: "heroes".to_string(),
             constraint: UniqueConstraintInfo {
+                postgres: None,
                 sqlite_key_collations: Vec::new(),
                 name: Some("uk_heroes_name".to_string()),
                 columns: vec!["name".to_string()],

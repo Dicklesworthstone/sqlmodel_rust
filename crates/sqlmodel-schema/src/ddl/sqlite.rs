@@ -20,6 +20,9 @@ impl DdlGenerator for SqliteDdlGenerator {
 
     fn generate(&self, op: &SchemaOperation) -> Vec<String> {
         tracing::debug!(dialect = "sqlite", op = ?op, "Generating DDL");
+        if !super::unique_operation_is_supported(op, Dialect::Sqlite) {
+            return vec![super::UNSUPPORTED_UNIQUE_DEFINITION.to_owned()];
+        }
 
         let statements = match op {
             SchemaOperation::AlterCheckConstraints {
@@ -1176,6 +1179,7 @@ mod tests {
         let op = SchemaOperation::AddUnique {
             table: "heroes".to_string(),
             constraint: UniqueConstraintInfo {
+                postgres: None,
                 sqlite_key_collations: Vec::new(),
                 name: Some("uk_heroes_name".to_string()),
                 columns: vec!["name".to_string()],
@@ -1263,6 +1267,7 @@ mod tests {
             on_update: None,
         });
         table.unique_constraints.push(UniqueConstraintInfo {
+            postgres: None,
             sqlite_key_collations: Vec::new(),
             name: Some("sqlite_autoindex_children_1".into()),
             columns: vec!["parent".into()],

@@ -187,9 +187,53 @@ pub struct UniqueConstraintInfo {
     pub name: Option<String>,
     /// Columns in the constraint
     pub columns: Vec<String>,
+    /// PostgreSQL null, coverage, deferral and backing-index storage semantics.
+    /// `None` is equivalent to the default PostgreSQL options.
+    pub postgres: Option<PostgresUniqueInfo>,
     /// SQLite collation overrides in key ordinal order. Empty when all terms
     /// inherit their column's collation.
     pub sqlite_key_collations: Vec<Option<String>>,
+}
+
+/// PostgreSQL-specific UNIQUE constraint attributes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostgresUniqueInfo {
+    /// Treat NULL key values as equal (PostgreSQL 15 and newer).
+    pub nulls_not_distinct: bool,
+    /// Non-key columns stored in the backing index, in declared order.
+    pub included_columns: Vec<String>,
+    /// Permit checking the constraint at transaction end.
+    pub deferrable: bool,
+    /// Defer the constraint by default; requires `deferrable`.
+    pub initially_deferred: bool,
+    /// Backing-index storage parameters, such as `fillfactor`.
+    pub storage_parameters: std::collections::BTreeMap<String, String>,
+}
+
+impl PostgresUniqueInfo {
+    pub(crate) fn is_default(&self) -> bool {
+        !self.nulls_not_distinct
+            && self.included_columns.is_empty()
+            && !self.deferrable
+            && !self.initially_deferred
+            && self.storage_parameters.is_empty()
+    }
+
+    pub(crate) fn valid_for_columns(&self, columns: &[String]) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        !columns.is_empty()
+            && (!self.initially_deferred || self.deferrable)
+            && columns
+                .iter()
+                .chain(&self.included_columns)
+                .all(|column| !column.is_empty() && !column.contains('\0') && seen.insert(column))
+            && self.storage_parameters.iter().all(|(name, value)| {
+                !name.is_empty()
+                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    && !value.is_empty()
+                    && !value.contains('\0')
+            })
+    }
 }
 
 /// Check constraint information.
@@ -590,6 +634,7 @@ impl Introspector {
                         uks.push(UniqueConstraintInfo {
                             name: Some(idx.name.clone()),
                             columns: idx.columns.clone(),
+                            postgres: None,
                             sqlite_key_collations: idx.sqlite_key_collations.clone(),
                         });
                     } else {
@@ -650,15 +695,32 @@ impl Introspector {
                        a.attname AS column_name,
                        u.ord AS ordinal,
                        cardinality(c.conkey) AS key_count,
-                       pg_get_constraintdef(c.oid, false) AS constraint_definition,
-                       pg_get_indexdef(i.oid, 0, false) AS index_definition,
-                       (NOT c.condeferrable AND NOT c.condeferred AND c.convalidated
+                       ix.indnkeyatts AS index_key_count,
+                       ix.indnatts AS index_attribute_count,
+                       COALESCE((to_jsonb(ix)->>'indnullsnotdistinct')::boolean, false) AS nulls_not_distinct,
+                       c.condeferrable AS deferrable,
+                       c.condeferred AS initially_deferred,
+                       COALESCE(i.reloptions, ARRAY[]::text[]) AS storage_parameters,
+                       ARRAY(
+                           SELECT included.attname::text
+                           FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord)
+                           LEFT JOIN pg_attribute included
+                             ON included.attrelid = t.oid AND included.attnum = k.attnum
+                           WHERE k.ord > ix.indnkeyatts ORDER BY k.ord
+                       ) AS included_columns,
+                       (c.convalidated
                         AND c.conparentid = 0 AND c.conislocal AND c.coninhcount = 0
                         AND ix.indisunique AND ix.indisvalid AND ix.indisready
-                        AND ix.indislive AND ix.indimmediate AND NOT ix.indisexclusion
+                        AND ix.indislive AND ix.indimmediate = (NOT c.condeferrable)
+                        AND (NOT c.condeferred OR c.condeferrable)
+                        AND NOT ix.indisexclusion AND ix.indexprs IS NULL AND ix.indpred IS NULL
                         AND NOT ix.indisclustered AND NOT ix.indisreplident
                         AND NOT i.relispartition AND i.reltablespace = 0
-                        AND am.amname = 'btree') AS is_supported
+                        AND am.amname = 'btree' AND opc.opcdefault
+                        AND ix.indkey[(u.ord - 1)::integer] = u.attnum
+                        AND ix.indoption[(u.ord - 1)::integer] = 0
+                        AND ix.indcollation[(u.ord - 1)::integer] = a.attcollation
+                       ) AS is_supported
                    FROM pg_constraint c
                    JOIN pg_class t ON t.oid = c.conrelid
                    JOIN pg_namespace n ON n.oid = t.relnamespace
@@ -667,6 +729,7 @@ impl Introspector {
                    LEFT JOIN pg_index ix ON ix.indexrelid = c.conindid
                    LEFT JOIN pg_class i ON i.oid = c.conindid
                    LEFT JOIN pg_am am ON am.oid = i.relam
+                   LEFT JOIN pg_opclass opc ON opc.oid = ix.indclass[(u.ord - 1)::integer]
                    WHERE t.relname = $1
                      AND n.nspname = COALESCE($2::text, current_schema()::text)
                      AND c.contype = 'u'
@@ -1577,13 +1640,11 @@ impl Introspector {
 struct PostgresUniqueAccumulator {
     columns: Vec<(i64, String)>,
     key_count: usize,
-    definition: String,
-    index_definition: String,
+    options: PostgresUniqueInfo,
 }
 
-/// UNIQUE constraints currently store only their name and ordered key columns.
-/// Refuse richer constraint or backing-index definitions rather than silently
-/// planning migrations that change their null, deferral or coverage semantics.
+/// Decode both constraint and backing-index metadata before exposing a schema.
+/// Reject incomplete rows and unsupported index state instead of losing semantics.
 fn postgres_unique_constraints_from_rows(
     rows: &[sqlmodel_core::Row],
 ) -> Result<Vec<UniqueConstraintInfo>, Error> {
@@ -1593,7 +1654,7 @@ fn postgres_unique_constraints_from_rows(
         let name = row.get_named::<String>("constraint_name")?;
         if !row.get_named::<bool>("is_supported")? {
             return Err(Error::Custom(format!(
-                "PostgreSQL UNIQUE constraint {name:?} has unsupported deferral, index state, role or tablespace attributes"
+                "PostgreSQL UNIQUE constraint {name:?} has unsupported index state, key, role or tablespace attributes"
             )));
         }
         let column = row.get_named::<String>("column_name")?;
@@ -1603,21 +1664,49 @@ fn postgres_unique_constraints_from_rows(
             .ok()
             .filter(|count| *count > 0)
             .ok_or_else(|| Error::Custom(format!("Invalid UNIQUE key count for {name:?}")))?;
-        let definition = row.get_named::<String>("constraint_definition")?;
-        let index_definition = row.get_named::<String>("index_definition")?;
+        let index_key_count = row.get_named::<i64>("index_key_count")?;
+        let index_attribute_count = row.get_named::<i64>("index_attribute_count")?;
+        let included_columns = row.get_named::<Vec<String>>("included_columns")?;
+        if index_key_count != count
+            || index_attribute_count.checked_sub(index_key_count)
+                != i64::try_from(included_columns.len()).ok()
+        {
+            return Err(Error::Custom(format!(
+                "Inconsistent PostgreSQL UNIQUE index coverage for {name:?}"
+            )));
+        }
+        let mut storage_parameters = std::collections::BTreeMap::new();
+        for parameter in row.get_named::<Vec<String>>("storage_parameters")? {
+            let (key, value) = parameter.split_once('=').ok_or_else(|| {
+                Error::Custom(format!(
+                    "Invalid PostgreSQL UNIQUE storage parameter for {name:?}"
+                ))
+            })?;
+            if storage_parameters
+                .insert(key.to_owned(), value.to_owned())
+                .is_some()
+            {
+                return Err(Error::Custom(format!(
+                    "Duplicate PostgreSQL UNIQUE storage parameter for {name:?}"
+                )));
+            }
+        }
+        let options = PostgresUniqueInfo {
+            nulls_not_distinct: row.get_named::<bool>("nulls_not_distinct")?,
+            included_columns,
+            deferrable: row.get_named::<bool>("deferrable")?,
+            initially_deferred: row.get_named::<bool>("initially_deferred")?,
+            storage_parameters,
+        };
         let constraint =
             constraints
                 .entry(name.clone())
                 .or_insert_with(|| PostgresUniqueAccumulator {
                     columns: Vec::new(),
                     key_count,
-                    definition: definition.clone(),
-                    index_definition: index_definition.clone(),
+                    options: options.clone(),
                 });
-        if constraint.key_count != key_count
-            || constraint.definition != definition
-            || constraint.index_definition != index_definition
-        {
+        if constraint.key_count != key_count || constraint.options != options {
             return Err(Error::Custom(format!(
                 "Inconsistent PostgreSQL UNIQUE metadata for {name:?}"
             )));
@@ -1645,28 +1734,19 @@ fn postgres_unique_constraints_from_rows(
                 .into_iter()
                 .map(|(_, column)| column)
                 .collect();
-            let plain_index = native_index_terms(&constraint.index_definition, Dialect::Postgres)
-                .is_some_and(|terms| native_plain_index(terms, &columns, Dialect::Postgres));
-            if !postgres_plain_unique_definition(&constraint.definition, &columns) || !plain_index {
+            if !constraint.options.valid_for_columns(&columns) {
                 return Err(Error::Custom(format!(
-                    "PostgreSQL UNIQUE constraint {name:?} has unsupported native definition or backing-index options"
+                    "Invalid PostgreSQL UNIQUE options for {name:?}"
                 )));
             }
             Ok(UniqueConstraintInfo {
                 name: Some(name),
                 columns,
+                postgres: (!constraint.options.is_default()).then_some(constraint.options),
                 sqlite_key_collations: Vec::new(),
             })
         })
         .collect()
-}
-
-fn postgres_plain_unique_definition(definition: &str, columns: &[String]) -> bool {
-    let mut tokens = expression_tokens(definition, Dialect::Postgres);
-    matches!(tokens.next(), Some((_, "UNIQUE")))
-        && tokens.next().is_some_and(|(start, _)| {
-            native_plain_index(&definition[start..], columns, Dialect::Postgres)
-        })
 }
 
 #[derive(Debug)]
@@ -2759,7 +2839,7 @@ pub(crate) fn sqlite_constraint_name(token: &str) -> String {
 mod tests {
     use super::*;
 
-    fn postgres_unique_rows(definition: &str, index_terms: &str) -> [sqlmodel_core::Row; 2] {
+    fn postgres_unique_rows(options: &PostgresUniqueInfo) -> [sqlmodel_core::Row; 2] {
         use sqlmodel_core::Value;
         [(2, "Email"), (1, "tenant")].map(|(ordinal, column)| {
             sqlmodel_core::Row::new(
@@ -2768,8 +2848,13 @@ mod tests {
                     "column_name",
                     "ordinal",
                     "key_count",
-                    "constraint_definition",
-                    "index_definition",
+                    "index_key_count",
+                    "index_attribute_count",
+                    "nulls_not_distinct",
+                    "deferrable",
+                    "initially_deferred",
+                    "storage_parameters",
+                    "included_columns",
                     "is_supported",
                 ]
                 .map(str::to_owned)
@@ -2779,10 +2864,19 @@ mod tests {
                     Value::from(column),
                     Value::BigInt(ordinal),
                     Value::BigInt(2),
-                    Value::from(definition),
-                    Value::from(format!(
-                        "CREATE UNIQUE INDEX tenant_email ON public.accounts USING btree {index_terms}"
-                    )),
+                    Value::BigInt(2),
+                    Value::BigInt(2 + i64::try_from(options.included_columns.len()).unwrap()),
+                    Value::Bool(options.nulls_not_distinct),
+                    Value::Bool(options.deferrable),
+                    Value::Bool(options.initially_deferred),
+                    Value::from(
+                        options
+                            .storage_parameters
+                            .iter()
+                            .map(|(name, value)| format!("{name}={value}"))
+                            .collect::<Vec<_>>(),
+                    ),
+                    Value::from(options.included_columns.clone()),
                     Value::Bool(true),
                 ],
             )
@@ -2791,51 +2885,56 @@ mod tests {
 
     #[test]
     fn postgres_plain_unique_constraints_preserve_declared_key_order() {
-        let rows = postgres_unique_rows("UNIQUE (tenant, \"Email\")", "(tenant, \"Email\")");
+        let rows = postgres_unique_rows(&PostgresUniqueInfo::default());
         let constraints = postgres_unique_constraints_from_rows(&rows).unwrap();
         assert_eq!(constraints.len(), 1);
         assert_eq!(constraints[0].name.as_deref(), Some("tenant_email"));
         assert_eq!(constraints[0].columns, ["tenant", "Email"]);
+        assert!(constraints[0].postgres.is_none());
         assert!(constraints[0].sqlite_key_collations.is_empty());
-        assert!(postgres_plain_unique_definition(
-            "UNIQUE (\"INCLUDE\", \"x)y\")",
-            &["INCLUDE".into(), "x)y".into()],
-        ));
     }
 
     #[test]
-    fn postgres_unique_constraints_refuse_unrepresented_native_semantics() {
-        let plain = "(tenant, \"Email\")";
-        for definition in [
-            "UNIQUE NULLS NOT DISTINCT (tenant, \"Email\")",
-            "UNIQUE (tenant, \"Email\") INCLUDE (payload)",
-            "UNIQUE (tenant, \"Email\") DEFERRABLE",
-            "UNIQUE (tenant, \"Email\") DEFERRABLE INITIALLY DEFERRED",
+    fn postgres_unique_constraints_preserve_native_checking_and_coverage() {
+        let options = PostgresUniqueInfo {
+            nulls_not_distinct: true,
+            included_columns: vec!["payload".into(), "quoted)column".into()],
+            deferrable: true,
+            initially_deferred: true,
+            storage_parameters: [
+                ("fillfactor".into(), "70".into()),
+                ("deduplicate_items".into(), "off".into()),
+            ]
+            .into(),
+        };
+        let constraints =
+            postgres_unique_constraints_from_rows(&postgres_unique_rows(&options)).unwrap();
+        assert_eq!(constraints[0].columns, ["tenant", "Email"]);
+        assert_eq!(constraints[0].postgres.as_ref(), Some(&options));
+        for invalid in [
+            PostgresUniqueInfo {
+                initially_deferred: true,
+                ..Default::default()
+            },
+            PostgresUniqueInfo {
+                included_columns: vec!["tenant".into()],
+                ..Default::default()
+            },
+            PostgresUniqueInfo {
+                included_columns: vec!["payload".into(), "payload".into()],
+                ..Default::default()
+            },
+            PostgresUniqueInfo {
+                storage_parameters: [("fillfactor".into(), "".into())].into(),
+                ..Default::default()
+            },
+            PostgresUniqueInfo {
+                storage_parameters: [("bad key".into(), "70".into())].into(),
+                ..Default::default()
+            },
         ] {
             assert!(
-                postgres_unique_constraints_from_rows(&postgres_unique_rows(definition, plain))
-                    .is_err(),
-                "must not reduce {definition} to a plain UNIQUE constraint",
-            );
-        }
-        // A constraint definition alone may not expose options of an index
-        // attached with UNIQUE USING INDEX or subsequently altered directly.
-        for terms in [
-            "(tenant, \"Email\") INCLUDE (payload)",
-            "(tenant, \"Email\") NULLS NOT DISTINCT",
-            "(tenant, \"Email\") WITH (fillfactor='70')",
-            "(tenant, \"Email\" COLLATE \"C\")",
-            "(tenant, \"Email\" text_pattern_ops)",
-            "(tenant, \"Email\" DESC)",
-            "(tenant, \"Email\") WHERE active",
-        ] {
-            assert!(
-                postgres_unique_constraints_from_rows(&postgres_unique_rows(
-                    "UNIQUE (tenant, \"Email\")",
-                    terms,
-                ))
-                .is_err(),
-                "must not discard backing-index options: {terms}",
+                postgres_unique_constraints_from_rows(&postgres_unique_rows(&invalid)).is_err()
             );
         }
     }
@@ -2941,7 +3040,7 @@ mod tests {
     #[test]
     fn postgres_unique_constraints_refuse_incomplete_or_inconsistent_metadata() {
         use sqlmodel_core::{Row, Value};
-        let rows = postgres_unique_rows("UNIQUE (tenant, \"Email\")", "(tenant, \"Email\")");
+        let rows = postgres_unique_rows(&PostgresUniqueInfo::default());
         assert!(postgres_unique_constraints_from_rows(&[rows[0].clone()]).is_err());
         assert!(
             postgres_unique_constraints_from_rows(&[rows[1].clone(), rows[1].clone()]).is_err()
@@ -2950,12 +3049,18 @@ mod tests {
             (1, Value::Null),
             (2, Value::BigInt(0)),
             (3, Value::BigInt(0)),
-            (4, Value::from("UNIQUE (tenant, \"Email\") DEFERRABLE")),
+            (4, Value::BigInt(3)),
+            (5, Value::BigInt(3)),
+            (6, Value::Bool(true)),
+            (7, Value::Bool(true)),
+            (8, Value::Bool(true)),
+            (9, Value::from(vec!["missing-equals".to_owned()])),
             (
-                5,
-                Value::from("CREATE UNIQUE INDEX other ON accounts (tenant)"),
+                9,
+                Value::from(vec!["fillfactor=70".to_owned(), "fillfactor=80".to_owned()]),
             ),
-            (6, Value::Bool(false)),
+            (10, Value::Array(vec![Value::Null])),
+            (11, Value::Bool(false)),
         ] {
             let mut values: Vec<_> = rows[0].iter().map(|(_, value)| value.clone()).collect();
             values[field] = value;

@@ -3564,6 +3564,242 @@ async fn assert_postgres_index_semantics<C: Connection>(
 /// rollback, including semantics that cannot be reconstructed from columns.
 struct PostgresNativeIndexLifecycle;
 
+struct PostgresNativeUniqueLifecycle;
+
+impl Scenario for PostgresNativeUniqueLifecycle {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = Dialect::Postgres;
+        let q = |name: &str| dialect.quote_identifier(name);
+        let namespace = unique_table("e2e_native_unique");
+        let table = format!("{}.{}", q(&namespace), q("accounts(rows)"));
+        let history = unique_table("e2e_unique_history");
+        for sql in [
+            format!("CREATE SCHEMA {}", q(&namespace)),
+            format!(
+                "CREATE TABLE {table} (
+                id INTEGER PRIMARY KEY, tenant INTEGER NOT NULL, email TEXT,
+                payload TEXT NOT NULL, note TEXT,
+                CONSTRAINT tenant_email UNIQUE NULLS NOT DISTINCT (tenant, email)
+                    INCLUDE (payload) WITH (fillfactor=70)
+                    DEFERRABLE INITIALLY DEFERRED
+            )"
+            ),
+            format!(
+                "INSERT INTO {table} VALUES
+                (1,7,NULL,'first',NULL), (2,7,'Alpha','second',NULL)"
+            ),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let original = postgres_index_schema(cx, conn, &table, d).await;
+        let unique = &original.tables[&table].unique_constraints[0];
+        assert_eq!(unique.columns, ["tenant", "email"]);
+        let options = unique.postgres.as_ref().unwrap();
+        assert!(options.nulls_not_distinct && options.deferrable && options.initially_deferred);
+        assert_eq!(options.included_columns, ["payload"]);
+        assert_eq!(
+            options
+                .storage_parameters
+                .get("fillfactor")
+                .map(String::as_str),
+            Some("70")
+        );
+        assert!(original.tables[&table].indexes.is_empty());
+
+        assert!(
+            matches!(
+                conn.execute(
+                    cx,
+                    &format!(
+                        "INSERT INTO {table} VALUES (3,7,NULL,'different included value',NULL)"
+                    ),
+                    &[]
+                )
+                .await,
+                Outcome::Err(_)
+            ),
+            "{d}: NULLS NOT DISTINCT must retain uniqueness"
+        );
+        assert!(
+            matches!(
+                conn.execute(
+                    cx,
+                    &format!(
+                        "INSERT INTO {table} VALUES (3,7,'Alpha','different included value',NULL)"
+                    ),
+                    &[]
+                )
+                .await,
+                Outcome::Err(_)
+            ),
+            "{d}: INCLUDE is not part of the unique key"
+        );
+        for sql in [
+            "BEGIN".to_owned(),
+            format!(
+                "INSERT INTO {table} VALUES
+                (10,7,'deferred','one',NULL), (11,7,'deferred','two',NULL)"
+            ),
+            format!("DELETE FROM {table} WHERE id=11"),
+            "COMMIT".to_owned(),
+            format!("DELETE FROM {table} WHERE id=10"),
+        ] {
+            expect_outcome(
+                conn.execute(cx, &sql, &[]).await,
+                &format!("{d}: deferred constraint: {sql}"),
+            );
+        }
+
+        // CREATE TABLE must retain native attributes as well as ADD CONSTRAINT.
+        let copy_name = format!("{}.{}", q(&namespace), q("copy"));
+        let mut copy = original.tables[&table].clone();
+        copy.name = copy_name.clone();
+        copy.unique_constraints[0].name = Some("copy_tenant_email".into());
+        let ddl = generator_for_dialect(dialect);
+        for sql in ddl.generate(&SchemaOperation::CreateTable(copy.clone())) {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let copied = postgres_index_schema(cx, conn, &copy_name, d).await;
+        assert_eq!(
+            copied.tables[&copy_name].unique_constraints[0].postgres,
+            unique.postgres
+        );
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE {copy_name}"), &[])
+                .await,
+            d,
+        );
+
+        let mut removed = original.clone();
+        removed
+            .tables
+            .get_mut(&table)
+            .unwrap()
+            .unique_constraints
+            .clear();
+        let removal = schema_diff(&original, &removed);
+        assert!(matches!(
+            removal.operations.as_slice(),
+            [SchemaOperation::DropUnique { .. }]
+        ));
+        let mut migration =
+            Migration::from_operations(&removal.operations, &*ddl, "remove native UNIQUE");
+        migration.id = "0001_native_unique_removal".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {table} VALUES (3,7,NULL,'temporarily allowed',NULL)"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        expect_outcome(
+            conn.execute(cx, &format!("DELETE FROM {table} WHERE id=3"), &[])
+                .await,
+            d,
+        );
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored = postgres_index_schema(cx, conn, &table, d).await;
+        assert!(
+            schema_diff(&restored, &original).is_empty(),
+            "{d}: complete UNIQUE rollback"
+        );
+
+        let mut desired = original.clone();
+        let options = desired.tables.get_mut(&table).unwrap().unique_constraints[0]
+            .postgres
+            .as_mut()
+            .unwrap();
+        options.nulls_not_distinct = false;
+        options.included_columns.push("note".into());
+        options.deferrable = false;
+        options.initially_deferred = false;
+        options
+            .storage_parameters
+            .insert("fillfactor".into(), "80".into());
+        let difference = schema_diff(&restored, &desired);
+        assert!(matches!(
+            difference.operations.as_slice(),
+            [
+                SchemaOperation::DropUnique { .. },
+                SchemaOperation::AddUnique { .. }
+            ]
+        ));
+        let mut migration =
+            Migration::from_operations(&difference.operations, &*ddl, "replace native UNIQUE");
+        migration.id = "0002_native_unique_replacement".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        let changed = postgres_index_schema(cx, conn, &table, d).await;
+        assert!(
+            schema_diff(&changed, &desired).is_empty(),
+            "{d}: UNIQUE replacement fixpoint"
+        );
+        expect_outcome(conn.execute(cx, &format!(
+            "INSERT INTO {table} VALUES (3,7,NULL,'null one',NULL),(4,7,NULL,'null two',NULL)"
+        ), &[]).await, d);
+        expect_outcome(conn.execute(cx, "BEGIN", &[]).await, d);
+        let immediate = conn.execute(cx, &format!(
+            "INSERT INTO {table} VALUES (10,7,'immediate','one',NULL),(11,7,'immediate','two',NULL)"
+        ), &[]).await;
+        assert!(
+            matches!(immediate, Outcome::Err(_)),
+            "{d}: replacement must check immediately"
+        );
+        expect_outcome(conn.execute(cx, "ROLLBACK", &[]).await, d);
+        expect_outcome(
+            conn.execute(cx, &format!("DELETE FROM {table} WHERE id IN (3,4)"), &[])
+                .await,
+            d,
+        );
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored = postgres_index_schema(cx, conn, &table, d).await;
+        assert!(
+            schema_diff(&restored, &original).is_empty(),
+            "{d}: replacement undo"
+        );
+        assert!(
+            matches!(
+                conn.execute(
+                    cx,
+                    &format!(
+                        "INSERT INTO {table} VALUES (3,7,NULL,'duplicate after rollback',NULL)"
+                    ),
+                    &[]
+                )
+                .await,
+                Outcome::Err(_)
+            ),
+            "{d}: rollback restores null uniqueness"
+        );
+        assert_eq!(count(cx, conn, &table, d).await, 2);
+        for sql in [
+            format!("DROP TABLE {table}"),
+            format!("DROP TABLE {}", q(&history)),
+            format!("DROP SCHEMA {}", q(&namespace)),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+    }
+}
+
+#[test]
+fn postgres_native_unique_constraints_preserve_checking_coverage_and_rollback() {
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() == Dialect::Postgres)
+        .collect();
+    if drivers.is_empty() {
+        eprintln!("sqlmodel-e2e: native UNIQUE scenario requires SQLMODEL_TEST_POSTGRES_URL");
+        return;
+    }
+    run_on_drivers(&Cx::for_testing(), &drivers, &PostgresNativeUniqueLifecycle);
+}
+
 impl Scenario for PostgresNativeIndexLifecycle {
     async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
         let d = driver.name();

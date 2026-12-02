@@ -185,7 +185,7 @@ impl SchemaOperation {
 
     /// The table snapshot this operation carries: the table as it is right
     /// before the operation runs (SQLite recreation needs it).
-    fn table_info_before(&self) -> Option<&TableInfo> {
+    pub(crate) fn table_info_before(&self) -> Option<&TableInfo> {
         match self {
             SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
             | SchemaOperation::ReorderPrimaryKey { table_info, .. }
@@ -1067,9 +1067,13 @@ fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
             table.columns.retain(|c| c.name != *column);
             table.primary_key.retain(|c| c != column);
             table.foreign_keys.retain(|fk| fk.column != *column);
-            table
-                .unique_constraints
-                .retain(|uc| !uc.columns.iter().any(|c| c == column));
+            table.unique_constraints.retain(|uc| {
+                !uc.columns.iter().any(|c| c == column)
+                    && !uc
+                        .postgres
+                        .as_ref()
+                        .is_some_and(|options| options.included_columns.iter().any(|c| c == column))
+            });
             table
                 .indexes
                 .retain(|idx| !idx.columns.iter().any(|c| c == column));
@@ -1116,6 +1120,13 @@ fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
                 for c in &mut uc.columns {
                     if c == from {
                         c.clone_from(to);
+                    }
+                }
+                if let Some(options) = &mut uc.postgres {
+                    for column in &mut options.included_columns {
+                        if column == from {
+                            column.clone_from(to);
+                        }
                     }
                 }
             }
@@ -2464,20 +2475,27 @@ fn diff_unique_constraints(
 ) {
     let table = current_table.name.as_str();
     let current = current_table.unique_constraints.as_slice();
-    // Build sets of column combinations
-    let current_set: HashSet<Vec<&str>> = current
-        .iter()
-        .map(|u| u.columns.iter().map(|s| s.as_str()).collect())
-        .collect();
-    let expected_set: HashSet<Vec<&str>> = expected
-        .iter()
-        .map(|u| u.columns.iter().map(|s| s.as_str()).collect())
-        .collect();
-
-    // Find constraints to add
+    // Match each existing constraint at most once. Native options affect both
+    // enforcement and coverage; changing one requires replacement with a full
+    // snapshot for rollback. Names remain independent so model-generated names
+    // and database-generated names continue to reach the same fixpoint.
+    let mut matched = vec![false; current.len()];
     for constraint in expected {
-        let cols: Vec<&str> = constraint.columns.iter().map(|s| s.as_str()).collect();
-        if !current_set.contains(&cols) {
+        let existing = current.iter().enumerate().position(|(index, candidate)| {
+            !matched[index]
+                && candidate.columns == constraint.columns
+                && candidate
+                    .postgres
+                    .as_ref()
+                    .filter(|options| !options.is_default())
+                    == constraint
+                        .postgres
+                        .as_ref()
+                        .filter(|options| !options.is_default())
+        });
+        if let Some(index) = existing {
+            matched[index] = true;
+        } else {
             diff.add_op(SchemaOperation::AddUnique {
                 table: table.to_string(),
                 constraint: constraint.clone(),
@@ -2486,10 +2504,8 @@ fn diff_unique_constraints(
         }
     }
 
-    // Find constraints to drop
-    for constraint in current {
-        let cols: Vec<&str> = constraint.columns.iter().map(|s| s.as_str()).collect();
-        if !expected_set.contains(&cols) {
+    for (index, constraint) in current.iter().enumerate() {
+        if !matched[index] {
             let name = unique_effective_name(table, constraint);
             diff.add_op(SchemaOperation::DropUnique {
                 table: table.to_string(),
@@ -2723,7 +2739,11 @@ fn table_signature(table: &TableInfo, dialect: Dialect) -> String {
         .map(|u| {
             let mut cols = u.columns.clone();
             cols.sort();
-            cols.join(",")
+            format!(
+                "{}:{:?}",
+                cols.join(","),
+                u.postgres.as_ref().filter(|options| !options.is_default())
+            )
         })
         .collect();
     uniques.sort();
@@ -2943,6 +2963,140 @@ fn normalize_type(sql_type: &str, dialect: Dialect) -> String {
 mod tests {
     use super::*;
     use crate::introspect::ParsedSqlType;
+
+    #[test]
+    fn native_unique_changes_preserve_complete_rollback_and_constraint_multiplicity() {
+        let unique = UniqueConstraintInfo {
+            name: Some("tenant_email".into()),
+            columns: vec!["email".into()],
+            postgres: Some(crate::PostgresUniqueInfo {
+                nulls_not_distinct: true,
+                included_columns: vec!["payload".into()],
+                deferrable: true,
+                initially_deferred: true,
+                storage_parameters: [("fillfactor".into(), "70".into())].into(),
+            }),
+            sqlite_key_collations: vec![],
+        };
+        let mut table = make_table(
+            "accounts",
+            vec![
+                make_column("email", "TEXT", true),
+                make_column("payload", "TEXT", true),
+            ],
+        );
+        table.unique_constraints.push(unique);
+        let mut current = DatabaseSchema::new(Dialect::Postgres);
+        current.tables.insert(table.name.clone(), table);
+        let ddl = crate::generator_for_dialect(Dialect::Postgres);
+        for change in 0..4 {
+            let mut desired = current.clone();
+            let options = desired
+                .tables
+                .get_mut("accounts")
+                .unwrap()
+                .unique_constraints[0]
+                .postgres
+                .as_mut()
+                .unwrap();
+            match change {
+                0 => options.nulls_not_distinct = false,
+                1 => options.included_columns.clear(),
+                2 => {
+                    options.deferrable = false;
+                    options.initially_deferred = false;
+                }
+                _ => {
+                    options
+                        .storage_parameters
+                        .insert("fillfactor".into(), "80".into());
+                }
+            }
+            let operations = schema_diff(&current, &desired).operations;
+            assert!(matches!(
+                operations.as_slice(),
+                [
+                    SchemaOperation::DropUnique { .. },
+                    SchemaOperation::AddUnique { .. }
+                ]
+            ));
+            let down = ddl.generate_rollback(&operations).join("\n");
+            assert!(down.contains("NULLS NOT DISTINCT"));
+            assert!(down.contains("INCLUDE"));
+            assert!(down.contains("INITIALLY DEFERRED"));
+            assert!(down.contains("E'70'"));
+            let mut applied = current.clone();
+            for operation in &operations {
+                apply_op_to_table_info(applied.tables.get_mut("accounts").unwrap(), operation);
+            }
+            assert!(schema_diff(&applied, &desired).is_empty());
+            for operation in operations.iter().rev() {
+                apply_op_to_table_info(
+                    applied.tables.get_mut("accounts").unwrap(),
+                    &operation.inverse().unwrap(),
+                );
+            }
+            assert!(schema_diff(&applied, &current).is_empty());
+        }
+        let mut ordinary = current.clone();
+        ordinary
+            .tables
+            .get_mut("accounts")
+            .unwrap()
+            .unique_constraints[0]
+            .postgres = None;
+        let mut defaults = ordinary.clone();
+        defaults
+            .tables
+            .get_mut("accounts")
+            .unwrap()
+            .unique_constraints[0]
+            .postgres = Some(crate::PostgresUniqueInfo::default());
+        assert!(schema_diff(&ordinary, &defaults).is_empty());
+        let mut duplicate = current.clone();
+        let constraints = &mut duplicate
+            .tables
+            .get_mut("accounts")
+            .unwrap()
+            .unique_constraints;
+        let mut second = constraints[0].clone();
+        second.name = Some("second_independent_unique".into());
+        constraints.push(second);
+        assert_eq!(schema_diff(&current, &duplicate).operations.len(), 1);
+        assert_eq!(schema_diff(&duplicate, &current).operations.len(), 1);
+
+        let mut renamed = current.tables["accounts"].clone();
+        apply_op_to_table_info(
+            &mut renamed,
+            &SchemaOperation::RenameColumn {
+                table: "accounts".into(),
+                from: "payload".into(),
+                to: "body".into(),
+            },
+        );
+        assert_eq!(
+            renamed.unique_constraints[0]
+                .postgres
+                .as_ref()
+                .unwrap()
+                .included_columns,
+            ["body"]
+        );
+        // PostgreSQL drops the backing constraint even when only an INCLUDE
+        // column is removed, as it does for a unique key column.
+        for column in ["email", "payload"] {
+            let mut dropped = current.tables["accounts"].clone();
+            apply_op_to_table_info(
+                &mut dropped,
+                &SchemaOperation::DropColumn {
+                    table: "accounts".into(),
+                    column: column.into(),
+                    table_info: None,
+                },
+            );
+            assert!(dropped.unique_constraints.is_empty());
+        }
+    }
 
     fn make_column(name: &str, sql_type: &str, nullable: bool) -> ColumnInfo {
         ColumnInfo {
@@ -3215,6 +3369,7 @@ mod tests {
                 .push(UniqueConstraintInfo {
                     name: Some(reserved.clone()),
                     columns: vec!["qty".into()],
+                    postgres: None,
                     sqlite_key_collations: vec![],
                 });
             let mut expected = current.clone();
@@ -5110,6 +5265,7 @@ mod tests {
         expected_table
             .unique_constraints
             .push(UniqueConstraintInfo {
+                postgres: None,
                 sqlite_key_collations: Vec::new(),
                 name: Some("uk_heroes_name".to_string()),
                 columns: vec!["name".to_string()],

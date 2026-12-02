@@ -28,6 +28,8 @@ pub(crate) const UNSUPPORTED_TABLE_IDENTITY: &str =
     "SELECT __sqlmodel_unsupported_table_identity__()";
 pub(crate) const UNSUPPORTED_INDEX_DEFINITION: &str =
     "SELECT __sqlmodel_unsupported_index_definition__()";
+pub(crate) const UNSUPPORTED_UNIQUE_DEFINITION: &str =
+    "SELECT __sqlmodel_unsupported_unique_definition__()";
 
 pub(crate) const UNSUPPORTED_SQLITE_GENERATED_KEY: &str =
     "SELECT __sqlmodel_unsupported_sqlite_generated_key__()";
@@ -55,6 +57,17 @@ pub trait DdlGenerator {
 
     /// Generate DDL statements for multiple operations.
     fn generate_all(&self, ops: &[SchemaOperation]) -> Vec<String> {
+        let dialect = match self.dialect() {
+            "postgres" => Dialect::Postgres,
+            "mysql" => Dialect::Mysql,
+            _ => Dialect::Sqlite,
+        };
+        if ops
+            .iter()
+            .any(|op| !unique_operation_is_supported(op, dialect))
+        {
+            return vec![UNSUPPORTED_UNIQUE_DEFINITION.to_owned()];
+        }
         // MySQL commits each ALTER independently. Keep a checked column
         // change in one statement, including constraint removal/restoration,
         // so invalid existing data cannot leave the old validation removed.
@@ -71,6 +84,7 @@ pub trait DdlGenerator {
                         | UNSUPPORTED_CHECK_CONSTRAINTS
                         | UNSUPPORTED_TABLE_IDENTITY
                         | UNSUPPORTED_INDEX_DEFINITION
+                        | UNSUPPORTED_UNIQUE_DEFINITION
                         | UNSUPPORTED_PK_REORDER
                         | UNSUPPORTED_SQLITE_GENERATED_KEY
                         | UNSUPPORTED_MYSQL_COLUMN
@@ -696,16 +710,71 @@ fn format_key_columns(
 /// Format a unique constraint clause.
 fn format_unique_constraint(unique: &UniqueConstraintInfo, dialect: Dialect) -> String {
     let cols = format_key_columns(&unique.columns, &unique.sqlite_key_collations, dialect);
-
-    if let Some(ref name) = unique.name {
-        format!(
-            "CONSTRAINT {} UNIQUE ({})",
-            quote_identifier(name, dialect),
-            cols
-        )
-    } else {
-        format!("UNIQUE ({})", cols)
+    let mut clause = unique.name.as_ref().map_or_else(String::new, |name| {
+        format!("CONSTRAINT {} ", quote_identifier(name, dialect))
+    });
+    clause.push_str("UNIQUE");
+    if dialect == Dialect::Postgres
+        && unique
+            .postgres
+            .as_ref()
+            .is_some_and(|options| options.nulls_not_distinct)
+    {
+        clause.push_str(" NULLS NOT DISTINCT");
     }
+    clause.push_str(&format!(" ({cols})"));
+    if dialect == Dialect::Postgres
+        && let Some(options) = &unique.postgres
+    {
+        if !options.included_columns.is_empty() {
+            let included = format_key_columns(&options.included_columns, &[], dialect);
+            clause.push_str(&format!(" INCLUDE ({included})"));
+        }
+        if !options.storage_parameters.is_empty() {
+            let parameters = options
+                .storage_parameters
+                .iter()
+                .map(|(name, value)| {
+                    let value = value.replace('\\', "\\\\").replace('\'', "''");
+                    format!("{} = E'{value}'", quote_identifier(name, dialect))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            clause.push_str(&format!(" WITH ({parameters})"));
+        }
+        if options.deferrable {
+            clause.push_str(" DEFERRABLE");
+            if options.initially_deferred {
+                clause.push_str(" INITIALLY DEFERRED");
+            }
+        }
+    }
+    clause
+}
+
+fn unique_is_supported(unique: &UniqueConstraintInfo, dialect: Dialect) -> bool {
+    unique.postgres.as_ref().is_none_or(|options| {
+        options.valid_for_columns(&unique.columns)
+            && (dialect == Dialect::Postgres || options.is_default())
+    })
+}
+
+fn unique_operation_is_supported(op: &SchemaOperation, dialect: Dialect) -> bool {
+    if let SchemaOperation::AddUnique { constraint, .. } = op
+        && !unique_is_supported(constraint, dialect)
+    {
+        return false;
+    }
+    let table = match op {
+        SchemaOperation::CreateTable(table) => Some(table),
+        _ => op.table_info_before(),
+    };
+    table.is_none_or(|table| {
+        table
+            .unique_constraints
+            .iter()
+            .all(|unique| unique_is_supported(unique, dialect))
+    })
 }
 
 /// Generate CREATE TABLE SQL with configurable `IF NOT EXISTS`.
@@ -717,6 +786,13 @@ fn generate_create_table_with_if_not_exists(
     dialect: Dialect,
     if_not_exists: bool,
 ) -> String {
+    if table
+        .unique_constraints
+        .iter()
+        .any(|unique| !unique_is_supported(unique, dialect))
+    {
+        return UNSUPPORTED_UNIQUE_DEFINITION.to_owned();
+    }
     tracing::debug!(
         dialect = %match dialect {
             Dialect::Sqlite => "sqlite",
@@ -895,11 +971,13 @@ fn generate_rename_column(table: &str, from: &str, to: &str, dialect: Dialect) -
 
 /// Refuse a complete operation before exposing any partial CREATE/rebuild SQL.
 fn preflight_index_statements(statements: Vec<String>) -> Vec<String> {
-    if statements
-        .iter()
-        .any(|sql| sql == UNSUPPORTED_INDEX_DEFINITION)
-    {
-        vec![UNSUPPORTED_INDEX_DEFINITION.to_owned()]
+    if let Some(refusal) = statements.iter().find(|sql| {
+        matches!(
+            sql.as_str(),
+            UNSUPPORTED_INDEX_DEFINITION | UNSUPPORTED_UNIQUE_DEFINITION
+        )
+    }) {
+        vec![refusal.clone()]
     } else {
         statements
     }
@@ -1021,6 +1099,63 @@ mod tests {
     use super::*;
     use crate::introspect::ParsedSqlType;
 
+    #[test]
+    fn postgres_unique_ddl_retains_native_semantics_and_refuses_other_dialects() {
+        let unique = UniqueConstraintInfo {
+            name: Some("tenant_email".into()),
+            columns: vec!["tenant".into(), "Email".into()],
+            postgres: Some(crate::PostgresUniqueInfo {
+                nulls_not_distinct: true,
+                included_columns: vec!["pay\"load".into()],
+                deferrable: true,
+                initially_deferred: true,
+                storage_parameters: [("fillfactor".into(), "70".into())].into(),
+            }),
+            sqlite_key_collations: vec![],
+        };
+        let body = r#"CONSTRAINT "tenant_email" UNIQUE NULLS NOT DISTINCT ("tenant", "Email") INCLUDE ("pay""load") WITH ("fillfactor" = E'70') DEFERRABLE INITIALLY DEFERRED"#;
+        let add = SchemaOperation::AddUnique {
+            table: "tenant.accounts".into(),
+            constraint: unique.clone(),
+            table_info: None,
+        };
+        assert_eq!(
+            generator_for_dialect(Dialect::Postgres).generate(&add),
+            [format!("ALTER TABLE \"tenant\".\"accounts\" ADD {body}")]
+        );
+        let mut table = make_table(
+            "tenant.accounts",
+            vec![
+                make_column("tenant", "INTEGER", false),
+                make_column("Email", "TEXT", true),
+                make_column("pay\"load", "TEXT", true),
+            ],
+            vec![],
+        );
+        table.unique_constraints.push(unique.clone());
+        let create = SchemaOperation::CreateTable(table);
+        assert!(generator_for_dialect(Dialect::Postgres).generate(&create)[0].contains(body));
+        for dialect in [Dialect::Mysql, Dialect::Sqlite] {
+            let ddl = generator_for_dialect(dialect);
+            assert_eq!(ddl.generate(&add), [UNSUPPORTED_UNIQUE_DEFINITION]);
+            assert_eq!(ddl.generate(&create), [UNSUPPORTED_UNIQUE_DEFINITION]);
+            assert_eq!(
+                ddl.generate_all(&[SchemaOperation::DropTable("keep".into()), add.clone()]),
+                [UNSUPPORTED_UNIQUE_DEFINITION]
+            );
+        }
+        let mut invalid = unique;
+        invalid.postgres.as_mut().unwrap().deferrable = false;
+        assert_eq!(
+            generator_for_dialect(Dialect::Postgres).generate(&SchemaOperation::AddUnique {
+                table: "accounts".into(),
+                constraint: invalid,
+                table_info: None,
+            }),
+            [UNSUPPORTED_UNIQUE_DEFINITION]
+        );
+    }
+
     fn make_column(name: &str, sql_type: &str, nullable: bool) -> ColumnInfo {
         ColumnInfo {
             name: name.to_string(),
@@ -1101,6 +1236,7 @@ mod tests {
             collision.unique_constraints.push(UniqueConstraintInfo {
                 name: Some("floor".into()),
                 columns: vec!["qty".into()],
+                postgres: None,
                 sqlite_key_collations: vec![],
             });
             let op = SchemaOperation::AlterCheckConstraints {

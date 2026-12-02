@@ -133,6 +133,7 @@ pub fn table_schema_from_fields(
         // Extract unique constraint if present (and not part of PK)
         if field.unique && !field.primary_key {
             unique_constraints.push(UniqueConstraintInfo {
+                postgres: None,
                 sqlite_key_collations: Vec::new(),
                 name: Some(format!("uk_{}_{}", table_name, field.column_name)),
                 columns: vec![field.column_name.to_string()],

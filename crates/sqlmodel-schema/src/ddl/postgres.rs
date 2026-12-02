@@ -52,6 +52,9 @@ impl DdlGenerator for PostgresDdlGenerator {
 
     fn generate(&self, op: &SchemaOperation) -> Vec<String> {
         tracing::debug!(dialect = "postgres", op = ?op, "Generating DDL");
+        if !super::unique_operation_is_supported(op, Dialect::Postgres) {
+            return vec![super::UNSUPPORTED_UNIQUE_DEFINITION.to_owned()];
+        }
 
         let statements = match op {
             SchemaOperation::AlterCheckConstraints {
@@ -228,20 +231,14 @@ impl DdlGenerator for PostgresDdlGenerator {
             SchemaOperation::AddUnique {
                 table, constraint, ..
             } => {
-                let cols: Vec<String> = constraint
-                    .columns
-                    .iter()
-                    .map(|c| quote_identifier(c, Dialect::Postgres))
-                    .collect();
-                let name = constraint
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("uk_{}_{}", table, constraint.columns.join("_")));
+                let mut named = constraint.clone();
+                named.name.get_or_insert_with(|| {
+                    format!("uk_{}_{}", table, constraint.columns.join("_"))
+                });
                 vec![format!(
-                    "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({})",
+                    "ALTER TABLE {} ADD {}",
                     quote_table_reference(table, Dialect::Postgres),
-                    quote_identifier(&name, Dialect::Postgres),
-                    cols.join(", ")
+                    super::format_unique_constraint(&named, Dialect::Postgres)
                 )]
             }
             SchemaOperation::DropUnique { table, name, .. } => {
@@ -669,6 +666,7 @@ mod tests {
         let op = SchemaOperation::AddUnique {
             table: "heroes".to_string(),
             constraint: UniqueConstraintInfo {
+                postgres: None,
                 sqlite_key_collations: Vec::new(),
                 name: Some("uk_heroes_name".to_string()),
                 columns: vec!["name".to_string()],
