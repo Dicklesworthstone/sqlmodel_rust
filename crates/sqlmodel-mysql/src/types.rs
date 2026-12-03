@@ -13,7 +13,9 @@
 
 #![allow(clippy::cast_possible_truncation)]
 
-use sqlmodel_core::Value;
+use sqlmodel_core::{Row, Value};
+
+use crate::protocol::PacketReader;
 
 /// MySQL field type codes.
 ///
@@ -320,6 +322,52 @@ impl ColumnDef {
 /// Character set number MySQL uses for binary strings (`BINARY`, `VARBINARY`,
 /// `*BLOB`).
 pub const BINARY_CHARSET: u16 = 63;
+
+/// Decode only complete text rows. A wire error must not fabricate SQL NULLs
+/// that could subsequently overwrite tracked model fields during refresh.
+pub(crate) fn decode_text_row(data: &[u8], columns: &[ColumnDef]) -> Result<Row, &'static str> {
+    let mut values = Vec::with_capacity(columns.len());
+    PacketReader::new(data).read_text_row(columns.len(), |index, data| {
+        let column = &columns[index];
+        values.push(data.map_or(Value::Null, |data| {
+            decode_text_value(
+                column.column_type,
+                data,
+                column.is_unsigned(),
+                column.charset,
+            )
+        }));
+    })?;
+    Ok(Row::new(
+        columns.iter().map(|column| column.name.clone()).collect(),
+        values,
+    ))
+}
+
+/// Validate binary framing before each value conversion. In particular,
+/// length prefixes cannot overflow or consume bytes belonging to another row.
+pub(crate) fn decode_binary_row(data: &[u8], columns: &[ColumnDef]) -> Result<Row, &'static str> {
+    let mut values = Vec::with_capacity(columns.len());
+    PacketReader::new(data).read_binary_row(
+        columns.iter().map(|column| column.column_type),
+        |index, data| {
+            let column = &columns[index];
+            values.push(data.map_or(Value::Null, |data| {
+                decode_binary_value_with_len(
+                    data,
+                    column.column_type,
+                    column.is_unsigned(),
+                    column.charset,
+                )
+                .0
+            }));
+        },
+    )?;
+    Ok(Row::new(
+        columns.iter().map(|column| column.name.clone()).collect(),
+        values,
+    ))
+}
 
 /// TEXT and BLOB travel on the same wire types (`MYSQL_TYPE_BLOB` and friends),
 /// as do CHAR/VARCHAR and BINARY/VARBINARY; only the column's character set
@@ -1507,6 +1555,79 @@ mod tests {
 
     /// `utf8mb4_0900_ai_ci`, the MySQL 8 default collation.
     const UTF8MB4: u16 = 255;
+
+    fn row_column(name: &str, column_type: FieldType, charset: u16, flags: u16) -> ColumnDef {
+        ColumnDef {
+            catalog: "def".into(),
+            schema: String::new(),
+            table: String::new(),
+            org_table: String::new(),
+            name: name.into(),
+            org_name: name.into(),
+            charset,
+            column_length: 0,
+            column_type,
+            flags,
+            decimals: 0,
+        }
+    }
+
+    #[test]
+    fn complete_rows_preserve_unsigned_text_binary_empty_and_zero_time_values() {
+        let columns = [
+            row_column("id", FieldType::LongLong, BINARY_CHARSET, column_flags::UNSIGNED),
+            row_column("text", FieldType::Blob, UTF8MB4, 0),
+            row_column("bytes", FieldType::Blob, BINARY_CHARSET, 0),
+            row_column("time", FieldType::Time, BINARY_CHARSET, 0),
+        ];
+        let mut text = vec![20];
+        text.extend_from_slice(b"18446744073709551615");
+        text.extend_from_slice(&[0, 3, 0xfb, 0xff, 0, 8]);
+        text.extend_from_slice(b"00:00:00");
+        let mut binary = vec![0, 0];
+        binary.extend_from_slice(&u64::MAX.to_le_bytes());
+        binary.extend_from_slice(&[0, 3, 0xfb, 0xff, 0, 0]);
+        for row in [
+            decode_text_row(&text, &columns).unwrap(),
+            decode_binary_row(&binary, &columns).unwrap(),
+        ] {
+            assert_eq!(
+                row.get_by_name("id"),
+                Some(&Value::Decimal("18446744073709551615".into()))
+            );
+            assert_eq!(row.get_by_name("text"), Some(&Value::Text(String::new())));
+            assert_eq!(row.get_by_name("bytes"), Some(&Value::Bytes(vec![0xfb, 0xff, 0])));
+            assert_eq!(row.get_by_name("time"), Some(&Value::Text("00:00:00".into())));
+        }
+    }
+
+    #[test]
+    fn row_decoders_reject_incomplete_fields_without_inventing_nulls() {
+        let columns = [
+            row_column("v", FieldType::Long, BINARY_CHARSET, 0),
+            row_column("w", FieldType::VarString, UTF8MB4, 0),
+        ];
+        assert!(decode_text_row(&[1, b'7'], &columns).is_err());
+        assert!(decode_text_row(&[1, b'7', 3, b'x'], &columns).is_err());
+        assert!(decode_text_row(&[1, b'7', 0, 0], &columns).is_err());
+        assert!(decode_binary_row(&[0], &columns).is_err());
+        assert!(decode_binary_row(&[0, 0, 7, 0, 0, 0], &columns).is_err());
+        assert!(decode_binary_row(&[0, 0, 7, 0, 0, 0, 3, b'x'], &columns).is_err());
+        assert!(decode_binary_row(&[0, 0, 7, 0, 0, 0, 0xfb], &columns).is_err());
+        assert!(decode_binary_row(&[0, 0, 7, 0, 0, 0, 0, 0], &columns).is_err());
+
+        for row in [
+            decode_text_row(&[0xfb, 0], &columns).unwrap(),
+            decode_binary_row(&[0, 0x04, 0], &columns).unwrap(),
+        ] {
+            assert_eq!(row.get_by_name("v"), Some(&Value::Null));
+            assert_eq!(row.get_by_name("w"), Some(&Value::Text(String::new())));
+        }
+        // Value conversion has separate semantics from framing. Preserve a
+        // complete but nonnumeric text value rather than calling it a bad packet.
+        let row = decode_text_row(&[1, b'x', 0], &columns).unwrap();
+        assert_eq!(row.get_by_name("v"), Some(&Value::Text("x".into())));
+    }
 
     /// Unsigned columns above the signed range must not come back negative,
     /// in either protocol (found 2026-09 by the binary-protocol integration

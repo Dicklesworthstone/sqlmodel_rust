@@ -39,7 +39,7 @@ use crate::protocol::{
     capabilities, charset, parse_result_terminator, prepared, query_error,
 };
 use crate::types::{
-    ColumnDef, FieldType, decode_binary_value_with_len, decode_text_value, interpolate_params,
+    ColumnDef, FieldType, decode_binary_row, decode_text_row, interpolate_params,
 };
 
 /// Async MySQL connection.
@@ -1780,8 +1780,8 @@ impl MySqlAsyncConnection {
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-            if payload.first() == Some(&0xFE) {
-                // EOF packet - continue to rows
+            if payload.len() != 5 || parse_result_terminator(&payload).is_none() {
+                return Outcome::Err(protocol_error("Invalid MySQL column-definition EOF"));
             }
         }
 
@@ -1818,8 +1818,10 @@ impl MySqlAsyncConnection {
                     return Outcome::Err(query_error(&err));
                 }
                 RowPacket::Row => {
-                    let row = self.parse_text_row(&payload, &columns);
-                    rows.push(row);
+                    match decode_text_row(&payload, &columns) {
+                        Ok(row) => rows.push(row),
+                        Err(message) => return Outcome::Err(protocol_error(message)),
+                    }
                 }
             }
         }
@@ -1890,28 +1892,6 @@ impl MySqlAsyncConnection {
             flags,
             decimals,
         })
-    }
-
-    /// Parse a text protocol row.
-    fn parse_text_row(&self, data: &[u8], columns: &[ColumnDef]) -> Row {
-        let mut reader = PacketReader::new(data);
-        let mut values = Vec::with_capacity(columns.len());
-
-        for col in columns {
-            if reader.peek() == Some(0xFB) {
-                reader.skip(1);
-                values.push(Value::Null);
-            } else if let Some(data) = reader.read_lenenc_bytes() {
-                let is_unsigned = col.is_unsigned();
-                let value = decode_text_value(col.column_type, &data, is_unsigned, col.charset);
-                values.push(value);
-            } else {
-                values.push(Value::Null);
-            }
-        }
-
-        let column_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-        Row::new(column_names, values)
     }
 
     /// Execute a statement asynchronously and return affected rows.
@@ -2275,8 +2255,8 @@ impl MySqlAsyncConnection {
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-            if payload.first() == Some(&0xFE) {
-                // EOF packet - continue to rows
+            if payload.len() != 5 || parse_result_terminator(&payload).is_none() {
+                return Outcome::Err(protocol_error("Invalid MySQL column-definition EOF"));
             }
         }
 
@@ -2313,8 +2293,10 @@ impl MySqlAsyncConnection {
                     return Outcome::Err(query_error(&err));
                 }
                 RowPacket::Row => {
-                    let row = self.parse_binary_row(&payload, &result_columns);
-                    rows.push(row);
+                    match decode_binary_row(&payload, &result_columns) {
+                        Ok(row) => rows.push(row),
+                        Err(message) => return Outcome::Err(protocol_error(message)),
+                    }
                 }
             }
         }
@@ -2327,58 +2309,6 @@ impl MySqlAsyncConnection {
             };
 
         Outcome::Ok(rows)
-    }
-
-    /// Parse a binary protocol row.
-    fn parse_binary_row(&self, data: &[u8], columns: &[ColumnDef]) -> Row {
-        // Binary row format:
-        // - 0x00 header (1 byte)
-        // - NULL bitmap ((column_count + 7 + 2) / 8 bytes)
-        // - Column values (only non-NULL)
-
-        let mut values = Vec::with_capacity(columns.len());
-        let mut column_names = Vec::with_capacity(columns.len());
-
-        if data.is_empty() {
-            return Row::new(column_names, values);
-        }
-
-        // Skip header byte (0x00)
-        let mut pos = 1;
-
-        // NULL bitmap: (column_count + 7 + 2) / 8 bytes
-        // The +2 offset is for the reserved bits at the beginning
-        let null_bitmap_len = (columns.len() + 7 + 2) / 8;
-        if pos + null_bitmap_len > data.len() {
-            return Row::new(column_names, values);
-        }
-        let null_bitmap = &data[pos..pos + null_bitmap_len];
-        pos += null_bitmap_len;
-
-        // Parse column values
-        for (i, col) in columns.iter().enumerate() {
-            column_names.push(col.name.clone());
-
-            // Check NULL bitmap (bit position is i + 2 due to offset)
-            let bit_pos = i + 2;
-            let is_null = (null_bitmap[bit_pos / 8] & (1 << (bit_pos % 8))) != 0;
-
-            if is_null {
-                values.push(Value::Null);
-            } else {
-                let is_unsigned = col.flags & 0x20 != 0; // UNSIGNED_FLAG
-                let (value, consumed) = decode_binary_value_with_len(
-                    &data[pos..],
-                    col.column_type,
-                    is_unsigned,
-                    col.charset,
-                );
-                values.push(value);
-                pos += consumed;
-            }
-        }
-
-        Row::new(column_names, values)
     }
 
     /// Write a pre-built packet (with header already included).
@@ -5619,6 +5549,126 @@ mod tests {
                 });
                 server.finish();
             }
+        }
+    }
+
+    #[test]
+    fn malformed_text_and_binary_rows_quarantine_owned_connections() {
+        for binary in [false, true] {
+            let malformed_rows = if binary {
+                vec![
+                    vec![0],
+                    vec![1, 0, 7, 0, 0, 0],
+                    vec![0, 0, 7],
+                    vec![0, 0, 7, 0, 0, 0, 99],
+                ]
+            } else {
+                vec![vec![3, b'7'], vec![0xfc, 1], vec![1, b'7', 0]]
+            };
+            for row in malformed_rows {
+                let command = if binary { "EXECUTE" } else { "SELECT broken" };
+                let [low, high] = ACTIVE_STATUS.to_le_bytes();
+                let server = ScriptServer::start(vec![
+                    ScriptStep::ok("BEGIN", ACTIVE_STATUS),
+                    ScriptStep {
+                        command,
+                        reply: ScriptReply::Packets(vec![
+                            vec![1],
+                            column_payload(),
+                            vec![0xfe, 0, 0, low, high],
+                            row,
+                        ]),
+                    },
+                ]);
+                run(async {
+                    let cx = Cx::for_testing();
+                    let conn = server.connect().await;
+                    if binary {
+                        seed_prepared(&conn, &cx, "SELECT ?").await;
+                    }
+                    let tx = ok(conn.begin(&cx).await);
+                    let outcome = if binary {
+                        tx.query(&cx, "SELECT ?", &[Value::Int(1)]).await
+                    } else {
+                        tx.query(&cx, "SELECT broken", &[]).await
+                    };
+                    assert!(matches!(outcome, Outcome::Err(Error::Protocol(_))));
+                    drop(tx);
+                    assert_closed(&conn).await;
+                });
+                server.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_column_eof_does_not_consume_a_row_as_metadata() {
+        for binary in [false, true] {
+            for eof in [vec![0xfe], vec![0, 0, 0, 2, 0], vec![1, b'7']] {
+                let command = if binary { "EXECUTE" } else { "SELECT broken" };
+                let server = ScriptServer::start(vec![ScriptStep {
+                    command,
+                    reply: ScriptReply::Packets(vec![vec![1], column_payload(), eof]),
+                }]);
+                run(async {
+                    let cx = Cx::for_testing();
+                    let mut conn = server.connect_raw().await;
+                    let outcome = if binary {
+                        seed_raw_prepared(&mut conn, "SELECT ?");
+                        let stmt = conn.statement_cache["SELECT ?"].clone();
+                        conn.query_prepared_async(&cx, &stmt, &[Value::Int(1)]).await
+                    } else {
+                        conn.query_async(&cx, "SELECT broken", &[]).await
+                    };
+                    assert!(matches!(outcome, Outcome::Err(Error::Protocol(_))));
+                    assert_raw_closed(&conn);
+                });
+                server.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn complete_null_and_empty_rows_keep_text_and_prepared_connections_reusable() {
+        for binary in [false, true] {
+            let mut text_column = column_payload();
+            text_column[8] = b'w';
+            text_column[10] = b'w';
+            text_column[12] = 255; // utf8mb4
+            text_column[18] = FieldType::VarString as u8;
+            let [low, high] = IDLE_STATUS.to_le_bytes();
+            let eof = vec![0xfe, 0, 0, low, high];
+            let command = if binary { "EXECUTE" } else { "SELECT complete" };
+            let server = ScriptServer::start(vec![
+                ScriptStep {
+                    command,
+                    reply: ScriptReply::Packets(vec![
+                        vec![2],
+                        column_payload(),
+                        text_column,
+                        eof.clone(),
+                        if binary { vec![0, 4, 0] } else { vec![0xfb, 0] },
+                        eof,
+                    ]),
+                },
+                ScriptStep::ok("PING", IDLE_STATUS),
+            ]);
+            run(async {
+                let cx = Cx::for_testing();
+                let mut conn = server.connect_raw().await;
+                let rows = if binary {
+                    seed_raw_prepared(&mut conn, "SELECT ?");
+                    let stmt = conn.statement_cache["SELECT ?"].clone();
+                    ok(conn.query_prepared_async(&cx, &stmt, &[Value::Int(1)]).await)
+                } else {
+                    ok(conn.query_async(&cx, "SELECT complete", &[]).await)
+                };
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get_by_name("v"), Some(&Value::Null));
+                assert_eq!(rows[0].get_by_name("w"), Some(&Value::Text(String::new())));
+                ok(conn.ping_async(&cx).await);
+            });
+            server.finish();
         }
     }
 

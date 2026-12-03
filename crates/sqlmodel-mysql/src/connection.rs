@@ -22,7 +22,7 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 #[cfg(feature = "console")]
 use std::sync::Arc;
 
@@ -41,7 +41,7 @@ use crate::protocol::{
     Command, MAX_PACKET_SIZE, PacketHeader, PacketReader, PacketType, PacketWriter, RowPacket,
     capabilities, charset, parse_result_terminator, query_error,
 };
-use crate::types::{ColumnDef, FieldType, decode_text_value, interpolate_params};
+use crate::types::{ColumnDef, FieldType, decode_text_row, interpolate_params};
 
 /// Connection state in the MySQL protocol state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -641,6 +641,12 @@ impl MySqlConnection {
                 let result = self.read_result_set_with_timing(&sql, &payload, start);
                 #[cfg(not(feature = "console"))]
                 let result = self.read_result_set(&payload);
+                if matches!(&result, Err(Error::Protocol(_) | Error::Connection(_))) {
+                    // A malformed row can leave unread packets on the socket.
+                    // Close it before another call can consume a stale reply.
+                    self.state = ConnectionState::Closed;
+                    let _ = self.stream.shutdown(Shutdown::Both);
+                }
                 result
             }
         }
@@ -667,8 +673,8 @@ impl MySqlConnection {
         let server_caps = self.server_caps.as_ref().map_or(0, |c| c.capabilities);
         if server_caps & capabilities::CLIENT_DEPRECATE_EOF == 0 {
             let (payload, _) = self.read_packet()?;
-            if payload.first() == Some(&0xFE) {
-                // EOF packet - continue to rows
+            if payload.len() != 5 || parse_result_terminator(&payload).is_none() {
+                return Err(protocol_error("Invalid MySQL column-definition EOF"));
             }
         }
 
@@ -678,15 +684,15 @@ impl MySqlConnection {
             let (payload, _) = self.read_packet()?;
 
             if payload.is_empty() {
-                break;
+                return Err(protocol_error("Empty MySQL result-set response"));
             }
 
             match RowPacket::classify(&payload) {
                 RowPacket::Terminator => {
-                    if let Some((status_flags, warnings)) = parse_result_terminator(&payload) {
-                        self.status_flags = status_flags;
-                        self.warnings = warnings;
-                    }
+                    let (status_flags, warnings) = parse_result_terminator(&payload)
+                        .ok_or_else(|| protocol_error("Invalid MySQL result-set terminator"))?;
+                    self.status_flags = status_flags;
+                    self.warnings = warnings;
                     break;
                 }
                 RowPacket::Error => {
@@ -698,8 +704,7 @@ impl MySqlConnection {
                     return Err(query_error(&err));
                 }
                 RowPacket::Row => {
-                    let row = self.parse_text_row(&payload, &columns);
-                    rows.push(row);
+                    rows.push(decode_text_row(&payload, &columns).map_err(protocol_error)?);
                 }
             }
         }
@@ -743,8 +748,8 @@ impl MySqlConnection {
         let server_caps = self.server_caps.as_ref().map_or(0, |c| c.capabilities);
         if server_caps & capabilities::CLIENT_DEPRECATE_EOF == 0 {
             let (payload, _) = self.read_packet()?;
-            if payload.first() == Some(&0xFE) {
-                // EOF packet - continue to rows
+            if payload.len() != 5 || parse_result_terminator(&payload).is_none() {
+                return Err(protocol_error("Invalid MySQL column-definition EOF"));
             }
         }
 
@@ -754,15 +759,15 @@ impl MySqlConnection {
             let (payload, _) = self.read_packet()?;
 
             if payload.is_empty() {
-                break;
+                return Err(protocol_error("Empty MySQL result-set response"));
             }
 
             match RowPacket::classify(&payload) {
                 RowPacket::Terminator => {
-                    if let Some((status_flags, warnings)) = parse_result_terminator(&payload) {
-                        self.status_flags = status_flags;
-                        self.warnings = warnings;
-                    }
+                    let (status_flags, warnings) = parse_result_terminator(&payload)
+                        .ok_or_else(|| protocol_error("Invalid MySQL result-set terminator"))?;
+                    self.status_flags = status_flags;
+                    self.warnings = warnings;
                     break;
                 }
                 RowPacket::Error => {
@@ -774,8 +779,7 @@ impl MySqlConnection {
                     return Err(query_error(&err));
                 }
                 RowPacket::Row => {
-                    let row = self.parse_text_row(&payload, &columns);
-                    rows.push(row);
+                    rows.push(decode_text_row(&payload, &columns).map_err(protocol_error)?);
                 }
             }
         }
@@ -858,32 +862,6 @@ impl MySqlConnection {
             flags,
             decimals,
         })
-    }
-
-    /// Parse a text protocol row.
-    fn parse_text_row(&self, data: &[u8], columns: &[ColumnDef]) -> Row {
-        let mut reader = PacketReader::new(data);
-        let mut values = Vec::with_capacity(columns.len());
-
-        for col in columns {
-            // In text protocol, each value is a length-encoded string
-            // 0xFB indicates NULL
-            if reader.peek() == Some(0xFB) {
-                reader.skip(1);
-                values.push(Value::Null);
-            } else if let Some(data) = reader.read_lenenc_bytes() {
-                let is_unsigned = col.is_unsigned();
-                let value = decode_text_value(col.column_type, &data, is_unsigned, col.charset);
-                values.push(value);
-            } else {
-                values.push(Value::Null);
-            }
-        }
-
-        // Build column names for the Row
-        let column_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-
-        Row::new(column_names, values)
     }
 
     /// Execute a query and return the first row, if any (synchronous).

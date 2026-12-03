@@ -272,16 +272,22 @@ impl RowPacket {
 }
 
 /// Parse the packet that ends a result set's rows and return its
-/// `(status_flags, warnings)`: an EOF packet when shorter than 9 bytes,
-/// otherwise an OK packet carrying the `0xFE` header.
+/// `(status_flags, warnings)`: a five-byte protocol-4.1 EOF packet or a complete
+/// OK packet carrying the `0xFE` header (at least seven bytes).
 #[must_use]
 pub fn parse_result_terminator(payload: &[u8]) -> Option<(u16, u16)> {
-    if payload.len() < 9 {
+    if payload.first() != Some(&0xFE) {
+        return None;
+    }
+    if payload.len() == 5 {
         let mut reader = PacketReader::new(payload);
         reader
             .parse_eof_packet()
             .map(|eof| (eof.status_flags, eof.warnings))
     } else {
+        if payload.len() < 7 {
+            return None;
+        }
         // OK layout after the 0xFE header: affected rows, last insert id,
         // status, warnings. Parsed here rather than through `parse_ok_packet`,
         // whose optional-marker skip would swallow a zero affected-rows byte.
@@ -433,6 +439,31 @@ mod tests {
             PacketType::LocalInfile
         );
         assert_eq!(PacketType::from_first_byte(0x42, 10), PacketType::Data);
+    }
+
+    #[test]
+    fn result_terminators_require_complete_eof_or_ok_and_preserve_warnings() {
+        for bytes in [
+            vec![],
+            vec![0xfe],
+            vec![0xfe, 0, 0, 2],
+            vec![0xfe, 0, 0, 2, 0, 3],
+            vec![0, 0, 0, 2, 0],
+            vec![0, 0, 0, 2, 0, 3, 0],
+            vec![0xfe, 0xfc, 0, 0, 0, 2, 0],
+        ] {
+            assert_eq!(parse_result_terminator(&bytes), None, "{bytes:?}");
+        }
+        // The minimal seven-byte DEPRECATE_EOF OK is not a five-byte EOF:
+        // its warnings follow the status, after two length-encoded zeros.
+        assert_eq!(
+            parse_result_terminator(&[0xfe, 0, 0, 2, 0, 3, 0]),
+            Some((2, 3))
+        );
+        assert_eq!(
+            parse_result_terminator(&[0xfe, 0, 0, 2, 0, 3, 0, b'x']),
+            Some((2, 3))
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use crate::protocol::{EofPacket, ErrPacket, OkPacket, PacketHeader};
+use crate::types::FieldType;
 
 /// A reader for MySQL protocol data.
 #[derive(Debug)]
@@ -120,14 +121,112 @@ impl<'a> PacketReader<'a> {
 
     /// Read a length-encoded string.
     pub fn read_lenenc_string(&mut self) -> Option<String> {
-        let len = self.read_lenenc_int()? as usize;
+        let len = usize::try_from(self.read_lenenc_int()?).ok()?;
         self.read_string(len)
     }
 
     /// Read a length-encoded byte slice.
     pub fn read_lenenc_bytes(&mut self) -> Option<Vec<u8>> {
-        let len = self.read_lenenc_int()? as usize;
+        let len = usize::try_from(self.read_lenenc_int()?).ok()?;
         self.read_bytes(len).map(|b| b.to_vec())
+    }
+
+    /// Visit every text field, distinguishing SQL NULL from an invalid frame.
+    /// Only a complete row with exactly the advertised column count succeeds.
+    pub(crate) fn read_text_row(
+        &mut self,
+        column_count: usize,
+        mut consume: impl FnMut(usize, Option<&'a [u8]>),
+    ) -> Result<(), &'static str> {
+        if column_count == 0 || column_count > self.remaining() {
+            return Err("Invalid MySQL text row field count");
+        }
+        for index in 0..column_count {
+            let value = if self.peek() == Some(0xFB) {
+                self.skip(1);
+                None
+            } else {
+                let length = self
+                    .read_lenenc_int()
+                    .and_then(|length| usize::try_from(length).ok())
+                    .ok_or("Invalid MySQL text row field length")?;
+                Some(
+                    self.read_bytes(length)
+                        .ok_or("Truncated MySQL text row field")?,
+                )
+            };
+            consume(index, value);
+        }
+        if !self.is_empty() {
+            return Err("Trailing bytes in MySQL text row");
+        }
+        Ok(())
+    }
+
+    /// Visit binary fields with their wire prefixes intact for type decoding.
+    /// NULLs come exclusively from the bitmap; missing bytes are never NULLs.
+    pub(crate) fn read_binary_row(
+        &mut self,
+        types: impl ExactSizeIterator<Item = FieldType>,
+        mut consume: impl FnMut(usize, Option<&'a [u8]>),
+    ) -> Result<(), &'static str> {
+        let column_count = types.len();
+        if column_count == 0 || self.read_u8() != Some(0x00) {
+            return Err("Invalid MySQL binary row header");
+        }
+        let bitmap_length = column_count
+            .checked_add(2)
+            .ok_or("Invalid MySQL binary row field count")?
+            .div_ceil(8);
+        let bitmap = self
+            .read_bytes(bitmap_length)
+            .ok_or("Truncated MySQL binary row NULL bitmap")?;
+        for (index, field_type) in types.enumerate() {
+            let bit = index + 2;
+            let value = if bitmap[bit / 8] & (1 << (bit % 8)) != 0 {
+                None
+            } else {
+                if field_type == FieldType::Null {
+                    return Err("MySQL NULL field missing its binary row NULL bit");
+                }
+                Some(
+                    self.read_binary_field(field_type)
+                        .ok_or("Invalid or truncated MySQL binary row field")?,
+                )
+            };
+            consume(index, value);
+        }
+        if !self.is_empty() {
+            return Err("Trailing bytes in MySQL binary row");
+        }
+        Ok(())
+    }
+
+    fn read_binary_field(&mut self, field_type: FieldType) -> Option<&'a [u8]> {
+        let start = self.pos;
+        let length = match field_type {
+            FieldType::Tiny => 1,
+            FieldType::Short | FieldType::Year => 2,
+            FieldType::Long | FieldType::Int24 | FieldType::Float => 4,
+            FieldType::LongLong | FieldType::Double => 8,
+            FieldType::Date
+            | FieldType::NewDate
+            | FieldType::DateTime
+            | FieldType::Timestamp
+            | FieldType::DateTime2
+            | FieldType::Timestamp2 => match self.read_u8()? {
+                length @ (0 | 4 | 7 | 11) => usize::from(length),
+                _ => return None,
+            },
+            FieldType::Time | FieldType::Time2 => match self.read_u8()? {
+                length @ (0 | 8 | 12) => usize::from(length),
+                _ => return None,
+            },
+            FieldType::Null => return None,
+            _ => usize::try_from(self.read_lenenc_int()?).ok()?,
+        };
+        self.read_bytes(length)?;
+        Some(&self.data[start..self.pos])
     }
 
     /// Read a null-terminated string.
@@ -386,5 +485,190 @@ mod tests {
         let eof = reader.parse_eof_packet().unwrap();
         assert_eq!(eof.warnings, 0);
         assert_eq!(eof.status_flags, 2);
+    }
+
+    #[test]
+    fn text_rows_preserve_null_empty_and_length_encoded_fields() {
+        let bytes = [
+            0xfb, 0, 0xfc, 1, 0, b'x', 0xfd, 2, 0, 0, 0xfb, 0xff, 0xfe, 1, 0, 0, 0, 0, 0, 0,
+            0, b'z',
+        ];
+        let mut fields = Vec::new();
+        PacketReader::new(&bytes)
+            .read_text_row(5, |_, field| fields.push(field.map(<[u8]>::to_vec)))
+            .unwrap();
+        assert_eq!(
+            fields,
+            vec![
+                None,
+                Some(vec![]),
+                Some(b"x".to_vec()),
+                Some(vec![0xfb, 0xff]),
+                Some(b"z".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn text_rows_reject_missing_truncated_overflowing_and_extra_fields() {
+        for bytes in [
+            vec![],
+            vec![1],
+            vec![2, b'x'],
+            vec![0xfc],
+            vec![0xfc, 1],
+            vec![0xfd, 1, 0],
+            vec![0xfe, 1, 0, 0, 0, 0, 0, 0],
+            vec![0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            vec![0xff],
+            vec![0, 0],
+            vec![0xfb, 0],
+        ] {
+            assert!(
+                PacketReader::new(&bytes).read_text_row(1, |_, _| {}).is_err(),
+                "malformed row {bytes:?}"
+            );
+        }
+        assert!(PacketReader::new(&[0]).read_text_row(2, |_, _| {}).is_err());
+        assert!(PacketReader::new(&[]).read_text_row(0, |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn binary_rows_respect_fixed_widths_and_bitmap_boundaries() {
+        let types = [
+            FieldType::Tiny,
+            FieldType::Short,
+            FieldType::Long,
+            FieldType::Int24,
+            FieldType::LongLong,
+            FieldType::Float,
+            FieldType::Double,
+            FieldType::Year,
+        ];
+        let lengths = [1, 2, 4, 4, 8, 4, 8, 2];
+        let mut bytes = vec![0, 0, 0];
+        for length in lengths {
+            bytes.extend(std::iter::repeat_n(0xfb, length));
+        }
+        let mut fields = Vec::new();
+        PacketReader::new(&bytes)
+            .read_binary_row(types.into_iter(), |_, field| {
+                fields.push(field.map(<[u8]>::to_vec));
+            })
+            .unwrap();
+        assert_eq!(fields, lengths.map(|length| Some(vec![0xfb; length])));
+        for length in 0..bytes.len() {
+            assert!(
+                PacketReader::new(&bytes[..length])
+                    .read_binary_row(types.into_iter(), |_, _| {})
+                    .is_err(),
+                "truncated fixed-width row at {length}"
+            );
+        }
+
+        let mut fields = Vec::new();
+        PacketReader::new(&[0, 0x04, 0x04, 7, 8, 9, 10, 11, 12, 13])
+            .read_binary_row([FieldType::Tiny; 9].into_iter(), |_, field| {
+                fields.push(field.map(<[u8]>::to_vec));
+            })
+            .unwrap();
+        assert_eq!(fields.first(), Some(&None));
+        assert_eq!(fields.last(), Some(&None));
+        assert_eq!(&fields[1..8], &(7..=13).map(|v| Some(vec![v])).collect::<Vec<_>>());
+        PacketReader::new(&[0, 0xfc, 0x07])
+            .read_binary_row([FieldType::Null; 9].into_iter(), |_, field| {
+                assert!(field.is_none());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn binary_rows_reject_bad_header_bitmap_and_unmarked_nulls() {
+        for bytes in [vec![], vec![1, 0], vec![0], vec![0, 0], vec![0, 4, 1]] {
+            assert!(
+                PacketReader::new(&bytes)
+                    .read_binary_row([FieldType::Null].into_iter(), |_, _| {})
+                    .is_err(),
+                "malformed row {bytes:?}"
+            );
+        }
+        assert!(
+            PacketReader::new(&[0, 0xfc])
+                .read_binary_row([FieldType::Null; 7].into_iter(), |_, _| {})
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn binary_rows_validate_temporal_lengths_without_reinterpreting_values() {
+        for field_type in [
+            FieldType::Date,
+            FieldType::NewDate,
+            FieldType::DateTime,
+            FieldType::Timestamp,
+            FieldType::DateTime2,
+            FieldType::Timestamp2,
+            FieldType::Time,
+            FieldType::Time2,
+        ] {
+            for length in 0..=13 {
+                let mut bytes = vec![0, 0, length];
+                bytes.extend(std::iter::repeat_n(0, usize::from(length)));
+                let result = PacketReader::new(&bytes)
+                    .read_binary_row([field_type].into_iter(), |_, _| {});
+                let valid = if matches!(field_type, FieldType::Time | FieldType::Time2) {
+                    matches!(length, 0 | 8 | 12)
+                } else {
+                    matches!(length, 0 | 4 | 7 | 11)
+                };
+                assert_eq!(result.is_ok(), valid, "{field_type:?} length {length}");
+                if valid && length > 0 {
+                    assert!(
+                        PacketReader::new(&bytes[..bytes.len() - 1])
+                            .read_binary_row([field_type].into_iter(), |_, _| {})
+                            .is_err()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn binary_rows_keep_string_prefixes_and_reject_text_null_markers_or_overflows() {
+        for prefix in [
+            vec![0],
+            vec![0xfc, 0, 0],
+            vec![0xfd, 0, 0, 0],
+            vec![0xfe, 0, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            let mut bytes = vec![0, 0];
+            bytes.extend_from_slice(&prefix);
+            let mut fields = Vec::new();
+            PacketReader::new(&bytes)
+                .read_binary_row([FieldType::VarString].into_iter(), |_, field| {
+                    fields.push(field.map(<[u8]>::to_vec));
+                })
+                .unwrap();
+            assert_eq!(fields, vec![Some(prefix)]);
+        }
+        for field in [
+            vec![],
+            vec![0xfb],
+            vec![0xff],
+            vec![3, b'x'],
+            vec![0xfc, 0],
+            vec![0xfd, 0, 0],
+            vec![0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            vec![0, 0],
+        ] {
+            let mut bytes = vec![0, 0];
+            bytes.extend_from_slice(&field);
+            assert!(
+                PacketReader::new(&bytes)
+                    .read_binary_row([FieldType::Blob].into_iter(), |_, _| {})
+                    .is_err(),
+                "malformed binary string {field:?}"
+            );
+        }
     }
 }
