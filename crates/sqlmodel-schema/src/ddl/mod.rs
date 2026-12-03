@@ -32,6 +32,8 @@ pub(crate) const UNSUPPORTED_UNIQUE_DEFINITION: &str =
     "SELECT __sqlmodel_unsupported_unique_definition__()";
 pub(crate) const UNSUPPORTED_FK_DEFERRABILITY: &str =
     "SELECT __sqlmodel_unsupported_foreign_key_deferrability__()";
+pub(crate) const UNSUPPORTED_INHERITED_FK_DEFERRABILITY: &str =
+    "SELECT __sqlmodel_unsupported_inherited_foreign_key_deferrability__()";
 
 pub(crate) const UNSUPPORTED_SQLITE_GENERATED_KEY: &str =
     "SELECT __sqlmodel_unsupported_sqlite_generated_key__()";

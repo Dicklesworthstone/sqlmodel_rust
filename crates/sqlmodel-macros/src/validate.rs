@@ -31,6 +31,7 @@ pub fn validate_model(model: &ModelDef) -> Result<(), Error> {
     // Cross-field validations
     validate_auto_increment_has_pk(model, &mut errors);
     validate_joined_inheritance_parent_field(model, &mut errors);
+    validate_joined_identity_checking_policy(model, &mut errors);
 
     // Combine all errors
     if errors.is_empty() {
@@ -41,6 +42,24 @@ pub fn validate_model(model: &ModelDef) -> Result<(), Error> {
             combined.combine(err);
         }
         Err(combined)
+    }
+}
+
+fn validate_joined_identity_checking_policy(model: &ModelDef, errors: &mut Vec<Error>) {
+    if model.config.inheritance != crate::parse::InheritanceStrategy::Joined
+        || model.config.inherits.is_none()
+    {
+        return;
+    }
+    for field in model.primary_key_fields() {
+        if field.foreign_key_deferrability.is_some_and(|policy| {
+            policy != crate::parse::ForeignKeyDeferrabilityAttr::NotDeferrable
+        }) {
+            errors.push(Error::new(
+                field.name.span(),
+                "nondefault `foreign_key_deferrability` on a joined-inheritance identity is unsupported: the implicit parent foreign key remains immediate; use an explicit schema migration",
+            ));
+        }
     }
 }
 
@@ -245,6 +264,51 @@ fn type_to_string(ty: &Type) -> String {
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn joined_identity_cannot_silently_keep_an_immediate_parent_link() {
+        for policy in [
+            "initially_immediate",
+            "initially_deferred",
+            "not_deferrable",
+        ] {
+            for explicit_primary_key in [false, true] {
+                let key = if explicit_primary_key {
+                    quote::quote!(primary_key,)
+                } else {
+                    quote::quote!()
+                };
+                let input = parse_quote! {
+                    #[sqlmodel(table = "children", inherits = "Parent")]
+                    struct Child {
+                        #[sqlmodel(parent)]
+                        parent: Parent,
+                        #[sqlmodel(#key foreign_key = "parents.id", foreign_key_deferrability = #policy)]
+                        id: i64,
+                    }
+                };
+                let model = crate::parse::parse_model(&input).unwrap();
+                let result = validate_model(&model);
+                if policy == "not_deferrable" {
+                    assert!(result.is_ok(), "{result:?}");
+                } else {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("joined-inheritance identity"), "{error}");
+                }
+            }
+        }
+        let input = parse_quote! {
+            #[sqlmodel(table = "children", inherits = "Parent")]
+            struct Child {
+                #[sqlmodel(parent)]
+                parent: Parent,
+                id: i64,
+                #[sqlmodel(foreign_key = "teams.id", foreign_key_deferrability = "initially_deferred")]
+                team_id: i64,
+            }
+        };
+        assert!(validate_model(&crate::parse::parse_model(&input).unwrap()).is_ok());
+    }
 
     #[test]
     fn test_is_nested_option() {

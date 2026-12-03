@@ -51,6 +51,34 @@ impl ReferentialAction {
     }
 }
 
+/// When a foreign-key constraint checks referential integrity.
+///
+/// PostgreSQL can switch a deferrable constraint with `SET CONSTRAINTS`.
+/// SQLite uses the declared initial mode unless all constraints are deferred
+/// with `PRAGMA defer_foreign_keys`. MySQL supports only [`Self::NotDeferrable`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ForeignKeyDeferrability {
+    /// Check each statement; the constraint cannot be deferred individually.
+    #[default]
+    NotDeferrable,
+    /// Start with immediate checking, but permit individual deferral on PostgreSQL.
+    InitiallyImmediate,
+    /// Check when the transaction commits unless explicitly made immediate.
+    InitiallyDeferred,
+}
+
+impl ForeignKeyDeferrability {
+    /// SQL declaration for this checking policy.
+    #[must_use]
+    pub const fn as_sql(self) -> &'static str {
+        match self {
+            Self::NotDeferrable => "NOT DEFERRABLE",
+            Self::InitiallyImmediate => "DEFERRABLE INITIALLY IMMEDIATE",
+            Self::InitiallyDeferred => "DEFERRABLE INITIALLY DEFERRED",
+        }
+    }
+}
+
 /// Metadata about a model field/column.
 #[derive(Debug, Clone)]
 pub struct FieldInfo {
@@ -79,6 +107,10 @@ pub struct FieldInfo {
     pub default: Option<&'static str>,
     /// Foreign key reference (table.column)
     pub foreign_key: Option<&'static str>,
+    /// Explicit checking policy for this field's foreign key.
+    /// `None` uses the immediate default and distinguishes an unannotated
+    /// inherited column from an explicitly requested policy override.
+    pub foreign_key_deferrability: Option<ForeignKeyDeferrability>,
     /// Referential action for ON DELETE (only valid with foreign_key)
     pub on_delete: Option<ReferentialAction>,
     /// Referential action for ON UPDATE (only valid with foreign_key)
@@ -184,6 +216,7 @@ impl FieldInfo {
             unique: false,
             default: None,
             foreign_key: None,
+            foreign_key_deferrability: None,
             on_delete: None,
             on_update: None,
             index: None,
@@ -402,6 +435,24 @@ impl FieldInfo {
     /// Set foreign key reference from optional.
     pub const fn foreign_key_opt(mut self, reference: Option<&'static str>) -> Self {
         self.foreign_key = reference;
+        self
+    }
+
+    /// Set when this field's foreign key is checked.
+    ///
+    /// Requires a foreign key on a stored database column. MySQL supports only
+    /// [`ForeignKeyDeferrability::NotDeferrable`].
+    pub const fn foreign_key_deferrability(mut self, policy: ForeignKeyDeferrability) -> Self {
+        self.foreign_key_deferrability = Some(policy);
+        self
+    }
+
+    /// Set an optional explicit checking policy for this field's foreign key.
+    pub const fn foreign_key_deferrability_opt(
+        mut self,
+        policy: Option<ForeignKeyDeferrability>,
+    ) -> Self {
+        self.foreign_key_deferrability = policy;
         self
     }
 
@@ -1011,6 +1062,26 @@ impl InheritanceInfo {
 mod tests {
     use super::*;
     use crate::SqlType;
+
+    #[test]
+    fn foreign_key_checking_policy_is_available_in_const_field_metadata() {
+        const FIELD: FieldInfo = FieldInfo::new("parent", "parent", SqlType::BigInt)
+            .foreign_key("parents.id")
+            .foreign_key_deferrability(ForeignKeyDeferrability::InitiallyDeferred);
+        assert_eq!(FIELD.foreign_key, Some("parents.id"));
+        assert_eq!(
+            FIELD.foreign_key_deferrability.unwrap().as_sql(),
+            "DEFERRABLE INITIALLY DEFERRED"
+        );
+        assert_eq!(
+            ForeignKeyDeferrability::InitiallyImmediate.as_sql(),
+            "DEFERRABLE INITIALLY IMMEDIATE"
+        );
+        assert_eq!(
+            FieldInfo::new("id", "id", SqlType::BigInt).foreign_key_deferrability,
+            None
+        );
+    }
 
     #[test]
     fn test_field_info_new() {

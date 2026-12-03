@@ -123,6 +123,8 @@ pub(crate) fn resolve_query_crate(explicit: Option<&syn::Path>) -> proc_macro2::
 /// - `#[sqlmodel(unique)]` - Add unique constraint
 /// - `#[sqlmodel(default = "expr")]` - Set default SQL expression
 /// - `#[sqlmodel(foreign_key = "table.column")]` - Add foreign key reference
+/// - `#[sqlmodel(foreign_key_deferrability = "initially_deferred")]` - Check that
+///   foreign key at commit; also accepts `initially_immediate` or `not_deferrable`
 /// - `#[sqlmodel(index = "name")]` - Add to named index
 /// - `#[sqlmodel(skip)]` - Skip this field in database operations
 ///
@@ -604,6 +606,18 @@ fn generate_field_infos(
         } else {
             quote::quote! { None }
         };
+        let fk_deferrability_ts = match field.foreign_key_deferrability {
+            None => quote::quote! { None },
+            Some(parse::ForeignKeyDeferrabilityAttr::NotDeferrable) => {
+                quote::quote! { Some(#core::ForeignKeyDeferrability::NotDeferrable) }
+            }
+            Some(parse::ForeignKeyDeferrabilityAttr::InitiallyImmediate) => {
+                quote::quote! { Some(#core::ForeignKeyDeferrability::InitiallyImmediate) }
+            }
+            Some(parse::ForeignKeyDeferrabilityAttr::InitiallyDeferred) => {
+                quote::quote! { Some(#core::ForeignKeyDeferrability::InitiallyDeferred) }
+            }
+        };
 
         // Index: sa_column.index takes precedence over field.index
         let effective_index = sa_col
@@ -753,6 +767,7 @@ fn generate_field_infos(
                 .unique(#unique)
                 .default_opt(#default_ts)
                 .foreign_key_opt(#fk_ts)
+                .foreign_key_deferrability_opt(#fk_deferrability_ts)
                 .on_delete_opt(#on_delete_ts)
                 .on_update_opt(#on_update_ts)
                 .index_opt(#index_ts)

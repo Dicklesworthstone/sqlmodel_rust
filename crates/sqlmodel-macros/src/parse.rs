@@ -81,6 +81,14 @@ pub struct ModelDef {
     pub crate_path: Option<syn::Path>,
 }
 
+/// Validated foreign-key checking policy for a stored column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyDeferrabilityAttr {
+    NotDeferrable,
+    InitiallyImmediate,
+    InitiallyDeferred,
+}
+
 /// Parsed field definition from a struct field.
 #[derive(Debug)]
 pub struct FieldDef {
@@ -102,6 +110,8 @@ pub struct FieldDef {
     pub unique: bool,
     /// Foreign key reference (e.g., `"teams.id"`).
     pub foreign_key: Option<String>,
+    /// Checking policy for the field's foreign key, when explicitly declared.
+    pub foreign_key_deferrability: Option<ForeignKeyDeferrabilityAttr>,
     /// ON DELETE referential action (e.g., "CASCADE", "SET NULL").
     pub on_delete: Option<String>,
     /// ON UPDATE referential action (e.g., "CASCADE", "NO ACTION").
@@ -991,6 +1001,7 @@ fn parse_field(field: &Field) -> Result<FieldDef> {
         auto_increment: attrs.auto_increment,
         unique: attrs.unique,
         foreign_key: attrs.foreign_key,
+        foreign_key_deferrability: attrs.foreign_key_deferrability,
         on_delete: attrs.on_delete,
         on_update: attrs.on_update,
         default: attrs.default,
@@ -1033,6 +1044,7 @@ struct FieldAttrs {
     auto_increment: bool,
     unique: bool,
     foreign_key: Option<String>,
+    foreign_key_deferrability: Option<ForeignKeyDeferrabilityAttr>,
     on_delete: Option<String>,
     on_update: Option<String>,
     default: Option<String>,
@@ -1174,6 +1186,20 @@ fn parse_field_attrs(
                         "expected string literal for foreign_key",
                     ));
                 }
+            } else if path.is_ident("foreign_key_deferrability") {
+                if result.foreign_key_deferrability.is_some() {
+                    return Err(meta.error("duplicate foreign_key_deferrability"));
+                }
+                let value: syn::LitStr = meta.value()?.parse()?;
+                result.foreign_key_deferrability = Some(match value.value().as_str() {
+                    "not_deferrable" => ForeignKeyDeferrabilityAttr::NotDeferrable,
+                    "initially_immediate" => ForeignKeyDeferrabilityAttr::InitiallyImmediate,
+                    "initially_deferred" => ForeignKeyDeferrabilityAttr::InitiallyDeferred,
+                    _ => return Err(Error::new_spanned(
+                        value,
+                        "foreign_key_deferrability must be one of: not_deferrable, initially_immediate, initially_deferred",
+                    )),
+                });
             } else if path.is_ident("default") {
                 let value: Lit = meta.value()?.parse()?;
                 if let Lit::Str(lit_str) = value {
@@ -1434,7 +1460,7 @@ fn parse_field_attrs(
                     format!(
                         "unknown sqlmodel attribute `{attr_name}`. \
                          Valid attributes are: primary_key, auto_increment, column, nullable, \
-                         unique, foreign_key, on_delete, on_update, default, sql_type, index, \
+                         unique, foreign_key, foreign_key_deferrability, on_delete, on_update, default, sql_type, index, \
                          skip, skip_insert, skip_update, relationship, alias, validation_alias, \
                          serialization_alias, computed, max_digits, decimal_places, default_json, repr, \
                          const_field, column_constraints, column_comment, column_info, sa_column, \
@@ -1951,6 +1977,21 @@ fn parse_sa_column_content(meta: &syn::meta::ParseNestedMeta<'_>) -> Result<SaCo
 
 /// Validate that attribute combinations make sense.
 fn validate_field_attrs(attrs: &FieldAttrs, field_name: &Ident, field_type: &Type) -> Result<()> {
+    if attrs.foreign_key_deferrability.is_some()
+        && (attrs.foreign_key.is_none()
+            || attrs.skip
+            || attrs.computed
+            || attrs.hybrid
+            || attrs.parent
+            || attrs.relationship.is_some()
+            || detect_relationship_kind(field_type).is_some())
+    {
+        return Err(Error::new_spanned(
+            field_name,
+            "`foreign_key_deferrability` requires `foreign_key` on a stored database column",
+        ));
+    }
+
     if attrs.computed && attrs.primary_key {
         return Err(Error::new_spanned(
             field_name,
@@ -1993,6 +2034,7 @@ fn validate_field_attrs(attrs: &FieldAttrs, field_name: &Ident, field_type: &Typ
             || attrs.auto_increment
             || attrs.unique
             || attrs.foreign_key.is_some()
+            || attrs.foreign_key_deferrability.is_some()
             || attrs.on_delete.is_some()
             || attrs.on_update.is_some()
             || attrs.default.is_some()
@@ -2049,6 +2091,9 @@ fn validate_field_attrs(attrs: &FieldAttrs, field_name: &Ident, field_type: &Typ
         }
         if attrs.foreign_key.is_some() {
             conflicts.push("foreign_key");
+        }
+        if attrs.foreign_key_deferrability.is_some() {
+            conflicts.push("foreign_key_deferrability");
         }
         if attrs.on_delete.is_some() {
             conflicts.push("on_delete");
@@ -2109,6 +2154,96 @@ pub fn is_option_type(ty: &Type) -> bool {
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn foreign_key_checking_policy_accepts_each_explicit_mode() {
+        for (value, expected) in [
+            ("not_deferrable", ForeignKeyDeferrabilityAttr::NotDeferrable),
+            (
+                "initially_immediate",
+                ForeignKeyDeferrabilityAttr::InitiallyImmediate,
+            ),
+            (
+                "initially_deferred",
+                ForeignKeyDeferrabilityAttr::InitiallyDeferred,
+            ),
+        ] {
+            let input = parse_quote! {
+                struct Child {
+                    id: i64,
+                    #[sqlmodel(foreign_key = "parents.id", foreign_key_deferrability = #value)]
+                    parent_id: i64,
+                }
+            };
+            let model = parse_model(&input).unwrap();
+            assert_eq!(model.fields[0].foreign_key_deferrability, None);
+            assert_eq!(model.fields[1].foreign_key_deferrability, Some(expected));
+        }
+    }
+
+    #[test]
+    fn foreign_key_checking_policy_rejects_invalid_or_ignored_declarations() {
+        for extra in [
+            quote::quote!(skip),
+            quote::quote!(computed),
+            quote::quote!(hybrid, sql = "parent_id"),
+            quote::quote!(parent),
+        ] {
+            let input = parse_quote! {
+                struct Child {
+                    id: i64,
+                    #[sqlmodel(foreign_key = "parents.id", foreign_key_deferrability = "initially_deferred", #extra)]
+                    parent_id: i64,
+                }
+            };
+            let error = parse_model(&input).unwrap_err().to_string();
+            assert!(
+                error.contains("requires `foreign_key` on a stored database column"),
+                "{error}"
+            );
+        }
+        for (attributes, ty, diagnostic) in [
+            (
+                quote::quote!(#[sqlmodel(foreign_key_deferrability = "initially_deferred")]),
+                quote::quote!(i64),
+                "requires `foreign_key`",
+            ),
+            (
+                quote::quote!(#[sqlmodel(foreign_key = "parents.id", foreign_key_deferrability = "initially_deferred")]),
+                quote::quote!(Related<Parent>),
+                "stored database column",
+            ),
+            (
+                quote::quote!(#[sqlmodel(foreign_key = "parents.id", foreign_key_deferrability = "deferred")]),
+                quote::quote!(i64),
+                "must be one of",
+            ),
+            (
+                quote::quote!(#[sqlmodel(foreign_key = "parents.id", foreign_key_deferrability = true)]),
+                quote::quote!(i64),
+                "string literal",
+            ),
+            (
+                quote::quote!(
+                    #[sqlmodel(foreign_key = "parents.id", foreign_key_deferrability = "initially_deferred")]
+                    #[sqlmodel(foreign_key_deferrability = "not_deferrable")]
+                ),
+                quote::quote!(i64),
+                "duplicate foreign_key_deferrability",
+            ),
+            (
+                quote::quote!(#[sqlmodel(foreign_key = "parents.id", foreign_key_deferrability = "initially_deferred", sa_column(sql_type = "INTEGER"))]),
+                quote::quote!(i64),
+                "sa_column",
+            ),
+        ] {
+            let input = parse_quote! {
+                struct Child { id: i64, #attributes parent_id: #ty }
+            };
+            let error = parse_model(&input).unwrap_err().to_string();
+            assert!(error.contains(diagnostic), "{error}");
+        }
+    }
 
     #[test]
     fn test_to_snake_case() {

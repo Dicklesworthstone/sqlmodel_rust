@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use sqlmodel_core::quote_ident;
-use sqlmodel_core::{Dialect, FieldInfo, InheritanceStrategy, Model};
+use sqlmodel_core::{Dialect, FieldInfo, ForeignKeyDeferrability, InheritanceStrategy, Model};
 use std::marker::PhantomData;
 
 /// Builder for CREATE TABLE statements.
@@ -47,7 +47,14 @@ impl<M: Model> CreateTable<M> {
     /// - **Single Table Inheritance (child)**: Returns empty string (child uses parent's table)
     /// - **Joined Table Inheritance (child)**: Adds FK constraint to parent table
     /// - **Concrete Table Inheritance**: Each model gets independent table (normal behavior)
+    ///
+    /// MySQL cannot defer foreign keys. A model requesting deferral produces
+    /// a refusal statement, which [`crate::create_all`] checks before any DDL.
     pub fn build(&self) -> String {
+        let fields = M::fields();
+        if let Some(refusal) = unsupported_model_fk_policy::<M>(self.dialect) {
+            return refusal.into();
+        }
         let inheritance = M::inheritance();
         let q = |name: &str| self.dialect.quote_identifier(name);
 
@@ -80,7 +87,6 @@ impl<M: Model> CreateTable<M> {
         ));
         sql.push_str(" (\n");
 
-        let fields = M::fields();
         let mut column_defs = Vec::new();
         let mut constraints = Vec::new();
 
@@ -143,6 +149,11 @@ impl<M: Model> CreateTable<M> {
                 if let Some(on_update) = field.on_update {
                     fk_sql.push_str(" ON UPDATE ");
                     fk_sql.push_str(on_update.as_sql());
+                }
+                let policy = field.foreign_key_deferrability.unwrap_or_default();
+                if policy != ForeignKeyDeferrability::NotDeferrable {
+                    fk_sql.push(' ');
+                    fk_sql.push_str(policy.as_sql());
                 }
 
                 constraints.push(fk_sql);
@@ -287,6 +298,75 @@ impl<M: Model> Default for CreateTable<M> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Inheritance owns existing physical constraints. Refuse annotations that
+/// the CREATE/ADD COLUMN mapping cannot apply instead of discarding them.
+fn unsupported_model_fk_policy<M: Model>(dialect: Dialect) -> Option<&'static str> {
+    let fields = M::fields();
+    let inheritance = M::inheritance();
+    if inheritance.strategy == InheritanceStrategy::Joined
+        && inheritance.parent.is_some()
+        && fields.iter().any(|field| {
+            !field.computed
+                && M::PRIMARY_KEY.contains(&field.column_name)
+                && field.foreign_key_deferrability.unwrap_or_default()
+                    != ForeignKeyDeferrability::NotDeferrable
+        })
+    {
+        return Some(crate::ddl::UNSUPPORTED_INHERITED_FK_DEFERRABILITY);
+    }
+    if inheritance.strategy == InheritanceStrategy::None
+        && inheritance.discriminator_value.is_some()
+        && let Some(parent_table) = inheritance.parent
+    {
+        let parent_fields = inheritance
+            .parent_fields_fn
+            .map_or(&[][..], |fields| fields());
+        for field in fields.iter().filter(|field| !field.computed) {
+            let Some(policy) = field.foreign_key_deferrability else {
+                continue;
+            };
+            let Some(parent) = parent_fields
+                .iter()
+                .find(|parent| !parent.computed && parent.column_name == field.column_name)
+            else {
+                continue;
+            };
+            let target = |field: &FieldInfo| {
+                let (table, column) =
+                    crate::expected::parse_fk_reference(field.foreign_key?, dialect)?;
+                Some((
+                    crate::introspect::resolve_table_reference(&table, parent_table, dialect),
+                    column,
+                ))
+            };
+            let same_target = match (target(field), target(parent)) {
+                (Some((left_table, left_column)), Some((right_table, right_column))) => {
+                    if dialect == Dialect::Sqlite {
+                        left_table.eq_ignore_ascii_case(&right_table)
+                            && left_column.eq_ignore_ascii_case(&right_column)
+                    } else {
+                        left_table == right_table && left_column == right_column
+                    }
+                }
+                _ => false,
+            };
+            if !same_target || policy != parent.foreign_key_deferrability.unwrap_or_default() {
+                return Some(crate::ddl::UNSUPPORTED_INHERITED_FK_DEFERRABILITY);
+            }
+        }
+    }
+    if dialect == Dialect::Mysql
+        && fields.iter().any(|field| {
+            !field.computed
+                && field.foreign_key_deferrability.unwrap_or_default()
+                    != ForeignKeyDeferrability::NotDeferrable
+        })
+    {
+        return Some(crate::ddl::UNSUPPORTED_FK_DEFERRABILITY);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1251,6 +1331,81 @@ mod tests {
         }
     }
 
+    #[test]
+    fn added_foreign_key_uses_enforced_mysql_table_constraint() {
+        let field = FieldInfo::new("parent_id", "parent_id", SqlType::BigInt)
+            .nullable(true)
+            .foreign_key("parents.id")
+            .on_delete(sqlmodel_core::ReferentialAction::Cascade);
+        assert_eq!(
+            alter_table_add_column(Dialect::Mysql, "children", &field),
+            "ALTER TABLE `children` ADD COLUMN `parent_id` BIGINT, ADD CONSTRAINT `fk_children_parent_id` FOREIGN KEY (`parent_id`) REFERENCES `parents`(`id`) ON DELETE CASCADE"
+        );
+        let deferred = field.foreign_key_deferrability(ForeignKeyDeferrability::InitiallyDeferred);
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            let sql = alter_table_add_column(dialect, "children", &deferred);
+            assert!(
+                sql.contains("CONSTRAINT \"fk_children_parent_id\" REFERENCES \"parents\"(\"id\")")
+            );
+            assert!(sql.ends_with("ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED"));
+            assert!(!sql.contains(", ADD CONSTRAINT"));
+        }
+    }
+
+    #[test]
+    fn manual_joined_identity_policy_is_refused_before_prefixed_ddl() {
+        struct DeferredIdentity;
+        impl Model for DeferredIdentity {
+            const TABLE_NAME: &'static str = "deferred_identity";
+            const PRIMARY_KEY: &'static [&'static str] = &["id"];
+            fn fields() -> &'static [FieldInfo] {
+                static FIELDS: &[FieldInfo] = &[FieldInfo::new("id", "id", SqlType::BigInt)
+                    .primary_key(true)
+                    .foreign_key("parents.id")
+                    .foreign_key_deferrability(ForeignKeyDeferrability::InitiallyDeferred)];
+                FIELDS
+            }
+            fn to_row(&self) -> Vec<(&'static str, Value)> {
+                vec![]
+            }
+            fn from_row(_: &Row) -> sqlmodel_core::Result<Self> {
+                Ok(Self)
+            }
+            fn primary_key_value(&self) -> Vec<Value> {
+                vec![]
+            }
+            fn is_new(&self) -> bool {
+                true
+            }
+            fn inheritance() -> InheritanceInfo {
+                InheritanceInfo {
+                    strategy: InheritanceStrategy::Joined,
+                    parent: Some("parents"),
+                    parent_fields_fn: None,
+                    discriminator_column: None,
+                    discriminator_value: None,
+                }
+            }
+        }
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let refusal = crate::ddl::UNSUPPORTED_INHERITED_FK_DEFERRABILITY;
+            assert_eq!(
+                CreateTable::<DeferredIdentity>::new()
+                    .dialect(dialect)
+                    .build(),
+                refusal
+            );
+            assert_eq!(
+                SchemaBuilder::new()
+                    .dialect(dialect)
+                    .raw("DROP TABLE protected")
+                    .create_table::<DeferredIdentity>()
+                    .build(),
+                [refusal]
+            );
+        }
+    }
+
     // Single Table Inheritance Child Model (should not create table)
     struct SingleTableChild;
 
@@ -1514,6 +1669,10 @@ impl SchemaBuilder {
     /// statements for the child-specific fields, since the child's logical table is the
     /// parent's physical table.
     pub fn create_table<M: Model>(mut self) -> Self {
+        if let Some(refusal) = unsupported_model_fk_policy::<M>(self.dialect) {
+            self.statements.push(refusal.into());
+            return self;
+        }
         if CreateTable::<M>::should_skip_table_creation() {
             tracing::debug!(
                 target: "sqlmodel_schema::inheritance",
@@ -1610,7 +1769,19 @@ impl SchemaBuilder {
     }
 
     /// Get all SQL statements.
+    ///
+    /// An unsupported foreign-key checking policy refuses the complete batch,
+    /// including statements accumulated before the unsupported model.
     pub fn build(self) -> Vec<String> {
+        if let Some(refusal) = self.statements.iter().find(|sql| {
+            matches!(
+                sql.as_str(),
+                crate::ddl::UNSUPPORTED_FK_DEFERRABILITY
+                    | crate::ddl::UNSUPPORTED_INHERITED_FK_DEFERRABILITY
+            )
+        }) {
+            return vec![refusal.clone()];
+        }
         self.statements
     }
 }
@@ -1638,6 +1809,44 @@ fn alter_table_add_column(dialect: Dialect, table: &str, field: &FieldInfo) -> S
         stmt.push_str(" CHECK (");
         stmt.push_str(expression);
         stmt.push(')');
+    }
+
+    // STI children add their stored fields to the parent's physical table.
+    // SQLite and PostgreSQL permit a REFERENCES column constraint here.
+    // MySQL 8.x requires an explicit table constraint to enforce the reference.
+    if let Some(reference) = field.foreign_key
+        && let Some((foreign_table, foreign_column)) =
+            crate::expected::parse_fk_reference(reference, dialect)
+    {
+        let foreign_table =
+            crate::introspect::resolve_table_reference(&foreign_table, table, dialect);
+        let constraint = dialect.quote_identifier(&format!("fk_{table}_{}", field.column_name));
+        if dialect == Dialect::Mysql {
+            stmt.push_str(&format!(
+                ", ADD CONSTRAINT {constraint} FOREIGN KEY ({})",
+                dialect.quote_identifier(field.column_name)
+            ));
+        } else {
+            stmt.push_str(&format!(" CONSTRAINT {constraint}"));
+        }
+        stmt.push_str(&format!(
+            " REFERENCES {}({})",
+            crate::introspect::quote_table_reference(&foreign_table, dialect),
+            dialect.quote_identifier(&foreign_column),
+        ));
+        if let Some(action) = field.on_delete {
+            stmt.push_str(" ON DELETE ");
+            stmt.push_str(action.as_sql());
+        }
+        if let Some(action) = field.on_update {
+            stmt.push_str(" ON UPDATE ");
+            stmt.push_str(action.as_sql());
+        }
+        let policy = field.foreign_key_deferrability.unwrap_or_default();
+        if policy != ForeignKeyDeferrability::NotDeferrable {
+            stmt.push(' ');
+            stmt.push_str(policy.as_sql());
+        }
     }
 
     stmt

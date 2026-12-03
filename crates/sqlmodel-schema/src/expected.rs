@@ -122,7 +122,7 @@ pub fn table_schema_from_fields(
             && let Some((ref_table, ref_col)) = parse_fk_reference(fk_ref, dialect)
         {
             foreign_keys.push(ForeignKeyInfo {
-                deferrability: Default::default(),
+                deferrability: field.foreign_key_deferrability.unwrap_or_default(),
                 name: Some(format!("fk_{}_{}", table_name, field.column_name)),
                 column: field.column_name.to_string(),
                 foreign_table: crate::introspect::resolve_table_reference(

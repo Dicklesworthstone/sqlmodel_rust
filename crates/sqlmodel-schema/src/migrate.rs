@@ -9,8 +9,9 @@
 use crate::ddl::{
     DdlGenerator, IRREVERSIBLE_DOWN, SQLITE_REBUILD_BEGIN, UNSUPPORTED_CHECK_CONSTRAINTS,
     UNSUPPORTED_COMPOSITE_FK, UNSUPPORTED_FK_DEFERRABILITY, UNSUPPORTED_INDEX_DEFINITION,
-    UNSUPPORTED_MYSQL_COLUMN, UNSUPPORTED_PK_REORDER, UNSUPPORTED_POSTGRES_COLUMN,
-    UNSUPPORTED_SQLITE_GENERATED_KEY, UNSUPPORTED_TABLE_IDENTITY, UNSUPPORTED_UNIQUE_DEFINITION,
+    UNSUPPORTED_INHERITED_FK_DEFERRABILITY, UNSUPPORTED_MYSQL_COLUMN, UNSUPPORTED_PK_REORDER,
+    UNSUPPORTED_POSTGRES_COLUMN, UNSUPPORTED_SQLITE_GENERATED_KEY, UNSUPPORTED_TABLE_IDENTITY,
+    UNSUPPORTED_UNIQUE_DEFINITION,
 };
 use crate::diff::SchemaOperation;
 use asupersync::{Cx, Outcome};
@@ -1599,6 +1600,14 @@ impl MigrationRunner {
         let direction = direction.name();
         let dialect = conn.dialect();
         let statements = split_statements_with_dialect(script, dialect);
+        if statements.iter().any(|statement| {
+            without_leading_comments(statement, dialect).trim()
+                == UNSUPPORTED_INHERITED_FK_DEFERRABILITY
+        }) {
+            return Outcome::Err(Error::Custom(format!(
+                "migration `{id}` {direction} contains a foreign-key checking policy incompatible with its inheritance mapping"
+            )));
+        }
         if statements.iter().any(|statement| {
             without_leading_comments(statement, dialect).trim() == UNSUPPORTED_FK_DEFERRABILITY
         }) {

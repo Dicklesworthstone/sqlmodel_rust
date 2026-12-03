@@ -114,6 +114,7 @@ pub use sqlmodel_core::{
     Field,
     FieldInfo,
     FieldsSet,
+    ForeignKeyDeferrability,
     Hybrid,
     // Inheritance types
     InheritanceInfo,

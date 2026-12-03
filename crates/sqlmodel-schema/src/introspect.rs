@@ -4,6 +4,7 @@
 //! It extracts metadata about tables, columns, constraints, and indexes.
 
 use asupersync::{Cx, Outcome};
+pub use sqlmodel_core::ForeignKeyDeferrability;
 use sqlmodel_core::{Connection, Error};
 use std::collections::HashMap;
 
@@ -422,22 +423,6 @@ impl ColumnInfo {
                 .is_some_and(|native| native.generated.is_some()),
         }
     }
-}
-
-/// When a foreign-key constraint checks referential integrity.
-///
-/// PostgreSQL can switch a deferrable constraint with `SET CONSTRAINTS`.
-/// SQLite uses the declared initial mode unless all constraints are deferred
-/// with `PRAGMA defer_foreign_keys`. MySQL supports only [`Self::NotDeferrable`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ForeignKeyDeferrability {
-    /// Check each statement; the constraint cannot be deferred individually.
-    #[default]
-    NotDeferrable,
-    /// Start with immediate checking, but permit individual deferral on PostgreSQL.
-    InitiallyImmediate,
-    /// Check when the transaction commits unless explicitly made immediate.
-    InitiallyDeferred,
 }
 
 /// Information about a foreign key constraint.

@@ -67,11 +67,28 @@ pub fn create_table<M: Model>() -> CreateTable<M> {
 ///
 /// This is a convenience function for creating multiple tables
 /// in the correct order based on foreign key dependencies.
+/// Generated unsupported foreign-key checking policies are rejected before
+/// executing any statement in the batch.
 pub async fn create_all<C: Connection>(
     cx: &Cx,
     conn: &C,
     schemas: &[&str],
 ) -> Outcome<(), sqlmodel_core::Error> {
+    if schemas.iter().any(|sql| {
+        sql.trim().trim_end_matches(';').trim() == ddl::UNSUPPORTED_INHERITED_FK_DEFERRABILITY
+    }) {
+        return Outcome::Err(sqlmodel_core::Error::Custom(
+            "CREATE TABLE batch contains a foreign-key checking policy incompatible with its inheritance mapping".into(),
+        ));
+    }
+    if schemas
+        .iter()
+        .any(|sql| sql.trim().trim_end_matches(';').trim() == ddl::UNSUPPORTED_FK_DEFERRABILITY)
+    {
+        return Outcome::Err(sqlmodel_core::Error::Custom(
+            "CREATE TABLE batch contains a foreign-key checking policy unsupported by this database".into(),
+        ));
+    }
     for sql in schemas {
         match conn.execute(cx, sql, &[]).await {
             Outcome::Ok(_) => continue,
