@@ -1099,6 +1099,8 @@ impl SchemaDiffer {
             }
         }
 
+        prepare_native_foreign_key_type_changes(current, &mut diff);
+
         // Order operations for safe execution
         diff.order_operations();
 
@@ -1106,6 +1108,145 @@ impl SchemaDiffer {
 
         diff
     }
+}
+
+/// A native column type change can be blocked by a foreign key on either
+/// side of the relationship. Remove each affected complete constraint before
+/// altering any columns, then restore it after every target type is installed.
+/// Existing constraint removals/replacements remain authoritative, so a rule
+/// deliberately removed by the diff is never accidentally resurrected.
+fn prepare_native_foreign_key_type_changes(current: &DatabaseSchema, diff: &mut SchemaDiff) {
+    let dialect = current.dialect;
+    if dialect == Dialect::Sqlite {
+        return;
+    }
+    let mut changed = HashMap::<String, HashSet<String>>::new();
+    for op in &diff.operations {
+        if let SchemaOperation::AlterColumnType { table, column, .. } = op {
+            changed
+                .entry(crate::introspect::quote_table_reference(table, dialect))
+                .or_default()
+                .insert(column.clone());
+        }
+    }
+    // DestructivePolicy::Skip omits type changes. It must also leave the
+    // constraints protecting those unchanged columns in place.
+    if changed.is_empty() {
+        return;
+    }
+    let mut renamed_tables = HashMap::new();
+    let mut removed_tables = HashSet::new();
+    let mut removed_keys = HashSet::new();
+    for op in &diff.operations {
+        match op {
+            SchemaOperation::RenameTable { from, to } => {
+                renamed_tables.insert(from.clone(), to.clone());
+            }
+            SchemaOperation::DropTable(table) => {
+                removed_tables.insert(table.clone());
+            }
+            SchemaOperation::DropForeignKey { table, name, .. } => {
+                removed_keys.insert((table.clone(), name.clone()));
+            }
+            _ => {}
+        }
+    }
+    let mut tables: Vec<_> = current.tables.values().collect();
+    tables.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut extra = Vec::new();
+    for table in tables {
+        let local = crate::introspect::quote_table_reference(&table.name, dialect);
+        let composites = named_composite_keys(&table.foreign_keys);
+        let mut groups: Vec<Vec<&ForeignKeyInfo>> = composites.values().cloned().collect();
+        groups.extend(
+            table
+                .foreign_keys
+                .iter()
+                .filter(|fk| {
+                    !fk.name
+                        .as_deref()
+                        .is_some_and(|name| composites.contains_key(name))
+                })
+                .map(|fk| vec![fk]),
+        );
+        for group in groups {
+            let affected = group.iter().any(|fk| {
+                let target = crate::introspect::quote_table_reference(
+                    &crate::introspect::resolve_table_reference(
+                        &fk.foreign_table,
+                        &table.name,
+                        dialect,
+                    ),
+                    dialect,
+                );
+                changed
+                    .get(&local)
+                    .is_some_and(|columns| columns.contains(&fk.column))
+                    || changed
+                        .get(&target)
+                        .is_some_and(|columns| columns.contains(&fk.foreign_column))
+            });
+            let name = fk_effective_name(&table.name, group[0]);
+            if !affected || !removed_keys.insert((table.name.clone(), name.clone())) {
+                continue;
+            }
+            extra.push(SchemaOperation::DropForeignKey {
+                table: table.name.clone(),
+                name: name.clone(),
+                table_info: Some(table.clone()),
+            });
+
+            // A composite replacement normally drops/adds in one late ALTER.
+            // Its old rule now has to go before the intervening type changes;
+            // leave its already-planned target members as the eventual ADD.
+            let replacement = diff.operations.iter_mut().find_map(|op| match op {
+                SchemaOperation::SetCompositeForeignKey {
+                    replaces,
+                    table_info,
+                    ..
+                } if table_info.name == table.name && replaces.as_deref() == Some(&name) => {
+                    Some(replaces)
+                }
+                _ => None,
+            });
+            if let Some(replaces) = replacement {
+                *replaces = None;
+                continue;
+            }
+            if removed_tables.contains(&table.name) {
+                continue;
+            }
+
+            let restored_name = renamed_tables.get(&table.name).unwrap_or(&table.name);
+            let mut members: Vec<_> = group.into_iter().cloned().collect();
+            for fk in &mut members {
+                let target = crate::introspect::resolve_table_reference(
+                    &fk.foreign_table,
+                    &table.name,
+                    dialect,
+                );
+                if let Some(renamed) = renamed_tables.get(&target) {
+                    fk.foreign_table.clone_from(renamed);
+                }
+            }
+            if let [fk] = members.as_slice() {
+                extra.push(SchemaOperation::AddForeignKey {
+                    table: restored_name.clone(),
+                    fk: fk.clone(),
+                    table_info: Some(table.clone()),
+                });
+            } else {
+                let mut restored = table.clone();
+                restored.name.clone_from(restored_name);
+                extra.push(SchemaOperation::SetCompositeForeignKey {
+                    replaces: None,
+                    members,
+                    table_info: restored,
+                });
+            }
+        }
+    }
+    diff.operations.extend(extra);
 }
 
 /// Canonicalize component spelling before table matching. Otherwise a quoted
@@ -3426,6 +3567,188 @@ mod tests {
             sqlite_strict: false,
             sqlite_without_rowid: false,
             sqlite_inline_desc_pk: None,
+        }
+    }
+
+    fn linked_type_change_schema(dialect: Dialect) -> DatabaseSchema {
+        let mut parent = make_table(
+            "tenant.parents",
+            vec![
+                make_column("a", "INTEGER", false),
+                make_column("b", "INTEGER", false),
+                make_column("self_a", "INTEGER", true),
+            ],
+        );
+        parent.primary_key = vec!["a".into(), "b".into()];
+        parent.unique_constraints.push(UniqueConstraintInfo {
+            name: Some("parent_a_unique".into()),
+            columns: vec!["a".into()],
+            postgres: None,
+            sqlite_key_collations: Vec::new(),
+        });
+        let key = |name: &str, column: &str, foreign_column: &str| ForeignKeyInfo {
+            name: Some(name.into()),
+            column: column.into(),
+            foreign_table: "parents".into(),
+            foreign_column: foreign_column.into(),
+            on_delete: Some("RESTRICT".into()),
+            on_update: Some("CASCADE".into()),
+            deferrability: if dialect == Dialect::Postgres {
+                crate::ForeignKeyDeferrability::InitiallyDeferred
+            } else {
+                Default::default()
+            },
+        };
+        parent.foreign_keys.push(key("self_fk", "self_a", "a"));
+        let mut child = make_table(
+            "tenant.children",
+            vec![
+                make_column("id", "INTEGER", false),
+                make_column("x", "INTEGER", false),
+                make_column("y", "INTEGER", false),
+                make_column("scalar_a", "INTEGER", true),
+            ],
+        );
+        child.primary_key = vec!["id".into()];
+        child.foreign_keys = vec![
+            key("pair_fk", "y", "a"),
+            key("pair_fk", "x", "b"),
+            key("scalar_fk", "scalar_a", "a"),
+            ForeignKeyInfo {
+                foreign_table: "external".into(),
+                ..key("unaffected_fk", "id", "id")
+            },
+        ];
+        let mut schema = DatabaseSchema::new(dialect);
+        schema.tables.insert(parent.name.clone(), parent);
+        schema.tables.insert(child.name.clone(), child);
+        schema
+    }
+
+    fn widen_linked_columns(schema: &mut DatabaseSchema) {
+        let sql_type = if schema.dialect == Dialect::Sqlite {
+            "TEXT"
+        } else {
+            "BIGINT"
+        };
+        for (table, names) in [
+            ("tenant.parents", ["a", "self_a"]),
+            ("tenant.children", ["y", "scalar_a"]),
+        ] {
+            for column in &mut schema.tables.get_mut(table).unwrap().columns {
+                if names.contains(&column.name.as_str()) {
+                    column.sql_type = sql_type.into();
+                    column.parsed_type = ParsedSqlType::parse(sql_type);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_type_changes_surround_complete_incoming_outgoing_and_self_keys() {
+        use crate::ddl::generator_for_dialect;
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let current = linked_type_change_schema(dialect);
+            let mut expected = current.clone();
+            widen_linked_columns(&mut expected);
+            let diff = schema_diff(&current, &expected);
+            assert_eq!(diff.operations.len(), 10, "{dialect:?}: {:?}", diff.operations);
+            assert!(diff.operations[..3].iter().all(|op| matches!(op, SchemaOperation::DropForeignKey { .. })));
+            assert!(diff.operations[3..7].iter().all(|op| matches!(op, SchemaOperation::AlterColumnType { .. })));
+            assert!(diff.operations[7..].iter().all(|op| matches!(op, SchemaOperation::AddForeignKey { .. } | SchemaOperation::SetCompositeForeignKey { replaces: None, .. })));
+            for op in &diff.operations[..3] {
+                assert!(!matches!(op, SchemaOperation::DropForeignKey { name, .. } if name == "unaffected_fk"));
+            }
+            let composite = diff.operations.iter().find_map(|op| match op {
+                SchemaOperation::SetCompositeForeignKey { members, table_info, .. } => Some((members, table_info)),
+                _ => None,
+            }).unwrap();
+            assert_eq!(composite.0.iter().map(|fk| (fk.column.as_str(), fk.foreign_column.as_str())).collect::<Vec<_>>(), [("y", "a"), ("x", "b")]);
+            assert_eq!(composite.1.column("y").unwrap().sql_type, "BIGINT");
+            assert!(!composite.1.foreign_keys.iter().any(|fk| fk.name.as_deref() == Some("pair_fk")));
+
+            let ddl = generator_for_dialect(dialect);
+            let up = ddl.generate_all(&diff.operations).join("\n");
+            assert!(!up.contains("__sqlmodel_unsupported"), "{up}");
+            assert!(!up.contains("FOREIGN_KEY_CHECKS"));
+            assert_eq!(up.matches("ON UPDATE CASCADE").count(), 3);
+            if dialect == Dialect::Postgres {
+                assert_eq!(up.matches("DEFERRABLE INITIALLY DEFERRED").count(), 3);
+            }
+            let down: Vec<_> = diff.operations.iter().rev().map(|op| op.inverse().unwrap()).collect();
+            assert!(down[..3].iter().all(|op| matches!(op, SchemaOperation::DropForeignKey { .. })));
+            assert!(down[3..7].iter().all(|op| matches!(op, SchemaOperation::AlterColumnType { .. })));
+            assert!(!ddl.generate_all(&down).join("\n").contains("__sqlmodel_unsupported"));
+            let mut state = current.clone();
+            for op in &diff.operations {
+                apply_op_to_table_info(state.tables.get_mut(op.table().unwrap()).unwrap(), op);
+            }
+            assert!(schema_diff(&state, &expected).is_empty());
+            for op in &down {
+                apply_op_to_table_info(state.tables.get_mut(op.table().unwrap()).unwrap(), op);
+            }
+            assert!(schema_diff(&state, &current).is_empty());
+        }
+    }
+
+    #[test]
+    fn native_type_changes_preserve_explicit_key_removals_and_replacements() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let current = linked_type_change_schema(dialect);
+            let mut expected = current.clone();
+            widen_linked_columns(&mut expected);
+            let child = expected.tables.get_mut("tenant.children").unwrap();
+            child.foreign_keys.retain(|fk| fk.name.as_deref() != Some("scalar_fk"));
+            for fk in &mut child.foreign_keys {
+                if fk.name.as_deref() == Some("pair_fk") {
+                    fk.on_delete = Some("CASCADE".into());
+                }
+            }
+            let diff = schema_diff(&current, &expected);
+            for name in ["pair_fk", "scalar_fk", "self_fk"] {
+                assert_eq!(diff.operations.iter().filter(|op| matches!(op, SchemaOperation::DropForeignKey { name: actual, .. } if actual == name)).count(), 1);
+            }
+            assert!(!diff.operations.iter().any(|op| matches!(op, SchemaOperation::AddForeignKey { fk, .. } if fk.name.as_deref() == Some("scalar_fk"))));
+            assert!(diff.operations.iter().any(|op| matches!(op, SchemaOperation::SetCompositeForeignKey { replaces: None, members, .. } if members.len() == 2 && members.iter().all(|fk| fk.on_delete.as_deref() == Some("CASCADE")))));
+            let mut state = current.clone();
+            for op in &diff.operations {
+                apply_op_to_table_info(state.tables.get_mut(op.table().unwrap()).unwrap(), op);
+            }
+            assert!(schema_diff(&state, &expected).is_empty());
+            for op in diff.operations.iter().rev().map(|op| op.inverse().unwrap()) {
+                apply_op_to_table_info(state.tables.get_mut(op.table().unwrap()).unwrap(), &op);
+            }
+            assert!(schema_diff(&state, &current).is_empty());
+        }
+    }
+
+    #[test]
+    fn skipped_and_sqlite_type_changes_do_not_detach_foreign_keys() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+            let current = linked_type_change_schema(dialect);
+            let mut expected = current.clone();
+            widen_linked_columns(&mut expected);
+            let diff = schema_diff_with_policy(&current, &expected, DestructivePolicy::Skip);
+            assert!(diff.operations.is_empty(), "{dialect:?}: {:?}", diff.operations);
+            if dialect == Dialect::Sqlite {
+                let diff = schema_diff(&current, &expected);
+                assert_eq!(diff.operations.len(), 4);
+                assert!(diff.operations.iter().all(|op| matches!(op, SchemaOperation::AlterColumnType { .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn type_change_does_not_restore_keys_on_a_table_being_dropped() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let current = linked_type_change_schema(dialect);
+            let mut expected = current.clone();
+            widen_linked_columns(&mut expected);
+            expected.tables.remove("tenant.children");
+            let diff = schema_diff(&current, &expected);
+            assert_eq!(diff.operations.iter().filter(|op| matches!(op, SchemaOperation::DropForeignKey { table, .. } if table == "tenant.children")).count(), 2);
+            assert!(!diff.operations.iter().any(|op| matches!(op, SchemaOperation::AddForeignKey { table, .. } if table == "tenant.children") || matches!(op, SchemaOperation::SetCompositeForeignKey { table_info, .. } if table_info.name == "tenant.children")));
+            assert!(matches!(diff.operations.last(), Some(SchemaOperation::DropTable(table)) if table == "tenant.children"));
         }
     }
 

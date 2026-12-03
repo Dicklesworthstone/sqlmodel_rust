@@ -31,6 +31,7 @@ impl Scenario for Migrations {
             check_sqlite_composite_rebuild(cx, conn).await;
         } else {
             check_native_cyclic_foreign_keys(cx, conn, driver).await;
+            check_native_linked_type_changes(cx, conn, driver).await;
             check_composite_catalog(cx, conn, driver.dialect()).await;
         }
         let widgets = unique_table("e2e_mig_widgets");
@@ -590,6 +591,122 @@ async fn check_native_cyclic_foreign_keys<C: Connection>(
         .await,
         d,
     );
+}
+
+async fn check_native_linked_type_changes<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    driver: &DriverUnderTest,
+) {
+    use sqlmodel_schema::diff::schema_diff;
+    use sqlmodel_schema::{DatabaseSchema, ParsedSqlType};
+
+    let dialect = driver.dialect();
+    let d = driver.name();
+    let parent = unique_table("e2e_type_parent");
+    let child = unique_table("e2e_type_child");
+    let history = unique_table("e2e_type_history");
+    let p = dialect.quote_identifier(&parent);
+    let c = dialect.quote_identifier(&child);
+    let pair = dialect.quote_identifier(&unique_table("e2e_type_pair"));
+    let scalar = dialect.quote_identifier(&unique_table("e2e_type_scalar"));
+    let self_key = dialect.quote_identifier(&unique_table("e2e_type_self"));
+    let deferred = if dialect == Dialect::Postgres {
+        " DEFERRABLE INITIALLY DEFERRED"
+    } else {
+        ""
+    };
+    for sql in [
+        format!("CREATE TABLE {p} (a INTEGER NOT NULL, b INTEGER NOT NULL, self_a INTEGER, PRIMARY KEY(a,b), UNIQUE(a), CONSTRAINT {self_key} FOREIGN KEY(self_a) REFERENCES {p}(a) ON UPDATE CASCADE{deferred})"),
+        format!("CREATE TABLE {c} (id INTEGER PRIMARY KEY, x INTEGER NOT NULL, y INTEGER NOT NULL, scalar_a INTEGER, CONSTRAINT {pair} FOREIGN KEY(y,x) REFERENCES {p}(a,b) ON UPDATE CASCADE{deferred}, CONSTRAINT {scalar} FOREIGN KEY(scalar_a) REFERENCES {p}(a) ON UPDATE CASCADE{deferred})"),
+        format!("INSERT INTO {p} (a,b,self_a) VALUES (1,7,NULL),(2,8,1)"),
+        format!("INSERT INTO {c} (id,x,y,scalar_a) VALUES (1,7,1,1)"),
+    ] {
+        expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+    }
+    let inspector = Introspector::new(dialect);
+    let mut current = DatabaseSchema::new(dialect);
+    for name in [&parent, &child] {
+        current.tables.insert(
+            name.clone(),
+            expect_outcome(inspector.table_info(cx, conn, name).await, d),
+        );
+    }
+    let mut expected = current.clone();
+    for (name, columns) in [(&parent, ["a", "self_a"]), (&child, ["y", "scalar_a"])] {
+        for column in &mut expected.tables.get_mut(name).unwrap().columns {
+            if columns.contains(&column.name.as_str()) {
+                column.sql_type = "BIGINT".into();
+                column.parsed_type = ParsedSqlType::parse("BIGINT");
+            }
+        }
+    }
+    let planned = schema_diff(&current, &expected);
+    assert_eq!(planned.operations.len(), 10, "{d}: {:?}", planned.operations);
+    let ddl = generator_for_dialect(dialect);
+    let migration = Migration::from_operations(&planned.operations, &*ddl, "widen linked keys");
+    let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+    expect_outcome(runner.migrate(cx, conn).await, d);
+    for restored in [false, true] {
+        if restored {
+            expect_outcome(runner.rollback(cx, conn).await, d);
+            assert!(recorded_ids(cx, conn, &history).await.is_empty(), "{d}");
+        }
+        let wanted = if restored { &current } else { &expected };
+        let mut actual = DatabaseSchema::new(dialect);
+        for name in [&parent, &child] {
+            actual.tables.insert(
+                name.clone(),
+                expect_outcome(inspector.table_info(cx, conn, name).await, d),
+            );
+        }
+        let remaining = schema_diff(&actual, wanted);
+        assert!(remaining.is_empty(), "{d}: {:?}", remaining.operations);
+        let rows = expect_outcome(
+            conn.query(cx, &format!("SELECT x,y,scalar_a FROM {c} WHERE id=1"), &[]).await,
+            d,
+        );
+        assert_eq!(rows.len(), 1, "{d}: retained child");
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 7);
+        assert_eq!(rows[0].get_as::<i64>(1).unwrap(), 1);
+        assert_eq!(rows[0].get_as::<i64>(2).unwrap(), 1);
+        for sql in [
+            format!("INSERT INTO {c} (id,x,y,scalar_a) VALUES (2,8,1,1)"),
+            format!("UPDATE {c} SET scalar_a=999 WHERE id=1"),
+            format!("UPDATE {p} SET self_a=999 WHERE a=2"),
+        ] {
+            assert!(matches!(conn.execute(cx, &sql, &[]).await, Outcome::Err(_)), "{d}: restored constraint must reject {sql}");
+        }
+        // InnoDB treats recursive self-table update cascades as RESTRICT.
+        // Clear that reference while exercising the two child cascades,
+        // then restore the valid self-reference and original row values.
+        expect_outcome(
+            conn.execute(cx, &format!("UPDATE {p} SET self_a=NULL WHERE a=2"), &[]).await,
+            d,
+        );
+        for (from, to) in [(1, 3), (3, 1)] {
+            expect_outcome(
+                conn.execute(cx, &format!("UPDATE {p} SET a={to} WHERE a={from}"), &[]).await,
+                d,
+            );
+            let rows = expect_outcome(
+                conn.query(cx, &format!("SELECT y,scalar_a FROM {c} WHERE id=1"), &[]).await,
+                d,
+            );
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), to);
+            assert_eq!(rows[0].get_as::<i64>(1).unwrap(), to);
+        }
+        expect_outcome(
+            conn.execute(cx, &format!("UPDATE {p} SET self_a=1 WHERE a=2"), &[]).await,
+            d,
+        );
+    }
+    for table in [&child, &parent, &history] {
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE {}", dialect.quote_identifier(table)), &[]).await,
+            d,
+        );
+    }
 }
 
 // An unrelated column change reconstructs the child from a live snapshot.
