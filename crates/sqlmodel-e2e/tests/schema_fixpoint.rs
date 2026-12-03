@@ -1979,6 +1979,7 @@ impl Scenario for CompositeForeignKeyMigrations {
             let constraint = format!("{child}_{suffix}");
             for (source, remote) in [(column, "id"), ("tenant", "tenant")] {
                 wanted.foreign_keys.push(ForeignKeyInfo {
+                    deferrability: Default::default(),
                     name: Some(constraint.clone()),
                     column: source.into(),
                     foreign_table: target.clone(),
@@ -2624,6 +2625,7 @@ impl Scenario for SharedScalarForeignKeys {
                 .unwrap()
                 .foreign_keys
                 .push(ForeignKeyInfo {
+                    deferrability: Default::default(),
                     name: Some(format!("{child}_{suffix}_fk")),
                     column: "parent_id".into(),
                     foreign_table: parent.clone(),

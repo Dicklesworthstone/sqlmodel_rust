@@ -424,6 +424,22 @@ impl ColumnInfo {
     }
 }
 
+/// When a foreign-key constraint checks referential integrity.
+///
+/// PostgreSQL can switch a deferrable constraint with `SET CONSTRAINTS`.
+/// SQLite uses the declared initial mode unless all constraints are deferred
+/// with `PRAGMA defer_foreign_keys`. MySQL supports only [`Self::NotDeferrable`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ForeignKeyDeferrability {
+    /// Check each statement; the constraint cannot be deferred individually.
+    #[default]
+    NotDeferrable,
+    /// Start with immediate checking, but permit individual deferral on PostgreSQL.
+    InitiallyImmediate,
+    /// Check when the transaction commits unless explicitly made immediate.
+    InitiallyDeferred,
+}
+
 /// Information about a foreign key constraint.
 #[derive(Debug, Clone)]
 pub struct ForeignKeyInfo {
@@ -442,6 +458,8 @@ pub struct ForeignKeyInfo {
     pub on_delete: Option<String>,
     /// ON UPDATE action
     pub on_update: Option<String>,
+    /// Constraint checking policy, retained during rebuilds and rollback.
+    pub deferrability: ForeignKeyDeferrability,
 }
 
 impl ForeignKeyInfo {
@@ -592,6 +610,11 @@ impl Introspector {
         let sqlite_sql = sqlite_catalog
             .as_ref()
             .map_or("", |catalog| catalog.table_sql.as_str());
+        if self.dialect == Dialect::Sqlite
+            && let Err(error) = set_sqlite_fk_deferrability(sqlite_sql, &mut foreign_keys)
+        {
+            return Outcome::Err(error);
+        }
         let columns = match self.dialect {
             Dialect::Sqlite => self.sqlite_columns(cx, conn, table_name, sqlite_sql).await,
             Dialect::Postgres => self.postgres_columns(cx, conn, table_name).await,
@@ -1319,6 +1342,7 @@ impl Introspector {
                         .filter(|s| s != "NO ACTION"),
                     on_delete: Some(row.get_named::<String>("on_delete")?)
                         .filter(|s| s != "NO ACTION"),
+                    deferrability: ForeignKeyDeferrability::NotDeferrable,
                 };
                 Ok((id, seq, fk))
             })
@@ -1343,6 +1367,8 @@ impl Introspector {
                        dst_ns.nspname AS foreign_schema,
                        dst.relname AS foreign_table_name,
                        dst_col.attname AS foreign_column_name,
+                       c.condeferrable AS deferrable,
+                       c.condeferred AS initially_deferred,
                        CASE c.confdeltype
                          WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT'
                          WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL'
@@ -2851,6 +2877,23 @@ fn native_foreign_keys(
                 foreign_column: row.get_named::<String>("foreign_column_name")?,
                 on_delete: (on_delete != "NO ACTION").then_some(on_delete),
                 on_update: (on_update != "NO ACTION").then_some(on_update),
+                deferrability: if dialect == Dialect::Postgres {
+                    match (
+                        row.get_named::<bool>("deferrable")?,
+                        row.get_named::<bool>("initially_deferred")?,
+                    ) {
+                        (false, false) => ForeignKeyDeferrability::NotDeferrable,
+                        (true, false) => ForeignKeyDeferrability::InitiallyImmediate,
+                        (true, true) => ForeignKeyDeferrability::InitiallyDeferred,
+                        (false, true) => {
+                            return Err(Error::Custom(
+                                "PostgreSQL returned an initially deferred, non-deferrable foreign key".into(),
+                            ));
+                        }
+                    }
+                } else {
+                    ForeignKeyDeferrability::NotDeferrable
+                },
             })
         })
         .collect::<Result<Vec<_>, Error>>();
@@ -3432,6 +3475,336 @@ fn group_sqlite_foreign_keys(
         }
     }
     Ok(parts.into_iter().map(|(_, _, fk)| fk).collect())
+}
+
+struct SqliteForeignKeyDeclaration {
+    columns: Vec<String>,
+    foreign_table: String,
+    foreign_columns: Vec<String>,
+    on_delete: Option<String>,
+    on_update: Option<String>,
+    deferrability: ForeignKeyDeferrability,
+}
+
+fn sqlite_fk_metadata_error(detail: &str) -> Error {
+    Error::Custom(format!(
+        "Cannot preserve SQLite foreign-key checking policy: {detail}"
+    ))
+}
+
+/// PRAGMA omits deferral and does not promise declaration order. Match each
+/// complete ordered key against the stored SQL instead of assigning policies
+/// by PRAGMA id. Identical declarations are interchangeable only when their
+/// checking policies agree.
+fn set_sqlite_fk_deferrability(sql: &str, keys: &mut [ForeignKeyInfo]) -> Result<(), Error> {
+    let mut declarations = sqlite_foreign_key_declarations(sql)?;
+    let mut visited = vec![false; keys.len()];
+    for index in 0..keys.len() {
+        if visited[index] {
+            continue;
+        }
+        let first = &keys[index];
+        let members: Vec<_> = (index..keys.len())
+            .filter(|&i| i == index || (first.name.is_some() && keys[i].name == first.name))
+            .collect();
+        let matches = |declaration: &SqliteForeignKeyDeclaration| {
+            declaration.columns.len() == members.len()
+                && declaration
+                    .foreign_table
+                    .eq_ignore_ascii_case(&first.foreign_table)
+                && (declaration.foreign_columns.is_empty()
+                    || declaration.foreign_columns.len() == members.len())
+                && members.iter().enumerate().all(|(ordinal, &i)| {
+                    let member = &keys[i];
+                    let target_matches = if declaration.foreign_columns.is_empty() {
+                        member.references_implicit_primary_key()
+                    } else {
+                        declaration.foreign_columns[ordinal]
+                            .eq_ignore_ascii_case(&member.foreign_column)
+                    };
+                    declaration.columns[ordinal].eq_ignore_ascii_case(&member.column)
+                        && member
+                            .foreign_table
+                            .eq_ignore_ascii_case(&first.foreign_table)
+                        && target_matches
+                        && sqlite_fk_action_matches(
+                            declaration.on_delete.as_deref(),
+                            member.on_delete.as_deref(),
+                        )
+                        && sqlite_fk_action_matches(
+                            declaration.on_update.as_deref(),
+                            member.on_update.as_deref(),
+                        )
+                })
+        };
+        let Some(position) = declarations
+            .iter()
+            .position(|declaration| matches(declaration))
+        else {
+            return Err(sqlite_fk_metadata_error(
+                "stored declaration and PRAGMA disagree",
+            ));
+        };
+        let policy = declarations[position].deferrability;
+        if declarations
+            .iter()
+            .any(|declaration| matches(declaration) && declaration.deferrability != policy)
+        {
+            return Err(sqlite_fk_metadata_error(
+                "indistinguishable foreign keys have different checking policies",
+            ));
+        }
+        declarations.remove(position);
+        for i in members {
+            visited[i] = true;
+            keys[i].deferrability = policy;
+        }
+    }
+    if !declarations.is_empty() {
+        return Err(sqlite_fk_metadata_error(
+            "PRAGMA omitted a stored foreign key",
+        ));
+    }
+    Ok(())
+}
+
+fn sqlite_fk_action_matches(left: Option<&str>, right: Option<&str>) -> bool {
+    left.unwrap_or("NO ACTION")
+        .eq_ignore_ascii_case(right.unwrap_or("NO ACTION"))
+}
+
+fn sqlite_fk_identifier_list(tokens: &[&str], position: &mut usize) -> Result<Vec<String>, Error> {
+    if tokens.get(*position) != Some(&"(") {
+        return Err(sqlite_fk_metadata_error("missing key column list"));
+    }
+    *position += 1;
+    let mut columns = Vec::new();
+    loop {
+        let Some(&column) = tokens.get(*position) else {
+            return Err(sqlite_fk_metadata_error("incomplete key column list"));
+        };
+        if matches!(column, "(" | ")" | ",") {
+            return Err(sqlite_fk_metadata_error("invalid key column list"));
+        }
+        columns.push(sqlite_constraint_name(column));
+        *position += 1;
+        match tokens.get(*position) {
+            Some(&",") => *position += 1,
+            Some(&")") => {
+                *position += 1;
+                return Ok(columns);
+            }
+            _ => return Err(sqlite_fk_metadata_error("invalid key column separator")),
+        }
+    }
+}
+
+fn sqlite_fk_reference(
+    tokens: &[&str],
+    position: &mut usize,
+    columns: Vec<String>,
+) -> Result<SqliteForeignKeyDeclaration, Error> {
+    *position += 1; // REFERENCES
+    let Some(&target) = tokens.get(*position) else {
+        return Err(sqlite_fk_metadata_error("missing referenced table"));
+    };
+    *position += 1;
+    let foreign_columns = if tokens.get(*position) == Some(&"(") {
+        sqlite_fk_identifier_list(tokens, position)?
+    } else {
+        Vec::new()
+    };
+    let mut declaration = SqliteForeignKeyDeclaration {
+        columns,
+        foreign_table: sqlite_constraint_name(target),
+        foreign_columns,
+        on_delete: None,
+        on_update: None,
+        deferrability: ForeignKeyDeferrability::NotDeferrable,
+    };
+    while let Some(token) = tokens.get(*position) {
+        if token.eq_ignore_ascii_case("ON") {
+            let event = tokens
+                .get(*position + 1)
+                .ok_or_else(|| sqlite_fk_metadata_error("missing referential action"))?;
+            let action = tokens
+                .get(*position + 2)
+                .ok_or_else(|| sqlite_fk_metadata_error("missing referential action"))?;
+            *position += 3;
+            let action = if action.eq_ignore_ascii_case("SET") || action.eq_ignore_ascii_case("NO")
+            {
+                let suffix = tokens
+                    .get(*position)
+                    .ok_or_else(|| sqlite_fk_metadata_error("incomplete referential action"))?;
+                *position += 1;
+                format!(
+                    "{} {}",
+                    action.to_ascii_uppercase(),
+                    suffix.to_ascii_uppercase()
+                )
+            } else {
+                action.to_ascii_uppercase()
+            };
+            if !matches!(
+                action.as_str(),
+                "CASCADE" | "RESTRICT" | "SET NULL" | "SET DEFAULT" | "NO ACTION"
+            ) {
+                return Err(sqlite_fk_metadata_error("unrecognized referential action"));
+            }
+            if event.eq_ignore_ascii_case("DELETE") {
+                declaration.on_delete = Some(action);
+            } else if event.eq_ignore_ascii_case("UPDATE") {
+                declaration.on_update = Some(action);
+            } else {
+                return Err(sqlite_fk_metadata_error("unrecognized referential event"));
+            }
+        } else if token.eq_ignore_ascii_case("MATCH") {
+            // SQLite accepts MATCH names but enforces SIMPLE for all of them.
+            if tokens.get(*position + 1).is_none() {
+                return Err(sqlite_fk_metadata_error("missing MATCH name"));
+            }
+            *position += 2;
+        } else {
+            break;
+        }
+    }
+    Ok(declaration)
+}
+
+fn sqlite_fk_checking_policy(
+    tokens: &[&str],
+    position: &mut usize,
+) -> Result<Option<ForeignKeyDeferrability>, Error> {
+    let not = tokens
+        .get(*position)
+        .is_some_and(|token| token.eq_ignore_ascii_case("NOT"));
+    let offset = usize::from(not);
+    if !tokens
+        .get(*position + offset)
+        .is_some_and(|token| token.eq_ignore_ascii_case("DEFERRABLE"))
+    {
+        return Ok(None);
+    }
+    *position += offset + 1;
+    let mut policy = if not {
+        ForeignKeyDeferrability::NotDeferrable
+    } else {
+        ForeignKeyDeferrability::InitiallyImmediate
+    };
+    if tokens
+        .get(*position)
+        .is_some_and(|token| token.eq_ignore_ascii_case("INITIALLY"))
+    {
+        let mode = tokens
+            .get(*position + 1)
+            .ok_or_else(|| sqlite_fk_metadata_error("missing initial checking mode"))?;
+        if mode.eq_ignore_ascii_case("DEFERRED") {
+            if !not {
+                policy = ForeignKeyDeferrability::InitiallyDeferred;
+            }
+        } else if !mode.eq_ignore_ascii_case("IMMEDIATE") {
+            return Err(sqlite_fk_metadata_error(
+                "unrecognized initial checking mode",
+            ));
+        }
+        *position += 2;
+    }
+    Ok(Some(policy))
+}
+
+fn sqlite_foreign_key_declarations(sql: &str) -> Result<Vec<SqliteForeignKeyDeclaration>, Error> {
+    let tokens: Vec<_> = sqlite_tokens(sql).map(|(_, token)| token).collect();
+    let Some(open) = tokens.iter().position(|&token| token == "(") else {
+        return Ok(Vec::new());
+    };
+    let mut declarations = Vec::new();
+    let mut start = open + 1;
+    let mut depth = 0usize;
+    for i in start..tokens.len() {
+        match tokens[i] {
+            "(" => depth += 1,
+            ")" if depth > 0 => depth -= 1,
+            "," | ")" if depth == 0 => {
+                let part = &tokens[start..i];
+                start = i + 1;
+                let mut position = if part
+                    .first()
+                    .is_some_and(|token| token.eq_ignore_ascii_case("CONSTRAINT"))
+                {
+                    2
+                } else {
+                    0
+                };
+                if part
+                    .get(position)
+                    .is_some_and(|token| token.eq_ignore_ascii_case("FOREIGN"))
+                {
+                    position += 1;
+                    if !part
+                        .get(position)
+                        .is_some_and(|token| token.eq_ignore_ascii_case("KEY"))
+                    {
+                        return Err(sqlite_fk_metadata_error("missing FOREIGN KEY declaration"));
+                    }
+                    position += 1;
+                    let columns = sqlite_fk_identifier_list(part, &mut position)?;
+                    if !part
+                        .get(position)
+                        .is_some_and(|token| token.eq_ignore_ascii_case("REFERENCES"))
+                    {
+                        return Err(sqlite_fk_metadata_error("missing REFERENCES declaration"));
+                    }
+                    let mut declaration = sqlite_fk_reference(part, &mut position, columns)?;
+                    if let Some(policy) = sqlite_fk_checking_policy(part, &mut position)? {
+                        declaration.deferrability = policy;
+                    }
+                    declarations.push(declaration);
+                    if position != part.len() {
+                        return Err(sqlite_fk_metadata_error("unrecognized foreign-key suffix"));
+                    }
+                } else if position == 0 && !part.is_empty() {
+                    let column = sqlite_constraint_name(part[0]);
+                    let mut nested = 0usize;
+                    position = 1;
+                    while position < part.len() {
+                        match part[position] {
+                            "(" => nested += 1,
+                            ")" => nested = nested.saturating_sub(1),
+                            token if nested == 0 && token.eq_ignore_ascii_case("REFERENCES") => {
+                                declarations.push(sqlite_fk_reference(
+                                    part,
+                                    &mut position,
+                                    vec![column.clone()],
+                                )?);
+                                continue;
+                            }
+                            _ if nested == 0 => {
+                                if let Some(policy) =
+                                    sqlite_fk_checking_policy(part, &mut position)?
+                                {
+                                    // SQLite treats timing as an independent column
+                                    // constraint. It updates the most recently declared
+                                    // FK, even across another column's declaration.
+                                    // Repeated timing clauses use the final policy.
+                                    if let Some(declaration) = declarations.last_mut() {
+                                        declaration.deferrability = policy;
+                                    }
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                        position += 1;
+                    }
+                }
+                if tokens[i] == ")" {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(declarations)
 }
 
 /// SQLite auto-assigns a single-column `INTEGER PRIMARY KEY` (the rowid alias)
@@ -5338,7 +5711,7 @@ mod tests {
     #[test]
     fn malformed_native_foreign_key_metadata_fails_the_entire_batch() {
         use sqlmodel_core::{Row, Value};
-        let names = [
+        let mut names = [
             "constraint_name",
             "column_name",
             "source_schema",
@@ -5350,7 +5723,7 @@ mod tests {
         ]
         .map(str::to_owned)
         .to_vec();
-        let values = [
+        let mut values = [
             "fk_parent",
             "parent_id",
             "tenant",
@@ -5362,6 +5735,8 @@ mod tests {
         ]
         .map(|value| Value::Text(value.into()))
         .to_vec();
+        names.extend(["deferrable".into(), "initially_deferred".into()]);
+        values.extend([Value::Bool(false), Value::Bool(false)]);
         let valid = Row::new(names.clone(), values.clone());
         for dialect in [Dialect::Postgres, Dialect::Mysql] {
             let Outcome::Ok(keys) =
@@ -5372,6 +5747,10 @@ mod tests {
             assert_eq!(keys[0].foreign_table, "archive.parent");
             assert_eq!(keys[0].on_delete.as_deref(), Some("CASCADE"));
             assert_eq!(keys[0].on_update, None);
+            assert_eq!(
+                keys[0].deferrability,
+                ForeignKeyDeferrability::NotDeferrable
+            );
             let mut malformed = values.clone();
             malformed[3] = Value::Null;
             assert!(matches!(
@@ -5382,6 +5761,226 @@ mod tests {
                 ),
                 Outcome::Err(_)
             ));
+        }
+
+        for (deferrable, initially_deferred, expected) in [
+            (false, false, ForeignKeyDeferrability::NotDeferrable),
+            (true, false, ForeignKeyDeferrability::InitiallyImmediate),
+            (true, true, ForeignKeyDeferrability::InitiallyDeferred),
+        ] {
+            let mut data = values.clone();
+            data[8] = Value::Bool(deferrable);
+            data[9] = Value::Bool(initially_deferred);
+            let Outcome::Ok(keys) =
+                native_foreign_keys(&[Row::new(names.clone(), data)], "child", Dialect::Postgres)
+            else {
+                panic!("valid checking policy");
+            };
+            assert_eq!(keys[0].deferrability, expected);
+        }
+        for (deferrable, initially_deferred) in [
+            (Value::Bool(false), Value::Bool(true)),
+            (Value::Null, Value::Bool(false)),
+            (Value::Bool(true), Value::Null),
+        ] {
+            let mut data = values.clone();
+            data[8] = deferrable;
+            data[9] = initially_deferred;
+            assert!(matches!(
+                native_foreign_keys(
+                    &[valid.clone(), Row::new(names.clone(), data)],
+                    "child",
+                    Dialect::Postgres,
+                ),
+                Outcome::Err(_)
+            ));
+        }
+    }
+
+    fn sqlite_test_foreign_key(column: &str, target: &str, remote: &str) -> ForeignKeyInfo {
+        ForeignKeyInfo {
+            name: None,
+            column: column.into(),
+            foreign_table: target.into(),
+            foreign_column: remote.into(),
+            on_delete: None,
+            on_update: None,
+            deferrability: ForeignKeyDeferrability::NotDeferrable,
+        }
+    }
+
+    #[test]
+    fn sqlite_foreign_key_deferrability_follows_grammar_not_keyword_occurrences() {
+        use ForeignKeyDeferrability::{InitiallyDeferred, InitiallyImmediate, NotDeferrable};
+        for (clause, expected) in [
+            ("", NotDeferrable),
+            ("DEFERRABLE", InitiallyImmediate),
+            ("DEFERRABLE INITIALLY IMMEDIATE", InitiallyImmediate),
+            (
+                "DEFERRABLE /* ignored INITIALLY IMMEDIATE */ INITIALLY DEFERRED",
+                InitiallyDeferred,
+            ),
+            ("NOT DEFERRABLE", NotDeferrable),
+            ("NOT DEFERRABLE INITIALLY IMMEDIATE", NotDeferrable),
+            ("NOT DEFERRABLE INITIALLY DEFERRED", NotDeferrable),
+            ("NOT NULL DEFERRABLE INITIALLY DEFERRED", InitiallyDeferred),
+            (
+                "CHECK (fk > 0) DEFERRABLE INITIALLY DEFERRED",
+                InitiallyDeferred,
+            ),
+            (
+                "DEFAULT 3 CONSTRAINT timing DEFERRABLE INITIALLY DEFERRED",
+                InitiallyDeferred,
+            ),
+            (
+                "COLLATE NOCASE DEFERRABLE INITIALLY DEFERRED",
+                InitiallyDeferred,
+            ),
+            (
+                "DEFERRABLE INITIALLY DEFERRED NOT DEFERRABLE",
+                NotDeferrable,
+            ),
+            (
+                "NOT DEFERRABLE DEFERRABLE INITIALLY DEFERRED",
+                InitiallyDeferred,
+            ),
+        ] {
+            let sql = format!(
+                r#"CREATE TABLE c (
+                "DEFERRABLE" TEXT DEFAULT 'REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED',
+                fk INTEGER CHECK (fk > 0 OR 'INITIALLY DEFERRED' = '')
+                    REFERENCES p(id) {clause},
+                other INTEGER REFERENCES p(id) NOT DEFERRABLE INITIALLY DEFERRED
+            )"#
+            );
+            // Deliberately reverse PRAGMA order; matching must use the complete key.
+            let mut keys = [
+                sqlite_test_foreign_key("other", "p", "id"),
+                sqlite_test_foreign_key("fk", "p", "id"),
+            ];
+            set_sqlite_fk_deferrability(&sql, &mut keys).unwrap();
+            assert_eq!(keys[0].deferrability, NotDeferrable, "{clause}");
+            assert_eq!(keys[1].deferrability, expected, "{clause}");
+        }
+    }
+
+    #[test]
+    fn sqlite_foreign_key_deferrability_matches_complete_tuples_and_independent_references() {
+        use ForeignKeyDeferrability::{InitiallyDeferred, InitiallyImmediate, NotDeferrable};
+        let sql = r#"CREATE TABLE c (
+            [a] INTEGER REFERENCES 'single' ('id') DEFERRABLE INITIALLY IMMEDIATE
+                REFERENCES `second` (`key`) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED,
+            b INTEGER,
+            CONSTRAINT "quoted, REFERENCES" FOREIGN KEY (b, [a])
+                REFERENCES "p""arent" ("key""b", key_a) ON DELETE SET NULL
+                MATCH SIMPLE DEFERRABLE INITIALLY DEFERRED,
+            FOREIGN KEY (a, b) REFERENCES implicit_parent
+                NOT DEFERRABLE INITIALLY DEFERRED
+        )"#;
+        let mut keys = vec![
+            sqlite_test_foreign_key("a", "implicit_parent", ForeignKeyInfo::IMPLICIT_PRIMARY_KEY),
+            sqlite_test_foreign_key("b", "implicit_parent", ForeignKeyInfo::IMPLICIT_PRIMARY_KEY),
+            sqlite_test_foreign_key("b", "p\"arent", "key\"b"),
+            sqlite_test_foreign_key("a", "p\"arent", "key_a"),
+            sqlite_test_foreign_key("a", "second", "key"),
+            sqlite_test_foreign_key("a", "single", "id"),
+        ];
+        for key in &mut keys[..2] {
+            key.name = Some("pragma_0".into());
+        }
+        for key in &mut keys[2..4] {
+            key.name = Some("pragma_1".into());
+            key.on_delete = Some("SET NULL".into());
+        }
+        keys[4].on_update = Some("CASCADE".into());
+        set_sqlite_fk_deferrability(sql, &mut keys).unwrap();
+        assert_eq!(
+            keys.iter().map(|key| key.deferrability).collect::<Vec<_>>(),
+            vec![
+                NotDeferrable,
+                NotDeferrable,
+                InitiallyDeferred,
+                InitiallyDeferred,
+                InitiallyDeferred,
+                InitiallyImmediate
+            ]
+        );
+        keys.swap(2, 3);
+        assert!(
+            set_sqlite_fk_deferrability(sql, &mut keys).is_err(),
+            "a reversed composite tuple must not silently match"
+        );
+    }
+
+    #[test]
+    fn sqlite_late_timing_updates_only_the_most_recent_declared_foreign_key() {
+        use ForeignKeyDeferrability::{InitiallyDeferred, NotDeferrable};
+        let sql = "CREATE TABLE c (
+            no_fk INTEGER DEFERRABLE INITIALLY DEFERRED,
+            a INTEGER REFERENCES first_parent(id),
+            b INTEGER DEFAULT 1 CONSTRAINT timing DEFERRABLE INITIALLY DEFERRED,
+            c INTEGER REFERENCES second_parent(id) REFERENCES third_parent(id)
+                NOT NULL CHECK(c > 0) DEFERRABLE INITIALLY DEFERRED,
+            d INTEGER REFERENCES fourth_parent(id) DEFERRABLE INITIALLY DEFERRED
+                NOT DEFERRABLE INITIALLY DEFERRED,
+            e INTEGER DEFERRABLE INITIALLY DEFERRED REFERENCES fifth_parent(id)
+        )";
+        // The timing at the start of e updates fourth_parent once more; it
+        // does not apply to the later fifth_parent reference.
+        let mut keys = vec![
+            sqlite_test_foreign_key("e", "fifth_parent", "id"),
+            sqlite_test_foreign_key("d", "fourth_parent", "id"),
+            sqlite_test_foreign_key("c", "third_parent", "id"),
+            sqlite_test_foreign_key("c", "second_parent", "id"),
+            sqlite_test_foreign_key("a", "first_parent", "id"),
+        ];
+        set_sqlite_fk_deferrability(sql, &mut keys).unwrap();
+        assert_eq!(
+            keys.iter().map(|key| key.deferrability).collect::<Vec<_>>(),
+            [
+                NotDeferrable,
+                InitiallyDeferred,
+                InitiallyDeferred,
+                NotDeferrable,
+                InitiallyDeferred
+            ]
+        );
+        let first = "CREATE TABLE c (a INTEGER DEFERRABLE INITIALLY DEFERRED REFERENCES p(id))";
+        let mut key = [sqlite_test_foreign_key("a", "p", "id")];
+        set_sqlite_fk_deferrability(first, &mut key).unwrap();
+        assert_eq!(key[0].deferrability, NotDeferrable);
+    }
+
+    #[test]
+    fn sqlite_foreign_key_deferrability_refuses_ambiguous_or_incomplete_metadata() {
+        let make_keys = || {
+            vec![
+                sqlite_test_foreign_key("fk", "p", "id"),
+                sqlite_test_foreign_key("fk", "p", "id"),
+            ]
+        };
+        let sql = "CREATE TABLE c (fk INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED REFERENCES p(id))";
+        assert!(set_sqlite_fk_deferrability(sql, &mut make_keys()).is_err());
+        let same = "CREATE TABLE c (fk INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)";
+        let mut keys = make_keys();
+        set_sqlite_fk_deferrability(same, &mut keys).unwrap();
+        assert!(
+            keys.iter()
+                .all(|key| key.deferrability == ForeignKeyDeferrability::InitiallyDeferred)
+        );
+        assert!(set_sqlite_fk_deferrability(same, &mut keys[..1]).is_err());
+        assert!(set_sqlite_fk_deferrability("CREATE TABLE c (fk INTEGER)", &mut keys).is_err());
+        keys[0].on_delete = Some("CASCADE".into());
+        assert!(set_sqlite_fk_deferrability(same, &mut keys).is_err());
+        for malformed in [
+            "CREATE TABLE c (FOREIGN KEY (a,b) REFERENCES p(a) DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TABLE c (fk INTEGER REFERENCES p(id) DEFERRABLE INITIALLY)",
+            "CREATE TABLE c (fk INTEGER REFERENCES p(id) ON DELETE MISSING)",
+        ] {
+            assert!(
+                set_sqlite_fk_deferrability(malformed, &mut make_keys()).is_err(),
+                "{malformed}"
+            );
         }
     }
 

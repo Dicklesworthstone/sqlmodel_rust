@@ -2494,6 +2494,7 @@ fn fk_matches(
     };
     same_target
         && current.foreign_column == expected.foreign_column
+        && current.deferrability == expected.deferrability
         && normalize_fk_action(dialect, current.on_delete.as_deref())
             == normalize_fk_action(dialect, expected.on_delete.as_deref())
         && normalize_fk_action(dialect, current.on_update.as_deref())
@@ -2749,8 +2750,8 @@ fn table_signature(table: &TableInfo, dialect: Dialect) -> String {
                 dialect,
             );
             format!(
-                "{}->{}.{}:{}:{}",
-                fk.column, target, fk.foreign_column, on_delete, on_update
+                "{}->{}.{}:{}:{}:{:?}",
+                fk.column, target, fk.foreign_column, on_delete, on_update, fk.deferrability
             )
         })
         .collect();
@@ -4197,6 +4198,7 @@ mod tests {
         for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
             let mut table = make_table("links", vec![make_column("ref", "INTEGER", false)]);
             let key = |name: &str, target: &str| ForeignKeyInfo {
+                deferrability: Default::default(),
                 name: Some(name.to_owned()),
                 column: "ref".into(),
                 foreign_table: target.into(),
@@ -4239,6 +4241,7 @@ mod tests {
         for parent in ["first", "second", "third"] {
             table.foreign_keys.push(ForeignKeyInfo {
                 name: None,
+                deferrability: Default::default(),
                 column: "ref".into(),
                 foreign_table: parent.into(),
                 foreign_column: "id".into(),
@@ -4288,6 +4291,7 @@ mod tests {
             );
             for (column, target) in [("y", "k1"), ("x", "k2")] {
                 children.foreign_keys.push(ForeignKeyInfo {
+                    deferrability: Default::default(),
                     name: Some("pair_fk".into()),
                     column: column.into(),
                     foreign_table: "parents".into(),
@@ -4436,6 +4440,7 @@ mod tests {
         for column in ["order_id", "line_no"] {
             table.foreign_keys.push(ForeignKeyInfo {
                 name: Some("line_fk".into()),
+                deferrability: Default::default(),
                 column: column.into(),
                 foreign_table: "items".into(),
                 foreign_column: column.into(),
@@ -4477,6 +4482,7 @@ mod tests {
             );
             table.foreign_keys.push(ForeignKeyInfo {
                 name: Some("tenant_fk".into()),
+                deferrability: Default::default(),
                 column: "tenant".into(),
                 foreign_table: "tenants".into(),
                 foreign_column: "id".into(),
@@ -4494,6 +4500,7 @@ mod tests {
                         .unwrap()
                         .foreign_keys
                         .push(ForeignKeyInfo {
+                            deferrability: Default::default(),
                             name: Some(name.into()),
                             column: column.into(),
                             foreign_table: "targets".into(),
@@ -4564,6 +4571,7 @@ mod tests {
             );
             table.foreign_keys.push(ForeignKeyInfo {
                 name: Some("parent_scalar_fk".into()),
+                deferrability: Default::default(),
                 column: "parent".into(),
                 foreign_table: "parents".into(),
                 foreign_column: "id".into(),
@@ -4576,6 +4584,7 @@ mod tests {
             let keys = &mut composite.tables.get_mut("children").unwrap().foreign_keys;
             keys[0].name = Some("parent_tuple_fk".into());
             keys.push(ForeignKeyInfo {
+                deferrability: Default::default(),
                 name: Some("parent_tuple_fk".into()),
                 column: "tenant".into(),
                 foreign_table: "parents".into(),
@@ -4621,6 +4630,7 @@ mod tests {
         for (column, target) in [("a", "id"), ("tenant", "tenant")] {
             table.foreign_keys.push(ForeignKeyInfo {
                 name: Some("sqlmodel_sqlite_fk_0".into()),
+                deferrability: Default::default(),
                 column: column.into(),
                 foreign_table: "targets".into(),
                 foreign_column: target.into(),
@@ -4630,6 +4640,7 @@ mod tests {
         }
         table.foreign_keys.push(ForeignKeyInfo {
             name: None,
+            deferrability: Default::default(),
             column: "tenant".into(),
             foreign_table: "tenants".into(),
             foreign_column: "id".into(),
@@ -4646,6 +4657,7 @@ mod tests {
         for (name, source) in [("sqlmodel_sqlite_fk_0", "b"), ("fk_children_tenant", "c")] {
             for (column, target) in [(source, "id"), ("tenant", "tenant")] {
                 wanted.foreign_keys.push(ForeignKeyInfo {
+                    deferrability: Default::default(),
                     name: Some(name.into()),
                     column: column.into(),
                     foreign_table: "targets".into(),
@@ -4669,6 +4681,7 @@ mod tests {
             table: after.name.clone(),
             fk: ForeignKeyInfo {
                 name: Some("independent_tenant_fk".into()),
+                deferrability: Default::default(),
                 column: "tenant".into(),
                 foreign_table: "tenants".into(),
                 foreign_column: "id".into(),
@@ -4687,6 +4700,7 @@ mod tests {
         let members: Vec<_> = ["b", "a"]
             .map(|column| ForeignKeyInfo {
                 name: Some("pair\"`fk".into()),
+                deferrability: Default::default(),
                 column: column.into(),
                 foreign_table: "target\"`table".into(),
                 foreign_column: column.into(),
@@ -4763,6 +4777,123 @@ mod tests {
     }
 
     #[test]
+    fn foreign_key_timing_changes_are_reversible_for_scalar_and_composite_keys() {
+        use crate::ForeignKeyDeferrability::{
+            InitiallyDeferred, InitiallyImmediate, NotDeferrable,
+        };
+        use crate::ddl::generator_for_dialect;
+
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            for width in [1, 2] {
+                for before in [NotDeferrable, InitiallyImmediate, InitiallyDeferred] {
+                    for after in [NotDeferrable, InitiallyImmediate, InitiallyDeferred] {
+                        let mut table = make_table(
+                            "children",
+                            vec![
+                                make_column("a", "INTEGER", true),
+                                make_column("b", "INTEGER", true),
+                            ],
+                        );
+                        table.foreign_keys = ["a", "b"]
+                            .into_iter()
+                            .take(width)
+                            .map(|column| ForeignKeyInfo {
+                                name: Some("child_fk".into()),
+                                column: column.into(),
+                                foreign_table: "parents".into(),
+                                foreign_column: column.into(),
+                                on_delete: None,
+                                on_update: None,
+                                deferrability: before,
+                            })
+                            .collect();
+                        let mut original = DatabaseSchema::new(dialect);
+                        original.tables.insert(table.name.clone(), table.clone());
+                        let mut target = original.clone();
+                        for key in &mut target.tables.get_mut("children").unwrap().foreign_keys {
+                            key.deferrability = after;
+                        }
+                        let diff = schema_diff(&original, &target);
+                        if before == after {
+                            assert!(diff.is_empty());
+                            continue;
+                        }
+                        assert_eq!(
+                            diff.operations.len(),
+                            if width == 1 { 2 } else { 1 },
+                            "{:#?}",
+                            diff.operations
+                        );
+                        let ddl = generator_for_dialect(dialect);
+                        let up = ddl.generate_all(&diff.operations).join("; ");
+                        let down = ddl.generate_rollback(&diff.operations).join("; ");
+                        let clause = |policy| match policy {
+                            NotDeferrable => None,
+                            InitiallyImmediate => Some("DEFERRABLE INITIALLY IMMEDIATE"),
+                            InitiallyDeferred => Some("DEFERRABLE INITIALLY DEFERRED"),
+                        };
+                        for (sql, policy) in [(&up, after), (&down, before)] {
+                            if let Some(expected) = clause(policy) {
+                                assert!(sql.contains(expected), "{dialect:?}: {sql}");
+                            } else {
+                                assert!(!sql.contains("DEFERRABLE"), "{dialect:?}: {sql}");
+                            }
+                            assert!(!sql.contains("__sqlmodel_unsupported"), "{sql}");
+                        }
+                        let create = ddl
+                            .generate(&SchemaOperation::CreateTable(table))
+                            .join("; ");
+                        assert!(
+                            create.contains("CONSTRAINT \"child_fk\" FOREIGN KEY"),
+                            "{create}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inconsistent_composite_timing_refuses_the_complete_plan() {
+        use crate::ddl::{UNSUPPORTED_COMPOSITE_FK, generator_for_dialect};
+        let mut table = make_table(
+            "children",
+            vec![
+                make_column("a", "INTEGER", true),
+                make_column("b", "INTEGER", true),
+            ],
+        );
+        table.foreign_keys = ["a", "b"]
+            .map(|column| ForeignKeyInfo {
+                name: Some("pair_fk".into()),
+                column: column.into(),
+                foreign_table: "parents".into(),
+                foreign_column: column.into(),
+                on_delete: None,
+                on_update: None,
+                deferrability: crate::ForeignKeyDeferrability::InitiallyDeferred,
+            })
+            .to_vec();
+        table.foreign_keys[1].deferrability = crate::ForeignKeyDeferrability::NotDeferrable;
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            let ddl = generator_for_dialect(dialect);
+            assert_eq!(
+                ddl.generate_all(&[
+                    SchemaOperation::DropTable("protected".into()),
+                    SchemaOperation::CreateTable(table.clone()),
+                ]),
+                [UNSUPPORTED_COMPOSITE_FK]
+            );
+            let remove = SchemaOperation::DropForeignKey {
+                table: table.name.clone(),
+                name: "pair_fk".into(),
+                table_info: Some(table.clone()),
+            };
+            assert_eq!(ddl.generate_rollback(&[remove]), [UNSUPPORTED_COMPOSITE_FK]);
+        }
+    }
+
+    #[test]
     fn sqlite_composite_implicit_primary_key_targets_survive_add_and_rollback() {
         use crate::ddl::{DdlGenerator, SqliteDdlGenerator};
         let table = make_table(
@@ -4774,6 +4905,7 @@ mod tests {
         let members = ["b", "a"]
             .map(|column| ForeignKeyInfo {
                 name: Some("implicit_fk".into()),
+                deferrability: Default::default(),
                 column: column.into(),
                 foreign_table: "parents".into(),
                 foreign_column: ForeignKeyInfo::IMPLICIT_PRIMARY_KEY.into(),
@@ -4947,6 +5079,7 @@ mod tests {
         };
         let fk = ForeignKeyInfo {
             name: Some("players_ibfk_1".to_string()),
+            deferrability: Default::default(),
             column: "team_id".to_string(),
             foreign_table: "teams".to_string(),
             foreign_column: "id".to_string(),
@@ -4983,6 +5116,7 @@ mod tests {
     fn mysql_fulltext_index_on_fk_columns_is_not_an_implicit_support_index() {
         let fk = ForeignKeyInfo {
             name: Some("player_team_code".into()),
+            deferrability: Default::default(),
             column: "team_code".into(),
             foreign_table: "teams".into(),
             foreign_column: "code".into(),
@@ -5026,6 +5160,7 @@ mod tests {
     #[test]
     fn new_tables_are_created_in_foreign_key_order_and_dropped_in_reverse() {
         let fk = |table: &str| ForeignKeyInfo {
+            deferrability: Default::default(),
             name: None,
             column: format!("{table}_id"),
             foreign_table: table.to_string(),
@@ -5368,6 +5503,7 @@ mod tests {
         let mut expected = DatabaseSchema::new(Dialect::Sqlite);
         let mut heroes = make_table("heroes", vec![make_column("team_id", "INTEGER", true)]);
         heroes.foreign_keys.push(ForeignKeyInfo {
+            deferrability: Default::default(),
             name: Some("fk_heroes_team".to_string()),
             column: "team_id".to_string(),
             foreign_table: "teams".to_string(),
@@ -5698,6 +5834,7 @@ mod tests {
             table: "heroes".to_string(),
             fk: ForeignKeyInfo {
                 name: None,
+                deferrability: Default::default(),
                 column: "team_id".to_string(),
                 foreign_table: "teams".to_string(),
                 foreign_column: "id".to_string(),
@@ -5887,6 +6024,7 @@ mod tests {
             super::fk_matches("memberships", dialect, current, expected)
         };
         let make_fk = |on_delete: Option<&str>, on_update: Option<&str>| ForeignKeyInfo {
+            deferrability: Default::default(),
             name: Some("fk_memberships_team_id".to_string()),
             column: "team_id".to_string(),
             foreign_table: "teams".to_string(),
@@ -5984,6 +6122,7 @@ mod tests {
                     vec![make_column("parent_id", "INTEGER", false)],
                 );
                 child.foreign_keys.push(ForeignKeyInfo {
+                    deferrability: Default::default(),
                     name: Some("fk_parent".into()),
                     column: "parent_id".into(),
                     foreign_table: target,
@@ -6054,6 +6193,7 @@ mod tests {
                 vec![make_column("parent_id", "INTEGER", false)],
             );
             source.foreign_keys.push(ForeignKeyInfo {
+                deferrability: Default::default(),
                 name: Some("fk_parent".into()),
                 column: "parent_id".into(),
                 foreign_table: "parent".into(),

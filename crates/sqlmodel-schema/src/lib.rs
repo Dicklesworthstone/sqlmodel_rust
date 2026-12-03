@@ -30,9 +30,10 @@ pub use expected::{
     table_schema_from_model,
 };
 pub use introspect::{
-    CheckConstraintInfo, ColumnInfo, DatabaseSchema, Dialect, ForeignKeyInfo, IndexInfo,
-    Introspector, MysqlColumnInfo, NativeIndexTerms, ParsedSqlType, PostgresColumnInfo,
-    PostgresGeneratedColumn, PostgresIdentityInfo, PostgresUniqueInfo, TableInfo, UniqueConstraintInfo,
+    CheckConstraintInfo, ColumnInfo, DatabaseSchema, Dialect, ForeignKeyDeferrability,
+    ForeignKeyInfo, IndexInfo, Introspector, MysqlColumnInfo, NativeIndexTerms, ParsedSqlType,
+    PostgresColumnInfo, PostgresGeneratedColumn, PostgresIdentityInfo, PostgresUniqueInfo,
+    TableInfo, UniqueConstraintInfo,
 };
 pub use migrate::{
     DEFAULT_LOCK_TIMEOUT, Migration, MigrationFormat, MigrationRunner, MigrationStatus,

@@ -225,6 +225,166 @@ fn rollback_on_a_fresh_database_is_a_no_op() {
 }
 
 #[test]
+fn sqlite_rebuild_and_policy_changes_preserve_deferred_foreign_keys_on_rollback() {
+    use sqlmodel_schema::diff::schema_diff;
+    use sqlmodel_schema::{
+        DatabaseSchema, ForeignKeyDeferrability, Introspector, TableInfo, generator_for_dialect,
+    };
+
+    fn snapshot(table: TableInfo) -> DatabaseSchema {
+        let mut schema = DatabaseSchema::new(Dialect::Sqlite);
+        schema.tables.insert(table.name.clone(), table);
+        schema
+    }
+
+    async fn child_before_parents(cx: &Cx, conn: &SqliteConnection, id: i64) {
+        let tx = unwrap_outcome(conn.begin(cx).await);
+        unwrap_outcome(tx.execute(cx,
+            "INSERT INTO deferred_child (id, scalar_id, tenant, pair_id) VALUES (?1, ?1, 7, ?1)",
+            &[Value::BigInt(id)]).await);
+        unwrap_outcome(
+            tx.execute(
+                cx,
+                "INSERT INTO deferred_single VALUES (?1)",
+                &[Value::BigInt(id)],
+            )
+            .await,
+        );
+        unwrap_outcome(
+            tx.execute(
+                cx,
+                "INSERT INTO deferred_pair VALUES (?1, 7)",
+                &[Value::BigInt(id)],
+            )
+            .await,
+        );
+        unwrap_outcome(tx.commit(cx).await);
+    }
+
+    let rt = RuntimeBuilder::current_thread()
+        .build()
+        .expect("create runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().expect("open sqlite");
+        conn.execute_raw("PRAGMA foreign_keys=ON;
+            CREATE TABLE deferred_single (id INTEGER PRIMARY KEY);
+            CREATE TABLE deferred_pair (id INTEGER, tenant INTEGER, PRIMARY KEY (id, tenant));
+            CREATE TABLE deferred_child (
+                id INTEGER PRIMARY KEY,
+                scalar_id INTEGER REFERENCES deferred_single(id) DEFAULT NULL CHECK (scalar_id > 0)
+                    CONSTRAINT scalar_timing DEFERRABLE INITIALLY DEFERRED,
+                tenant INTEGER,
+                pair_id INTEGER,
+                immediate_id INTEGER REFERENCES deferred_single(id) DEFERRABLE INITIALLY DEFERRED
+                    NOT DEFERRABLE INITIALLY DEFERRED,
+                memo TEXT DEFAULT 'before',
+                CONSTRAINT pair_fk FOREIGN KEY (pair_id, tenant) REFERENCES deferred_pair(id, tenant)
+                    ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED
+            )").unwrap();
+        child_before_parents(&cx, &conn, 1).await;
+        let inspector = Introspector::new(Dialect::Sqlite);
+        let before = snapshot(unwrap_outcome(inspector.table_info(&cx, &conn, "deferred_child").await));
+        for key in &before.tables["deferred_child"].foreign_keys {
+            assert_eq!(key.deferrability, if key.column == "immediate_id" {
+                ForeignKeyDeferrability::NotDeferrable
+            } else {
+                ForeignKeyDeferrability::InitiallyDeferred
+            });
+        }
+        assert_eq!(before.tables["deferred_child"].foreign_keys.len(), 4);
+
+        let mut after = before.clone();
+        after.tables.get_mut("deferred_child").unwrap().columns.iter_mut()
+            .find(|column| column.name == "memo").unwrap().default = Some("'after'".into());
+        let diff = schema_diff(&before, &after);
+        assert_eq!(diff.operations.len(), 1, "{:#?}", diff.operations);
+        let ddl = generator_for_dialect(Dialect::Sqlite);
+        let runner = MigrationRunner::new(vec![Migration::new(
+            "deferred_default", "unrelated default change",
+            ddl.generate_all(&diff.operations).join(";\n"),
+            ddl.generate_rollback(&diff.operations).join(";\n"),
+        )]);
+        unwrap_outcome(runner.migrate(&cx, &conn).await);
+        child_before_parents(&cx, &conn, 2).await;
+        let actual = snapshot(unwrap_outcome(inspector.table_info(&cx, &conn, "deferred_child").await));
+        assert!(schema_diff(&actual, &after).is_empty());
+        assert_eq!(unwrap_outcome(runner.rollback(&cx, &conn).await).as_deref(), Some("deferred_default"));
+        child_before_parents(&cx, &conn, 3).await;
+        let restored = snapshot(unwrap_outcome(inspector.table_info(&cx, &conn, "deferred_child").await));
+        assert!(schema_diff(&restored, &before).is_empty());
+
+        // Deferred does not disable enforcement: an unresolved reference fails
+        // at COMMIT and the owning transaction restores the original rows.
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        unwrap_outcome(tx.execute(&cx,
+            "INSERT INTO deferred_child (id, scalar_id, tenant, pair_id) VALUES (999, 999, 7, 999)", &[]).await);
+        assert!(matches!(tx.commit(&cx).await, Outcome::Err(_)));
+        let rows = unwrap_outcome(conn.query(&cx, "SELECT id FROM deferred_child WHERE id = 999", &[]).await);
+        assert!(rows.is_empty());
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        assert!(matches!(tx.execute(&cx,
+            "INSERT INTO deferred_child (id, immediate_id) VALUES (1000, 1000)", &[]).await, Outcome::Err(_)));
+        unwrap_outcome(tx.rollback(&cx).await);
+
+        // A deliberate timing-only edit must change both scalar and complete
+        // composite constraints, and its inverse must restore both policies.
+        let mut immediate = restored.clone();
+        for key in &mut immediate.tables.get_mut("deferred_child").unwrap().foreign_keys {
+            key.deferrability = ForeignKeyDeferrability::NotDeferrable;
+        }
+        let timing_diff = schema_diff(&restored, &immediate);
+        assert!(!timing_diff.is_empty());
+        let timing = MigrationRunner::new(vec![Migration::new(
+            "deferred_policy", "change constraint checking time",
+            ddl.generate_all(&timing_diff.operations).join(";\n"),
+            ddl.generate_rollback(&timing_diff.operations).join(";\n"),
+        )]);
+        unwrap_outcome(timing.migrate(&cx, &conn).await);
+        for sql in [
+            "INSERT INTO deferred_child (id, scalar_id) VALUES (2000, 2000)",
+            "INSERT INTO deferred_child (id, tenant, pair_id) VALUES (2001, 7, 2001)",
+        ] {
+            let tx = unwrap_outcome(conn.begin(&cx).await);
+            assert!(matches!(tx.execute(&cx, sql, &[]).await, Outcome::Err(_)), "{sql}");
+            unwrap_outcome(tx.rollback(&cx).await);
+        }
+        assert_eq!(unwrap_outcome(timing.rollback(&cx, &conn).await).as_deref(), Some("deferred_policy"));
+        child_before_parents(&cx, &conn, 4).await;
+        let restored = snapshot(unwrap_outcome(inspector.table_info(&cx, &conn, "deferred_child").await));
+        assert!(schema_diff(&restored, &before).is_empty());
+        let rows = unwrap_outcome(conn.query(&cx, "SELECT id, memo FROM deferred_child ORDER BY id", &[]).await);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].get_as::<String>(1).unwrap(), "before");
+        assert_eq!(rows[1].get_as::<String>(1).unwrap(), "after");
+        assert_eq!(rows[2].get_as::<String>(1).unwrap(), "before");
+        assert_eq!(rows[3].get_as::<String>(1).unwrap(), "before");
+    });
+}
+
+#[test]
+fn unsupported_foreign_key_policy_refuses_prefixed_dml_before_any_write() {
+    let rt = RuntimeBuilder::current_thread()
+        .build()
+        .expect("create runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().expect("open sqlite");
+        conn.execute_raw("CREATE TABLE protected (id INTEGER PRIMARY KEY); INSERT INTO protected VALUES (1)").unwrap();
+        let runner = MigrationRunner::new(vec![Migration::new(
+            "unsupported_policy", "refuse unsupported generated policy",
+            "DELETE FROM protected; SELECT __sqlmodel_unsupported_foreign_key_deferrability__()",
+            "SELECT 1",
+        )]);
+        let result = runner.migrate(&cx, &conn).await;
+        assert!(matches!(&result, Outcome::Err(error) if error.to_string().contains("foreign-key checking policy")), "{result:?}");
+        let rows = unwrap_outcome(conn.query(&cx, "SELECT id FROM protected", &[]).await);
+        assert_eq!(rows.len(), 1);
+        assert!(recorded_ids(&cx, &conn, "_sqlmodel_migrations").await.is_empty());
+    });
+}
+
+#[test]
 fn rollback_refuses_missing_or_drifted_latest_history_without_touching_data() {
     let rt = RuntimeBuilder::current_thread()
         .build()

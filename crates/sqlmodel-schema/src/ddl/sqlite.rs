@@ -1202,6 +1202,7 @@ mod tests {
         let op = SchemaOperation::AddForeignKey {
             table: "heroes".to_string(),
             fk: ForeignKeyInfo {
+                deferrability: Default::default(),
                 name: Some("fk_heroes_team".to_string()),
                 column: "team_id".to_string(),
                 foreign_table: "teams".to_string(),
@@ -1263,6 +1264,7 @@ mod tests {
             vec!["id"],
         );
         table.foreign_keys.push(ForeignKeyInfo {
+            deferrability: Default::default(),
             name: None,
             column: "parent".into(),
             foreign_table: "parents".into(),

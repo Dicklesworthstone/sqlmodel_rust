@@ -30,6 +30,8 @@ pub(crate) const UNSUPPORTED_INDEX_DEFINITION: &str =
     "SELECT __sqlmodel_unsupported_index_definition__()";
 pub(crate) const UNSUPPORTED_UNIQUE_DEFINITION: &str =
     "SELECT __sqlmodel_unsupported_unique_definition__()";
+pub(crate) const UNSUPPORTED_FK_DEFERRABILITY: &str =
+    "SELECT __sqlmodel_unsupported_foreign_key_deferrability__()";
 
 pub(crate) const UNSUPPORTED_SQLITE_GENERATED_KEY: &str =
     "SELECT __sqlmodel_unsupported_sqlite_generated_key__()";
@@ -43,8 +45,8 @@ pub(crate) const UNSUPPORTED_POSTGRES_COLUMN: &str =
 
 use crate::diff::{SchemaOperation, named_composite_keys};
 use crate::introspect::{
-    CheckConstraintInfo, ColumnInfo, Dialect, ForeignKeyInfo, IndexInfo, TableInfo,
-    UniqueConstraintInfo, quote_table_reference, resolve_table_reference,
+    CheckConstraintInfo, ColumnInfo, Dialect, ForeignKeyDeferrability, ForeignKeyInfo, IndexInfo,
+    TableInfo, UniqueConstraintInfo, quote_table_reference, resolve_table_reference,
 };
 
 /// Generates DDL SQL statements from schema operations.
@@ -64,6 +66,12 @@ pub trait DdlGenerator {
             "mysql" => Dialect::Mysql,
             _ => Dialect::Sqlite,
         };
+        if ops
+            .iter()
+            .any(|op| !foreign_key_operation_is_supported(op, dialect))
+        {
+            return vec![UNSUPPORTED_FK_DEFERRABILITY.to_owned()];
+        }
         if ops
             .iter()
             .any(|op| !unique_operation_is_supported(op, dialect))
@@ -99,6 +107,7 @@ pub trait DdlGenerator {
                         | UNSUPPORTED_TABLE_IDENTITY
                         | UNSUPPORTED_INDEX_DEFINITION
                         | UNSUPPORTED_UNIQUE_DEFINITION
+                        | UNSUPPORTED_FK_DEFERRABILITY
                         | UNSUPPORTED_PK_REORDER
                         | UNSUPPORTED_SQLITE_GENERATED_KEY
                         | UNSUPPORTED_MYSQL_COLUMN
@@ -773,6 +782,15 @@ fn format_fk_columns(
     if on_update != "NO ACTION" {
         sql.push_str(&format!(" ON UPDATE {}", on_update));
     }
+    match fk.deferrability {
+        ForeignKeyDeferrability::NotDeferrable => {}
+        ForeignKeyDeferrability::InitiallyImmediate => {
+            sql.push_str(" DEFERRABLE INITIALLY IMMEDIATE")
+        }
+        ForeignKeyDeferrability::InitiallyDeferred => {
+            sql.push_str(" DEFERRABLE INITIALLY DEFERRED")
+        }
+    }
 
     sql
 }
@@ -788,6 +806,7 @@ fn composite_fk_clause(
         fk.name.as_deref() != Some(name)
             || fk.references_implicit_primary_key() != first.references_implicit_primary_key()
             || fk.foreign_table != first.foreign_table
+            || fk.deferrability != first.deferrability
             || format_referential_action(fk.on_delete.as_ref())
                 != format_referential_action(first.on_delete.as_ref())
             || format_referential_action(fk.on_update.as_ref())
@@ -932,6 +951,24 @@ fn unique_operation_is_supported(op: &SchemaOperation, dialect: Dialect) -> bool
     })
 }
 
+fn foreign_key_operation_is_supported(op: &SchemaOperation, dialect: Dialect) -> bool {
+    if dialect != Dialect::Mysql {
+        return true;
+    }
+    let supported =
+        |fk: &ForeignKeyInfo| fk.deferrability == ForeignKeyDeferrability::NotDeferrable;
+    let new_keys_supported = match op {
+        SchemaOperation::AddForeignKey { fk, .. } => supported(fk),
+        SchemaOperation::SetCompositeForeignKey { members, .. } => members.iter().all(supported),
+        _ => true,
+    };
+    let table = match op {
+        SchemaOperation::CreateTable(table) => Some(table),
+        _ => op.table_info_before(),
+    };
+    new_keys_supported && table.is_none_or(|table| table.foreign_keys.iter().all(supported))
+}
+
 /// Generate CREATE TABLE SQL with configurable `IF NOT EXISTS`.
 ///
 /// Kept private to `ddl` and its submodules (SQLite drop-column needs a
@@ -941,6 +978,14 @@ fn generate_create_table_with_if_not_exists(
     dialect: Dialect,
     if_not_exists: bool,
 ) -> String {
+    if dialect == Dialect::Mysql
+        && table
+            .foreign_keys
+            .iter()
+            .any(|fk| fk.deferrability != ForeignKeyDeferrability::NotDeferrable)
+    {
+        return UNSUPPORTED_FK_DEFERRABILITY.to_owned();
+    }
     if table
         .unique_constraints
         .iter()
@@ -1017,10 +1062,11 @@ fn generate_create_table_with_if_not_exists(
             .as_deref()
             .is_some_and(|name| groups.contains_key(name))
         {
-            parts.push(format!(
-                "  {}",
-                format_fk_constraint(&table.name, fk, dialect)
-            ));
+            let clause = format_fk_constraint(&table.name, fk, dialect);
+            parts.push(match &fk.name {
+                Some(name) => format!("  CONSTRAINT {} {clause}", quote_identifier(name, dialect)),
+                None => format!("  {clause}"),
+            });
         }
     }
     for members in groups.values() {
@@ -1496,6 +1542,64 @@ mod tests {
     }
 
     #[test]
+    fn mysql_refuses_deferred_foreign_keys_before_any_forward_or_rollback_ddl() {
+        let ddl = MysqlDdlGenerator;
+        let mut table = make_table(
+            "children",
+            vec![make_column("parent_id", "INTEGER", true)],
+            vec![],
+        );
+        for policy in [
+            ForeignKeyDeferrability::InitiallyImmediate,
+            ForeignKeyDeferrability::InitiallyDeferred,
+        ] {
+            let key = ForeignKeyInfo {
+                name: Some("child_fk".into()),
+                column: "parent_id".into(),
+                foreign_table: "parents".into(),
+                foreign_column: "id".into(),
+                on_delete: None,
+                on_update: None,
+                deferrability: policy,
+            };
+            table.foreign_keys = vec![key.clone()];
+            let create = SchemaOperation::CreateTable(table.clone());
+            let add = SchemaOperation::AddForeignKey {
+                table: table.name.clone(),
+                fk: key,
+                table_info: None,
+            };
+            let alter = SchemaOperation::AlterColumnDefault {
+                table: table.name.clone(),
+                column: "parent_id".into(),
+                from_default: None,
+                to_default: Some("0".into()),
+                table_info: Some(table.clone()),
+            };
+            for operation in [create, add, alter] {
+                assert_eq!(ddl.generate(&operation), [UNSUPPORTED_FK_DEFERRABILITY]);
+                assert_eq!(
+                    ddl.generate_all(&[SchemaOperation::DropTable("protected".into()), operation]),
+                    [UNSUPPORTED_FK_DEFERRABILITY]
+                );
+            }
+            let drop = SchemaOperation::DropForeignKey {
+                table: table.name.clone(),
+                name: "child_fk".into(),
+                table_info: Some(table.clone()),
+            };
+            assert_eq!(
+                ddl.generate_rollback(&[drop]),
+                [UNSUPPORTED_FK_DEFERRABILITY]
+            );
+        }
+        table.foreign_keys[0].deferrability = ForeignKeyDeferrability::NotDeferrable;
+        let create = ddl.generate(&SchemaOperation::CreateTable(table));
+        assert!(!create[0].contains("DEFERRABLE"));
+        assert!(create[0].contains("CONSTRAINT `child_fk` FOREIGN KEY"));
+    }
+
+    #[test]
     fn invalid_or_ambiguous_native_check_names_refuse_before_other_statements() {
         for dialect in [Dialect::Postgres, Dialect::Mysql] {
             let ddl = generator_for_dialect(dialect);
@@ -1724,6 +1828,7 @@ mod tests {
             vec!["id"],
         );
         table.foreign_keys.push(ForeignKeyInfo {
+            deferrability: Default::default(),
             name: Some("fk_heroes_team".to_string()),
             column: "team_id".to_string(),
             foreign_table: "teams".to_string(),
@@ -1762,6 +1867,7 @@ mod tests {
             );
             for column in ["tenant", "parent_id"] {
                 table.foreign_keys.push(ForeignKeyInfo {
+                    deferrability: Default::default(),
                     name: Some("fk_parent".into()),
                     column: column.into(),
                     foreign_table: "archive.parent".into(),

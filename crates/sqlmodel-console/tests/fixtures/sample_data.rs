@@ -83,6 +83,7 @@ pub fn posts_table_info() -> TableInfo {
         ],
         primary_key: vec!["id".to_string()],
         foreign_keys: vec![ForeignKeyInfo {
+            deferrability: Default::default(),
             name: Some("fk_posts_user".to_string()),
             column: "user_id".to_string(),
             foreign_table: "users".to_string(),

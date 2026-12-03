@@ -598,15 +598,28 @@ async fn check_sqlite_composite_rebuild<C: Connection>(cx: &Cx, conn: &C) {
 // table's physical columns. A name-based join of the two catalogs produces
 // four combinations instead of the two actual pairs.
 async fn check_composite_catalog<C: Connection>(cx: &Cx, conn: &C, dialect: Dialect) {
+    use sqlmodel_schema::ForeignKeyDeferrability;
     let parent = unique_table("e2e_fk_parent");
     let child = unique_table("e2e_fk_child");
     let key = unique_table("e2e_pair_fk");
+    let scalar_key = unique_table("e2e_scalar_fk");
+    let (unique, scalar, deferral) = if dialect == Dialect::Postgres {
+        (
+            ", UNIQUE (k1)",
+            format!(
+                ", z INTEGER, CONSTRAINT {scalar_key} FOREIGN KEY (z) REFERENCES {parent}(k1) DEFERRABLE INITIALLY IMMEDIATE"
+            ),
+            " DEFERRABLE INITIALLY DEFERRED",
+        )
+    } else {
+        ("", String::new(), "")
+    };
     for sql in [
         format!(
-            "CREATE TABLE {parent} (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, PRIMARY KEY (k1, k2))"
+            "CREATE TABLE {parent} (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, PRIMARY KEY (k1, k2){unique})"
         ),
         format!(
-            "CREATE TABLE {child} (x INTEGER, y INTEGER, CONSTRAINT {key} FOREIGN KEY (y, x) REFERENCES {parent}(k1, k2) ON DELETE CASCADE)"
+            "CREATE TABLE {child} (x INTEGER, y INTEGER{scalar}, CONSTRAINT {key} FOREIGN KEY (y, x) REFERENCES {parent}(k1, k2) ON DELETE CASCADE{deferral})"
         ),
     ] {
         expect_outcome(conn.execute(cx, &sql, &[]).await, "create composite key");
@@ -620,13 +633,115 @@ async fn check_composite_catalog<C: Connection>(cx: &Cx, conn: &C, dialect: Dial
     let pairs: Vec<_> = info
         .foreign_keys
         .iter()
+        .filter(|fk| fk.name.as_deref() == Some(key.as_str()))
         .map(|fk| {
             assert_eq!(fk.name.as_deref(), Some(key.as_str()));
             assert_eq!(fk.on_delete.as_deref(), Some("CASCADE"));
+            assert_eq!(
+                fk.deferrability,
+                if dialect == Dialect::Postgres {
+                    ForeignKeyDeferrability::InitiallyDeferred
+                } else {
+                    ForeignKeyDeferrability::NotDeferrable
+                }
+            );
             (fk.column.as_str(), fk.foreign_column.as_str())
         })
         .collect();
     assert_eq!(pairs, [("y", "k1"), ("x", "k2")]);
+
+    if dialect == Dialect::Postgres {
+        let scalar = info
+            .foreign_keys
+            .iter()
+            .find(|fk| fk.name.as_deref() == Some(scalar_key.as_str()))
+            .unwrap();
+        assert_eq!(
+            scalar.deferrability,
+            ForeignKeyDeferrability::InitiallyImmediate
+        );
+        let mut original = sqlmodel_schema::DatabaseSchema::new(dialect);
+        original.tables.insert(child.clone(), info.clone());
+        let mut immediate = original.clone();
+        for fk in &mut immediate.tables.get_mut(&child).unwrap().foreign_keys {
+            fk.deferrability = ForeignKeyDeferrability::NotDeferrable;
+        }
+        let timing = sqlmodel_schema::diff::schema_diff(&original, &immediate);
+        let history = unique_table("e2e_fk_timing_history");
+        let ddl = generator_for_dialect(dialect);
+        let runner = MigrationRunner::new(vec![Migration::from_operations(
+            &timing.operations,
+            &*ddl,
+            "change FK checking time",
+        )])
+        .table_name(&history);
+
+        // SET CONSTRAINTS must address the retained scalar name. The composite
+        // is initially deferred without a per-transaction override.
+        for restored in [false, true] {
+            if restored {
+                expect_outcome(runner.migrate(cx, conn).await, "make native FKs immediate");
+                for columns in ["x, y", "z"] {
+                    let tx = expect_outcome(conn.begin(cx).await, "begin immediate FK check");
+                    let values = if columns == "z" { "999" } else { "999, 999" };
+                    assert!(matches!(
+                        tx.execute(
+                            cx,
+                            &format!("INSERT INTO {child} ({columns}) VALUES ({values})"),
+                            &[]
+                        )
+                        .await,
+                        Outcome::Err(_)
+                    ));
+                    expect_outcome(tx.rollback(cx).await, "recover rejected immediate FK");
+                }
+                expect_outcome(
+                    runner.rollback(cx, conn).await,
+                    "restore native FK deferral",
+                );
+            }
+            let value = if restored { 20 } else { 10 };
+            let tx = expect_outcome(conn.begin(cx).await, "begin deferred FK check");
+            expect_outcome(
+                tx.execute(cx, &format!("SET CONSTRAINTS {scalar_key} DEFERRED"), &[])
+                    .await,
+                "defer named scalar FK",
+            );
+            expect_outcome(
+                tx.execute(
+                    cx,
+                    &format!("INSERT INTO {child} (x,y,z) VALUES ({value},{value},{value})"),
+                    &[],
+                )
+                .await,
+                "write child before parents",
+            );
+            expect_outcome(
+                tx.execute(
+                    cx,
+                    &format!("INSERT INTO {parent} VALUES ({value},{value})"),
+                    &[],
+                )
+                .await,
+                "resolve deferred references",
+            );
+            expect_outcome(tx.commit(cx).await, "commit repaired deferred references");
+        }
+        let restored = expect_outcome(
+            Introspector::new(dialect)
+                .table_info(cx, conn, &child)
+                .await,
+            "reread restored native deferral",
+        );
+        let mut actual = sqlmodel_schema::DatabaseSchema::new(dialect);
+        actual.tables.insert(child.clone(), restored);
+        assert!(sqlmodel_schema::diff::schema_diff(&actual, &original).is_empty());
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE {history}"), &[])
+                .await,
+            "clean up FK timing history",
+        );
+    }
 
     let mut current = sqlmodel_schema::DatabaseSchema::new(dialect);
     current.tables.insert(child.clone(), info);
@@ -636,7 +751,7 @@ async fn check_composite_catalog<C: Connection>(cx: &Cx, conn: &C, dialect: Dial
         .get_mut(&child)
         .unwrap()
         .foreign_keys
-        .clear();
+        .retain(|fk| fk.name.as_deref() != Some(key.as_str()));
     let diff = sqlmodel_schema::diff::schema_diff(&current, &expected);
     assert!(
         matches!(diff.operations.as_slice(), [SchemaOperation::DropForeignKey { name, .. }] if name == &key)
@@ -645,8 +760,12 @@ async fn check_composite_catalog<C: Connection>(cx: &Cx, conn: &C, dialect: Dial
         expect_outcome(conn.execute(cx, &sql, &[]).await, "drop composite key");
     }
     expect_outcome(
-        conn.execute(cx, &format!("INSERT INTO {child} VALUES (1, 2)"), &[])
-            .await,
+        conn.execute(
+            cx,
+            &format!("INSERT INTO {child} (x, y) VALUES (1, 2)"),
+            &[],
+        )
+        .await,
         "drop permits unmatched pair",
     );
     for table in [child, parent] {
@@ -815,6 +934,7 @@ impl Scenario for RebuildFailures {
                     RebuildFailure::ForeignKeyCheck => SchemaOperation::AddForeignKey {
                         table: items.clone(),
                         fk: ForeignKeyInfo {
+                            deferrability: Default::default(),
                             name: None,
                             column: "parent_id".into(),
                             foreign_table: parents.clone(),
