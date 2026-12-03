@@ -4290,72 +4290,104 @@ impl<C: Connection> Session<C> {
                 removed.insert(*key);
                 continue;
             }
-            for raw in captured {
-                if !values
+            let converted_match = captured.iter().any(|raw| {
+                values
                     .iter()
                     .zip(raw)
                     .any(|(stored, raw)| key_needs_model_conversion(stored, raw))
-                {
-                    continue;
+                    && (tracked.normalize_key)(tracked, dialect, columns, raw, from_parent)
+                        .is_ok_and(|normalized| {
+                            CollectionBatchKeys::equivalent(&identity, &Value::Array(normalized))
+                        })
+            });
+            if converted_match {
+                removed.insert(*key);
+                continue;
+            }
+            // Use the same conservative integer domain as dependency planning:
+            // no custom SQL type and concrete integer values on both sides.
+            let integer = |value: &Value| {
+                matches!(
+                    value,
+                    Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
+                )
+            };
+            if values.iter().all(integer)
+                && captured.iter().flatten().all(integer)
+                && columns.iter().all(|column| {
+                    flush_reference_field(tracked, table, column).is_some_and(|(_, field)| {
+                        field.sql_type_override.is_none()
+                            && matches!(
+                                field.sql_type,
+                                sqlmodel_core::SqlType::TinyInt
+                                    | sqlmodel_core::SqlType::SmallInt
+                                    | sqlmodel_core::SqlType::Integer
+                                    | sqlmodel_core::SqlType::BigInt
+                            )
+                    })
+                })
+            {
+                continue;
+            }
+            // from_row may canonicalize within the same Value domain, such as
+            // lowercase TEXT under a NOCASE primary key. Conversion success
+            // or equal enum variants cannot disprove native key equivalence.
+            // Compare one tracked tuple against bounded captured-key batches,
+            // rather than making a SQL request for every pair of identities.
+            let capacity =
+                match relationship_batch_capacity(dialect, columns.len(), columns.len(), 500) {
+                    Ok(capacity) => capacity,
+                    Err(error) => return Outcome::Err(error),
+                };
+            let physical_table = dialect.quote_table(table);
+            let native_columns = columns
+                .iter()
+                .map(|column| format!("{physical_table}.{}", dialect.quote_identifier(column)))
+                .collect::<Vec<_>>();
+            let stored = native_columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| format!("{column} = {}", dialect.placeholder(index + 1)))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let lock = if dialect == sqlmodel_core::Dialect::Sqlite {
+                ""
+            } else {
+                " FOR UPDATE"
+            };
+            for chunk in captured.chunks(capacity) {
+                let (membership, bindings) = match relationship_batch_predicate(
+                    dialect,
+                    table,
+                    &native_columns,
+                    &JoinedCascadeDelete::keys(chunk),
+                    values.len(),
+                ) {
+                    Ok(statement) => statement,
+                    Err(error) => return Outcome::Err(error),
+                };
+                let mut params = values.clone();
+                params.extend(bindings);
+                let sql = format!(
+                    "SELECT 1 FROM {physical_table} WHERE ({stored}) AND ({membership}) LIMIT 1{lock}"
+                );
+                if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                    return outcome.map(|()| HashSet::new());
                 }
-                match (tracked.normalize_key)(tracked, dialect, columns, raw, from_parent) {
-                    Ok(normalized) => {
-                        if CollectionBatchKeys::equivalent(&identity, &Value::Array(normalized)) {
-                            removed.insert(*key);
-                            break;
-                        }
+                if let Some(error) =
+                    arm_flush_write(self.in_transaction, &mut self.rollback_required)
+                {
+                    return Outcome::Err(error);
+                }
+                match self.connection.query_one(cx, &sql, &params).await {
+                    Outcome::Ok(Some(_)) => {
+                        removed.insert(*key);
+                        break;
                     }
-                    Err(_) => {
-                        // A hand-written Model need not expose key assignment.
-                        // Ask the native column whether these two tuples name
-                        // the same captured row instead of rejecting unrelated
-                        // identities or guessing its conversion semantics.
-                        if let Err(error) =
-                            relationship_batch_capacity(dialect, columns.len(), columns.len(), 1)
-                        {
-                            return Outcome::Err(error);
-                        }
-                        let table = dialect.quote_table(table);
-                        let predicate = columns
-                            .iter()
-                            .enumerate()
-                            .map(|(index, column)| {
-                                let column = dialect.quote_identifier(column);
-                                format!(
-                                    "{table}.{column} = {} AND {table}.{column} = {}",
-                                    dialect.placeholder(index * 2 + 1),
-                                    dialect.placeholder(index * 2 + 2)
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" AND ");
-                        let params = values
-                            .iter()
-                            .zip(raw)
-                            .flat_map(|(stored, raw)| [stored.clone(), raw.clone()])
-                            .collect::<Vec<_>>();
-                        let sql = format!("SELECT 1 FROM {table} WHERE {predicate} LIMIT 1");
-                        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) =
-                            enforce_budget(cx)
-                        {
-                            return outcome.map(|()| HashSet::new());
-                        }
-                        if let Some(error) =
-                            arm_flush_write(self.in_transaction, &mut self.rollback_required)
-                        {
-                            return Outcome::Err(error);
-                        }
-                        match self.connection.query_one(cx, &sql, &params).await {
-                            Outcome::Ok(Some(_)) => {
-                                removed.insert(*key);
-                                break;
-                            }
-                            Outcome::Ok(None) => {}
-                            Outcome::Err(error) => return Outcome::Err(error),
-                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-                        }
-                    }
+                    Outcome::Ok(None) => {}
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(payload) => return Outcome::Panicked(payload),
                 }
             }
         }

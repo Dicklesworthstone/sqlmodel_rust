@@ -449,6 +449,40 @@ struct TextCascadeSibling {
     id: String,
 }
 
+// A custom decoder may use a native-equivalent spelling without changing the
+// Value variant. No primary-key assignment hook is needed for ordinary reads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NormalizedTextBase {
+    id: String,
+}
+
+impl Model for NormalizedTextBase {
+    const TABLE_NAME: &'static str = "main.text_bases";
+    const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+    fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+        &TextCascadeBase::fields()[..1]
+    }
+
+    fn to_row(&self) -> Vec<(&'static str, Value)> {
+        vec![("id", self.id.clone().into())]
+    }
+
+    fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+        Ok(Self {
+            id: row.get_named::<String>("id")?.to_ascii_lowercase(),
+        })
+    }
+
+    fn primary_key_value(&self) -> Vec<Value> {
+        vec![self.id.clone().into()]
+    }
+
+    fn is_new(&self) -> bool {
+        false
+    }
+}
+
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "main.uuid_owners")]
 struct UuidCascadeOwner {
@@ -580,6 +614,7 @@ struct CascadeProbe {
     cancel_at: std::sync::atomic::AtomicUsize,
     hold_child_ack: std::sync::atomic::AtomicBool,
     child_ack_held: std::sync::atomic::AtomicBool,
+    cancel_text_identity_probe: std::sync::atomic::AtomicBool,
 }
 
 impl CascadeProbe {
@@ -590,6 +625,7 @@ impl CascadeProbe {
             cancel_at: std::sync::atomic::AtomicUsize::new(0),
             hold_child_ack: std::sync::atomic::AtomicBool::new(false),
             child_ack_held: std::sync::atomic::AtomicBool::new(false),
+            cancel_text_identity_probe: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -625,6 +661,13 @@ impl Connection for CascadeProbe {
 
     async fn query_one(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<Option<Row>, Error> {
         self.before(cx);
+        if sql.starts_with("SELECT 1 FROM \"main\".\"text_bases\" WHERE (")
+            && self
+                .cancel_text_identity_probe
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            cx.set_cancel_requested(true);
+        }
         self.inner.query_one(cx, sql, params).await
     }
 
@@ -983,12 +1026,16 @@ fn joined_cascades_keep_native_child_base_and_sibling_identity_spellings() {
         ] {
             ok(conn.execute(&cx, sql, &[]).await);
         }
-        let mut session = Session::new(conn);
+        let mut session = Session::new(CascadeProbe::new(conn));
         let owner = ok(session.get::<TextCascadeOwner>(&cx, 1_i64).await).unwrap();
         let base = ok(session.get::<TextCascadeBase>(&cx, "ALPHA").await).unwrap();
         let child = ok(session.get::<TextCascadeStaff>(&cx, "alpha").await).unwrap();
         let sibling = ok(session.get::<TextCascadeSibling>(&cx, "AlPhA").await).unwrap();
         let unrelated = ok(session.get::<TextCascadeBase>(&cx, "BETA").await).unwrap();
+        let normalized = ok(session.get::<NormalizedTextBase>(&cx, "ALPHA").await).unwrap();
+        let unrelated_normalized = ok(session.get::<NormalizedTextBase>(&cx, "BETA").await).unwrap();
+        assert_eq!(normalized.id, "alpha");
+        assert_eq!(unrelated_normalized.id, "beta");
         assert_eq!(child.id, "alpha");
         assert_eq!(child.base.id, "ALPHA");
         assert_eq!(sibling.id, "AlPhA");
@@ -999,6 +1046,10 @@ fn joined_cascades_keep_native_child_base_and_sibling_identity_spellings() {
         assert!(!session.contains(&child));
         assert!(!session.contains(&sibling));
         assert!(session.contains(&unrelated));
+        assert!(!session.contains(&normalized));
+        assert!(ok(session.get::<NormalizedTextBase>(&cx, "alpha").await).is_none());
+        assert_eq!(session.object_state(&unrelated_normalized), Some(ObjectState::Persistent));
+        assert_eq!(ok(session.get::<NormalizedTextBase>(&cx, "beta").await).unwrap().id, "beta");
         for table in ["main.text_bases", "main.text_staff", "main.text_siblings"] {
             assert_eq!(table_count(&cx, session.connection(), table).await, 1);
         }
@@ -1006,7 +1057,33 @@ fn joined_cascades_keep_native_child_base_and_sibling_identity_spellings() {
         assert!(session.contains(&base));
         assert!(session.contains(&child));
         assert!(session.contains(&sibling));
+        assert!(session.is_expired(&normalized));
+        assert_eq!(session.pending_delete_count(), 0);
+        let restored = ok(session.get::<NormalizedTextBase>(&cx, "alpha").await).unwrap();
+        assert_eq!(restored.id, "alpha");
+        assert_eq!(session.object_state(&restored), Some(ObjectState::Persistent));
         assert_eq!(table_count(&cx, session.connection(), "main.text_bases").await, 2);
+
+        // Interrupt the new native identity probe before any physical DELETE.
+        // A cancelled comparison must retain every view and require rollback.
+        session.connection().cancel_text_identity_probe.store(true, std::sync::atomic::Ordering::SeqCst);
+        session.delete(&owner);
+        let cancellation = Cx::for_testing();
+        let outcome = session.flush(&cancellation).await;
+        assert!(matches!(outcome, Outcome::Cancelled(_)), "{outcome:?}");
+        assert!(!session.connection().cancel_text_identity_probe.load(std::sync::atomic::Ordering::SeqCst));
+        for table in ["main.text_bases", "main.text_staff", "main.text_siblings"] {
+            assert_eq!(table_count(&cx, session.connection(), table).await, 2);
+        }
+        assert_eq!(session.object_state(&restored), Some(ObjectState::Persistent));
+        let commit = session.commit(&cx).await;
+        assert!(matches!(commit, Outcome::Err(Error::Transaction(ref error)) if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired), "{commit:?}");
+        ok(session.rollback(&cx).await);
+        assert!(session.is_expired(&normalized));
+        assert_eq!(session.pending_delete_count(), 0);
+        let restored = ok(session.get::<NormalizedTextBase>(&cx, "alpha").await).unwrap();
+        assert_eq!(restored.id, "alpha");
+        assert_eq!(session.object_state(&restored), Some(ObjectState::Persistent));
     });
 }
 
