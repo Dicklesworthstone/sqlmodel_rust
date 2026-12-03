@@ -549,6 +549,9 @@ struct TrackedObject {
     /// Read this concrete model by primary key, including any inherited
     /// projections or subtype predicate used by ordinary Session lookups.
     snapshot_query: fn(sqlmodel_core::Dialect, &[Value]) -> (String, Cow<'_, [Value]>),
+    /// Convert raw driver key values using this concrete model's checked hook,
+    /// without mutating its tracked object or discarding non-key fields.
+    normalize_key: NormalizeTrackedKey,
     /// Subtype identity used by writes after the concrete model is erased.
     inheritance: sqlmodel_core::InheritanceInfo,
     /// A different tracked model wrote this row. Reattaching an older clone
@@ -584,6 +587,13 @@ struct InsertTracking {
 
 type ModelRow = Vec<(&'static str, Value)>;
 type JoinedParentRow = (&'static str, &'static [sqlmodel_core::FieldInfo], ModelRow);
+type NormalizeTrackedKey = fn(
+    &TrackedObject,
+    sqlmodel_core::Dialect,
+    &[&str],
+    &[Value],
+    bool,
+) -> Result<Vec<Value>, Error>;
 
 /// A physical row affected by one pending write. Both rows of a joined model
 /// contribute foreign-key dependencies to the same operation.
@@ -815,6 +825,76 @@ fn flush_pending_reference_domain_supported(
 
 fn tracked_parent_row<M: Model + 'static>(tracked: &TrackedObject) -> Option<ModelRow> {
     tracked.object.downcast_ref::<M>()?.joined_parent_row()
+}
+
+#[allow(clippy::result_large_err)]
+fn normalize_tracked_key<M: Model + Clone + 'static>(
+    tracked: &TrackedObject,
+    dialect: sqlmodel_core::Dialect,
+    columns: &[&str],
+    values: &[Value],
+    parent: bool,
+) -> Result<Vec<Value>, Error> {
+    let invalid = || {
+        Error::Custom(format!(
+            "cannot normalize the complete tracked primary key of {} before a joined cascade",
+            M::TABLE_NAME
+        ))
+    };
+    if columns.len() != values.len() || columns.len() != M::PRIMARY_KEY.len() {
+        return Err(invalid());
+    }
+    let same = |left: &str, right: &str| match dialect {
+        sqlmodel_core::Dialect::Postgres => left == right,
+        _ => left.eq_ignore_ascii_case(right),
+    };
+    let mut model = tracked
+        .object
+        .downcast_ref::<M>()
+        .ok_or_else(invalid)?
+        .clone();
+    for (column, value) in columns.iter().zip(values) {
+        let column = M::PRIMARY_KEY
+            .iter()
+            .find(|key| same(key, column))
+            .ok_or_else(invalid)?;
+        model.set_primary_key(column, value.clone())?;
+    }
+    let row = if parent {
+        model.joined_parent_row().ok_or_else(invalid)?
+    } else {
+        M::PRIMARY_KEY
+            .iter()
+            .copied()
+            .zip(model.primary_key_value())
+            .collect()
+    };
+    columns
+        .iter()
+        .map(|column| {
+            row.iter()
+                .find(|(name, _)| same(name, column))
+                .map(|(_, value)| value.clone())
+                .ok_or_else(invalid)
+        })
+        .collect()
+}
+
+fn key_needs_model_conversion(stored: &Value, raw: &Value) -> bool {
+    if stored.as_i64().is_some() && raw.as_i64().is_some() {
+        return false;
+    }
+    match (stored, raw) {
+        (Value::Float(_) | Value::Double(_), Value::Float(_) | Value::Double(_)) => false,
+        (Value::Array(stored), Value::Array(raw)) => {
+            stored.len() == raw.len()
+                && stored
+                    .iter()
+                    .zip(raw)
+                    .any(|(stored, raw)| key_needs_model_conversion(stored, raw))
+        }
+        _ => std::mem::discriminant(stored) != std::mem::discriminant(raw),
+    }
 }
 
 // Child columns retain their original positions for dependency and cascade
@@ -2286,6 +2366,379 @@ struct CascadeChildDeleteKey {
     fk_cols: Vec<&'static str>,
 }
 
+/// A joined cascade owns both physical rows. Capture their complete keys only
+/// after pending moves have been saved; a remote FK may live on either table.
+struct JoinedCascadeDelete {
+    child_table: &'static str,
+    parent_table: &'static str,
+    primary_key: Vec<&'static str>,
+    parent_primary_key: Vec<&'static str>,
+    foreign_key: Vec<(&'static str, &'static str)>,
+    sources: Vec<Vec<Value>>,
+    source_owner: ObjectKey,
+    source_query: String,
+    source_columns: Vec<String>,
+    source_params: Vec<Value>,
+    /// Passive cascades reconcile identities after this owner's DELETE, while
+    /// the database remains responsible for deleting the physical rows.
+    passive_owner: Option<ObjectKey>,
+}
+
+#[derive(Default)]
+struct JoinedCascadeKeys {
+    child: Vec<Vec<Value>>,
+    parent: Vec<Vec<Value>>,
+    tracked: HashSet<ObjectKey>,
+}
+
+impl JoinedCascadeDelete {
+    #[allow(clippy::result_large_err)]
+    fn new(
+        dialect: sqlmodel_core::Dialect,
+        owner: ObjectKey,
+        tracked: &TrackedObject,
+        relationship: &'static sqlmodel_core::RelationshipInfo,
+        source: Vec<Value>,
+    ) -> Result<Self, Error> {
+        let invalid = |detail: &str| {
+            Error::Custom(format!(
+                "invalid joined cascade to {} through {}: {detail}",
+                relationship.related_table, relationship.name
+            ))
+        };
+        let same = |left: &str, right: &str| match dialect {
+            sqlmodel_core::Dialect::Postgres => left == right,
+            _ => left.eq_ignore_ascii_case(right),
+        };
+        let inheritance = (relationship.related_inheritance_fn)();
+        let parent_table = inheritance
+            .parent
+            .filter(|_| inheritance.strategy.requires_join())
+            .ok_or_else(|| invalid("missing joined parent table"))?;
+        if relationship.related_table.is_empty()
+            || parent_table.is_empty()
+            || same(relationship.related_table, parent_table)
+        {
+            return Err(invalid("child and parent require distinct physical tables"));
+        }
+        let parent_fields = inheritance
+            .parent_fields_fn
+            .ok_or_else(|| invalid("missing parent field metadata"))?();
+        let child_fields = (relationship.related_fields_fn)();
+        let declared = (relationship.related_primary_key_fn)();
+        let primary_key: Vec<_> = if declared.is_empty() {
+            child_fields
+                .iter()
+                .filter(|field| field.primary_key)
+                .map(|field| field.column_name)
+                .collect()
+        } else {
+            declared.to_vec()
+        };
+        if primary_key.is_empty()
+            || parent_fields
+                .iter()
+                .filter(|field| field.primary_key)
+                .count()
+                != primary_key.len()
+            || child_fields
+                .iter()
+                .filter(|field| field.primary_key)
+                .count()
+                != primary_key.len()
+        {
+            return Err(invalid(
+                "child and parent require the same complete primary key",
+            ));
+        }
+        let mut parent_primary_key = Vec::with_capacity(primary_key.len());
+        for (index, column) in primary_key.iter().enumerate() {
+            if column.is_empty()
+                || primary_key[..index]
+                    .iter()
+                    .any(|previous| same(previous, column))
+                || !child_fields.iter().any(|field| {
+                    same(field.column_name, column) && field.primary_key && !field.computed
+                })
+            {
+                return Err(invalid(
+                    "child primary-key metadata is incomplete or ambiguous",
+                ));
+            }
+            let parent = parent_fields.iter().find(|field| {
+                same(field.column_name, column) && field.primary_key && !field.computed
+            });
+            parent_primary_key.push(
+                parent
+                    .ok_or_else(|| invalid("a child primary key is missing from its parent"))?
+                    .column_name,
+            );
+        }
+
+        let remote = relationship.remote_key_cols();
+        if remote.is_empty() || remote.len() != source.len() {
+            return Err(invalid(
+                "source and remote keys require equally sized nonempty tuples",
+            ));
+        }
+        // Keep the owner anchored by its complete primary key. Pending saves
+        // can fire triggers that change an alternate relationship key before
+        // capture; the later query must compare its current database value.
+        let local = if relationship.local_key_cols().is_empty() {
+            tracked.pk_columns.as_slice()
+        } else {
+            relationship.local_key_cols()
+        };
+        if local.len() != remote.len() {
+            return Err(invalid(
+                "source and remote column tuples have different widths",
+            ));
+        }
+        let source_joined = tracked.inheritance.strategy.requires_join();
+        let source_parent = if source_joined {
+            Some((
+                tracked
+                    .inheritance
+                    .parent
+                    .ok_or_else(|| invalid("missing source parent table"))?,
+                tracked
+                    .inheritance
+                    .parent_fields_fn
+                    .ok_or_else(|| invalid("missing source parent fields"))?(),
+            ))
+        } else {
+            None
+        };
+        let source_alias = dialect.quote_identifier("__sqlmodel_cascade_owner");
+        let mut source_columns = Vec::with_capacity(local.len());
+        for column in local {
+            let physical = tracked
+                .fields
+                .iter()
+                .find(|field| !field.computed && same(field.column_name, column))
+                .map(|field| (tracked.table_name, field.column_name))
+                .or_else(|| {
+                    source_parent.and_then(|(table, fields)| {
+                        fields
+                            .iter()
+                            .find(|field| !field.computed && same(field.column_name, column))
+                            .map(|field| (table, field.column_name))
+                    })
+                })
+                .ok_or_else(|| invalid("a source key is not a stored model column"))?;
+            let projected = if source_joined {
+                format!("{}__{}", physical.0, physical.1)
+            } else {
+                physical.1.to_string()
+            };
+            source_columns.push(format!(
+                "{source_alias}.{}",
+                dialect.quote_identifier(&projected)
+            ));
+        }
+        let (mut source_query, source_params) =
+            (tracked.snapshot_query)(dialect, &tracked.pk_values);
+        if dialect != sqlmodel_core::Dialect::Sqlite {
+            source_query.push_str(" FOR UPDATE");
+        }
+        let source_params = source_params.into_owned();
+        let mut foreign_key = Vec::with_capacity(remote.len());
+        for (index, column) in remote.iter().enumerate() {
+            if column.is_empty()
+                || remote[..index]
+                    .iter()
+                    .any(|previous| same(previous, column))
+            {
+                return Err(invalid("remote key columns must be distinct and nonempty"));
+            }
+            let child = child_fields
+                .iter()
+                .find(|field| same(field.column_name, column));
+            let parent = parent_fields
+                .iter()
+                .find(|field| same(field.column_name, column));
+            if child.is_some_and(|field| field.computed)
+                || parent.is_some_and(|field| field.computed)
+            {
+                return Err(invalid("a remote key cannot be a computed field"));
+            }
+            let physical = match (child, parent) {
+                (Some(child), Some(_)) if primary_key.iter().any(|key| same(key, column)) => {
+                    (relationship.related_table, child.column_name)
+                }
+                (Some(_), Some(_)) => {
+                    return Err(invalid(
+                        "a remote key is ambiguous between child and parent",
+                    ));
+                }
+                (Some(child), None) => (relationship.related_table, child.column_name),
+                (None, Some(parent)) => (parent_table, parent.column_name),
+                (None, None) => return Err(invalid("a remote key is not a stored model column")),
+            };
+            foreign_key.push(physical);
+        }
+        if let Some(&(table, _)) = foreign_key.first()
+            && foreign_key.iter().any(|(owner, _)| *owner != table)
+        {
+            // Shared PK columns belong to both physical rows. Prefer the
+            // complete parent tuple when it exists, so a base-only view can
+            // still move an inherited composite FK such as (tenant, owner).
+            let parent_tuple: Option<Vec<_>> = remote
+                .iter()
+                .map(|column| {
+                    parent_fields
+                        .iter()
+                        .find(|field| !field.computed && same(field.column_name, column))
+                        .map(|field| (parent_table, field.column_name))
+                })
+                .collect();
+            if let Some(parent_tuple) = parent_tuple {
+                foreign_key = parent_tuple;
+            } else {
+                // A base-only tracked view cannot supply the child's components
+                // when planning a pending FK move. Refuse before any write rather
+                // than deleting that row using an incomplete dependency tuple.
+                return Err(invalid(
+                    "remote key spans child and parent tables; mixed physical cascade mappings require explicit Session deletions",
+                ));
+            }
+        }
+
+        let passive_owner = (relationship.passive_deletes
+            == sqlmodel_core::PassiveDeletes::Passive)
+            .then_some(owner);
+        if let Some(descendant) = (relationship.related_relationships_fn)()
+            .iter()
+            .find(|rel| {
+                rel.cascade_delete
+                    && rel.passive_deletes != sqlmodel_core::PassiveDeletes::All
+                    && rel.kind != sqlmodel_core::RelationshipKind::ManyToOne
+            })
+        {
+            let mode = if descendant.passive_deletes == sqlmodel_core::PassiveDeletes::Active {
+                "active"
+            } else {
+                "passive cache"
+            };
+            return Err(Error::Custom(format!(
+                "joined cascade to {} requires transitive {mode} cascade {}; use explicit Session deletions instead of this relationship cascade, or database-managed passive_deletes=all when no descendant cache reconciliation is needed",
+                relationship.related_table, descendant.name,
+            )));
+        }
+        Ok(Self {
+            child_table: relationship.related_table,
+            parent_table,
+            primary_key,
+            parent_primary_key,
+            foreign_key,
+            sources: vec![source],
+            source_owner: owner,
+            source_query,
+            source_columns,
+            source_params,
+            passive_owner,
+        })
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        self.child_table == other.child_table
+            && self.parent_table == other.parent_table
+            && self.primary_key == other.primary_key
+            && self.parent_primary_key == other.parent_primary_key
+            && self.foreign_key == other.foreign_key
+            && self.source_owner == other.source_owner
+            && self.source_columns == other.source_columns
+            && self.passive_owner == other.passive_owner
+    }
+
+    fn keys(tuples: &[Vec<Value>]) -> Vec<Value> {
+        tuples
+            .iter()
+            .map(|tuple| match tuple.as_slice() {
+                [value] => value.clone(),
+                _ => Value::Array(tuple.clone()),
+            })
+            .collect()
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn capture_sql(&self, dialect: sqlmodel_core::Dialect) -> Result<(String, Vec<Value>), Error> {
+        relationship_batch_capacity(dialect, self.source_params.len(), 0, 1)?;
+        let child_table = dialect.quote_table(self.child_table);
+        let parent_table = dialect.quote_table(self.parent_table);
+        let child = dialect.quote_identifier("__sqlmodel_cascade_child");
+        let parent = dialect.quote_identifier("__sqlmodel_cascade_base");
+        let projection = self
+            .primary_key
+            .iter()
+            .map(|column| format!("{child}.{}", dialect.quote_identifier(column)))
+            .chain(
+                self.parent_primary_key
+                    .iter()
+                    .map(|column| format!("{parent}.{}", dialect.quote_identifier(column))),
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+        let join = self
+            .primary_key
+            .iter()
+            .zip(&self.parent_primary_key)
+            .map(|(left, right)| {
+                // Referenced-key equality owns the relationship, including a
+                // parent's native collation when the child column differs.
+                let rhs = if dialect == sqlmodel_core::Dialect::Sqlite {
+                    "+"
+                } else {
+                    ""
+                };
+                format!(
+                    "{parent}.{} = {rhs}{child}.{}",
+                    dialect.quote_identifier(right),
+                    dialect.quote_identifier(left)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let reference = self
+            .source_columns
+            .iter()
+            .zip(&self.foreign_key)
+            .map(|(source, (table, column))| {
+                // SQLite FK comparison applies the referenced column's affinity
+                // and collation. Unary + strips only the child column's affinity.
+                let rhs = if dialect == sqlmodel_core::Dialect::Sqlite {
+                    "+"
+                } else {
+                    ""
+                };
+                let table_alias = if *table == self.child_table {
+                    &child
+                } else {
+                    &parent
+                };
+                format!(
+                    "{source} = {rhs}{table_alias}.{}",
+                    dialect.quote_identifier(column)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let source_alias = dialect.quote_identifier("__sqlmodel_cascade_owner");
+        let source_query = &self.source_query;
+        let lock = if dialect == sqlmodel_core::Dialect::Sqlite {
+            ""
+        } else {
+            " FOR UPDATE"
+        };
+        Ok((
+            format!(
+                "SELECT {projection} FROM {child_table} AS {child} JOIN {parent_table} AS {parent} ON {join} WHERE EXISTS (SELECT 1 FROM ({source_query}) AS {source_alias} WHERE {reference}){lock}"
+            ),
+            self.source_params.clone(),
+        ))
+    }
+}
+
 // ============================================================================
 // Session
 // ============================================================================
@@ -2537,6 +2990,7 @@ impl<C: Connection> Session<C> {
             parent_row: tracked_parent_row::<M>,
             snapshot_row: snapshot_model_row::<M>,
             snapshot_query: model_lookup_query::<M>,
+            normalize_key: normalize_tracked_key::<M>,
             inheritance: M::inheritance(),
             shared_row_stale: false,
             state: ObjectState::New,
@@ -2944,6 +3398,7 @@ impl<C: Connection> Session<C> {
             parent_row: tracked_parent_row::<M>,
             snapshot_row: snapshot_model_row::<M>,
             snapshot_query: model_lookup_query::<M>,
+            normalize_key: normalize_tracked_key::<M>,
             inheritance: M::inheritance(),
             shared_row_stale: false,
             state: ObjectState::Persistent,
@@ -3601,6 +4056,421 @@ impl<C: Connection> Session<C> {
             }
         }
         Outcome::Ok(Some(values))
+    }
+
+    async fn capture_joined_cascade(
+        &mut self,
+        cx: &Cx,
+        cascade: &JoinedCascadeDelete,
+    ) -> Outcome<JoinedCascadeKeys, Error> {
+        let dialect = self.connection.dialect();
+        let mut seen_child = CollectionBatchKeys::default();
+        let mut seen_parent = CollectionBatchKeys::default();
+        let mut keys = JoinedCascadeKeys::default();
+        let (sql, params) = match cascade.capture_sql(dialect) {
+            Ok(statement) => statement,
+            Err(error) => return Outcome::Err(error),
+        };
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome.map(|()| JoinedCascadeKeys::default());
+        }
+        if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
+            return Outcome::Err(error);
+        }
+        let rows = match self.connection.query(cx, &sql, &params).await {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        for row in rows {
+            if row.len() != cascade.primary_key.len() * 2 {
+                return Outcome::Err(Error::Custom(
+                    "joined cascade lookup returned an incomplete primary key".into(),
+                ));
+            }
+            for (offset, seen, target) in [
+                (0, &mut seen_child, &mut keys.child),
+                (
+                    cascade.primary_key.len(),
+                    &mut seen_parent,
+                    &mut keys.parent,
+                ),
+            ] {
+                let mut key = Vec::with_capacity(cascade.primary_key.len());
+                for index in offset..offset + cascade.primary_key.len() {
+                    match row.get(index) {
+                        Some(value) if !matches!(value, Value::Null | Value::Default) => {
+                            key.push(value.clone());
+                        }
+                        _ => {
+                            return Outcome::Err(Error::Custom(
+                                "joined cascade lookup requires concrete primary-key values".into(),
+                            ));
+                        }
+                    }
+                }
+                let identity = Value::Array(key.clone());
+                if seen.lookup(&identity).is_none() {
+                    seen.insert(identity);
+                    target.push(key);
+                }
+            }
+        }
+        keys.tracked = match self
+            .capture_joined_cascade_identities(cx, cascade, &keys)
+            .await
+        {
+            Outcome::Ok(tracked) => tracked,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        Outcome::Ok(keys)
+    }
+
+    async fn execute_joined_cascade(
+        &mut self,
+        cx: &Cx,
+        cascade: &JoinedCascadeDelete,
+        keys: &JoinedCascadeKeys,
+    ) -> Outcome<(), Error> {
+        let dialect = self.connection.dialect();
+        let capacity = match relationship_batch_capacity(dialect, cascade.primary_key.len(), 0, 500)
+        {
+            Ok(capacity) => capacity,
+            Err(error) => return Outcome::Err(error),
+        };
+        // All child chunks must finish before any base can cascade to them.
+        // Each side uses its own actual stored key spelling and bind values.
+        for (table, columns, values) in [
+            (cascade.child_table, &cascade.primary_key, &keys.child),
+            (
+                cascade.parent_table,
+                &cascade.parent_primary_key,
+                &keys.parent,
+            ),
+        ] {
+            for chunk in values.chunks(capacity) {
+                let table_sql = dialect.quote_table(table);
+                let columns = columns
+                    .iter()
+                    .map(|column| format!("{table_sql}.{}", dialect.quote_identifier(column)))
+                    .collect::<Vec<_>>();
+                let (predicate, params) = match relationship_batch_predicate(
+                    dialect,
+                    table,
+                    &columns,
+                    &JoinedCascadeDelete::keys(chunk),
+                    0,
+                ) {
+                    Ok(statement) => statement,
+                    Err(error) => return Outcome::Err(error),
+                };
+                let sql = format!("DELETE FROM {table_sql} WHERE {predicate}");
+                if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                    return outcome;
+                }
+                if let Some(error) =
+                    arm_flush_write(self.in_transaction, &mut self.rollback_required)
+                {
+                    return Outcome::Err(error);
+                }
+                match self.connection.execute(cx, &sql, &params).await {
+                    Outcome::Ok(count) if count == chunk.len() as u64 => {}
+                    Outcome::Ok(count) => {
+                        return Outcome::Err(Error::Custom(format!(
+                            "joined cascade expected {} rows in {table}, affected {count}",
+                            chunk.len()
+                        )));
+                    }
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                }
+            }
+        }
+        Outcome::Ok(())
+    }
+
+    /// Resolve cache identities before deleting anything. Raw driver keys may
+    /// differ from the Model's values (UUID blobs and temporal text on SQLite).
+    async fn capture_joined_cascade_identities(
+        &mut self,
+        cx: &Cx,
+        cascade: &JoinedCascadeDelete,
+        keys: &JoinedCascadeKeys,
+    ) -> Outcome<HashSet<ObjectKey>, Error> {
+        let mut child_identities = CollectionBatchKeys::default();
+        let mut parent_identities = CollectionBatchKeys::default();
+        for (identities, values) in [
+            (&mut child_identities, &keys.child),
+            (&mut parent_identities, &keys.parent),
+        ] {
+            for key in values {
+                identities.insert(Value::Array(key.clone()));
+            }
+        }
+        let dialect = self.connection.dialect();
+        let same = |left: &str, right: &str| match dialect {
+            sqlmodel_core::Dialect::Postgres => left == right,
+            _ => left.eq_ignore_ascii_case(right),
+        };
+        let mut removed = HashSet::new();
+        for (key, tracked) in &self.identity_map {
+            let aliases_parent = tracked.inheritance.strategy.requires_join()
+                && tracked.inheritance.parent == Some(cascade.parent_table);
+            if matches!(tracked.state, ObjectState::New | ObjectState::Detached)
+                || (tracked.table_name != cascade.child_table
+                    && tracked.table_name != cascade.parent_table
+                    && !aliases_parent)
+            {
+                continue;
+            }
+            let (table, columns, identities, captured) =
+                if tracked.table_name == cascade.child_table {
+                    (
+                        cascade.child_table,
+                        &cascade.primary_key,
+                        &child_identities,
+                        &keys.child,
+                    )
+                } else {
+                    (
+                        cascade.parent_table,
+                        &cascade.parent_primary_key,
+                        &parent_identities,
+                        &keys.parent,
+                    )
+                };
+            if captured.is_empty() {
+                continue;
+            }
+            let from_parent = tracked.table_name != cascade.child_table && aliases_parent;
+            let values: Option<Vec<_>> = if from_parent {
+                // A sibling's child-key spelling may differ too. Its embedded
+                // parent holds the physical base identity returned by SQL.
+                (tracked.parent_row)(tracked).and_then(|parent| {
+                    columns
+                        .iter()
+                        .map(|column| {
+                            parent
+                                .iter()
+                                .find(|(name, _)| same(name, column))
+                                .map(|(_, value)| value.clone())
+                        })
+                        .collect()
+                })
+            } else {
+                if tracked.pk_columns.len() != columns.len()
+                    || tracked.pk_columns.len() != tracked.pk_values.len()
+                {
+                    return Outcome::Err(Error::Custom(
+                        "joined cascade cannot reconcile an incomplete tracked identity".into(),
+                    ));
+                }
+                columns
+                    .iter()
+                    .map(|column| {
+                        tracked
+                            .pk_columns
+                            .iter()
+                            .position(|name| same(name, column))
+                            .map(|index| tracked.pk_values[index].clone())
+                    })
+                    .collect()
+            };
+            let Some(values) = values else {
+                return Outcome::Err(Error::Custom(
+                    "joined cascade cannot resolve a tracked physical identity".into(),
+                ));
+            };
+            let identity = Value::Array(values.clone());
+            if identities.lookup(&identity).is_some() {
+                removed.insert(*key);
+                continue;
+            }
+            for raw in captured {
+                if !values
+                    .iter()
+                    .zip(raw)
+                    .any(|(stored, raw)| key_needs_model_conversion(stored, raw))
+                {
+                    continue;
+                }
+                match (tracked.normalize_key)(tracked, dialect, columns, raw, from_parent) {
+                    Ok(normalized) => {
+                        if CollectionBatchKeys::equivalent(&identity, &Value::Array(normalized)) {
+                            removed.insert(*key);
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        // A hand-written Model need not expose key assignment.
+                        // Ask the native column whether these two tuples name
+                        // the same captured row instead of rejecting unrelated
+                        // identities or guessing its conversion semantics.
+                        if let Err(error) =
+                            relationship_batch_capacity(dialect, columns.len(), columns.len(), 1)
+                        {
+                            return Outcome::Err(error);
+                        }
+                        let table = dialect.quote_table(table);
+                        let predicate = columns
+                            .iter()
+                            .enumerate()
+                            .map(|(index, column)| {
+                                let column = dialect.quote_identifier(column);
+                                format!(
+                                    "{table}.{column} = {} AND {table}.{column} = {}",
+                                    dialect.placeholder(index * 2 + 1),
+                                    dialect.placeholder(index * 2 + 2)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" AND ");
+                        let params = values
+                            .iter()
+                            .zip(raw)
+                            .flat_map(|(stored, raw)| [stored.clone(), raw.clone()])
+                            .collect::<Vec<_>>();
+                        let sql = format!("SELECT 1 FROM {table} WHERE {predicate} LIMIT 1");
+                        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) =
+                            enforce_budget(cx)
+                        {
+                            return outcome.map(|()| HashSet::new());
+                        }
+                        if let Some(error) =
+                            arm_flush_write(self.in_transaction, &mut self.rollback_required)
+                        {
+                            return Outcome::Err(error);
+                        }
+                        match self.connection.query_one(cx, &sql, &params).await {
+                            Outcome::Ok(Some(_)) => {
+                                removed.insert(*key);
+                                break;
+                            }
+                            Outcome::Ok(None) => {}
+                            Outcome::Err(error) => return Outcome::Err(error),
+                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                        }
+                    }
+                }
+            }
+        }
+        Outcome::Ok(removed)
+    }
+
+    /// Only acknowledged physical deletes publish the prevalidated cache
+    /// changes. Pending replacement INSERTs stay queued and rollback retains
+    /// the original tracked objects through the ordinary deletion journal.
+    fn detach_joined_cascade(&mut self, _cascade: &JoinedCascadeDelete, keys: &JoinedCascadeKeys) {
+        for key in &keys.tracked {
+            self.forget_deleted_object(key);
+        }
+        self.pending_dirty.retain(|key| !keys.tracked.contains(key));
+        self.pending_delete
+            .retain(|key| !keys.tracked.contains(key));
+    }
+
+    /// Passive relationships may use SET NULL or triggers instead of deleting
+    /// every dependent row. Stage native existence checks before changing any
+    /// child cache entry, and keep queued edits on rows that still exist.
+    async fn reconcile_passive_joined_cascades(
+        &mut self,
+        cx: &Cx,
+        groups: &[(JoinedCascadeDelete, JoinedCascadeKeys)],
+    ) -> Outcome<(), Error> {
+        let candidates: HashSet<_> = groups
+            .iter()
+            .flat_map(|(_, keys)| keys.tracked.iter().copied())
+            .collect();
+        let dialect = self.connection.dialect();
+        let mut absent = HashSet::new();
+        let mut survivors = Vec::new();
+        for key in candidates {
+            let Some(tracked) = self.identity_map.get(&key) else {
+                continue;
+            };
+            if matches!(tracked.state, ObjectState::New | ObjectState::Detached) {
+                continue;
+            }
+            if tracked.pk_columns.is_empty()
+                || tracked.pk_columns.len() != tracked.pk_values.len()
+                || tracked
+                    .pk_values
+                    .iter()
+                    .any(|value| matches!(value, Value::Null | Value::Default))
+            {
+                return Outcome::Err(Error::Custom(
+                    "passive joined reconciliation requires a complete primary key".into(),
+                ));
+            }
+            if let Err(error) = relationship_batch_capacity(dialect, tracked.pk_values.len(), 0, 1)
+            {
+                return Outcome::Err(error);
+            }
+            let predicate = tracked
+                .pk_columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| {
+                    format!(
+                        "{} = {}",
+                        dialect.quote_identifier(column),
+                        dialect.placeholder(index + 1)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let lock = if dialect == sqlmodel_core::Dialect::Sqlite {
+                ""
+            } else {
+                " FOR UPDATE"
+            };
+            let sql = format!(
+                "SELECT 1 FROM {} WHERE {predicate}{lock}",
+                dialect.quote_table(tracked.table_name)
+            );
+            if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                return outcome;
+            }
+            if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
+                return Outcome::Err(error);
+            }
+            match self.connection.query(cx, &sql, &tracked.pk_values).await {
+                Outcome::Ok(rows) => match rows.len() {
+                    0 => {
+                        absent.insert(key);
+                    }
+                    1 => survivors.push(key),
+                    _ => {
+                        return Outcome::Err(Error::Custom(
+                            "passive joined reconciliation found an ambiguous primary key".into(),
+                        ));
+                    }
+                },
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            }
+        }
+        for key in &absent {
+            self.forget_deleted_object(key);
+        }
+        self.pending_dirty.retain(|key| !absent.contains(key));
+        self.pending_delete.retain(|key| !absent.contains(key));
+        for key in survivors {
+            if let Some(tracked) = self.identity_map.get_mut(&key) {
+                tracked.shared_row_stale = true;
+                if tracked.state != ObjectState::Deleted {
+                    tracked.state = ObjectState::Expired;
+                    tracked.expired_attributes = None;
+                }
+            }
+        }
+        Outcome::Ok(())
     }
 
     async fn detach_cascaded_children(
@@ -5243,6 +6113,13 @@ impl<C: Connection> Session<C> {
     /// that needs a generated key before assigning its ID to a new child.
     /// After rollback, pending DELETEs reload their database snapshots before
     /// dependency planning. All refreshes must succeed before any write runs.
+    /// Cascades to joined models delete both physical rows by locked complete
+    /// identities. Transitive cascades requiring ORM writes or descendant
+    /// cache reconciliation are refused; delete those objects explicitly.
+    /// A cascade's complete remote key must live on one physical table so
+    /// pending moves through separately tracked base views remain recoverable.
+    /// Passive relationships leave physical deletion to the database, and
+    /// `passive_deletes = "all"` explicitly opts out of cache reconciliation.
     pub async fn flush(&mut self, cx: &Cx) -> Outcome<(), Error> {
         // A flush requested under an already-cancelled `Cx` must not touch the
         // database: the pending changes stay pending so a later flush with a
@@ -5308,6 +6185,9 @@ impl<C: Connection> Session<C> {
         let mut cascade_link_deletes_composite: HashMap<CascadeChildDeleteKey, Vec<Vec<Value>>> =
             HashMap::new();
         let mut passive_children: HashMap<ObjectKey, Vec<(CascadeChildDeleteKey, Vec<Value>)>> =
+            HashMap::new();
+        let mut joined_cascades: Vec<JoinedCascadeDelete> = Vec::new();
+        let mut passive_joined: HashMap<ObjectKey, Vec<(JoinedCascadeDelete, JoinedCascadeKeys)>> =
             HashMap::new();
 
         let mut base_aliases: HashMap<ObjectKey, Vec<ObjectKey>> = HashMap::new();
@@ -5465,10 +6345,51 @@ impl<C: Connection> Session<C> {
                                 child_table: rel.related_table,
                                 child_columns: target_columns.to_vec(),
                                 parent_table: tracked.table_name,
-                                parent_columns,
+                                parent_columns: parent_columns.clone(),
                             })
                             .or_default()
                             .insert(Value::Array(source.clone()));
+                        let inheritance = (rel.related_inheritance_fn)();
+                        if inheritance.strategy.requires_join() && inheritance.parent.is_some() {
+                            let cascade =
+                                match JoinedCascadeDelete::new(dialect, *key, tracked, rel, source)
+                                {
+                                    Ok(cascade) => cascade,
+                                    Err(error) => return Outcome::Err(error),
+                                };
+                            if let Some(&(physical_table, _)) = cascade.foreign_key.first()
+                                && physical_table != cascade.child_table
+                                && cascade
+                                    .foreign_key
+                                    .iter()
+                                    .all(|(table, _)| *table == physical_table)
+                            {
+                                // A separately tracked base model can move the
+                                // same FK without owning a child-table view.
+                                cascade_targets
+                                    .entry(FlushReference {
+                                        child_table: physical_table,
+                                        child_columns: cascade
+                                            .foreign_key
+                                            .iter()
+                                            .map(|(_, column)| *column)
+                                            .collect(),
+                                        parent_table: tracked.table_name,
+                                        parent_columns,
+                                    })
+                                    .or_default()
+                                    .insert(Value::Array(cascade.sources[0].clone()));
+                            }
+                            if let Some(existing) = joined_cascades
+                                .iter_mut()
+                                .find(|existing| existing.same_target(&cascade))
+                            {
+                                existing.sources.extend(cascade.sources);
+                            } else {
+                                joined_cascades.push(cascade);
+                            }
+                            continue;
+                        }
                         // With passive_deletes, the DB will delete children when the parent is deleted.
                         // Orphan tracking for Passive is handled after the parent delete succeeds.
                         if matches!(rel.passive_deletes, sqlmodel_core::PassiveDeletes::Passive) {
@@ -5481,7 +6402,6 @@ impl<C: Connection> Session<C> {
                             ));
                             continue;
                         }
-                        let inheritance = (rel.related_inheritance_fn)();
                         let subtype = inheritance
                             .discriminator_column
                             .zip(inheritance.discriminator_value);
@@ -5795,6 +6715,29 @@ impl<C: Connection> Session<C> {
             }
         }
 
+        // Capture after pending FK moves and association cleanup. Selecting
+        // the complete joined identities prevents both orphan bases and a
+        // later DELETE from reevaluating an inherited FK against another row.
+        for cascade in joined_cascades {
+            let keys = match self.capture_joined_cascade(cx, &cascade).await {
+                Outcome::Ok(keys) => keys,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+            if let Some(owner) = cascade.passive_owner {
+                passive_joined
+                    .entry(owner)
+                    .or_default()
+                    .push((cascade, keys));
+            } else {
+                match self.execute_joined_cascade(cx, &cascade, &keys).await {
+                    Outcome::Ok(()) => self.detach_joined_cascade(&cascade, &keys),
+                    failure => return failure,
+                }
+            }
+        }
+
         for key in &deletes {
             if let Some(tracked) = self.identity_map.get(key) {
                 // Skip if object was un-deleted (state changed from Deleted)
@@ -5873,6 +6816,12 @@ impl<C: Connection> Session<C> {
                                 Outcome::Ok(()) => {}
                                 failure => return failure,
                             }
+                        }
+                    }
+                    if let Some(groups) = passive_joined.remove(&deleted) {
+                        match self.reconcile_passive_joined_cascades(cx, &groups).await {
+                            Outcome::Ok(()) => {}
+                            failure => return failure,
                         }
                     }
                 }
@@ -6584,6 +7533,7 @@ impl<C: Connection> Session<C> {
                 parent_row: tracked_parent_row::<T>,
                 snapshot_row: snapshot_model_row::<T>,
                 snapshot_query: model_lookup_query::<T>,
+                normalize_key: normalize_tracked_key::<T>,
                 inheritance: T::inheritance(),
                 shared_row_stale: false,
                 state: ObjectState::Persistent,
@@ -7138,6 +8088,7 @@ impl<C: Connection> Session<C> {
             parent_row: tracked_parent_row::<Child>,
             snapshot_row: snapshot_model_row::<Child>,
             snapshot_query: model_lookup_query::<Child>,
+            normalize_key: normalize_tracked_key::<Child>,
             inheritance: Child::inheritance(),
             shared_row_stale: false,
             state: ObjectState::Persistent,
@@ -16136,6 +17087,7 @@ mod tests {
                 parent_row: tracked_parent_row::<TeamComposite>,
                 snapshot_row: snapshot_model_row::<TeamComposite>,
                 snapshot_query: model_lookup_query::<TeamComposite>,
+                normalize_key: normalize_tracked_key::<TeamComposite>,
                 inheritance: TeamComposite::inheritance(),
                 shared_row_stale: false,
                 column_names: vec!["id1", "id2"],
@@ -16173,6 +17125,7 @@ mod tests {
                     parent_row: tracked_parent_row::<HeroCompositeChild>,
                     snapshot_row: snapshot_model_row::<HeroCompositeChild>,
                     snapshot_query: model_lookup_query::<HeroCompositeChild>,
+                    normalize_key: normalize_tracked_key::<HeroCompositeChild>,
                     inheritance: HeroCompositeChild::inheritance(),
                     shared_row_stale: false,
                     column_names: vec!["id", "team_id1", "team_id2"],
@@ -16249,6 +17202,7 @@ mod tests {
                 parent_row: tracked_parent_row::<TeamCompositePassive>,
                 snapshot_row: snapshot_model_row::<TeamCompositePassive>,
                 snapshot_query: model_lookup_query::<TeamCompositePassive>,
+                normalize_key: normalize_tracked_key::<TeamCompositePassive>,
                 inheritance: TeamCompositePassive::inheritance(),
                 shared_row_stale: false,
                 column_names: vec!["id1", "id2"],
@@ -16277,6 +17231,7 @@ mod tests {
                 parent_row: tracked_parent_row::<HeroCompositeChild>,
                 snapshot_row: snapshot_model_row::<HeroCompositeChild>,
                 snapshot_query: model_lookup_query::<HeroCompositeChild>,
+                normalize_key: normalize_tracked_key::<HeroCompositeChild>,
                 inheritance: HeroCompositeChild::inheritance(),
                 shared_row_stale: false,
                 column_names: vec!["id", "team_id1", "team_id2"],
@@ -16455,6 +17410,7 @@ mod tests {
                 parent_row: tracked_parent_row::<MmParentComposite>,
                 snapshot_row: snapshot_model_row::<MmParentComposite>,
                 snapshot_query: model_lookup_query::<MmParentComposite>,
+                normalize_key: normalize_tracked_key::<MmParentComposite>,
                 inheritance: MmParentComposite::inheritance(),
                 shared_row_stale: false,
                 column_names: vec!["id1", "id2"],

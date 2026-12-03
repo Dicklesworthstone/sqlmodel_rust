@@ -3,6 +3,7 @@
 use asupersync::runtime::RuntimeBuilder;
 use serde::{Deserialize, Serialize};
 use sqlmodel::prelude::*;
+use sqlmodel_session::ObjectState;
 use sqlmodel_sqlite::SqliteConnection;
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +126,32 @@ struct NativeChild {
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.cascade_owners")]
+struct CascadeOwner {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(
+        model = "CascadeStaff", local_keys = ["id", "tenant"],
+        remote_keys = ["owner_id", "owner_tenant"], cascade_delete
+    ))]
+    staff: RelatedMany<CascadeStaff>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.cascade_bases", inheritance = "joined")]
+struct CascadeBase {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_tenant: Option<i64>,
+    owner_id: Option<i64>,
+    label: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "native_composite_parents")]
 struct NativeCompositeParent {
     #[sqlmodel(primary_key)]
@@ -177,6 +204,158 @@ struct NativeAlternateChild {
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.cascade_staff", inherits = "CascadeBase")]
+struct CascadeStaff {
+    #[sqlmodel(parent)]
+    base: CascadeBase,
+    // Deliberately differs from the parent's declaration order.
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    role: String,
+    owner_scope: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.cascade_owners")]
+struct PassiveCascadeOwner {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(
+        model = "CascadeStaff", local_keys = ["id", "tenant"],
+        remote_keys = ["owner_id", "owner_tenant"], cascade_delete, passive_deletes
+    ))]
+    staff: RelatedMany<CascadeStaff>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.cascade_owners")]
+struct MixedCascadeOwner {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(
+        model = "CascadeStaff", local_keys = ["id", "tenant"],
+        remote_keys = ["owner_id", "owner_scope"], cascade_delete
+    ))]
+    staff: RelatedMany<CascadeStaff>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.cascade_owners")]
+struct SharedPkCascadeOwner {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(
+        model = "CascadeStaff", local_keys = ["id", "tenant"],
+        remote_keys = ["owner_id", "tenant"], cascade_delete
+    ))]
+    staff: RelatedMany<CascadeStaff>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.native_owner_bases", inheritance = "joined")]
+struct NativeCascadeOwnerBase {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    code: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.native_owners", inherits = "NativeCascadeOwnerBase")]
+struct NativeCascadeOwner {
+    #[sqlmodel(parent)]
+    base: NativeCascadeOwnerBase,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(
+        model = "NativeCascadeStaff",
+        local_key = "code",
+        remote_key = "owner_code",
+        cascade_delete
+    ))]
+    staff: RelatedMany<NativeCascadeStaff>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.native_owners", inherits = "NativeCascadeOwnerBase")]
+struct NativePassiveCascadeOwner {
+    #[sqlmodel(parent)]
+    base: NativeCascadeOwnerBase,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(
+        model = "NativeCascadeStaff",
+        local_key = "code",
+        remote_key = "owner_code",
+        cascade_delete,
+        passive_deletes
+    ))]
+    staff: RelatedMany<NativeCascadeStaff>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.native_owners", inherits = "NativeCascadeOwnerBase")]
+struct NumericNativeCascadeOwner {
+    #[sqlmodel(parent)]
+    base: NativeCascadeOwnerBase,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(
+        model = "NativeCascadeStaff",
+        remote_key = "owner_code",
+        cascade_delete
+    ))]
+    staff: RelatedMany<NativeCascadeStaff>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.native_bases", inheritance = "joined")]
+struct NativeCascadeBase {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_code: Option<String>,
+    label: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.native_staff", inherits = "NativeCascadeBase")]
+struct NativeCascadeStaff {
+    #[sqlmodel(parent)]
+    base: NativeCascadeBase,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    role: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.local_owners")]
+struct LocalCascadeOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(
+        model = "LocalCascadeStaff",
+        remote_key = "owner_id",
+        cascade_delete
+    ))]
+    staff: RelatedMany<LocalCascadeStaff>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.local_bases", inheritance = "joined")]
+struct LocalCascadeBase {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    label: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "native_custom_parents")]
 struct NativeCustomParent {
     #[sqlmodel(primary_key, sql_type = "TEXT")]
@@ -192,11 +371,1087 @@ struct NativeCustomChild {
     owner_code: String,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.local_staff", inherits = "LocalCascadeBase")]
+struct LocalCascadeStaff {
+    #[sqlmodel(parent)]
+    base: LocalCascadeBase,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_id: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.local_owners")]
+struct NestedCascadeOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(
+        model = "NestedCascadeStaff",
+        remote_key = "owner_id",
+        cascade_delete
+    ))]
+    staff: RelatedMany<NestedCascadeStaff>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.local_staff", inherits = "LocalCascadeBase")]
+struct NestedCascadeStaff {
+    #[sqlmodel(parent)]
+    base: LocalCascadeBase,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_id: i64,
+    #[sqlmodel(relationship(model = "CascadeLeaf", remote_key = "staff_id", cascade_delete))]
+    leaves: RelatedMany<CascadeLeaf>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.cascade_leaves")]
+struct CascadeLeaf {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    staff_id: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.text_owners")]
+struct TextCascadeOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(model = "TextCascadeStaff", remote_key = "owner_id", cascade_delete))]
+    staff: RelatedMany<TextCascadeStaff>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.text_bases", inheritance = "joined")]
+struct TextCascadeBase {
+    #[sqlmodel(primary_key)]
+    id: String,
+    owner_id: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.text_staff", inherits = "TextCascadeBase")]
+struct TextCascadeStaff {
+    #[sqlmodel(parent)]
+    base: TextCascadeBase,
+    #[sqlmodel(primary_key)]
+    id: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.text_siblings", inherits = "TextCascadeBase")]
+struct TextCascadeSibling {
+    #[sqlmodel(parent)]
+    base: TextCascadeBase,
+    #[sqlmodel(primary_key)]
+    id: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.uuid_owners")]
+struct UuidCascadeOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(model = "UuidCascadeStaff", remote_key = "owner_id", cascade_delete))]
+    staff: RelatedMany<UuidCascadeStaff>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.uuid_bases", inheritance = "joined")]
+struct UuidCascadeBase {
+    #[sqlmodel(primary_key, sql_type = "UUID")]
+    id: [u8; 16],
+    owner_id: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.uuid_staff", inherits = "UuidCascadeBase")]
+struct UuidCascadeStaff {
+    #[sqlmodel(parent)]
+    base: UuidCascadeBase,
+    #[sqlmodel(primary_key, sql_type = "UUID")]
+    id: [u8; 16],
+}
+
+// A hand-written read model intentionally does not implement set_primary_key.
+// Cache cleanup must still distinguish the deleted and unrelated UUID rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ManualUuidBase {
+    id: [u8; 16],
+}
+
+impl sqlmodel_core::Model for ManualUuidBase {
+    const TABLE_NAME: &'static str = "main.uuid_bases";
+    const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+    fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+        UuidCascadeBase::fields()
+    }
+
+    fn to_row(&self) -> Vec<(&'static str, Value)> {
+        vec![("id", Value::Uuid(self.id))]
+    }
+
+    fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+        Ok(Self {
+            id: row.get_named("id")?,
+        })
+    }
+
+    fn primary_key_value(&self) -> Vec<Value> {
+        vec![Value::Uuid(self.id)]
+    }
+
+    fn is_new(&self) -> bool {
+        false
+    }
+}
+
 fn ok<T: std::fmt::Debug>(outcome: Outcome<T, Error>) -> T {
     match outcome {
         Outcome::Ok(value) => value,
         other => panic!("unexpected outcome: {other:?}"),
     }
+}
+
+async fn cascade_fixture(cx: &Cx, passive: bool) -> SqliteConnection {
+    let conn = SqliteConnection::open_memory().unwrap();
+    let action = if passive { " ON DELETE CASCADE" } else { "" };
+    for sql in [
+        "PRAGMA foreign_keys = ON".to_string(),
+        "CREATE TABLE main.cascade_owners (tenant INTEGER, id INTEGER, PRIMARY KEY (tenant,id))".into(),
+        format!("CREATE TABLE main.cascade_bases (tenant INTEGER, id INTEGER, owner_tenant INTEGER, owner_id INTEGER, label TEXT NOT NULL, PRIMARY KEY (tenant,id), FOREIGN KEY (owner_tenant,owner_id) REFERENCES cascade_owners(tenant,id){action})"),
+        format!("CREATE TABLE main.cascade_staff (id INTEGER, tenant INTEGER, role TEXT NOT NULL, owner_scope INTEGER NOT NULL, PRIMARY KEY (id,tenant), FOREIGN KEY (tenant,id) REFERENCES cascade_bases(tenant,id){action})"),
+        "CREATE TABLE main.cascade_siblings (tenant INTEGER, id INTEGER, PRIMARY KEY (tenant,id), FOREIGN KEY (tenant,id) REFERENCES cascade_bases(tenant,id))".into(),
+        "INSERT INTO main.cascade_owners VALUES (1,1),(1,2),(2,1)".into(),
+        "INSERT INTO main.cascade_bases VALUES (1,10,1,1,'delete'),(1,11,1,1,'move'),(2,10,2,1,'other tenant'),(1,12,NULL,NULL,'base only'),(1,13,NULL,NULL,'sibling')".into(),
+        "INSERT INTO main.cascade_staff VALUES (10,1,'first',1),(11,1,'second',1),(10,2,'other tenant',2)".into(),
+        "INSERT INTO main.cascade_siblings VALUES (1,13)".into(),
+        "CREATE TEMP TABLE cascade_bases (tenant INTEGER,id INTEGER,owner_tenant INTEGER,owner_id INTEGER,label TEXT)".into(),
+        "CREATE TEMP TABLE cascade_staff (id INTEGER,tenant INTEGER,role TEXT)".into(),
+        "INSERT INTO temp.cascade_bases VALUES (1,10,1,1,'shadow')".into(),
+        "INSERT INTO temp.cascade_staff VALUES (10,1,'shadow')".into(),
+    ] {
+        ok(conn.execute(cx, &sql, &[]).await);
+    }
+    conn
+}
+
+async fn native_cascade_fixture(cx: &Cx, numeric: bool, action: &str) -> SqliteConnection {
+    let conn = SqliteConnection::open_memory().unwrap();
+    let target = if numeric { "id" } else { "code" };
+    for sql in [
+        "PRAGMA foreign_keys = ON".to_string(),
+        "CREATE TABLE main.native_owner_bases (id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE UNIQUE NOT NULL)".into(),
+        "CREATE TABLE main.native_owners (id INTEGER PRIMARY KEY REFERENCES native_owner_bases(id))".into(),
+        format!("CREATE TABLE main.native_bases (id INTEGER PRIMARY KEY, owner_code TEXT REFERENCES native_owner_bases({target}) ON UPDATE CASCADE ON DELETE {action}, label TEXT NOT NULL)"),
+        "CREATE TABLE main.native_staff (id INTEGER PRIMARY KEY REFERENCES native_bases(id) ON DELETE CASCADE, role TEXT NOT NULL)".into(),
+        "INSERT INTO main.native_owner_bases VALUES (1,'Alpha'),(2,'Beta')".into(),
+        "INSERT INTO main.native_owners VALUES (1),(2)".into(),
+        if numeric {
+            "INSERT INTO main.native_bases VALUES (10,'01','original'),(20,'02','unrelated')".into()
+        } else {
+            "INSERT INTO main.native_bases VALUES (10,'ALPHA','original'),(20,'BETA','unrelated')".into()
+        },
+        "INSERT INTO main.native_staff VALUES (10,'first'),(20,'other')".into(),
+        "CREATE TEMP TABLE native_owner_bases (id INTEGER PRIMARY KEY, code TEXT)".into(),
+        "INSERT INTO temp.native_owner_bases VALUES (1,'shadow')".into(),
+    ] {
+        ok(conn.execute(cx, &sql, &[]).await);
+    }
+    conn
+}
+
+async fn table_count(cx: &Cx, conn: &impl Connection, table: &str) -> i64 {
+    let rows = ok(conn
+        .query(cx, &format!("SELECT count(*) FROM {table}"), &[])
+        .await);
+    rows[0].get_as::<i64>(0).unwrap()
+}
+
+/// Runs the real driver, injecting cancellation before a delegated call or
+/// withholding a successful child DELETE acknowledgement until its future is
+/// dropped. Neither mode substitutes a mock database result.
+struct CascadeProbe {
+    inner: SqliteConnection,
+    calls: std::sync::atomic::AtomicUsize,
+    cancel_at: std::sync::atomic::AtomicUsize,
+    hold_child_ack: std::sync::atomic::AtomicBool,
+    child_ack_held: std::sync::atomic::AtomicBool,
+}
+
+impl CascadeProbe {
+    fn new(inner: SqliteConnection) -> Self {
+        Self {
+            inner,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            cancel_at: std::sync::atomic::AtomicUsize::new(0),
+            hold_child_ack: std::sync::atomic::AtomicBool::new(false),
+            child_ack_held: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn arm(&self, call: usize) {
+        self.calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.cancel_at
+            .store(call, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn before(&self, cx: &Cx) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let call = self.calls.fetch_add(1, SeqCst) + 1;
+        if call == self.cancel_at.load(SeqCst) {
+            cx.set_cancel_requested(true);
+        }
+    }
+}
+
+impl Connection for CascadeProbe {
+    type Tx<'conn>
+        = <SqliteConnection as Connection>::Tx<'conn>
+    where
+        Self: 'conn;
+
+    fn dialect(&self) -> sqlmodel_core::Dialect {
+        self.inner.dialect()
+    }
+
+    async fn query(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<Vec<Row>, Error> {
+        self.before(cx);
+        self.inner.query(cx, sql, params).await
+    }
+
+    async fn query_one(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<Option<Row>, Error> {
+        self.before(cx);
+        self.inner.query_one(cx, sql, params).await
+    }
+
+    async fn execute(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<u64, Error> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.before(cx);
+        let result = self.inner.execute(cx, sql, params).await;
+        if matches!(&result, Outcome::Ok(_))
+            && sql.starts_with("DELETE FROM \"main\".\"cascade_staff\"")
+            && self.hold_child_ack.swap(false, SeqCst)
+        {
+            self.child_ack_held.store(true, SeqCst);
+            std::future::pending::<()>().await;
+        }
+        result
+    }
+
+    async fn insert(&self, cx: &Cx, sql: &str, params: &[Value]) -> Outcome<i64, Error> {
+        self.before(cx);
+        self.inner.insert(cx, sql, params).await
+    }
+
+    async fn batch(
+        &self,
+        cx: &Cx,
+        statements: &[(String, Vec<Value>)],
+    ) -> Outcome<Vec<u64>, Error> {
+        self.before(cx);
+        self.inner.batch(cx, statements).await
+    }
+
+    async fn begin(&self, cx: &Cx) -> Outcome<Self::Tx<'_>, Error> {
+        self.before(cx);
+        self.inner.begin(cx).await
+    }
+
+    async fn begin_with(
+        &self,
+        cx: &Cx,
+        isolation: sqlmodel_core::IsolationLevel,
+    ) -> Outcome<Self::Tx<'_>, Error> {
+        self.before(cx);
+        self.inner.begin_with(cx, isolation).await
+    }
+
+    async fn commit_transaction(&self, cx: &Cx) -> Outcome<(), Error> {
+        self.before(cx);
+        self.inner.commit_transaction(cx).await
+    }
+
+    async fn rollback_transaction(&self, cx: &Cx) -> Outcome<(), Error> {
+        self.before(cx);
+        self.inner.rollback_transaction(cx).await
+    }
+
+    async fn prepare(
+        &self,
+        cx: &Cx,
+        sql: &str,
+    ) -> Outcome<sqlmodel_core::PreparedStatement, Error> {
+        self.before(cx);
+        self.inner.prepare(cx, sql).await
+    }
+
+    async fn query_prepared(
+        &self,
+        cx: &Cx,
+        stmt: &sqlmodel_core::PreparedStatement,
+        params: &[Value],
+    ) -> Outcome<Vec<Row>, Error> {
+        self.before(cx);
+        self.inner.query_prepared(cx, stmt, params).await
+    }
+
+    async fn execute_prepared(
+        &self,
+        cx: &Cx,
+        stmt: &sqlmodel_core::PreparedStatement,
+        params: &[Value],
+    ) -> Outcome<u64, Error> {
+        self.before(cx);
+        self.inner.execute_prepared(cx, stmt, params).await
+    }
+
+    async fn ping(&self, cx: &Cx) -> Outcome<(), Error> {
+        self.before(cx);
+        self.inner.ping(cx).await
+    }
+
+    async fn close(self, cx: &Cx) -> sqlmodel_core::Result<()> {
+        self.inner.close(cx).await
+    }
+}
+
+async fn loaded_cascade(
+    cx: &Cx,
+) -> (
+    Session<CascadeProbe>,
+    CascadeOwner,
+    CascadeStaff,
+    CascadeBase,
+) {
+    loaded_cascade_with_owner::<CascadeOwner>(cx, false).await
+}
+
+async fn loaded_cascade_with_owner<
+    M: Model + Clone + std::fmt::Debug + Serialize + serde::de::DeserializeOwned + 'static,
+>(
+    cx: &Cx,
+    passive: bool,
+) -> (Session<CascadeProbe>, M, CascadeStaff, CascadeBase) {
+    let mut session = Session::new(CascadeProbe::new(cascade_fixture(cx, passive).await));
+    let owner = ok(session
+        .get_by_pk::<M>(cx, &[Value::BigInt(1), Value::BigInt(1)])
+        .await)
+    .unwrap();
+    let child = ok(session
+        .get_by_pk::<CascadeStaff>(cx, &[Value::BigInt(10), Value::BigInt(1)])
+        .await)
+    .unwrap();
+    let base = ok(session
+        .get_by_pk::<CascadeBase>(cx, &[Value::BigInt(1), Value::BigInt(10)])
+        .await)
+    .unwrap();
+    ok(session.begin(cx).await);
+    session.connection().arm(0);
+    (session, owner, child, base)
+}
+
+async fn assert_cascade_rollback_restored<C: Connection>(
+    cx: &Cx,
+    session: &mut Session<C>,
+    child: &CascadeStaff,
+    base: &CascadeBase,
+) {
+    assert!(session.is_expired(child));
+    assert!(session.is_expired(base));
+    assert_eq!(session.pending_delete_count(), 0);
+    let restored_child = ok(session
+        .get_by_pk::<CascadeStaff>(cx, &[Value::BigInt(10), Value::BigInt(1)])
+        .await)
+    .unwrap();
+    assert_eq!(restored_child.role, "first");
+    assert_eq!(restored_child.base.label, "delete");
+    assert_eq!(
+        (
+            restored_child.base.owner_tenant,
+            restored_child.base.owner_id
+        ),
+        (Some(1), Some(1))
+    );
+    let restored_base = ok(session
+        .get_by_pk::<CascadeBase>(cx, &[Value::BigInt(1), Value::BigInt(10)])
+        .await)
+    .unwrap();
+    assert_eq!(restored_base.label, "delete");
+    assert_eq!(
+        (restored_base.owner_tenant, restored_base.owner_id),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        session.object_state(&restored_child),
+        Some(ObjectState::Persistent)
+    );
+    assert_eq!(
+        session.object_state(&restored_base),
+        Some(ObjectState::Persistent)
+    );
+}
+
+#[test]
+fn joined_cascades_match_inherited_owner_collation_in_active_and_passive_modes() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for passive in [false, true] {
+            let action = if passive { "CASCADE" } else { "NO ACTION" };
+            let mut session = Session::new(native_cascade_fixture(&cx, false, action).await);
+            let child = ok(session.get::<NativeCascadeStaff>(&cx, 10_i64).await).unwrap();
+            let base = ok(session.get::<NativeCascadeBase>(&cx, 10_i64).await).unwrap();
+            let unrelated = ok(session.get::<NativeCascadeStaff>(&cx, 20_i64).await).unwrap();
+            if passive {
+                let owner = ok(session.get::<NativePassiveCascadeOwner>(&cx, 1_i64).await).unwrap();
+                assert_eq!(owner.base.code, "Alpha");
+                session.delete(&owner);
+            } else {
+                let owner = ok(session.get::<NativeCascadeOwner>(&cx, 1_i64).await).unwrap();
+                assert_eq!(owner.base.code, "Alpha");
+                session.delete(&owner);
+            }
+            assert_eq!(child.base.owner_code.as_deref(), Some("ALPHA"));
+            ok(session.flush(&cx).await);
+            assert!(!session.contains(&child));
+            assert!(!session.contains(&base));
+            assert!(session.contains(&unrelated));
+            for table in [
+                "main.native_owners",
+                "main.native_owner_bases",
+                "main.native_staff",
+                "main.native_bases",
+            ] {
+                assert_eq!(table_count(&cx, session.connection(), table).await, 1);
+            }
+            assert_eq!(
+                table_count(&cx, session.connection(), "temp.native_owner_bases").await,
+                1
+            );
+            assert!(
+                ok(session
+                    .connection()
+                    .query(&cx, "PRAGMA foreign_key_check", &[])
+                    .await)
+                .is_empty()
+            );
+            ok(session.rollback(&cx).await);
+            assert!(session.is_expired(&child));
+            assert!(session.is_expired(&base));
+            let restored = ok(session.get::<NativeCascadeStaff>(&cx, 10_i64).await).unwrap();
+            assert_eq!(restored.base.owner_code.as_deref(), Some("ALPHA"));
+        }
+    });
+}
+
+#[test]
+fn joined_cascades_apply_numeric_owner_affinity_to_text_foreign_keys() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let mut session = Session::new(native_cascade_fixture(&cx, true, "NO ACTION").await);
+        let owner = ok(session.get::<NumericNativeCascadeOwner>(&cx, 1_i64).await).unwrap();
+        let child = ok(session.get::<NativeCascadeStaff>(&cx, 10_i64).await).unwrap();
+        let unrelated = ok(session.get::<NativeCascadeStaff>(&cx, 20_i64).await).unwrap();
+        assert_eq!(child.base.owner_code.as_deref(), Some("01"));
+        session.delete(&owner);
+        ok(session.flush(&cx).await);
+        assert!(!session.contains(&child));
+        assert!(session.contains(&unrelated));
+        assert_eq!(
+            table_count(&cx, session.connection(), "main.native_staff").await,
+            1
+        );
+        assert_eq!(
+            table_count(&cx, session.connection(), "main.native_bases").await,
+            1
+        );
+        assert!(
+            ok(session
+                .connection()
+                .query(&cx, "PRAGMA foreign_key_check", &[])
+                .await)
+            .is_empty()
+        );
+        ok(session.rollback(&cx).await);
+        let restored = ok(session.get::<NativeCascadeStaff>(&cx, 10_i64).await).unwrap();
+        assert_eq!(restored.base.owner_code.as_deref(), Some("01"));
+    });
+}
+
+#[test]
+fn passive_joined_set_null_preserves_queued_edits_and_rollback() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for base_view in [false, true] {
+            let mut session = Session::new(native_cascade_fixture(&cx, false, "SET NULL").await);
+            let owner = ok(session.get::<NativePassiveCascadeOwner>(&cx, 1_i64).await).unwrap();
+            let mut child = ok(session.get::<NativeCascadeStaff>(&cx, 10_i64).await).unwrap();
+            let mut base = ok(session.get::<NativeCascadeBase>(&cx, 10_i64).await).unwrap();
+            if base_view {
+                base.label = "edited".into();
+                session.mark_dirty(&base);
+            } else {
+                child.base.label = "edited".into();
+                session.mark_dirty(&child);
+            }
+            session.delete(&owner);
+            ok(session.flush(&cx).await);
+            assert!(session.contains(&child));
+            assert!(session.contains(&base));
+            assert_eq!(session.pending_dirty_count(), 0);
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.native_staff").await,
+                2
+            );
+            let stored = ok(session.get::<NativeCascadeStaff>(&cx, 10_i64).await).unwrap();
+            assert_eq!(stored.base.owner_code, None);
+            assert_eq!(stored.base.label, "edited");
+            assert!(
+                ok(session
+                    .connection()
+                    .query(&cx, "PRAGMA foreign_key_check", &[])
+                    .await)
+                .is_empty()
+            );
+            ok(session.rollback(&cx).await);
+            assert!(session.is_expired(&child));
+            assert!(session.is_expired(&base));
+            assert_eq!(session.pending_delete_count(), 0);
+            let restored = ok(session.get::<NativeCascadeStaff>(&cx, 10_i64).await).unwrap();
+            assert_eq!(restored.base.owner_code.as_deref(), Some("ALPHA"));
+            assert_eq!(restored.base.label, "original");
+        }
+    });
+}
+
+#[test]
+fn joined_cascades_reread_alternate_owner_keys_after_predelete_saves() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = native_cascade_fixture(&cx, false, "NO ACTION").await;
+        for sql in [
+            "INSERT INTO main.native_bases VALUES (11,'ALPHA','remaining')",
+            "INSERT INTO main.native_staff VALUES (11,'remaining')",
+            "CREATE TRIGGER main.rename_owner AFTER UPDATE OF owner_code ON native_bases WHEN OLD.id = 10 AND NEW.owner_code = 'BETA' BEGIN UPDATE native_owner_bases SET code = 'Renamed' WHERE id = 1; END",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let owner = ok(session.get::<NativeCascadeOwner>(&cx, 1_i64).await).unwrap();
+        let mut moving = ok(session.get::<NativeCascadeStaff>(&cx, 10_i64).await).unwrap();
+        let remaining = ok(session.get::<NativeCascadeStaff>(&cx, 11_i64).await).unwrap();
+        moving.base.owner_code = Some("BETA".into());
+        session.mark_dirty(&moving);
+        session.delete(&owner);
+        ok(session.flush(&cx).await);
+        assert!(session.contains(&moving));
+        assert!(!session.contains(&remaining));
+        assert_eq!(table_count(&cx, session.connection(), "main.native_staff").await, 2);
+        let rows = ok(session.connection().query(&cx, "SELECT owner_code FROM main.native_bases WHERE id = 10", &[]).await);
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), "BETA");
+        assert!(ok(session.connection().query(&cx, "PRAGMA foreign_key_check", &[]).await).is_empty());
+        ok(session.rollback(&cx).await);
+        let restored = ok(session.get::<NativeCascadeStaff>(&cx, 10_i64).await).unwrap();
+        assert_eq!(restored.base.owner_code.as_deref(), Some("ALPHA"));
+        assert!(ok(session.get::<NativeCascadeStaff>(&cx, 11_i64).await).is_some());
+    });
+}
+
+#[test]
+fn joined_cascades_keep_native_child_base_and_sibling_identity_spellings() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE main.text_owners (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE main.text_bases (id TEXT COLLATE NOCASE PRIMARY KEY,owner_id INTEGER REFERENCES text_owners(id))",
+            "CREATE TABLE main.text_staff (id TEXT COLLATE NOCASE PRIMARY KEY REFERENCES text_bases(id))",
+            "CREATE TABLE main.text_siblings (id TEXT COLLATE NOCASE PRIMARY KEY REFERENCES text_bases(id) ON DELETE CASCADE)",
+            "INSERT INTO main.text_owners VALUES (1),(2)",
+            "INSERT INTO main.text_bases VALUES ('ALPHA',1),('BETA',2)",
+            "INSERT INTO main.text_staff VALUES ('alpha'),('beta')",
+            "INSERT INTO main.text_siblings VALUES ('AlPhA'),('bEtA')",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let owner = ok(session.get::<TextCascadeOwner>(&cx, 1_i64).await).unwrap();
+        let base = ok(session.get::<TextCascadeBase>(&cx, "ALPHA").await).unwrap();
+        let child = ok(session.get::<TextCascadeStaff>(&cx, "alpha").await).unwrap();
+        let sibling = ok(session.get::<TextCascadeSibling>(&cx, "AlPhA").await).unwrap();
+        let unrelated = ok(session.get::<TextCascadeBase>(&cx, "BETA").await).unwrap();
+        assert_eq!(child.id, "alpha");
+        assert_eq!(child.base.id, "ALPHA");
+        assert_eq!(sibling.id, "AlPhA");
+        assert_eq!(sibling.base.id, "ALPHA");
+        session.delete(&owner);
+        ok(session.flush(&cx).await);
+        assert!(!session.contains(&base));
+        assert!(!session.contains(&child));
+        assert!(!session.contains(&sibling));
+        assert!(session.contains(&unrelated));
+        for table in ["main.text_bases", "main.text_staff", "main.text_siblings"] {
+            assert_eq!(table_count(&cx, session.connection(), table).await, 1);
+        }
+        ok(session.rollback(&cx).await);
+        assert!(session.contains(&base));
+        assert!(session.contains(&child));
+        assert!(session.contains(&sibling));
+        assert_eq!(table_count(&cx, session.connection(), "main.text_bases").await, 2);
+    });
+}
+
+#[test]
+fn joined_cascades_decode_uuid_keys_and_keep_unrelated_manual_models() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE main.uuid_owners (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE main.uuid_bases (id BLOB PRIMARY KEY,owner_id INTEGER REFERENCES uuid_owners(id))",
+            "CREATE TABLE main.uuid_staff (id BLOB PRIMARY KEY REFERENCES uuid_bases(id))",
+            "INSERT INTO main.uuid_owners VALUES (1),(2)",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let first = [0x11_u8; 16];
+        let second = [0x22_u8; 16];
+        for (id, owner) in [(first, 1_i64), (second, 2_i64)] {
+            ok(conn.execute(&cx, "INSERT INTO main.uuid_bases VALUES (?1,?2)", &[Value::Uuid(id), Value::BigInt(owner)]).await);
+            ok(conn.execute(&cx, "INSERT INTO main.uuid_staff VALUES (?1)", &[Value::Uuid(id)]).await);
+        }
+        let mut session = Session::new(conn);
+        let owner = ok(session.get::<UuidCascadeOwner>(&cx, 1_i64).await).unwrap();
+        let base = ok(session.get::<UuidCascadeBase>(&cx, first).await).unwrap();
+        let child = ok(session.get::<UuidCascadeStaff>(&cx, first).await).unwrap();
+        let manual = ok(session.get::<ManualUuidBase>(&cx, first).await).unwrap();
+        let unrelated = ok(session.get::<ManualUuidBase>(&cx, second).await).unwrap();
+        session.delete(&owner);
+        ok(session.flush(&cx).await);
+        assert!(!session.contains(&base));
+        assert!(!session.contains(&child));
+        assert!(!session.contains(&manual));
+        assert!(session.contains(&unrelated));
+        assert_eq!(table_count(&cx, session.connection(), "main.uuid_bases").await, 1);
+        assert_eq!(table_count(&cx, session.connection(), "main.uuid_staff").await, 1);
+        ok(session.rollback(&cx).await);
+        assert!(session.contains(&base));
+        assert!(session.contains(&child));
+        assert!(session.contains(&manual));
+        assert!(session.contains(&unrelated));
+        assert_eq!(table_count(&cx, session.connection(), "main.uuid_bases").await, 2);
+    });
+}
+
+#[test]
+fn joined_cascade_cancellation_sweep_rolls_back_both_tables_and_identities() {
+    use std::sync::atomic::Ordering::SeqCst;
+    async fn sweep<
+        M: Model + Clone + std::fmt::Debug + Serialize + serde::de::DeserializeOwned + 'static,
+    >(
+        passive: bool,
+    ) {
+        let cx = Cx::for_testing();
+        let (mut session, owner, _, _) = loaded_cascade_with_owner::<M>(&cx, passive).await;
+        session.delete(&owner);
+        ok(session.flush(&cx).await);
+        let checkpoints = session.connection().calls.load(SeqCst);
+        assert!(checkpoints >= 4, "capture, child, base and owner must run");
+        ok(session.rollback(&cx).await);
+
+        for checkpoint in 1..=checkpoints {
+            let cx = Cx::for_testing();
+            let (mut session, owner, child, base) =
+                loaded_cascade_with_owner::<M>(&cx, passive).await;
+            session.delete(&owner);
+            session.connection().arm(checkpoint);
+            let result = session.flush(&cx).await;
+            assert!(
+                matches!(result, Outcome::Cancelled(_)),
+                "checkpoint {checkpoint}: {result:?}"
+            );
+            let recovery = Cx::for_testing();
+            session.connection().arm(0);
+            let commit = session.commit(&recovery).await;
+            assert!(
+                matches!(commit, Outcome::Err(Error::Transaction(ref error)) if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired),
+                "{commit:?}"
+            );
+            ok(session.rollback(&recovery).await);
+            assert!(session.contains(&child), "child at checkpoint {checkpoint}");
+            assert!(session.contains(&base), "base at checkpoint {checkpoint}");
+            assert_cascade_rollback_restored(&recovery, &mut session, &child, &base).await;
+            assert_eq!(
+                table_count(&recovery, session.connection(), "main.cascade_staff").await,
+                3
+            );
+            assert_eq!(
+                table_count(&recovery, session.connection(), "main.cascade_bases").await,
+                5
+            );
+            assert_eq!(
+                table_count(&recovery, session.connection(), "main.cascade_owners").await,
+                3
+            );
+            assert!(
+                ok(session
+                    .connection()
+                    .query(&recovery, "PRAGMA foreign_key_check", &[])
+                    .await)
+                .is_empty()
+            );
+        }
+    }
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    rt.block_on(async {
+        sweep::<CascadeOwner>(false).await;
+        sweep::<PassiveCascadeOwner>(true).await;
+    });
+}
+
+#[test]
+fn dropped_joined_cascade_acknowledgement_keeps_recovery_and_cached_objects() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let (mut session, owner, child, base) = loaded_cascade(&cx).await;
+        session.connection().hold_child_ack.store(true, SeqCst);
+        session.delete(&owner);
+        let mut flush = Box::pin(session.flush(&cx));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(flush.as_mut(), &mut context).is_pending());
+        drop(flush);
+        assert!(session.connection().child_ack_held.load(SeqCst));
+        assert!(session.contains(&child));
+        assert!(session.contains(&base));
+        assert_eq!(session.object_state(&child), Some(ObjectState::Persistent));
+        assert_eq!(session.object_state(&base), Some(ObjectState::Persistent));
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_staff").await, 1);
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_bases").await, 5);
+        let commit = session.commit(&cx).await;
+        assert!(matches!(commit, Outcome::Err(Error::Transaction(ref error)) if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired), "{commit:?}");
+        ok(session.rollback(&cx).await);
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_staff").await, 3);
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_bases").await, 5);
+        assert!(session.contains(&child));
+        assert!(session.contains(&base));
+        assert_cascade_rollback_restored(&cx, &mut session, &child, &base).await;
+    });
+}
+
+#[test]
+fn rejected_joined_base_delete_cannot_commit_the_child_delete() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let (mut session, owner, child, base) = loaded_cascade(&cx).await;
+        ok(session.connection().execute(&cx,
+            "CREATE TRIGGER main.reject_base BEFORE DELETE ON cascade_bases WHEN OLD.tenant = 1 BEGIN SELECT RAISE(ABORT,'base rejected'); END", &[],
+        ).await);
+        session.delete(&owner);
+        let failure = session.flush(&cx).await;
+        assert!(matches!(failure, Outcome::Err(ref error) if error.to_string().contains("base rejected")), "{failure:?}");
+        assert!(session.contains(&child));
+        assert!(session.contains(&base));
+        assert_eq!(session.object_state(&child), Some(ObjectState::Persistent));
+        assert_eq!(session.object_state(&base), Some(ObjectState::Persistent));
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_staff").await, 1);
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_bases").await, 5);
+        assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(ref error)) if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+        ok(session.rollback(&cx).await);
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_staff").await, 3);
+        assert!(session.contains(&child));
+        assert!(session.contains(&base));
+        assert_cascade_rollback_restored(&cx, &mut session, &child, &base).await;
+    });
+}
+
+#[test]
+fn joined_cascades_use_inherited_composite_keys_and_preserve_pending_moves_and_rollback() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for base_view in [false, true] {
+            let mut session = Session::new(cascade_fixture(&cx, false).await);
+            let owner_key = [Value::BigInt(1), Value::BigInt(1)];
+            let child_key = [Value::BigInt(10), Value::BigInt(1)];
+            let base_key = [Value::BigInt(1), Value::BigInt(10)];
+            let owner = ok(session.get_by_pk::<CascadeOwner>(&cx, &owner_key).await).unwrap();
+            let child = ok(session.get_by_pk::<CascadeStaff>(&cx, &child_key).await).unwrap();
+            let base = ok(session.get_by_pk::<CascadeBase>(&cx, &base_key).await).unwrap();
+            let mut moving = ok(session
+                .get_by_pk::<CascadeStaff>(&cx, &[Value::BigInt(11), Value::BigInt(1)])
+                .await)
+            .unwrap();
+            if base_view {
+                let mut moving_base = ok(session
+                    .get_by_pk::<CascadeBase>(&cx, &[Value::BigInt(1), Value::BigInt(11)])
+                    .await)
+                .unwrap();
+                moving_base.owner_id = Some(2);
+                session.mark_dirty(&moving_base);
+            } else {
+                moving.base.owner_id = Some(2);
+                session.mark_dirty(&moving);
+            }
+            session.delete(&owner);
+            ok(session.flush(&cx).await);
+            assert!(!session.contains(&child));
+            assert!(!session.contains(&base));
+            assert!(session.contains(&moving));
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.cascade_staff").await,
+                2
+            );
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.cascade_bases").await,
+                4
+            );
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.cascade_owners").await,
+                2
+            );
+            let rows = ok(session
+                .connection()
+                .query(
+                    &cx,
+                    "SELECT owner_id FROM main.cascade_bases WHERE tenant = 1 AND id = 11",
+                    &[],
+                )
+                .await);
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 2);
+
+            ok(session.rollback(&cx).await);
+            assert!(
+                session.contains(&child),
+                "rollback restores cascaded child identity"
+            );
+            assert!(
+                session.contains(&base),
+                "rollback restores the separate base identity"
+            );
+            assert!(ok(session.get_by_pk::<CascadeStaff>(&cx, &child_key).await).is_some());
+            let restored = ok(session
+                .get_by_pk::<CascadeStaff>(&cx, &[Value::BigInt(11), Value::BigInt(1)])
+                .await)
+            .unwrap();
+            assert_eq!(restored.base.owner_id, Some(1));
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.cascade_bases").await,
+                5
+            );
+
+            let owner = ok(session.get_by_pk::<CascadeOwner>(&cx, &owner_key).await).unwrap();
+            session.delete(&owner);
+            ok(session.commit(&cx).await);
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.cascade_staff").await,
+                1
+            );
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.cascade_bases").await,
+                3
+            );
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.cascade_siblings").await,
+                1
+            );
+            assert_eq!(
+                table_count(&cx, session.connection(), "temp.cascade_staff").await,
+                1
+            );
+            assert_eq!(
+                table_count(&cx, session.connection(), "temp.cascade_bases").await,
+                1
+            );
+            assert!(
+                ok(session
+                    .connection()
+                    .query(&cx, "PRAGMA foreign_key_check", &[])
+                    .await)
+                .is_empty()
+            );
+            // Unequal tuple components make the declared source-key order observable.
+            let other_owner = ok(session
+                .get_by_pk::<CascadeOwner>(&cx, &[Value::BigInt(2), Value::BigInt(1)])
+                .await)
+            .unwrap();
+            session.delete(&other_owner);
+            ok(session.commit(&cx).await);
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.cascade_staff").await,
+                0
+            );
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.cascade_bases").await,
+                2
+            );
+        }
+    });
+}
+
+#[test]
+fn shared_primary_key_components_preserve_base_only_relationship_moves() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let mut session = Session::new(cascade_fixture(&cx, false).await);
+        let owner = ok(session
+            .get_by_pk::<SharedPkCascadeOwner>(&cx, &[Value::BigInt(1), Value::BigInt(1)])
+            .await)
+        .unwrap();
+        let mut base = ok(session
+            .get_by_pk::<CascadeBase>(&cx, &[Value::BigInt(1), Value::BigInt(10)])
+            .await)
+        .unwrap();
+        base.owner_id = Some(2);
+        session.mark_dirty(&base);
+        session.delete(&owner);
+        ok(session.flush(&cx).await);
+        assert!(session.contains(&base));
+        assert_eq!(
+            table_count(&cx, session.connection(), "main.cascade_staff").await,
+            2
+        );
+        let rows = ok(session
+            .connection()
+            .query(
+                &cx,
+                "SELECT owner_id FROM main.cascade_bases WHERE tenant = 1 AND id = 10",
+                &[],
+            )
+            .await);
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 2);
+        ok(session.rollback(&cx).await);
+        assert_eq!(
+            table_count(&cx, session.connection(), "main.cascade_staff").await,
+            3
+        );
+    });
+}
+
+#[test]
+fn mixed_physical_cascade_keys_refuse_before_consuming_a_base_view_move() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let mut session = Session::new(cascade_fixture(&cx, false).await);
+        let owner = ok(session.get_by_pk::<MixedCascadeOwner>(
+            &cx, &[Value::BigInt(1), Value::BigInt(1)],
+        ).await).unwrap();
+        let mut base = ok(session.get_by_pk::<CascadeBase>(
+            &cx, &[Value::BigInt(1), Value::BigInt(10)],
+        ).await).unwrap();
+        base.owner_id = Some(2);
+        session.mark_dirty(&base);
+        session.delete(&owner);
+        let failure = session.flush(&cx).await;
+        assert!(matches!(failure, Outcome::Err(ref error) if error.to_string().contains("remote key spans child and parent")), "{failure:?}");
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_staff").await, 3);
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_bases").await, 5);
+        let rows = ok(session.connection().query(
+            &cx, "SELECT owner_id FROM main.cascade_bases WHERE tenant = 1 AND id = 10", &[],
+        ).await);
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 1);
+        ok(session.rollback(&cx).await);
+    });
+}
+
+#[test]
+fn passive_joined_cascades_remain_database_owned_and_reconcile_both_identities() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = cascade_fixture(&cx, true).await;
+        // If the ORM deletes either physical table first, this trigger proves
+        // the violation. A native cascade runs after the parent is gone.
+        ok(conn.execute(&cx,
+            "CREATE TRIGGER main.passive_only BEFORE DELETE ON cascade_staff WHEN EXISTS (SELECT 1 FROM cascade_owners WHERE tenant = 1 AND id = 1) AND OLD.tenant = 1 BEGIN SELECT RAISE(ABORT,'ORM deleted a passive child'); END", &[],
+        ).await);
+        let mut session = Session::new(conn);
+        let owner = ok(session.get_by_pk::<PassiveCascadeOwner>(
+            &cx, &[Value::BigInt(1), Value::BigInt(1)],
+        ).await).unwrap();
+        let child = ok(session.get_by_pk::<CascadeStaff>(
+            &cx, &[Value::BigInt(10), Value::BigInt(1)],
+        ).await).unwrap();
+        let base = ok(session.get_by_pk::<CascadeBase>(
+            &cx, &[Value::BigInt(1), Value::BigInt(10)],
+        ).await).unwrap();
+        session.delete(&owner);
+        ok(session.flush(&cx).await);
+        assert!(!session.contains(&child));
+        assert!(!session.contains(&base));
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_staff").await, 1);
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_bases").await, 3);
+        ok(session.rollback(&cx).await);
+        assert!(session.contains(&child));
+        assert!(session.contains(&base));
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_staff").await, 3);
+    });
+}
+
+#[test]
+fn joined_cascades_delete_child_local_foreign_keys_without_orphan_bases() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE main.local_owners (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE main.local_bases (id INTEGER PRIMARY KEY,label TEXT NOT NULL)",
+            "CREATE TABLE main.local_staff (id INTEGER PRIMARY KEY REFERENCES local_bases(id),owner_id INTEGER NOT NULL REFERENCES local_owners(id))",
+            "CREATE TABLE main.cascade_leaves (id INTEGER PRIMARY KEY,staff_id INTEGER REFERENCES local_staff(id))",
+            "INSERT INTO main.local_owners VALUES (1),(2)",
+            "INSERT INTO main.local_bases VALUES (10,'delete'),(11,'keep')",
+            "INSERT INTO main.local_staff VALUES (10,1),(11,2)",
+            "INSERT INTO main.cascade_leaves VALUES (100,10)",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let owner = ok(session.get::<NestedCascadeOwner>(&cx, 1_i64).await).unwrap();
+        session.delete(&owner);
+        let failure = session.flush(&cx).await;
+        assert!(matches!(failure, Outcome::Err(ref error) if error.to_string().contains("transitive active cascade")), "{failure:?}");
+        assert_eq!(table_count(&cx, session.connection(), "main.local_staff").await, 2);
+        assert_eq!(table_count(&cx, session.connection(), "main.local_bases").await, 2);
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_leaves").await, 1);
+        ok(session.rollback(&cx).await);
+
+        // Explicit deletion of the joined child plans its direct descendant
+        // cascade through the existing Session path before removing its base.
+        let child = ok(session.get::<NestedCascadeStaff>(&cx, 10_i64).await).unwrap();
+        session.delete(&child);
+        ok(session.flush(&cx).await);
+        assert_eq!(table_count(&cx, session.connection(), "main.cascade_leaves").await, 0);
+        ok(session.rollback(&cx).await);
+        ok(session.connection().execute(&cx, "DELETE FROM main.cascade_leaves", &[]).await);
+        session.expunge_all();
+        let owner = ok(session.get::<LocalCascadeOwner>(&cx, 1_i64).await).unwrap();
+        let base = ok(session.get::<LocalCascadeBase>(&cx, 10_i64).await).unwrap();
+        let child = ok(session.get::<LocalCascadeStaff>(&cx, 10_i64).await).unwrap();
+        session.delete(&owner);
+        ok(session.commit(&cx).await);
+        assert!(!session.contains(&base));
+        assert!(!session.contains(&child));
+        assert_eq!(table_count(&cx, session.connection(), "main.local_bases").await, 1);
+        assert_eq!(table_count(&cx, session.connection(), "main.local_staff").await, 1);
+    });
 }
 
 #[test]

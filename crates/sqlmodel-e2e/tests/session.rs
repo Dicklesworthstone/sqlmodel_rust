@@ -628,11 +628,10 @@ impl OwnedScenario for MappedCascades {
         assert_eq!(parents[0].codes.get().unwrap()[0].owner_code, 101);
         assert_eq!(parents[1].codes.get().unwrap()[0].owner_code, 202);
         assert_eq!(session.tracked_count(), tracked, "{d}: keyless projection");
-        let mut doomed =
-            expect_outcome(session.get::<CascadeByTuple>(cx, 10_i64).await, d).unwrap();
+        let mut moved = expect_outcome(session.get::<CascadeByTuple>(cx, 10_i64).await, d).unwrap();
         let survivor = expect_outcome(session.get::<CascadeByTuple>(cx, 20_i64).await, d).unwrap();
-        // Neither the cached parent code nor the pending child move describes
-        // the rows the database will delete.
+        // Read the owner's stored alternate key and save a pending move to
+        // the surviving owner before the database evaluates its cascade.
         expect_outcome(
             session
                 .connection()
@@ -644,14 +643,14 @@ impl OwnedScenario for MappedCascades {
                 .await,
             d,
         );
-        doomed.ref_no = 1;
-        doomed.ref_tenant = 2;
-        session.mark_dirty(&doomed);
+        moved.ref_no = 1;
+        moved.ref_tenant = 2;
+        session.mark_dirty(&moved);
         session.delete(&parent);
         expect_outcome(session.flush(cx).await, d);
         assert!(
-            !session.contains(&doomed),
-            "{d}: detached the database-cascaded row"
+            session.contains(&moved),
+            "{d}: retained the row moved to the surviving owner"
         );
         assert!(
             session.contains(&survivor),
@@ -662,7 +661,10 @@ impl OwnedScenario for MappedCascades {
                 "SELECT id FROM e2e_cascade_by_code ORDER BY id",
                 vec![20, 30],
             ),
-            ("SELECT id FROM e2e_cascade_by_tuple ORDER BY id", vec![20]),
+            (
+                "SELECT id FROM e2e_cascade_by_tuple ORDER BY id",
+                vec![10, 20],
+            ),
             (
                 "SELECT child_id FROM e2e_cascade_links ORDER BY child_id",
                 vec![20],
@@ -679,6 +681,19 @@ impl OwnedScenario for MappedCascades {
                 .collect();
             assert_eq!(ids, expected, "{d}: {sql}");
         }
+        let moved_row = expect_outcome(
+            session
+                .connection()
+                .query(
+                    cx,
+                    "SELECT ref_tenant,ref_no FROM e2e_cascade_by_tuple WHERE id = 10",
+                    &[],
+                )
+                .await,
+            d,
+        );
+        assert_eq!(moved_row[0].get_as::<i64>(0).unwrap(), 2, "{d}");
+        assert_eq!(moved_row[0].get_as::<i64>(1).unwrap(), 1, "{d}");
         expect_outcome(session.rollback(cx).await, d);
         for (table, expected) in [
             ("e2e_cascade_by_code", 3),
@@ -692,12 +707,210 @@ impl OwnedScenario for MappedCascades {
                 "{d}: rollback {table}"
             );
         }
+        let restored = expect_outcome(session.get::<CascadeByTuple>(cx, 10_i64).await, d).unwrap();
+        assert_eq!(
+            (restored.ref_tenant, restored.ref_no),
+            (1, 2),
+            "{d}: rollback restores the original owner"
+        );
     }
 }
 
 #[test]
 fn mapped_cascade_deletes_respect_the_database_relationship_on_every_available_driver() {
     let ran = run_owned_on_every_driver(&Cx::for_testing(), &MappedCascades);
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_joined_cascade_owners")]
+struct JoinedCascadeOwner {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    owner_no: i64,
+    #[sqlmodel(relationship(model = "JoinedCascadeMember",
+        local_keys = ["owner_no", "tenant"],
+        remote_keys = ["owner_no", "owner_tenant"], cascade_delete))]
+    members: RelatedMany<JoinedCascadeMember>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_joined_cascade_bases", inheritance = "joined")]
+struct JoinedCascadeBase {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_tenant: i64,
+    owner_no: i64,
+    label: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_joined_cascade_members", inherits = "JoinedCascadeBase")]
+struct JoinedCascadeMember {
+    #[sqlmodel(parent)]
+    base: JoinedCascadeBase,
+    // Deliberately reverse the base's primary-key declaration order.
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    detail: String,
+}
+
+struct JoinedCascades;
+
+impl OwnedScenario for JoinedCascades {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        if driver.dialect() == Dialect::Sqlite {
+            expect_outcome(conn.execute(cx, "PRAGMA foreign_keys = ON", &[]).await, d);
+        }
+        for sql in [
+            "DROP TABLE IF EXISTS e2e_joined_cascade_members",
+            "DROP TABLE IF EXISTS e2e_joined_cascade_bases",
+            "DROP TABLE IF EXISTS e2e_joined_cascade_owners",
+            "CREATE TABLE e2e_joined_cascade_owners (tenant BIGINT NOT NULL, owner_no BIGINT NOT NULL, PRIMARY KEY(tenant, owner_no))",
+            "CREATE TABLE e2e_joined_cascade_bases (tenant BIGINT NOT NULL, id BIGINT NOT NULL, owner_tenant BIGINT NOT NULL, owner_no BIGINT NOT NULL, label VARCHAR(100) NOT NULL, PRIMARY KEY(tenant,id), FOREIGN KEY(owner_tenant,owner_no) REFERENCES e2e_joined_cascade_owners(tenant,owner_no))",
+            "CREATE TABLE e2e_joined_cascade_members (tenant BIGINT NOT NULL, id BIGINT NOT NULL, detail VARCHAR(100) NOT NULL, PRIMARY KEY(tenant,id), FOREIGN KEY(tenant,id) REFERENCES e2e_joined_cascade_bases(tenant,id))",
+            "INSERT INTO e2e_joined_cascade_owners VALUES (1,2),(2,1)",
+            "INSERT INTO e2e_joined_cascade_bases VALUES (1,10,1,2,'delete'),(1,11,1,2,'move'),(2,10,2,1,'other tenant')",
+            "INSERT INTO e2e_joined_cascade_members VALUES (1,10,'first'),(1,11,'second'),(2,10,'survivor')",
+        ] {
+            expect_outcome(conn.execute(cx, sql, &[]).await, d);
+        }
+        let mut session = Session::new(conn);
+        let owner = expect_outcome(
+            session
+                .get_by_pk::<JoinedCascadeOwner>(cx, &[1_i64.into(), 2_i64.into()])
+                .await,
+            d,
+        )
+        .unwrap();
+        let deleted = expect_outcome(
+            session
+                .get_by_pk::<JoinedCascadeMember>(cx, &[10_i64.into(), 1_i64.into()])
+                .await,
+            d,
+        )
+        .unwrap();
+        let deleted_base = expect_outcome(
+            session
+                .get_by_pk::<JoinedCascadeBase>(cx, &[1_i64.into(), 10_i64.into()])
+                .await,
+            d,
+        )
+        .unwrap();
+        let survivor = expect_outcome(
+            session
+                .get_by_pk::<JoinedCascadeMember>(cx, &[10_i64.into(), 2_i64.into()])
+                .await,
+            d,
+        )
+        .unwrap();
+        let mut moved = expect_outcome(
+            session
+                .get_by_pk::<JoinedCascadeBase>(cx, &[1_i64.into(), 11_i64.into()])
+                .await,
+            d,
+        )
+        .unwrap();
+        moved.owner_tenant = 2;
+        moved.owner_no = 1;
+        session.mark_dirty(&moved);
+        session.delete(&owner);
+        expect_outcome(session.flush(cx).await, d);
+        assert!(!session.contains(&deleted), "{d}: joined identity removed");
+        assert!(!session.contains(&deleted_base), "{d}: base alias removed");
+        assert!(
+            session.contains(&survivor),
+            "{d}: complete tuple isolates the other tenant"
+        );
+        assert!(
+            session.contains(&moved),
+            "{d}: base-only pending move survives"
+        );
+        for table in ["e2e_joined_cascade_bases", "e2e_joined_cascade_members"] {
+            let rows = expect_outcome(
+                session
+                    .connection()
+                    .query(
+                        cx,
+                        &format!("SELECT tenant,id FROM {table} ORDER BY tenant,id"),
+                        &[],
+                    )
+                    .await,
+                d,
+            );
+            let keys: Vec<_> = rows
+                .iter()
+                .map(|row| (row.get_as::<i64>(0).unwrap(), row.get_as::<i64>(1).unwrap()))
+                .collect();
+            assert_eq!(keys, vec![(1, 11), (2, 10)], "{d}: {table}");
+        }
+        let moved_row = expect_outcome(session.connection().query(cx,
+            "SELECT owner_tenant,owner_no FROM e2e_joined_cascade_bases WHERE tenant = 1 AND id = 11",
+            &[]).await, d);
+        assert_eq!(moved_row[0].get_as::<i64>(0).unwrap(), 2, "{d}");
+        assert_eq!(moved_row[0].get_as::<i64>(1).unwrap(), 1, "{d}");
+        expect_outcome(session.rollback(cx).await, d);
+        let restored = expect_outcome(
+            session
+                .get_by_pk::<JoinedCascadeMember>(cx, &[10_i64.into(), 1_i64.into()])
+                .await,
+            d,
+        )
+        .unwrap();
+        assert_eq!(
+            (restored.base.label.as_str(), restored.detail.as_str()),
+            ("delete", "first"),
+            "{d}"
+        );
+        let restored_move = expect_outcome(
+            session
+                .get_by_pk::<JoinedCascadeBase>(cx, &[1_i64.into(), 11_i64.into()])
+                .await,
+            d,
+        )
+        .unwrap();
+        assert_eq!(
+            (restored_move.owner_tenant, restored_move.owner_no),
+            (1, 2),
+            "{d}: rollback restores pending move"
+        );
+
+        // A fresh acknowledged delete removes both dependents and both bases;
+        // the matching id in another tenant must remain durable.
+        let owner = expect_outcome(
+            session
+                .get_by_pk::<JoinedCascadeOwner>(cx, &[1_i64.into(), 2_i64.into()])
+                .await,
+            d,
+        )
+        .unwrap();
+        session.delete(&owner);
+        expect_outcome(session.commit(cx).await, d);
+        let connection = session.into_connection();
+        for table in ["e2e_joined_cascade_bases", "e2e_joined_cascade_members"] {
+            let rows = expect_outcome(
+                connection
+                    .query(cx, &format!("SELECT tenant,id FROM {table}"), &[])
+                    .await,
+                d,
+            );
+            assert_eq!(rows.len(), 1, "{d}: committed {table}");
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 2, "{d}");
+            assert_eq!(rows[0].get_as::<i64>(1).unwrap(), 10, "{d}");
+        }
+    }
+}
+
+#[test]
+fn joined_cascade_deletes_preserve_complete_models_and_moves_on_every_available_driver() {
+    let ran = run_owned_on_every_driver(&Cx::for_testing(), &JoinedCascades);
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
 }
