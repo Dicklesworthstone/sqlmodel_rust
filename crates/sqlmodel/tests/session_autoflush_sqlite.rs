@@ -695,6 +695,76 @@ fn plain_model_views_share_reference_invalidation_before_a_parent_delete() {
 }
 
 #[test]
+fn missing_or_trigger_suppressed_updates_cannot_commit_an_earlier_successful_write() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for suppress_with_trigger in [false, true] {
+            let connection = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE collated_records (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL)",
+                "INSERT INTO collated_records VALUES ('first', 'stored first'), ('victim', 'stored victim')",
+            ] {
+                ok(connection.execute(&cx, sql, &[]).await);
+            }
+            if suppress_with_trigger {
+                ok(connection.execute(
+                    &cx,
+                    "CREATE TRIGGER suppress_victim_update BEFORE UPDATE ON collated_records WHEN OLD.id='victim' BEGIN SELECT RAISE(IGNORE); END",
+                    &[],
+                ).await);
+            }
+            let mut session = Session::with_config(connection, SessionConfig {
+                expire_on_commit: false,
+                ..SessionConfig::default()
+            });
+            let first = ok(session.get::<CollatedRecord>(&cx, "first").await).unwrap();
+            let victim = ok(session.get::<CollatedRecord>(&cx, "victim").await).unwrap();
+            assert!(!session.in_transaction());
+            if !suppress_with_trigger {
+                // A row can disappear after loading without changing the cached
+                // clone. This deletion is durable before the write transaction.
+                assert_eq!(ok(session.connection().execute(
+                    &cx, "DELETE FROM collated_records WHERE id='victim'", &[],
+                ).await), 1);
+            }
+            let mut changed_first = first.clone();
+            changed_first.name = "uncommitted first".into();
+            let mut changed_victim = victim.clone();
+            changed_victim.name = "unwritten victim".into();
+            session.mark_dirty(&changed_first);
+            session.mark_dirty(&changed_victim);
+
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Custom(message))
+                if message.contains("did not affect the tracked row")));
+            assert!(session.in_transaction());
+            assert_eq!(session.pending_dirty_count(), 2);
+            assert!(session.is_modified(&changed_victim));
+            let rows = ok(session.connection().query(
+                &cx, "SELECT name FROM collated_records WHERE id='first'", &[],
+            ).await);
+            assert_eq!(rows[0].get_named::<String>("name").unwrap(), changed_first.name);
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+
+            ok(session.rollback(&cx).await);
+            assert_eq!(session.pending_dirty_count(), 0);
+            assert_eq!(ok(session.get::<CollatedRecord>(&cx, "first").await), Some(first));
+            assert_eq!(ok(session.get::<CollatedRecord>(&cx, "victim").await),
+                suppress_with_trigger.then_some(victim));
+
+            changed_first.name = "recovered first".into();
+            session.mark_dirty(&changed_first);
+            ok(session.commit(&cx).await);
+            let rows = ok(session.connection().query(
+                &cx, "SELECT name FROM collated_records WHERE id='first'", &[],
+            ).await);
+            assert_eq!(rows[0].get_named::<String>("name").unwrap(), changed_first.name);
+        }
+    });
+}
+
+#[test]
 fn bulk_update_collated_aliases_invalidate_cached_rows_without_losing_pending_state() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();

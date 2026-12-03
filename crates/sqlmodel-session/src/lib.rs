@@ -4418,12 +4418,25 @@ impl<C: Connection> Session<C> {
                             "joined Session update did not affect the locked row".into(),
                         ));
                     }
-                    if affected == 0 && tracked.discriminator().is_some() {
+                    if affected == 0
+                        && (parent.is_none() || tracked.discriminator().is_some())
+                    {
+                        let missing = || {
+                            if tracked.discriminator().is_some() {
+                                tracked.missing_subtype()
+                            } else {
+                                Error::Custom(format!(
+                                    "Session update did not affect the tracked row in {}",
+                                    tracked.table_name
+                                ))
+                            }
+                        };
                         // MySQL counts changed rows. A matching row may already
                         // contain the new values, so distinguish that case from a
-                        // missing/reclassified subtype with a current locking read.
+                        // missing row or reclassified subtype with a current
+                        // locking read before acknowledging the new snapshot.
                         if dialect != sqlmodel_core::Dialect::Mysql {
-                            return Outcome::Err(tracked.missing_subtype());
+                            return Outcome::Err(missing());
                         }
                         if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) =
                             enforce_budget(cx)
@@ -4438,7 +4451,7 @@ impl<C: Connection> Session<C> {
                         );
                         match self.connection.query(cx, &lookup, &bindings).await {
                             Outcome::Ok(rows) if rows.is_empty() => {
-                                return Outcome::Err(tracked.missing_subtype());
+                                return Outcome::Err(missing());
                             }
                             Outcome::Ok(_) => {}
                             Outcome::Err(error) => return Outcome::Err(error),
@@ -4562,6 +4575,9 @@ impl<C: Connection> Session<C> {
     /// Once a write is dispatched, an error, cancellation, panic, or dropped
     /// future requires [`Self::rollback`] before further writes or commit. Only
     /// a completely successful flush releases this recovery requirement.
+    /// An UPDATE that affects no row is an error. On SQLite and PostgreSQL this
+    /// also rejects writes suppressed by a trigger. MySQL unchanged-row counts
+    /// are checked against a current locking read so an existing row succeeds.
     ///
     /// Pending INSERTs and DELETEs are ordered by their concrete foreign-key
     /// values declared in model field metadata, including self-referential
@@ -9217,6 +9233,9 @@ mod tests {
             let sql = sql.to_string();
             let params = params.to_vec();
             async move {
+                // Unscripted UPDATEs represent a successful write to one row.
+                // Explicit outcomes exercise zero-row and failed writes.
+                let default_affected = u64::from(sql.starts_with("UPDATE "));
                 let stall = {
                     let mut guard = state.lock().expect("lock poisoned");
                     guard.execute_calls += 1;
@@ -9254,7 +9273,7 @@ mod tests {
                 if stall_after {
                     std::future::pending::<()>().await;
                 }
-                scripted_outcome.unwrap_or(Outcome::Ok(0))
+                scripted_outcome.unwrap_or(Outcome::Ok(default_affected))
             }
         }
 
@@ -16444,6 +16463,141 @@ mod tests {
             updates[0].1,
             vec![Value::Text("blue".into()), Value::BigInt(7)]
         );
+    }
+
+    #[test]
+    fn zero_row_updates_preserve_dirty_state_unless_mysql_confirms_the_complete_identity() {
+        use sqlmodel_core::Dialect;
+
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for (dialect, present) in [
+            (Dialect::Sqlite, false),
+            (Dialect::Postgres, false),
+            (Dialect::Mysql, false),
+            (Dialect::Mysql, true),
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection {
+                state: Arc::clone(&state),
+                dialect,
+            });
+            state.lock().unwrap().query_outcome =
+                Some(Outcome::Ok(vec![composite_batch_row(7, Some(1), "stored")]));
+            rt.block_on(async {
+                let mut model = unwrap_outcome(
+                    session.get_by_pk::<CompositeBatchTarget>(&cx, &[7_i64.into(), 1_i64.into()]).await,
+                ).unwrap();
+                let key = ObjectKey::from_model(&model);
+                let baseline = session.identity_map[&key].original_state.clone();
+                unwrap_outcome(session.begin(&cx).await);
+                model.name = "requested".into();
+                session.mark_dirty(&model);
+                {
+                    let mut guard = state.lock().unwrap();
+                    guard.execute_outcomes.push_back(Outcome::Ok(0));
+                    guard.query_outcome = Some(Outcome::Ok(if present {
+                        vec![Row::new(vec!["1".into()], vec![Value::Int(1)])]
+                    } else {
+                        Vec::new()
+                    }));
+                }
+                let outcome = session.flush(&cx).await;
+                if present {
+                    unwrap_outcome(outcome);
+                    assert_eq!(session.pending_dirty_count(), 0);
+                    assert!(!session.is_modified(&model));
+                    assert!(!session.rollback_required);
+                    unwrap_outcome(session.commit(&cx).await);
+                } else {
+                    assert!(matches!(outcome, Outcome::Err(Error::Custom(message))
+                        if message.contains("did not affect the tracked row")), "{dialect:?}");
+                    assert_eq!(session.pending_dirty_count(), 1);
+                    assert!(session.is_modified(&model));
+                    assert_eq!(session.identity_map[&key].original_state, baseline);
+                    let calls = state.lock().unwrap().execute_calls;
+                    assert_retry_recovery_error(&session.commit(&cx).await);
+                    assert_retry_recovery_error(&session.flush(&cx).await);
+                    assert_eq!(state.lock().unwrap().execute_calls, calls);
+                    unwrap_outcome(session.rollback(&cx).await);
+                    assert_eq!(session.pending_dirty_count(), 0);
+                    assert_eq!(session.identity_map[&key].original_state, baseline);
+                }
+                let guard = state.lock().unwrap();
+                if dialect == Dialect::Mysql {
+                    assert_eq!(guard.query_calls, 2);
+                    assert_eq!(guard.queried[1], (
+                        "SELECT 1 FROM `batch_targets` WHERE `tenant` = ? AND `id` = ? FOR UPDATE".into(),
+                        vec![Value::BigInt(7), Value::BigInt(1)],
+                    ));
+                } else {
+                    assert_eq!(guard.query_calls, 1, "zero matched rows are authoritative");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn interrupted_mysql_zero_row_verification_keeps_recovery_and_original_snapshot() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for failure in ["error", "cancelled", "panicked", "dropped"] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection {
+                state: Arc::clone(&state),
+                dialect: sqlmodel_core::Dialect::Mysql,
+            });
+            let mut model = rt
+                .block_on(async { unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap() });
+            let key = ObjectKey::from_model(&model);
+            let baseline = session.identity_map[&key].original_state.clone();
+            rt.block_on(async { unwrap_outcome(session.begin(&cx).await) });
+            model.name = "requested".into();
+            session.mark_dirty(&model);
+            {
+                let mut guard = state.lock().unwrap();
+                guard.execute_outcomes.push_back(Outcome::Ok(0));
+                guard.query_outcome = match failure {
+                    "error" => Some(Outcome::Err(Error::Custom("identity read failed".into()))),
+                    "cancelled" => Some(Outcome::Cancelled(CancelReason::user(
+                        "identity read cancelled",
+                    ))),
+                    "panicked" => Some(Outcome::Panicked(asupersync::types::PanicPayload::new(
+                        "identity read panicked",
+                    ))),
+                    _ => {
+                        guard.stall_query = true;
+                        None
+                    }
+                };
+            }
+            if failure == "dropped" {
+                drop_pending_flush(&mut session, &cx);
+            } else {
+                let outcome = rt.block_on(session.flush(&cx));
+                assert!(
+                    match (failure, outcome) {
+                        ("error", Outcome::Err(Error::Custom(message))) =>
+                            message == "identity read failed",
+                        ("cancelled", Outcome::Cancelled(_))
+                        | ("panicked", Outcome::Panicked(_)) => true,
+                        _ => false,
+                    },
+                    "{failure}"
+                );
+            }
+            assert_eq!(state.lock().unwrap().query_calls, 2);
+            assert_eq!(session.pending_dirty_count(), 1);
+            assert_eq!(session.identity_map[&key].original_state, baseline);
+            assert!(session.is_modified(&model));
+            let calls = state.lock().unwrap().execute_calls;
+            assert_retry_recovery_error(&rt.block_on(session.commit(&cx)));
+            assert_eq!(state.lock().unwrap().execute_calls, calls);
+            state.lock().unwrap().stall_query = false;
+            rt.block_on(async { unwrap_outcome(session.rollback(&cx).await) });
+            assert_eq!(session.pending_dirty_count(), 0);
+            assert_eq!(session.identity_map[&key].original_state, baseline);
+        }
     }
 
     #[test]
