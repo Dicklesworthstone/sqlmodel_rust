@@ -3219,3 +3219,161 @@ impl Scenario for SubtypeUpserts {
 fn upserts_preserve_subtype_ownership_on_every_driver() {
     run_on_every_driver(&Cx::for_testing(), &SubtypeUpserts);
 }
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_returning_bases", inheritance = "joined")]
+struct JoinedReturningBase {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    name: String,
+    #[sqlmodel(computed)]
+    display: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_returning_leaves", inherits = "JoinedReturningBase")]
+struct JoinedReturningLeaf {
+    #[sqlmodel(parent)]
+    base: JoinedReturningBase,
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    score: i64,
+    #[sqlmodel(computed)]
+    summary: String,
+}
+
+fn joined_returned_model(rows: &[Row], name: &str, score: i64) {
+    assert_eq!(rows.len(), 1);
+    let saved = JoinedReturningLeaf::from_row(&rows[0]).expect("complete joined RETURNING row");
+    assert_eq!((saved.tenant, saved.id), (7, 1));
+    assert_eq!((saved.base.tenant, saved.base.id), (7, 1));
+    assert_eq!(saved.base.name, name);
+    assert_eq!(saved.score, score);
+    assert!(saved.base.display.is_empty());
+    assert!(saved.summary.is_empty());
+}
+
+struct JoinedModelReturning;
+
+impl Scenario for JoinedModelReturning {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let dialect = driver.dialect();
+        let parent = dialect.quote_table(JoinedReturningBase::TABLE_NAME);
+        let child = dialect.quote_table(JoinedReturningLeaf::TABLE_NAME);
+        for table in [&child, &parent] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                    .await,
+                "reset joined model RETURNING fixture",
+            );
+        }
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<JoinedReturningBase>()
+            .create_table::<JoinedReturningLeaf>()
+            .build()
+        {
+            expect_outcome(
+                conn.execute(cx, &sql, &[]).await,
+                "create joined model RETURNING fixture",
+            );
+        }
+        let leaf = |tenant, id, name: &str, score| JoinedReturningLeaf {
+            base: JoinedReturningBase {
+                tenant,
+                id,
+                name: name.into(),
+                display: "not stored".into(),
+            },
+            tenant,
+            id,
+            score,
+            summary: "not stored".into(),
+        };
+        let seed = [
+            leaf(7, 1, "target", 10),
+            leaf(7, 2, "neighbor", 11),
+            leaf(8, 1, "other tenant", 12),
+        ];
+        expect_outcome(
+            insert_many!(&seed).execute(cx, conn).await,
+            "seed joined composite rows",
+        );
+        let mut input = leaf(7, 1, "full update", 20);
+        let rows = expect_outcome(
+            update!(&input).execute_returning(cx, conn).await,
+            "full instance update returns both tables",
+        );
+        joined_returned_model(&rows, "full update", 20);
+
+        input.base.name = "parent only".into();
+        input.score = 30;
+        let rows = expect_outcome(
+            update!(&input)
+                .set_only(&["name"])
+                .execute_returning(cx, conn)
+                .await,
+            "parent-only update returns the unchanged child",
+        );
+        joined_returned_model(&rows, "parent only", 20);
+
+        input.base.name = "must remain unwritten".into();
+        input.score = 40;
+        let rows = expect_outcome(
+            update!(&input)
+                .set_only(&["score"])
+                .execute_returning(cx, conn)
+                .await,
+            "child-only update returns the unchanged parent",
+        );
+        joined_returned_model(&rows, "parent only", 40);
+
+        let rows = expect_outcome(
+            update!(&input)
+                .filter(Expr::table_column(JoinedReturningLeaf::TABLE_NAME, "score").lt(0_i64))
+                .execute_returning(cx, conn)
+                .await,
+            "unmatched instance predicate returns no rows",
+        );
+        assert!(rows.is_empty());
+        let rows = expect_outcome(
+            DeleteBuilder::from_model(&input)
+                .execute_returning(cx, conn)
+                .await,
+            "instance delete returns both stored tables",
+        );
+        joined_returned_model(&rows, "parent only", 40);
+        let mut remaining = expect_outcome(
+            select!(JoinedReturningLeaf).all(cx, conn).await,
+            "read untouched composite identities",
+        )
+        .into_iter()
+        .map(|model| (model.tenant, model.id, model.base.name, model.score))
+        .collect::<Vec<_>>();
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            vec![
+                (7, 2, "neighbor".into(), 11),
+                (8, 1, "other tenant".into(), 12)
+            ],
+            "{}",
+            driver.name()
+        );
+        for table in [&child, &parent] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                "cleanup joined model RETURNING fixture",
+            );
+        }
+    }
+}
+
+#[test]
+fn joined_model_returning_reconstructs_complete_models_on_every_driver() {
+    run_on_every_driver(&Cx::for_testing(), &JoinedModelReturning);
+}

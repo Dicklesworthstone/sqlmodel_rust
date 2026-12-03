@@ -904,6 +904,56 @@ fn cancellation_sweep_transaction_and_inheritance_ops_on_c_sqlite_memory() {
             )
             .await;
         }
+
+        // UPDATE RETURNING must reconstruct both halves of the model after
+        // writing them. Cancelling at either write, the joined readback, or
+        // commit must restore both tables, including for one-table updates.
+        for selected in [None, Some("name"), Some("grade")] {
+            sweep(
+                &format!("update! joined-inheritance returning {selected:?}"),
+                &people,
+                Oracle::Snapshot,
+                inheritance_state,
+                async |cx, conn| {
+                    let enrollment = Student {
+                        person: Person {
+                            id: 2,
+                            name: "updated parent".to_owned(),
+                        },
+                        id: 2,
+                        grade: "updated child".to_owned(),
+                    };
+                    let mut update = update!(&enrollment);
+                    if let Some(column) = selected {
+                        update = update.set_only(&[column]);
+                    }
+                    update.execute_returning(cx, conn).await.map(|rows| {
+                        assert_eq!(rows.len(), 1);
+                        let returned = Student::from_row(&rows[0])
+                            .expect("complete joined UPDATE RETURNING model");
+                        assert_eq!(returned.id, 2);
+                        assert_eq!(returned.person.id, 2);
+                        assert_eq!(
+                            returned.person.name,
+                            if selected == Some("grade") {
+                                "bob"
+                            } else {
+                                "updated parent"
+                            }
+                        );
+                        assert_eq!(
+                            returned.grade,
+                            if selected == Some("name") {
+                                "A"
+                            } else {
+                                "updated child"
+                            }
+                        );
+                    })
+                },
+            )
+            .await;
+        }
     });
 }
 

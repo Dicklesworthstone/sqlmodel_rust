@@ -593,6 +593,12 @@ fn sqlite_joined_inheritance_dml_inserts_updates_deletes_base_and_child() {
         // One row updated in each table (sum semantics).
         assert_eq!(updated, 2);
 
+        // Model-based RETURNING must have the same complete, prefixed row
+        // shape as joined SELECT and explicit UPDATE RETURNING.
+        let returned = unwrap_outcome(update!(&student1).execute_returning(&cx, &conn).await);
+        assert_eq!(returned.len(), 1);
+        assert_eq!(Student::from_row(&returned[0]).unwrap(), student1);
+
         let people2 = unwrap_outcome(
             conn.query(
                 &cx,
@@ -628,7 +634,11 @@ fn sqlite_joined_inheritance_dml_inserts_updates_deletes_base_and_child() {
                 .await,
         );
         assert_eq!(returned.len(), 1);
-        assert_eq!(returned[0].get_named::<String>("grade").unwrap(), "B");
+        let returned = Student::from_row(&returned[0]).unwrap();
+        assert_eq!(returned.id, Some(id));
+        assert_eq!(returned.person.id, Some(id));
+        assert_eq!(returned.person.name, "parent selected");
+        assert_eq!(returned.grade, "B");
         let mut child_only = selective.clone();
         child_only.person.name = "unselected".into();
         let returned = unwrap_outcome(
@@ -638,10 +648,11 @@ fn sqlite_joined_inheritance_dml_inserts_updates_deletes_base_and_child() {
                 .await,
         );
         assert_eq!(returned.len(), 1);
-        assert_eq!(
-            returned[0].get_named::<String>("grade").unwrap(),
-            "child selected"
-        );
+        let returned = Student::from_row(&returned[0]).unwrap();
+        assert_eq!(returned.id, Some(id));
+        assert_eq!(returned.person.id, Some(id));
+        assert_eq!(returned.person.name, "parent selected");
+        assert_eq!(returned.grade, "child selected");
         let saved = unwrap_outcome(
             select!(Person)
                 .filter(Expr::col("id").eq(id))
@@ -959,6 +970,266 @@ fn sqlite_joined_inheritance_dml_inserts_updates_deletes_base_and_child() {
             .await,
         );
         assert_eq!(deleted_student_rows.len(), 0);
+    });
+}
+
+#[test]
+fn joined_instance_returning_reads_stored_composite_rows_and_trigger_effects() {
+    #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+    #[sqlmodel(table = "main.returning_parents", inheritance = "joined")]
+    struct ReturningParent {
+        #[sqlmodel(primary_key)]
+        tenant: String,
+        #[sqlmodel(primary_key)]
+        id: i64,
+        label: String,
+        #[sqlmodel(computed)]
+        display: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+    #[sqlmodel(table = "main.returning_children", inherits = "ReturningParent")]
+    struct ReturningChild {
+        #[sqlmodel(parent)]
+        parent: ReturningParent,
+        #[sqlmodel(primary_key)]
+        tenant: String,
+        #[sqlmodel(primary_key)]
+        id: i64,
+        score: i64,
+        #[sqlmodel(skip_update)]
+        revision: i64,
+        #[sqlmodel(computed)]
+        summary: String,
+    }
+
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE main.returning_parents (
+                tenant TEXT COLLATE NOCASE NOT NULL, id INTEGER NOT NULL, label TEXT NOT NULL,
+                PRIMARY KEY(tenant, id))",
+            "CREATE TABLE main.returning_children (
+                tenant TEXT COLLATE NOCASE NOT NULL, id INTEGER NOT NULL,
+                score INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(tenant, id),
+                FOREIGN KEY(tenant, id) REFERENCES returning_parents(tenant, id))",
+            "INSERT INTO main.returning_parents VALUES
+                ('North', 1, 'original'), ('North', 2, 'neighbor'), ('South', 1, 'other tenant')",
+            "INSERT INTO main.returning_children(tenant, id, score) VALUES
+                ('North', 1, 10), ('North', 2, 11), ('South', 1, 12)",
+            "CREATE TRIGGER returning_parent_image AFTER UPDATE OF label ON returning_parents
+                WHEN NEW.label <> upper(NEW.label) BEGIN
+                UPDATE returning_parents SET label = upper(NEW.label)
+                WHERE tenant = NEW.tenant AND id = NEW.id; END",
+            "CREATE TRIGGER returning_child_image AFTER UPDATE OF score ON returning_children
+                WHEN NEW.score < 100 BEGIN
+                UPDATE returning_children SET score = NEW.score + 100, revision = revision + 1
+                WHERE tenant = NEW.tenant AND id = NEW.id; END",
+            // A TEMP table must not shadow the model's qualified physical table.
+            "CREATE TEMP TABLE returning_parents(tenant TEXT, id INTEGER, label TEXT)",
+            "CREATE TEMP TABLE returning_children(tenant TEXT, id INTEGER, score INTEGER)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        // Both halves use the same alias, while database equality resolves the
+        // stored composite identity. Returned fields must come from that row.
+        let mut input = ReturningChild {
+            parent: ReturningParent {
+                tenant: "north".into(),
+                id: 1,
+                label: "changed".into(),
+                display: "caller-only parent value".into(),
+            },
+            tenant: "north".into(),
+            id: 1,
+            score: 20,
+            revision: 999,
+            summary: "caller-only child value".into(),
+        };
+        let decode = |rows: Vec<sqlmodel_core::Row>| {
+            assert_eq!(rows.len(), 1);
+            let saved = ReturningChild::from_row(&rows[0]).unwrap();
+            assert_eq!(saved.tenant, "North");
+            assert_eq!(saved.parent.tenant, "North");
+            assert_eq!(saved.id, 1);
+            assert_eq!(saved.parent.id, 1);
+            assert!(saved.parent.display.is_empty());
+            assert!(saved.summary.is_empty());
+            saved
+        };
+        assert!(
+            unwrap_outcome(
+                update!(&input)
+                    .filter(Expr::table_column(ReturningChild::TABLE_NAME, "score").lt(0_i64))
+                    .execute_returning(&cx, &conn)
+                    .await
+            )
+            .is_empty()
+        );
+        let mut absent = input.clone();
+        absent.id = 999;
+        absent.parent.id = 999;
+        assert!(unwrap_outcome(update!(&absent).execute_returning(&cx, &conn).await).is_empty());
+
+        let saved = decode(unwrap_outcome(
+            update!(&input).execute_returning(&cx, &conn).await,
+        ));
+        assert_eq!(saved.parent.label, "CHANGED");
+        assert_eq!((saved.score, saved.revision), (120, 1));
+
+        input.parent.label = "parent only".into();
+        input.score = 30;
+        let saved = decode(unwrap_outcome(
+            update!(&input)
+                .set_only(&["label"])
+                .execute_returning(&cx, &conn)
+                .await,
+        ));
+        assert_eq!(saved.parent.label, "PARENT ONLY");
+        assert_eq!((saved.score, saved.revision), (120, 1));
+
+        input.parent.label = "must remain unwritten".into();
+        input.score = 40;
+        let saved = decode(unwrap_outcome(
+            update!(&input)
+                .set_only(&["score"])
+                .execute_returning(&cx, &conn)
+                .await,
+        ));
+        assert_eq!(saved.parent.label, "PARENT ONLY");
+        assert_eq!((saved.score, saved.revision), (140, 2));
+        assert!(
+            unwrap_outcome(
+                update!(&input)
+                    .set_only(&[])
+                    .execute_returning(&cx, &conn)
+                    .await
+            )
+            .is_empty()
+        );
+
+        let deleted = decode(unwrap_outcome(
+            DeleteBuilder::from_model(&input)
+                .filter(Expr::table_column(ReturningChild::TABLE_NAME, "score").eq(140_i64))
+                .execute_returning(&cx, &conn)
+                .await,
+        ));
+        assert_eq!(
+            deleted, saved,
+            "instance DELETE returns the full stored pre-image"
+        );
+        let remaining = unwrap_outcome(
+            conn.query(
+                &cx,
+                "SELECT p.label, c.score, c.revision FROM main.returning_parents p
+                 JOIN main.returning_children c ON p.tenant = c.tenant AND p.id = c.id
+                 ORDER BY p.tenant, p.id",
+                &[],
+            )
+            .await,
+        );
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].get_as::<String>(0).unwrap(), "neighbor");
+        assert_eq!(remaining[0].get_as::<i64>(1).unwrap(), 11);
+        assert_eq!(remaining[1].get_as::<String>(0).unwrap(), "other tenant");
+        assert_eq!(remaining[1].get_as::<i64>(1).unwrap(), 12);
+        assert!(
+            remaining
+                .iter()
+                .all(|row| row.get_as::<i64>(2).unwrap() == 0)
+        );
+    });
+}
+
+#[test]
+fn joined_update_returning_rolls_back_disappearing_or_redirected_identities() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in SchemaBuilder::new()
+            .create_table::<Person>()
+            .create_table::<Student>()
+            .build()
+        {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        let original = Student {
+            person: Person {
+                id: Some(1),
+                name: "original".into(),
+            },
+            id: Some(1),
+            grade: "A".into(),
+        };
+        unwrap_outcome(insert!(&original).execute(&cx, &conn).await);
+        let decoy = Person {
+            id: Some(101),
+            name: "decoy parent".into(),
+        };
+        unwrap_outcome(insert!(&decoy).execute(&cx, &conn).await);
+        let people = sqlmodel_core::quote_ident(Person::TABLE_NAME);
+        let students = sqlmodel_core::quote_ident(Student::TABLE_NAME);
+        for sql in [
+            format!(
+                "CREATE TRIGGER remove_joined_child AFTER UPDATE OF name ON {people}
+                 WHEN NEW.name = 'remove child' BEGIN
+                 DELETE FROM {students} WHERE id = NEW.id; END"
+            ),
+            format!(
+                "CREATE TRIGGER redirect_joined_child AFTER UPDATE OF grade ON {students}
+                 WHEN NEW.grade = 'redirect' BEGIN
+                 UPDATE {students} SET id = NEW.id + 100 WHERE id = NEW.id; END"
+            ),
+        ] {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+
+        for explicit in [false, true] {
+            for remove_child in [false, true] {
+                let mut changed = original.clone();
+                changed.person.name = if remove_child {
+                    "remove child"
+                } else {
+                    "changed"
+                }
+                .into();
+                changed.grade = if remove_child { "B" } else { "redirect" }.into();
+                let update = if explicit {
+                    UpdateBuilder::<Student>::empty()
+                        .set("name", changed.person.name.clone())
+                        .set("grade", changed.grade.clone())
+                        .filter(Expr::table_column(Student::TABLE_NAME, "id").eq(1_i64))
+                } else {
+                    update!(&changed)
+                };
+                match update.execute_returning(&cx, &conn).await {
+                    Outcome::Err(error) => assert!(
+                        error
+                            .to_string()
+                            .contains("could not identify every selected row"),
+                        "unexpected failure: {error}"
+                    ),
+                    other => panic!("expected joined readback failure, got {other:?}"),
+                }
+                let saved = unwrap_outcome(select!(Student).all(&cx, &conn).await);
+                assert_eq!(
+                    saved,
+                    vec![original.clone()],
+                    "both joined writes roll back"
+                );
+                let parents = unwrap_outcome(
+                    select!(Person)
+                        .order_by(Expr::col("id").asc())
+                        .all(&cx, &conn)
+                        .await,
+                );
+                assert_eq!(parents, vec![original.person.clone(), decoy.clone()]);
+            }
+        }
     });
 }
 

@@ -700,7 +700,12 @@ async fn read_joined_rows<Tx: TransactionOps, M: Model>(
                 Err(error) => return Outcome::Err(error),
             };
         match tx.query(cx, &sql, &params).await {
-            Outcome::Ok(mut found) => rows.append(&mut found),
+            Outcome::Ok(mut found) if found.len() == batch.len() => rows.append(&mut found),
+            Outcome::Ok(_) => {
+                return Outcome::Err(sqlmodel_core::Error::Custom(
+                    "joined RETURNING could not identify every selected row; a trigger may have changed its primary key or removed a joined row".into(),
+                ));
+            }
             Outcome::Err(error) => return Outcome::Err(error),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(info) => return Outcome::Panicked(info),
@@ -4141,6 +4146,12 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
 
     /// Execute the UPDATE with RETURNING and get the updated rows.
     ///
+    /// Joined-table models return both child and parent fields with their
+    /// `table__column` prefixes, as in joined SELECT and INSERT RETURNING.
+    /// The rows reflect the database after all writes and trigger effects,
+    /// including when `set_only` selects fields from just one table. If a
+    /// selected joined identity disappears, the owned transaction rolls back.
+    ///
     /// MySQL emulates RETURNING in an owned repeatable-read transaction: it
     /// locks matching primary keys, updates those exact identities, and reads
     /// their current rows before committing. Literal primary-key assignments
@@ -4244,19 +4255,8 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             };
             let result = match update.apply(cx, &tx).await {
                 Outcome::Ok(Some(_)) => {
-                    // Preserve the public child-row shape of UPDATE RETURNING,
-                    // including when only a parent column was requested.
-                    let (predicate, params) = build_pk_in_where(
-                        dialect,
-                        M::PRIMARY_KEY,
-                        std::slice::from_ref(&update.key),
-                        0,
-                    );
-                    let sql = format!(
-                        "SELECT * FROM {} WHERE {predicate}",
-                        dialect.quote_table(M::TABLE_NAME)
-                    );
-                    tx.query(cx, &sql, &params).await
+                    read_joined_rows::<_, M>(&tx, cx, dialect, std::slice::from_ref(&update.key))
+                        .await
                 }
                 Outcome::Ok(None) => Outcome::Ok(Vec::new()),
                 Outcome::Err(e) => Outcome::Err(e),
