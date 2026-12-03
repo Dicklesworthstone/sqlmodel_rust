@@ -4,6 +4,7 @@
 //! relationships to load with a query. Eager loading fetches related
 //! objects in the same query using SQL JOINs.
 
+use crate::expr::build_referenced_key_equality;
 use sqlmodel_core::{Dialect, FieldInfo, Model, RelationshipInfo, RelationshipKind, Value};
 use std::marker::PhantomData;
 
@@ -184,6 +185,127 @@ pub(crate) struct EagerJoinBase<'a> {
     pub fields: &'a [FieldInfo],
 }
 
+fn same_key_column(dialect: Dialect, left: &str, right: &str) -> bool {
+    if dialect == Dialect::Postgres {
+        left == right
+    } else {
+        left.eq_ignore_ascii_case(right)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EagerKeyOwner<'a> {
+    table: &'a str,
+    fields: &'a [FieldInfo],
+    base: Option<EagerJoinBase<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct DeclaredKeyOwners {
+    referencing_base: bool,
+    referenced_base: bool,
+}
+
+fn foreign_key_targets_table(
+    dialect: Dialect,
+    reference: &str,
+    referencing_table: &str,
+    target: &str,
+) -> bool {
+    // MySQL table-name case depends on server configuration, unlike columns.
+    let same_table = |left: &str, right: &str| {
+        if dialect == Dialect::Sqlite {
+            left.eq_ignore_ascii_case(right)
+        } else {
+            left == right
+        }
+    };
+    if dialect == Dialect::Sqlite
+        && referencing_table.contains('.')
+        && !reference.contains('.')
+        && !target.contains('.')
+    {
+        // An unqualified target model may resolve to TEMP or another schema;
+        // the FK's same-schema target does not establish its physical identity.
+        return false;
+    }
+    if same_table(reference, target) {
+        return true;
+    }
+    if dialect != Dialect::Sqlite || reference.contains('.') {
+        return false;
+    }
+    // SQLite resolves an unqualified FK table inside the referencing table's
+    // own schema. Never borrow an identically named table in an attached DB.
+    let Some((source_schema, _)) = referencing_table.rsplit_once('.') else {
+        return false;
+    };
+    let Some((target_schema, target_table)) = target.rsplit_once('.') else {
+        return false;
+    };
+    same_table(source_schema, target_schema) && same_table(reference, target_table)
+}
+
+/// Resolve each tuple component using the scalar FK that actually connects
+/// these endpoints. Shared joined keys may have different stored spellings;
+/// neither physical copy can substitute for the declared FK or referenced key.
+fn declared_key_owners(
+    dialect: Dialect,
+    referencing: EagerKeyOwner<'_>,
+    referencing_keys: &[&str],
+    referenced: EagerKeyOwner<'_>,
+    referenced_keys: &[&str],
+) -> std::result::Result<Vec<Option<DeclaredKeyOwners>>, String> {
+    if referencing_keys.is_empty() || referencing_keys.len() != referenced_keys.len() {
+        return Err(format!(
+            "key tuples must have the same nonzero length ({} and {})",
+            referencing_keys.len(),
+            referenced_keys.len()
+        ));
+    }
+    referencing_keys.iter().zip(referenced_keys).map(|(foreign, key)| {
+        let mut matched = None;
+        for (is_foreign_base, table, fields) in
+            std::iter::once((false, referencing.table, referencing.fields)).chain(
+                referencing.base.into_iter().map(|base| (true, base.table, base.fields))
+            )
+        {
+            let Some(reference) = fields.iter()
+                .find(|field| same_key_column(dialect, field.column_name, foreign))
+                .and_then(|field| field.foreign_key)
+            else { continue };
+            let Some((target_table, target_column)) = reference.rsplit_once('.') else { continue };
+            if !same_key_column(dialect, target_column, key) {
+                continue;
+            }
+            for (is_target_base, target, target_fields) in
+                std::iter::once((false, referenced.table, referenced.fields)).chain(
+                    referenced.base.into_iter().map(|base| (true, base.table, base.fields))
+                )
+            {
+                if !foreign_key_targets_table(dialect, target_table, table, target)
+                    || (!target_fields.is_empty() && !target_fields.iter().any(|field| {
+                        same_key_column(dialect, field.column_name, key)
+                    }))
+                {
+                    continue;
+                }
+                if matched.is_some() {
+                    return Err(format!(
+                        "ambiguous physical foreign key ownership for `{foreign}` referencing `{key}`"
+                    ));
+                }
+                matched = Some(DeclaredKeyOwners {
+                    referencing_base: is_foreign_base,
+                    referenced_base: is_target_base,
+                });
+            }
+        }
+        Ok(matched)
+        })
+        .collect()
+}
+
 /// Build the same tuple predicates for physical tables or per-path aliases.
 #[allow(clippy::result_large_err)]
 pub(crate) fn build_aliased_join_clause(
@@ -226,18 +348,13 @@ pub(crate) fn build_aliased_join_clause(
         ),
         None => dialect.quote_table(table),
     };
-    let same_column = |left: &str, right: &str| {
-        if dialect == Dialect::Postgres {
-            left == right
-        } else {
-            left.eq_ignore_ascii_case(right)
-        }
-    };
+    let same_column = |left: &str, right: &str| same_key_column(dialect, left, right);
     let key_references = |table: &str,
                           keys: &[&str],
                           primary_key: &[&str],
                           fields: &[FieldInfo],
-                          base: Option<EagerJoinBase<'_>>| {
+                          base: Option<EagerJoinBase<'_>>,
+                          physical_base_keys: &[String]| {
         keys.iter()
             .enumerate()
             .map(|(index, column)| {
@@ -256,12 +373,20 @@ pub(crate) fn build_aliased_join_clause(
                         .iter()
                         .any(|f| same_column(f.column_name, column));
                     match (child_has, base_has) {
-                        // Joined primary keys are equated by the inner join. Other
-                        // duplicate names may hold different values; never guess.
+                        // Non-key duplicate names may hold independent values.
                         (true, true) if !primary_key.iter().any(|key| same_column(key, column)) => {
                             return Err(invalid(format!(
                                 "ambiguous joined key column `{column}` on `{table}`"
                             )));
+                        }
+                        // A matching scalar FK can establish the base as either
+                        // physical endpoint of a shared-key relationship.
+                        (true, true)
+                            if physical_base_keys
+                                .iter()
+                                .any(|key| same_column(key, column)) =>
+                        {
+                            qualifier(base.table, base.alias)
                         }
                         (false, true) => qualifier(base.table, base.alias),
                         (false, false) => {
@@ -278,18 +403,20 @@ pub(crate) fn build_aliased_join_clause(
             })
             .collect::<sqlmodel_core::Result<Vec<_>>>()
     };
-    let predicate = |left: &[String], right: &[String]| {
-        if left.is_empty() || left.len() != right.len() {
+    let predicate = |referenced: &[String], referencing: &[String]| {
+        if referenced.is_empty() || referenced.len() != referencing.len() {
             return Err(invalid(format!(
                 "key tuples must have the same nonzero length ({} and {})",
-                left.len(),
-                right.len()
+                referenced.len(),
+                referencing.len()
             )));
         }
-        Ok(left
+        Ok(referenced
             .iter()
-            .zip(right)
-            .map(|(left, right)| format!("{left} = {right}"))
+            .zip(referencing)
+            .map(|(referenced, referencing)| {
+                build_referenced_key_equality(dialect, referenced, referencing)
+            })
             .collect::<Vec<_>>()
             .join(" AND "))
     };
@@ -301,6 +428,7 @@ pub(crate) fn build_aliased_join_clause(
         parent_primary_key,
         aliases.parent_fields,
         aliases.parent_base,
+        &[],
     )?;
     let related_keys = key_references(
         &related_ref,
@@ -308,20 +436,90 @@ pub(crate) fn build_aliased_join_clause(
         &related_primary_key,
         (rel.related_fields_fn)(),
         aliases.joined_base,
+        &[],
     )?;
+    let owned_key_pair = |local_references_related: bool| {
+        let parent = EagerKeyOwner {
+            table: parent_table,
+            fields: aliases.parent_fields,
+            base: aliases.parent_base,
+        };
+        let related = EagerKeyOwner {
+            table: rel.related_table,
+            fields: (rel.related_fields_fn)(),
+            base: aliases.joined_base,
+        };
+        let owners = if local_references_related {
+            declared_key_owners(dialect, parent, local_keys, related, remote_keys)
+        } else {
+            declared_key_owners(dialect, related, remote_keys, parent, local_keys)
+        }
+        .map_err(&invalid)?;
+        let complete_fk = owners.iter().all(Option::is_some);
+        let parent_base_keys: Vec<String> = owners
+            .iter()
+            .zip(local_keys)
+            .filter_map(|(owner, key)| {
+                owner
+                    .filter(|owner| {
+                        if local_references_related {
+                            owner.referencing_base
+                        } else {
+                            owner.referenced_base
+                        }
+                    })
+                    .map(|_| (*key).to_string())
+            })
+            .collect();
+        let related_base_keys: Vec<String> = owners
+            .iter()
+            .zip(remote_keys)
+            .filter_map(|(owner, key)| {
+                owner
+                    .filter(|owner| {
+                        if local_references_related {
+                            owner.referenced_base
+                        } else {
+                            owner.referencing_base
+                        }
+                    })
+                    .map(|_| (*key).to_string())
+            })
+            .collect();
+        Ok::<_, sqlmodel_core::Error>((
+            key_references(
+                &parent_ref,
+                local_keys,
+                parent_primary_key,
+                aliases.parent_fields,
+                aliases.parent_base,
+                &parent_base_keys,
+            )?,
+            key_references(
+                &related_ref,
+                remote_keys,
+                &related_primary_key,
+                (rel.related_fields_fn)(),
+                aliases.joined_base,
+                &related_base_keys,
+            )?,
+            complete_fk,
+        ))
+    };
     let related = source(rel.related_table, aliases.related);
     // Only a complete base/child pair is a related object. Group the inner
     // join on the right of the LEFT JOIN so a missing target keeps its owner.
     let related = if let Some(base) = aliases.joined_base {
         let on = predicate(
-            &key_references(&related_ref, &related_primary_key, &[], &[], None)?,
             &key_references(
                 &qualifier(base.table, base.alias),
                 &related_primary_key,
                 &[],
                 &[],
                 None,
+                &[],
             )?,
+            &key_references(&related_ref, &related_primary_key, &[], &[], None, &[])?,
         )?;
         format!(
             "({related} INNER JOIN {} ON {on})",
@@ -331,12 +529,33 @@ pub(crate) fn build_aliased_join_clause(
         related
     };
     let sql = match rel.kind {
-        RelationshipKind::ManyToOne | RelationshipKind::OneToOne => {
-            let on = predicate(&parent_keys, &related_keys)?;
+        RelationshipKind::ManyToOne => {
+            let (parent, related_keys, _) = owned_key_pair(true)?;
+            let on = predicate(&related_keys, &parent)?;
+            format!(" LEFT JOIN {related} ON {on}")
+        }
+        RelationshipKind::OneToOne => {
+            // A one-to-one FK can live on either endpoint. Prefer declared
+            // physical FK ownership, including inherited fields. Otherwise
+            // retain the to-one convention that local keys reference the related
+            // model: PK shape alone cannot disambiguate alternate-key mappings.
+            let (local_parent, local_related, local_fk) = owned_key_pair(true)?;
+            let (remote_parent, remote_related, remote_fk) = owned_key_pair(false)?;
+            if local_fk && remote_fk {
+                return Err(invalid(
+                    "one-to-one keys declare foreign keys in both directions".to_string(),
+                ));
+            }
+            let on = if remote_fk {
+                predicate(&remote_parent, &remote_related)?
+            } else {
+                predicate(&local_related, &local_parent)?
+            };
             format!(" LEFT JOIN {related} ON {on}")
         }
         RelationshipKind::OneToMany => {
-            let on = predicate(&related_keys, &parent_keys)?;
+            let (parent, related_keys, _) = owned_key_pair(false)?;
+            let on = predicate(&parent, &related_keys)?;
             format!(" LEFT JOIN {related} ON {on}")
         }
         RelationshipKind::ManyToMany => {
@@ -349,11 +568,11 @@ pub(crate) fn build_aliased_join_clause(
             let link_ref = qualifier(link.table_name, aliases.link);
             let local_on = predicate(
                 &parent_keys,
-                &key_references(&link_ref, link.local_cols(), &[], &[], None)?,
+                &key_references(&link_ref, link.local_cols(), &[], &[], None, &[])?,
             )?;
             let remote_on = predicate(
-                &key_references(&link_ref, link.remote_cols(), &[], &[], None)?,
                 &related_keys,
+                &key_references(&link_ref, link.remote_cols(), &[], &[], None, &[])?,
             )?;
             let link_table = source(link.table_name, aliases.link);
             format!(" LEFT JOIN {link_table} ON {local_on} LEFT JOIN {related} ON {remote_on}")
@@ -529,7 +748,7 @@ mod tests {
 
         assert_eq!(
             sql,
-            " LEFT JOIN \"teams\" ON \"heroes\".\"team_id\" = \"teams\".\"id\""
+            " LEFT JOIN \"teams\" ON \"teams\".\"id\" = +(\"heroes\".\"team_id\")"
         );
         assert!(params.is_empty());
 
@@ -537,7 +756,7 @@ mod tests {
         let (sql, _) = build_join_clause(Dialect::Mysql, "heroes", &["id"], &rel).unwrap();
         assert_eq!(
             sql,
-            " LEFT JOIN `teams` ON `heroes`.`team_id` = `teams`.`id`"
+            " LEFT JOIN `teams` ON `teams`.`id` = `heroes`.`team_id`"
         );
     }
 
@@ -550,7 +769,7 @@ mod tests {
 
         assert_eq!(
             sql,
-            " LEFT JOIN \"heroes\" ON \"heroes\".\"team_id\" = \"teams\".\"id\""
+            " LEFT JOIN \"heroes\" ON \"teams\".\"id\" = +(\"heroes\".\"team_id\")"
         );
         assert!(params.is_empty());
     }
@@ -580,6 +799,127 @@ mod tests {
         FIELDS
     }
 
+    fn foreign_key_column(dialect: Dialect, table: &str, column: &str) -> String {
+        let column = format!(
+            "{}.{}",
+            dialect.quote_identifier(table),
+            dialect.quote_identifier(column)
+        );
+        match dialect {
+            Dialect::Sqlite => format!("+({column})"),
+            _ => column,
+        }
+    }
+
+    #[test]
+    fn foreign_key_schema_matching_does_not_borrow_another_physical_table() {
+        for (reference, source, target, matches) in [
+            ("owners", "main.profiles", "main.owners", true),
+            ("OWNERS", "MAIN.profiles", "main.owners", true),
+            ("owners", "aux.profiles", "aux.owners", true),
+            ("owners", "aux.profiles", "main.owners", false),
+            ("owners", "main.profiles", "aux.owners", false),
+            ("owners", "aux.profiles", "owners", false),
+            ("owners", "main.profiles", "owners", false),
+            ("main.owners", "main.profiles", "main.owners", true),
+            ("main.owners", "main.profiles", "aux.owners", false),
+        ] {
+            assert_eq!(
+                foreign_key_targets_table(Dialect::Sqlite, reference, source, target),
+                matches,
+                "{source}: {reference} -> {target}"
+            );
+        }
+        // PostgreSQL search_path and MySQL table-name case cannot be inferred
+        // from the field-name comparison rules used elsewhere in the planner.
+        assert!(!foreign_key_targets_table(
+            Dialect::Postgres,
+            "owners",
+            "app.profiles",
+            "app.owners"
+        ));
+        assert!(!foreign_key_targets_table(
+            Dialect::Mysql,
+            "Owners",
+            "profiles",
+            "owners"
+        ));
+    }
+
+    #[test]
+    fn one_to_one_without_fk_metadata_preserves_forward_alternate_key_mapping() {
+        static TARGET: &[FieldInfo] = &[
+            FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt).primary_key(true),
+            FieldInfo::new("code", "code", sqlmodel_core::SqlType::Text),
+        ];
+        let rel = RelationshipInfo::new("target", "targets", RelationshipKind::OneToOne)
+            .related_fields(|| TARGET)
+            .local_key("id")
+            .remote_key("code");
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, _) = build_join_clause(dialect, "owners", &["id"], &rel).unwrap();
+            assert_eq!(
+                sql,
+                format!(
+                    " LEFT JOIN {} ON {}.{} = {}",
+                    dialect.quote_table("targets"),
+                    dialect.quote_table("targets"),
+                    dialect.quote_identifier("code"),
+                    foreign_key_column(dialect, "owners", "id"),
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_physical_foreign_keys_fail_without_reinterpreting_link_table_keys() {
+        static FIELDS: &[FieldInfo] = &[FieldInfo::new("id", "id", sqlmodel_core::SqlType::Text)
+            .primary_key(true)
+            .foreign_key("targets.code")];
+        static TARGET: &[FieldInfo] =
+            &[FieldInfo::new("code", "code", sqlmodel_core::SqlType::Text).primary_key(true)];
+        let aliases = EagerJoinAliases {
+            parent: Some("child_role"),
+            parent_fields: FIELDS,
+            parent_base: Some(EagerJoinBase {
+                table: "bases",
+                alias: Some("base_role"),
+                fields: FIELDS,
+            }),
+            ..EagerJoinAliases::default()
+        };
+        let rel = RelationshipInfo::new("target", "targets", RelationshipKind::ManyToOne)
+            .related_fields(|| TARGET)
+            .local_key("id")
+            .remote_key("code");
+        let error = build_aliased_join_clause(Dialect::Sqlite, "children", &["id"], &rel, aliases)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ambiguous physical foreign key ownership"),
+            "{error}"
+        );
+
+        // Endpoint scalar FKs say nothing about an intervening link table.
+        let linked = RelationshipInfo {
+            kind: RelationshipKind::ManyToMany,
+            ..rel.link_table(sqlmodel_core::LinkTableInfo::new(
+                "links",
+                "owner_id",
+                "target_code",
+            ))
+        };
+        let (sql, _) =
+            build_aliased_join_clause(Dialect::Sqlite, "children", &["id"], &linked, aliases)
+                .unwrap();
+        assert!(
+            sql.contains("\"child_role\".\"id\" = +(\"links\".\"owner_id\")"),
+            "{sql}"
+        );
+        assert!(!sql.contains("\"base_role\".\"id\""), "{sql}");
+    }
+
     #[test]
     fn composite_eager_joins_preserve_every_key_and_its_declared_order() {
         for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
@@ -593,16 +933,14 @@ mod tests {
                 assert_eq!(
                     sql,
                     format!(
-                        " LEFT JOIN {} ON {}.{} = {}.{} AND {}.{} = {}.{}",
+                        " LEFT JOIN {} ON {}.{} = {} AND {}.{} = {}",
                         q("targets"),
-                        q("parents"),
-                        q("target_tenant"),
                         q("targets"),
                         q("tenant"),
-                        q("parents"),
-                        q("target_code"),
+                        foreign_key_column(dialect, "parents", "target_tenant"),
                         q("targets"),
-                        q("code")
+                        q("code"),
+                        foreign_key_column(dialect, "parents", "target_code")
                     )
                 );
                 assert!(params.is_empty());
@@ -614,16 +952,14 @@ mod tests {
             assert_eq!(
                 sql,
                 format!(
-                    " LEFT JOIN {} ON {}.{} = {}.{} AND {}.{} = {}.{}",
+                    " LEFT JOIN {} ON {}.{} = {} AND {}.{} = {}",
                     q("children"),
-                    q("children"),
-                    q("parent_tenant"),
                     q("parents"),
                     q("tenant"),
-                    q("children"),
-                    q("parent_number"),
+                    foreign_key_column(dialect, "children", "parent_tenant"),
                     q("parents"),
-                    q("number")
+                    q("number"),
+                    foreign_key_column(dialect, "children", "parent_number")
                 )
             );
             let rel = rel
@@ -634,16 +970,14 @@ mod tests {
             assert_eq!(
                 sql,
                 format!(
-                    " LEFT JOIN {} ON {}.{} = {}.{} AND {}.{} = {}.{}",
+                    " LEFT JOIN {} ON {}.{} = {} AND {}.{} = {}",
                     q("children"),
-                    q("children"),
-                    q("parent_number"),
                     q("parents"),
                     q("number"),
-                    q("children"),
-                    q("parent_tenant"),
+                    foreign_key_column(dialect, "children", "parent_number"),
                     q("parents"),
-                    q("tenant")
+                    q("tenant"),
+                    foreign_key_column(dialect, "children", "parent_tenant")
                 )
             );
         }
@@ -675,17 +1009,15 @@ mod tests {
             assert_eq!(
                 sql,
                 format!(
-                    " LEFT JOIN {} AS {} ON {}.{} = {}.{} AND {}.{} = {}.{}",
+                    " LEFT JOIN {} AS {} ON {}.{} = {} AND {}.{} = {}",
                     dialect.quote_table("app.targets"),
                     q("target_path"),
-                    q("parent_path"),
-                    q("target_code"),
                     q("target_path"),
                     q("code"),
-                    q("parent_path"),
-                    q("target_tenant"),
+                    foreign_key_column(dialect, "parent_path", "target_code"),
                     q("target_path"),
                     q("tenant"),
+                    foreign_key_column(dialect, "parent_path", "target_tenant"),
                 )
             );
             assert!(params.is_empty());
@@ -708,25 +1040,21 @@ mod tests {
             assert_eq!(
                 sql,
                 format!(
-                    " LEFT JOIN {} ON {}.{} = {}.{} AND {}.{} = {}.{} LEFT JOIN {} ON {}.{} = {}.{} AND {}.{} = {}.{}",
+                    " LEFT JOIN {} ON {}.{} = {} AND {}.{} = {} LEFT JOIN {} ON {}.{} = {} AND {}.{} = {}",
                     q("links"),
                     q("parents"),
                     q("tenant"),
-                    q("links"),
-                    q("parent_tenant"),
+                    foreign_key_column(dialect, "links", "parent_tenant"),
                     q("parents"),
                     q("number"),
-                    q("links"),
-                    q("parent_number"),
+                    foreign_key_column(dialect, "links", "parent_number"),
                     q("targets"),
-                    q("links"),
-                    q("target_tenant"),
                     q("targets"),
                     q("tenant"),
-                    q("links"),
-                    q("target_code"),
+                    foreign_key_column(dialect, "links", "target_tenant"),
                     q("targets"),
-                    q("code")
+                    q("code"),
+                    foreign_key_column(dialect, "links", "target_code")
                 )
             );
             assert!(params.is_empty());
@@ -826,67 +1154,58 @@ mod tests {
                 assert!(params.is_empty());
                 assert!(
                     sql.contains(&format!(
-                        "({} AS {} INNER JOIN {} AS {} ON {}.{} = {}.{})",
+                        "({} AS {} INNER JOIN {} AS {} ON {}.{} = {})",
                         q("child_rows"),
                         q("target_child"),
                         q("base_rows"),
                         q("target_base"),
-                        q("target_child"),
-                        q("id"),
                         q("target_base"),
                         q("id"),
+                        foreign_key_column(dialect, "target_child", "id"),
                     )),
                     "{sql}"
                 );
                 let expected = match kind {
                     RelationshipKind::OneToMany => format!(
-                        "{}.{} = {}.{} AND {}.{} = {}.{}",
-                        q("target_child"),
-                        q("tenant"),
+                        "{}.{} = {} AND {}.{} = {}",
                         q("owner_child"),
                         q("tenant"),
-                        q("target_base"),
-                        q("code"),
+                        foreign_key_column(dialect, "target_child", "tenant"),
                         q("owner_base"),
                         q("code"),
+                        foreign_key_column(dialect, "target_base", "code"),
                     ),
                     RelationshipKind::ManyToMany => {
                         assert!(
                             sql.contains(&format!(
-                                "{}.{} = {}.{} AND {}.{} = {}.{}",
+                                "{}.{} = {} AND {}.{} = {}",
                                 q("owner_child"),
                                 q("tenant"),
-                                q("link_role"),
-                                q("local_tenant"),
+                                foreign_key_column(dialect, "link_role", "local_tenant"),
                                 q("owner_base"),
                                 q("code"),
-                                q("link_role"),
-                                q("local_code"),
+                                foreign_key_column(dialect, "link_role", "local_code"),
                             )),
                             "{sql}"
                         );
                         format!(
-                            "{}.{} = {}.{} AND {}.{} = {}.{}",
-                            q("link_role"),
-                            q("remote_tenant"),
+                            "{}.{} = {} AND {}.{} = {}",
                             q("target_child"),
                             q("tenant"),
-                            q("link_role"),
-                            q("remote_code"),
+                            foreign_key_column(dialect, "link_role", "remote_tenant"),
                             q("target_base"),
                             q("code"),
+                            foreign_key_column(dialect, "link_role", "remote_code"),
                         )
                     }
                     _ => format!(
-                        "{}.{} = {}.{} AND {}.{} = {}.{}",
-                        q("owner_child"),
-                        q("tenant"),
+                        "{}.{} = {} AND {}.{} = {}",
                         q("target_child"),
                         q("tenant"),
-                        q("owner_base"),
-                        q("code"),
+                        foreign_key_column(dialect, "owner_child", "tenant"),
                         q("target_base"),
                         q("code"),
+                        foreign_key_column(dialect, "owner_base", "code"),
                     ),
                 };
                 assert!(sql.contains(&expected), "{sql}");

@@ -6030,16 +6030,14 @@ impl<C: Connection> Session<C> {
                         ));
                     }
                     if affected == 0 && dialect != sqlmodel_core::Dialect::Mysql {
-                        return Outcome::Err(
-                            if tracked.discriminator().is_some() {
-                                tracked.missing_subtype()
-                            } else {
-                                Error::Custom(format!(
-                                    "Session update did not affect the tracked row in {}",
-                                    tracked.table_name
-                                ))
-                            },
-                        );
+                        return Outcome::Err(if tracked.discriminator().is_some() {
+                            tracked.missing_subtype()
+                        } else {
+                            Error::Custom(format!(
+                                "Session update did not affect the tracked row in {}",
+                                tracked.table_name
+                            ))
+                        });
                     }
                 }
                 // The last physical UPDATE can trigger removal, rekeying or

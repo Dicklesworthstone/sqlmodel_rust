@@ -13,6 +13,21 @@ use sqlmodel_core::{Model, Value};
 /// Re-exported from `sqlmodel_core` to ensure consistency across the ecosystem.
 pub use sqlmodel_core::Dialect;
 
+/// Compare a stored referenced key with its foreign-key column. SQLite uses
+/// the referenced column's collation and affinity for foreign-key equality;
+/// unary plus removes the referencing column's competing affinity.
+pub(crate) fn build_referenced_key_equality(
+    dialect: Dialect,
+    referenced: &str,
+    referencing: &str,
+) -> String {
+    if dialect == Dialect::Sqlite {
+        format!("{referenced} = +({referencing})")
+    } else {
+        format!("{referenced} = {referencing}")
+    }
+}
+
 /// A SQL expression that can be used in WHERE, HAVING, etc.
 #[derive(Debug, Clone)]
 pub enum Expr {
@@ -484,6 +499,9 @@ pub enum BinaryOp {
     // Comparison
     /// Equal (=)
     Eq,
+    /// Foreign-key equality, with the referenced key on the left.
+    /// SQLite applies only that column's affinity to the right operand.
+    ReferencedKeyEq,
     /// Not equal (<>)
     Ne,
     /// Less than (<)
@@ -538,7 +556,7 @@ impl BinaryOp {
     /// Get the SQL representation of this operator.
     pub const fn as_str(self) -> &'static str {
         match self {
-            BinaryOp::Eq => "=",
+            BinaryOp::Eq | BinaryOp::ReferencedKeyEq => "=",
             BinaryOp::Ne => "<>",
             BinaryOp::Lt => "<",
             BinaryOp::Le => "<=",
@@ -571,6 +589,7 @@ impl BinaryOp {
             BinaryOp::Or => 10,
             BinaryOp::And => 20,
             BinaryOp::Eq
+            | BinaryOp::ReferencedKeyEq
             | BinaryOp::Ne
             | BinaryOp::Lt
             | BinaryOp::Le
@@ -776,6 +795,16 @@ impl Expr {
             left: Box::new(self),
             op: BinaryOp::Eq,
             right: Box::new(other.into()),
+        }
+    }
+
+    /// Generated joins retain referenced-key semantics until their dialect is
+    /// known. Ordinary comparisons and explicit user joins keep `eq` semantics.
+    pub(crate) fn referenced_key_eq(self, referencing: Expr) -> Self {
+        Expr::Binary {
+            left: Box::new(self),
+            op: BinaryOp::ReferencedKeyEq,
+            right: Box::new(referencing),
         }
     }
 
@@ -2243,6 +2272,7 @@ impl Expr {
                 let comparison = matches!(
                     op,
                     BinaryOp::Eq
+                        | BinaryOp::ReferencedKeyEq
                         | BinaryOp::Ne
                         | BinaryOp::Lt
                         | BinaryOp::Le
@@ -2260,6 +2290,9 @@ impl Expr {
                     && matches!(right.as_ref(), Expr::Binary { op: child, .. } if child == op);
                 let right_sql =
                     right.build_operand(dialect, params, offset, precedence, associative_boolean);
+                if *op == BinaryOp::ReferencedKeyEq {
+                    return build_referenced_key_equality(dialect, &left_sql, &right_sql);
+                }
                 let operator = if *op == BinaryOp::BitXor && dialect == Dialect::Postgres {
                     "#"
                 } else {
@@ -3467,6 +3500,40 @@ mod tests {
         let sql = expr.build(&mut params, 0);
         assert_eq!(sql, "\"age\" = $1");
         assert_eq!(params[0], Value::Int(18));
+    }
+
+    #[test]
+    fn generated_key_equality_is_dialect_aware_without_rewriting_explicit_equality() {
+        let referenced = Expr::table_column("main.parents", "code");
+        let referencing = Expr::qualified("child.role", "parent_code");
+        let generated = referenced.clone().referenced_key_eq(referencing.clone());
+        let explicit = referencing.eq(referenced);
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let parent = format!(
+                "{}.{}",
+                dialect.quote_table("main.parents"),
+                dialect.quote_identifier("code")
+            );
+            let child = format!(
+                "{}.{}",
+                dialect.quote_identifier("child.role"),
+                dialect.quote_identifier("parent_code")
+            );
+            let expected = match dialect {
+                Dialect::Sqlite => format!("{parent} = +({child})"),
+                _ => format!("{parent} = {child}"),
+            };
+            let mut params = vec![Value::Int(99)];
+            assert_eq!(
+                generated.build_with_dialect(dialect, &mut params, 0),
+                expected
+            );
+            assert_eq!(
+                explicit.build_with_dialect(dialect, &mut params, 0),
+                format!("{child} = {parent}")
+            );
+            assert_eq!(params, [Value::Int(99)]);
+        }
     }
 
     #[test]

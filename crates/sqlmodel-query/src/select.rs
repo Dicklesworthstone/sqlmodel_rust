@@ -48,11 +48,13 @@ fn joined_inheritance_join<M: Model>() -> Option<Join> {
         return None;
     }
 
-    let mut on =
-        Expr::table_column(M::TABLE_NAME, pks[0]).eq(Expr::table_column(parent_table, pks[0]));
+    let mut on = Expr::table_column(parent_table, pks[0])
+        .referenced_key_eq(Expr::table_column(M::TABLE_NAME, pks[0]));
     for pk in &pks[1..] {
-        on = on
-            .and(Expr::table_column(M::TABLE_NAME, *pk).eq(Expr::table_column(parent_table, *pk)));
+        on = on.and(
+            Expr::table_column(parent_table, *pk)
+                .referenced_key_eq(Expr::table_column(M::TABLE_NAME, *pk)),
+        );
     }
 
     Some(Join::inner(parent_table, on))
@@ -1977,11 +1979,11 @@ fn polymorphic_joined_left_join<Base: Model, Child: Model>() -> Option<Join> {
     }
 
     let mut on = Expr::table_column(Base::TABLE_NAME, pks[0])
-        .eq(Expr::table_column(Child::TABLE_NAME, pks[0]));
+        .referenced_key_eq(Expr::table_column(Child::TABLE_NAME, pks[0]));
     for pk in &pks[1..] {
         on = on.and(
             Expr::table_column(Base::TABLE_NAME, *pk)
-                .eq(Expr::table_column(Child::TABLE_NAME, *pk)),
+                .referenced_key_eq(Expr::table_column(Child::TABLE_NAME, *pk)),
         );
     }
 
@@ -2788,6 +2790,18 @@ mod tests {
         Value,
     };
 
+    fn foreign_key_column(dialect: Dialect, table: &str, column: &str) -> String {
+        let column = format!(
+            "{}.{}",
+            dialect.quote_identifier(table),
+            dialect.quote_identifier(column)
+        );
+        match dialect {
+            Dialect::Sqlite => format!("+({column})"),
+            _ => column,
+        }
+    }
+
     #[derive(Debug, Clone)]
     struct Hero;
 
@@ -3144,8 +3158,33 @@ mod tests {
         assert!(sql.contains("\"persons\".\"id\" AS \"persons__id\""));
         assert!(sql.contains("\"persons\".\"name\" AS \"persons__name\""));
         assert!(sql.contains(
-            "FROM \"employees\" INNER JOIN \"persons\" ON \"employees\".\"id\" = \"persons\".\"id\""
+            "FROM \"employees\" INNER JOIN \"persons\" ON \"persons\".\"id\" = \"employees\".\"id\""
         ));
+    }
+
+    #[test]
+    fn joined_key_comparisons_keep_the_rendering_dialect_in_deferred_queries() {
+        let query = Select::<JoinedChild>::new().filter(Expr::col("department").eq("Research"));
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, params) = query.build_with_dialect(dialect);
+            let (deferred, deferred_params) =
+                query.clone().into_query().build_with_dialect(dialect);
+            let q = |name: &str| dialect.quote_identifier(name);
+            let predicate = format!(
+                "{}.{} = {}",
+                q("persons"),
+                q("id"),
+                foreign_key_column(dialect, "employees", "id")
+            );
+            assert!(sql.contains(&predicate), "{sql}");
+            assert!(deferred.contains(&predicate), "{deferred}");
+            assert_eq!(params, [Value::Text("Research".to_string())]);
+            assert_eq!(deferred_params, params);
+            let polymorphic = polymorphic_joined_left_join::<JoinedParent, JoinedChild>()
+                .unwrap()
+                .build_with_dialect(dialect, &mut Vec::new(), 0);
+            assert!(polymorphic.contains(&predicate), "{polymorphic}");
+        }
     }
 
     #[test]
@@ -3924,21 +3963,19 @@ mod tests {
             // The second hop must join to the first hop, not back to the root.
             assert!(
                 sql.contains(&format!(
-                    "{}.{} = {}.{}",
-                    q(&qualifiers[0]),
-                    q("manager_id"),
+                    "{}.{} = {}",
                     q(&qualifiers[1]),
-                    q("id")
+                    q("id"),
+                    foreign_key_column(dialect, &qualifiers[0], "manager_id")
                 )),
                 "{sql}"
             );
             assert!(
                 sql.contains(&format!(
-                    "{}.{} = {}.{}",
-                    q(&qualifiers[2]),
-                    q("manager_id"),
+                    "{}.{} = {}",
                     q(&qualifiers[0]),
-                    q("id")
+                    q("id"),
+                    foreign_key_column(dialect, &qualifiers[2], "manager_id")
                 )),
                 "{sql}"
             );
@@ -4096,13 +4133,12 @@ mod tests {
                 );
                 assert!(
                     sql.contains(&format!(
-                        "INNER JOIN {} AS {} ON {}.{} = {}.{}",
+                        "INNER JOIN {} AS {} ON {}.{} = {}",
                         field("persons"),
                         field(&base.alias),
-                        field(node.qualifier()),
-                        field("id"),
                         field(&base.alias),
-                        field("id")
+                        field("id"),
+                        foreign_key_column(dialect, node.qualifier(), "id")
                     )),
                     "{sql}"
                 );
@@ -4129,12 +4165,11 @@ mod tests {
                 assert!(params.is_empty());
                 let base_join = format!("INNER JOIN {} ON", q("persons"));
                 let team_join = format!(
-                    "LEFT JOIN {} ON {}.{} = {}.{}",
+                    "LEFT JOIN {} ON {}.{} = {}",
                     q("teams"),
-                    q("persons"),
-                    q("name"),
                     q("teams"),
                     q("name"),
+                    foreign_key_column(dialect, "persons", "name"),
                 );
                 assert!(sql.contains(&team_join), "{sql}");
                 assert!(
@@ -4152,7 +4187,12 @@ mod tests {
                 let base = nested.eager_base_alias("joined_child").unwrap();
                 let team = nested.eager_alias("joined_child.named_team").unwrap();
                 let (sql, _, _) = nested.build_eager_with_dialect(dialect).unwrap();
-                let predicate = format!("{}.{} = {}.{}", q(&base), q("name"), q(&team), q("name"),);
+                let predicate = format!(
+                    "{}.{} = {}",
+                    q(&team),
+                    q("name"),
+                    foreign_key_column(dialect, &base, "name"),
+                );
                 assert_eq!(
                     sql.matches(&predicate).count(),
                     if paginated { 2 } else { 1 },

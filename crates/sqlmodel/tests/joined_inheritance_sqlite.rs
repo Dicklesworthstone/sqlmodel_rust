@@ -563,6 +563,462 @@ fn eager_relationships_route_inherited_keys_through_nested_and_paginated_joins()
 }
 
 #[test]
+fn native_composite_key_equality_hydrates_joined_and_eager_relationships() {
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "main.native_read_teams")]
+    struct NativeTeam {
+        #[sqlmodel(primary_key)]
+        tenant: i64,
+        #[sqlmodel(primary_key)]
+        code: String,
+        name: String,
+        #[sqlmodel(relationship(
+            model = "NativeMember",
+            local_keys = ["code", "tenant"],
+            remote_keys = ["team_code", "team_tenant"]
+        ))]
+        members: RelatedMany<NativeMember>,
+        #[sqlmodel(relationship(
+            model = "NativeBadge", many_to_many,
+            local_keys = ["code", "tenant"], remote_keys = ["code", "tenant"],
+            link_table(
+                table = "main.native_read_links",
+                local_columns = ["team_code", "team_tenant"],
+                remote_columns = ["badge_code", "badge_tenant"]
+            )
+        ))]
+        badges: RelatedMany<NativeBadge>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "main.native_read_people", inheritance = "joined")]
+    struct NativePerson {
+        #[sqlmodel(primary_key, foreign_key = "native_read_identities.tenant")]
+        tenant: i64,
+        #[sqlmodel(primary_key, foreign_key = "native_read_identities.code")]
+        id: String,
+        name: String,
+        team_tenant: i64,
+        team_code: String,
+        #[sqlmodel(relationship(
+            model = "NativeTeam",
+            local_keys = ["team_code", "team_tenant"],
+            remote_keys = ["code", "tenant"]
+        ))]
+        team: Lazy<NativeTeam>,
+        #[sqlmodel(relationship(
+            model = "NativeNote",
+            local_keys = ["id", "tenant"],
+            remote_keys = ["person_id", "person_tenant"]
+        ))]
+        notes: RelatedMany<NativeNote>,
+        #[sqlmodel(relationship(
+            model = "NativeProfile", one_to_one,
+            local_keys = ["id", "tenant"],
+            remote_keys = ["person_id", "person_tenant"]
+        ))]
+        profile: Lazy<NativeProfile>,
+        #[sqlmodel(relationship(
+            model = "NativeIdentity",
+            local_keys = ["id", "tenant"], remote_keys = ["code", "tenant"]
+        ))]
+        identity: Lazy<NativeIdentity>,
+        #[sqlmodel(relationship(
+            model = "NativeIdentity", one_to_one,
+            local_keys = ["id", "tenant"], remote_keys = ["code", "tenant"]
+        ))]
+        single_identity: Lazy<NativeIdentity>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "main.native_read_members", inherits = "NativePerson")]
+    struct NativeMember {
+        #[sqlmodel(parent)]
+        person: NativePerson,
+        // The child deliberately declares the composite key in the opposite order.
+        #[sqlmodel(primary_key, foreign_key = "native_read_people.id")]
+        id: String,
+        #[sqlmodel(primary_key, foreign_key = "native_read_people.tenant")]
+        tenant: i64,
+        detail: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "main.native_read_badges")]
+    struct NativeBadge {
+        #[sqlmodel(primary_key)]
+        tenant: i64,
+        #[sqlmodel(primary_key)]
+        code: String,
+        label: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "main.native_read_notes")]
+    struct NativeNote {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(foreign_key = "native_read_people.tenant")]
+        person_tenant: i64,
+        #[sqlmodel(foreign_key = "native_read_people.id")]
+        person_id: String,
+        #[sqlmodel(relationship(
+            model = "NativeMember",
+            local_keys = ["person_id", "person_tenant"],
+            remote_keys = ["id", "tenant"]
+        ))]
+        member: Lazy<NativeMember>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "main.native_read_profiles")]
+    struct NativeProfile {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(foreign_key = "native_read_people.tenant")]
+        person_tenant: i64,
+        #[sqlmodel(foreign_key = "native_read_people.id")]
+        person_id: String,
+        label: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "main.native_read_identities")]
+    struct NativeIdentity {
+        #[sqlmodel(primary_key)]
+        tenant: i64,
+        #[sqlmodel(primary_key)]
+        code: String,
+        #[sqlmodel(relationship(
+            model = "NativeMember",
+            local_keys = ["code", "tenant"], remote_keys = ["id", "tenant"]
+        ))]
+        members: RelatedMany<NativeMember>,
+    }
+
+    let _guard = TRACING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for statement in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE main.native_read_teams (tenant INTEGER NOT NULL, code TEXT COLLATE NOCASE NOT NULL, name TEXT NOT NULL, PRIMARY KEY (tenant, code))",
+            "CREATE TABLE main.native_read_identities (tenant INTEGER NOT NULL, code TEXT COLLATE BINARY NOT NULL, PRIMARY KEY (tenant, code))",
+            "CREATE TABLE main.native_read_people (tenant INTEGER NOT NULL, id TEXT COLLATE NOCASE NOT NULL, name TEXT NOT NULL, team_tenant INTEGER NOT NULL, team_code TEXT COLLATE BINARY NOT NULL, PRIMARY KEY (tenant, id), FOREIGN KEY (team_tenant, team_code) REFERENCES native_read_teams (tenant, code), FOREIGN KEY (tenant, id) REFERENCES native_read_identities (tenant, code))",
+            "CREATE TABLE main.native_read_members (id TEXT COLLATE BINARY NOT NULL, tenant INTEGER NOT NULL, detail TEXT NOT NULL, PRIMARY KEY (id, tenant), FOREIGN KEY (tenant, id) REFERENCES native_read_people (tenant, id))",
+            "CREATE TABLE main.native_read_badges (tenant INTEGER NOT NULL, code TEXT COLLATE NOCASE NOT NULL, label TEXT NOT NULL, PRIMARY KEY (tenant, code))",
+            "CREATE TABLE main.native_read_links (team_code TEXT COLLATE BINARY NOT NULL, team_tenant INTEGER NOT NULL, badge_code TEXT COLLATE BINARY NOT NULL, badge_tenant INTEGER NOT NULL, FOREIGN KEY (team_tenant, team_code) REFERENCES native_read_teams (tenant, code), FOREIGN KEY (badge_tenant, badge_code) REFERENCES native_read_badges (tenant, code))",
+            "CREATE TABLE main.native_read_notes (id INTEGER PRIMARY KEY, person_tenant INTEGER NOT NULL, person_id TEXT COLLATE BINARY NOT NULL, FOREIGN KEY (person_tenant, person_id) REFERENCES native_read_people (tenant, id))",
+            "CREATE TABLE main.native_read_profiles (id INTEGER PRIMARY KEY, person_tenant INTEGER NOT NULL, person_id TEXT COLLATE BINARY NOT NULL, label TEXT NOT NULL, UNIQUE (person_tenant, person_id), FOREIGN KEY (person_tenant, person_id) REFERENCES native_read_people (tenant, id))",
+            "INSERT INTO main.native_read_teams VALUES (1, 'Alpha', 'north'), (2, 'Alpha', 'south'), (1, 'Beta', 'other')",
+            "INSERT INTO main.native_read_identities VALUES (1, 'ALICE'), (1, 'BOB'), (2, 'ALICE'), (1, 'CAROL'), (1, 'BASE')",
+            "INSERT INTO main.native_read_people VALUES (1, 'ALICE', 'Alice north', 1, 'ALPHA'), (1, 'BOB', 'Bob', 1, 'alpha'), (2, 'ALICE', 'Alice south', 2, 'alpha'), (1, 'CAROL', 'Carol', 1, 'BETA'), (1, 'BASE', 'Base only', 1, 'ALPHA')",
+            "INSERT INTO main.native_read_members VALUES ('alice', 1, 'north member'), ('bob', 1, 'second member'), ('alice', 2, 'south member'), ('carol', 1, 'other member')",
+            "INSERT INTO main.native_read_badges VALUES (1, 'Gold', 'north gold'), (1, 'Silver', 'north silver'), (2, 'Gold', 'south gold')",
+            "INSERT INTO main.native_read_links VALUES ('ALPHA', 1, 'GOLD', 1), ('alpha', 1, 'silver', 1), ('alpha', 2, 'gold', 2), ('BETA', 1, 'gold', 1)",
+            "INSERT INTO main.native_read_notes VALUES (101, 1, 'ALICE'), (102, 1, 'alice'), (201, 2, 'ALICE'), (301, 1, 'CAROL'), (401, 1, 'BASE')",
+            "INSERT INTO main.native_read_profiles VALUES (11, 1, 'ALICE', 'north profile'), (21, 2, 'ALICE', 'south profile')",
+            // Physical main tables must win over unqualified TEMP shadows in
+            // root inheritance, nested eager joins, and link-table joins.
+            "CREATE TEMP TABLE native_read_people (shadow INTEGER)",
+            "CREATE TEMP TABLE native_read_teams (shadow INTEGER)",
+            "CREATE TEMP TABLE native_read_links (shadow INTEGER)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, statement, &[]).await);
+        }
+        assert!(unwrap_outcome(conn.query(&cx, "PRAGMA main.foreign_key_check", &[]).await).is_empty());
+
+        let members = unwrap_outcome(
+            select!(NativeMember)
+                .order_by(Expr::table_column(NativeMember::TABLE_NAME, "tenant").asc())
+                .order_by(Expr::table_column(NativeMember::TABLE_NAME, "id").asc())
+                .all(&cx, &conn)
+                .await,
+        );
+        assert_eq!(
+            members.iter().map(|member| (
+                member.tenant,
+                member.id.as_str(),
+                member.person.tenant,
+                member.person.id.as_str(),
+                member.person.name.as_str(),
+                member.detail.as_str(),
+            )).collect::<Vec<_>>(),
+            [
+                (1, "alice", 1, "ALICE", "Alice north", "north member"),
+                (1, "bob", 1, "BOB", "Bob", "second member"),
+                (1, "carol", 1, "CAROL", "Carol", "other member"),
+                (2, "alice", 2, "ALICE", "Alice south", "south member"),
+            ]
+        );
+
+        for paginated in [false, true] {
+            let mut query = select!(NativeTeam)
+                .eager(EagerLoader::new().include_nested("members.team").include("badges"))
+                .order_by(Expr::table_column(NativeTeam::TABLE_NAME, "tenant").asc())
+                .order_by(Expr::table_column(NativeTeam::TABLE_NAME, "code").asc());
+            if paginated {
+                query = query.limit(1);
+            }
+            let teams = unwrap_outcome(query.all_eager(&cx, &conn).await);
+            assert_eq!(teams.len(), if paginated { 1 } else { 3 });
+            for team in &teams {
+                let mut actual_members = team.members.get().unwrap().iter().map(|member| {
+                    assert_eq!(member.tenant, team.tenant);
+                    assert_eq!(member.person.tenant, team.tenant);
+                    let nested_team = member.person.team.get().unwrap();
+                    assert_eq!((nested_team.tenant, nested_team.code.as_str()), (team.tenant, team.code.as_str()));
+                    (member.id.as_str(), member.person.name.as_str())
+                }).collect::<Vec<_>>();
+                actual_members.sort_unstable();
+                let mut actual_badges = team.badges.get().unwrap().iter().map(|badge| {
+                    assert_eq!(badge.tenant, team.tenant);
+                    (badge.code.as_str(), badge.label.as_str())
+                }).collect::<Vec<_>>();
+                actual_badges.sort_unstable();
+                match (team.tenant, team.code.as_str()) {
+                    (1, "Alpha") => {
+                        assert_eq!(actual_members, [("alice", "Alice north"), ("bob", "Bob")]);
+                        assert_eq!(actual_badges, [("Gold", "north gold"), ("Silver", "north silver")]);
+                    }
+                    (1, "Beta") => {
+                        assert_eq!(actual_members, [("carol", "Carol")]);
+                        assert_eq!(actual_badges, [("Gold", "north gold")]);
+                    }
+                    (2, "Alpha") => {
+                        assert_eq!(actual_members, [("alice", "Alice south")]);
+                        assert_eq!(actual_badges, [("Gold", "south gold")]);
+                    }
+                    key => panic!("unexpected team {key:?}"),
+                }
+            }
+        }
+
+        let query = select!(NativeMember).eager(EagerLoader::new().include_nested("team.badges"));
+        let team_alias = query.eager_alias("team").unwrap();
+        let filtered = unwrap_outcome(query
+            .filter(Expr::qualified(team_alias, "name").eq("south"))
+            .limit(1)
+            .all_eager(&cx, &conn).await);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].person.name, "Alice south");
+        let badges = filtered[0].person.team.get().unwrap().badges.get().unwrap();
+        assert_eq!(badges.len(), 1);
+        assert_eq!((badges[0].tenant, badges[0].label.as_str()), (2, "south gold"));
+
+        // These inherited relationships explicitly reference the base PK.
+        // Choosing the child's duplicate BINARY column would miss uppercase
+        // references even though base/child identity is joined correctly.
+        for paginated in [false, true] {
+            let mut query = select!(NativeMember)
+                .eager(EagerLoader::new()
+                    .include_nested("notes.member")
+                    .include("profile")
+                    .include("identity")
+                    .include("single_identity"))
+                .order_by(Expr::table_column(NativeMember::TABLE_NAME, "tenant").asc())
+                .order_by(Expr::table_column(NativeMember::TABLE_NAME, "id").asc());
+            if paginated {
+                query = query.limit(1);
+            }
+            let members = unwrap_outcome(query.all_eager(&cx, &conn).await);
+            assert_eq!(members.len(), if paginated { 1 } else { 4 });
+            for member in &members {
+                let mut note_ids = member.person.notes.get().unwrap().iter().map(|note| {
+                    let nested = note.member.get().unwrap();
+                    assert_eq!((nested.tenant, nested.id.as_str()), (member.tenant, member.id.as_str()));
+                    assert_eq!(nested.person.name, member.person.name);
+                    note.id
+                }).collect::<Vec<_>>();
+                note_ids.sort_unstable();
+                let (expected_notes, expected_profile): (&[i64], Option<&str>) = match (member.tenant, member.id.as_str()) {
+                    (1, "alice") => (&[101, 102], Some("north profile")),
+                    (1, "bob") => (&[], None),
+                    (1, "carol") => (&[301], None),
+                    (2, "alice") => (&[201], Some("south profile")),
+                    key => panic!("unexpected member {key:?}"),
+                };
+                assert_eq!(note_ids, expected_notes);
+                assert!(member.person.profile.is_loaded());
+                assert_eq!(member.person.profile.get().map(|profile| profile.label.as_str()), expected_profile);
+                // The base's uppercase key is itself an FK to a BINARY target;
+                // the child's lowercase PK references the base, not this target.
+                for identity in [&member.person.identity, &member.person.single_identity] {
+                    let identity = identity.get().unwrap();
+                    assert_eq!((identity.tenant, identity.code.as_str()), (member.tenant, member.person.id.as_str()));
+                }
+            }
+        }
+
+        let identities = unwrap_outcome(select!(NativeIdentity)
+            .eager(EagerLoader::new().include("members"))
+            .all_eager(&cx, &conn).await);
+        assert_eq!(identities.len(), 5);
+        for identity in &identities {
+            let members = identity.members.get().unwrap();
+            if identity.code == "BASE" {
+                assert!(members.is_empty());
+            } else {
+                assert_eq!(members.len(), 1);
+                assert_eq!((members[0].person.tenant, members[0].person.id.as_str()), (identity.tenant, identity.code.as_str()));
+            }
+        }
+
+        let notes = unwrap_outcome(select!(NativeNote)
+            .eager(EagerLoader::new().include("member"))
+            .order_by(Expr::table_column(NativeNote::TABLE_NAME, "id").asc())
+            .all_eager(&cx, &conn).await);
+        assert_eq!(notes.len(), 5);
+        assert_eq!(notes[0].member.get().unwrap().person.name, "Alice north");
+        assert_eq!(notes[1].member.get().unwrap().person.name, "Alice north");
+        assert_eq!(notes[2].member.get().unwrap().person.name, "Alice south");
+        assert!(notes[4].member.is_loaded() && notes[4].member.get().is_none());
+
+        let variants = unwrap_outcome(select!(NativePerson)
+            .polymorphic_joined::<NativeMember>()
+            .all(&cx, &conn).await);
+        assert_eq!(variants.len(), 5);
+        assert_eq!(variants.iter().filter(|variant| matches!(variant, PolymorphicJoined::Child(_))).count(), 4);
+        assert_eq!(variants.iter().filter(|variant| matches!(variant, PolymorphicJoined::Base(base) if base.id == "BASE" && base.name == "Base only")).count(), 1);
+        for variant in &variants {
+            if let PolymorphicJoined::Child(member) = variant {
+                assert_eq!(member.person.tenant, member.tenant);
+                assert_eq!(member.person.id.to_ascii_lowercase(), member.id);
+            }
+        }
+
+        // Explicit user equality keeps its chosen operand order and BINARY
+        // comparison. Only the generated inheritance/relationship joins change.
+        let explicit = select!(NativePerson).join(sqlmodel::Join::inner(
+            NativeMember::TABLE_NAME,
+            Expr::table_column(NativeMember::TABLE_NAME, "id")
+                .eq(Expr::table_column(NativePerson::TABLE_NAME, "id"))
+                .and(Expr::table_column(NativeMember::TABLE_NAME, "tenant")
+                    .eq(Expr::table_column(NativePerson::TABLE_NAME, "tenant"))),
+        ));
+        assert!(unwrap_outcome(explicit.all(&cx, &conn).await).is_empty());
+
+        let mut session = Session::new(conn);
+        let member = unwrap_outcome(session.get_by_pk::<NativeMember>(
+            &cx, &[Value::Text("alice".into()), Value::BigInt(1)]
+        ).await).unwrap();
+        assert_eq!(member.person.name, "Alice north");
+        assert!(unwrap_outcome(session.load_lazy(&member.person.team, &cx).await));
+        let team = member.person.team.get().unwrap();
+        assert_eq!((team.tenant, team.code.as_str()), (1, "Alpha"));
+    });
+}
+
+#[test]
+fn eager_key_affinity_preserves_distinct_text_keys_and_declared_one_to_one_direction() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "main.native_numeric_parents")]
+    struct NumericParent {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(unique)]
+        code: String,
+        #[sqlmodel(relationship(model = "NumericChild", local_keys = ["code"], remote_key = "parent_code"))]
+        children: RelatedMany<NumericChild>,
+        #[sqlmodel(relationship(model = "NumericChild", one_to_one, local_keys = ["code"], remote_key = "parent_code"))]
+        profile: Lazy<NumericChild>,
+        #[sqlmodel(relationship(
+            model = "NumericTag", many_to_many, local_keys = ["code"],
+            link_table(table = "main.native_numeric_links", local_column = "parent_code", remote_column = "tag_code")
+        ))]
+        tags: RelatedMany<NumericTag>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "main.native_numeric_children")]
+    struct NumericChild {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(foreign_key = "native_numeric_parents.code", unique)]
+        parent_code: i64,
+        #[sqlmodel(relationship(model = "NumericParent", local_keys = ["parent_code"], remote_key = "code"))]
+        parent: Lazy<NumericParent>,
+        #[sqlmodel(relationship(model = "NumericParent", one_to_one, local_keys = ["parent_code"], remote_key = "code"))]
+        one_parent: Lazy<NumericParent>,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "main.native_numeric_tags")]
+    struct NumericTag {
+        #[sqlmodel(primary_key)]
+        code: String,
+        label: String,
+    }
+
+    let _guard = TRACING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for statement in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE main.native_numeric_parents (id INTEGER PRIMARY KEY, code TEXT COLLATE BINARY NOT NULL UNIQUE)",
+            "CREATE TABLE main.native_numeric_children (id INTEGER PRIMARY KEY, parent_code INTEGER NOT NULL UNIQUE REFERENCES native_numeric_parents (code))",
+            "CREATE TABLE main.native_numeric_tags (code TEXT COLLATE BINARY PRIMARY KEY, label TEXT NOT NULL)",
+            "CREATE TABLE main.native_numeric_links (parent_code INTEGER NOT NULL REFERENCES native_numeric_parents (code), tag_code INTEGER NOT NULL REFERENCES native_numeric_tags (code))",
+            "INSERT INTO main.native_numeric_parents VALUES (1, '1'), (2, '01'), (3, '2')",
+            "INSERT INTO main.native_numeric_children VALUES (10, 1)",
+            "INSERT INTO main.native_numeric_tags VALUES ('1', 'selected'), ('01', 'unrelated')",
+            "INSERT INTO main.native_numeric_links VALUES (1, 1)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, statement, &[]).await);
+        }
+        assert!(unwrap_outcome(conn.query(&cx, "PRAGMA main.foreign_key_check", &[]).await).is_empty());
+        // Putting the referenced column on the left alone still allows the
+        // INTEGER foreign column to coerce both distinct TEXT owner keys.
+        let ordinary = unwrap_outcome(conn.query(&cx,
+            "SELECT p.id FROM main.native_numeric_parents AS p JOIN main.native_numeric_children AS c ON p.code = c.parent_code",
+            &[]).await);
+        assert_eq!(ordinary.len(), 2);
+
+        let children = unwrap_outcome(select!(NumericChild)
+            .eager(EagerLoader::new().include("parent").include("one_parent"))
+            .all_eager(&cx, &conn).await);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].id, 10);
+        for parent in [&children[0].parent, &children[0].one_parent] {
+            let parent = parent.get().unwrap();
+            assert_eq!((parent.id, parent.code.as_str()), (1, "1"));
+        }
+
+        for paginated in [false, true] {
+            let mut query = select!(NumericParent)
+                .eager(EagerLoader::new().include("children").include("profile").include("tags"))
+                .order_by(Expr::table_column(NumericParent::TABLE_NAME, "id").asc());
+            if paginated {
+                query = query.limit(2);
+            }
+            let parents = unwrap_outcome(query.all_eager(&cx, &conn).await);
+            assert_eq!(parents.len(), if paginated { 2 } else { 3 });
+            assert_eq!(parents[0].code, "1");
+            let selected_children = parents[0].children.get().unwrap();
+            assert_eq!(selected_children.len(), 1);
+            assert_eq!(selected_children[0].id, 10);
+            assert_eq!(parents[0].profile.get().unwrap().id, 10);
+            let tags = parents[0].tags.get().unwrap();
+            assert_eq!(tags.len(), 1);
+            assert_eq!((tags[0].code.as_str(), tags[0].label.as_str()), ("1", "selected"));
+            for parent in &parents[1..] {
+                assert!(parent.children.is_loaded() && parent.children.get().unwrap().is_empty());
+                assert!(parent.profile.is_loaded() && parent.profile.get().is_none());
+                assert!(parent.tags.is_loaded() && parent.tags.get().unwrap().is_empty());
+            }
+            assert_eq!(parents[1].code, "01");
+        }
+    });
+}
+
+#[test]
 fn schema_qualified_inheritance_and_eager_queries_omit_computed_columns() {
     #[derive(sqlmodel::Model, Debug, Clone)]
     #[sqlmodel(table = "main.scoped_records", inheritance = "joined")]
