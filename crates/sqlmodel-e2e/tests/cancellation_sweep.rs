@@ -1252,6 +1252,57 @@ fn cancellation_sweep_session_ops_on_c_sqlite_memory() {
         })
         .await;
 
+        // The second identity read happens after an acknowledged UPDATE
+        // prefix. Cancellation must retain ownership of that prefix until
+        // rollback, including the final read immediately before COMMIT.
+        sweep_session("session tracked UPDATE identity verification", &items, items_state, async |session, cx| {
+            for (id, name) in [(1_i64, "first updated"), (2_i64, "second updated")] {
+                let mut item = match session.get::<Item>(cx, id).await {
+                    Outcome::Ok(Some(item)) => item,
+                    Outcome::Ok(None) => panic!("seeded update row is missing"),
+                    failure => return failure.map(|_| ()),
+                };
+                item.name = name.into();
+                session.mark_dirty(&item);
+            }
+            assert_eq!(session.pending_dirty_count(), 2);
+            session.commit(cx).await
+        })
+        .await;
+
+        let inheritance = inheritance_fixture();
+        for selected in ["parent", "child", "both"] {
+            sweep_session(
+                &format!("session joined {selected} UPDATE identity verification"),
+                &inheritance,
+                inheritance_state,
+                async |session, cx| {
+                    let mut prefix = match session.get::<Person>(cx, 1_i64).await {
+                        Outcome::Ok(Some(person)) => person,
+                        Outcome::Ok(None) => panic!("seeded update prefix is missing"),
+                        failure => return failure.map(|_| ()),
+                    };
+                    prefix.name = "updated prefix".into();
+                    session.mark_dirty(&prefix);
+                    let mut student = match session.get::<Student>(cx, 2_i64).await {
+                        Outcome::Ok(Some(student)) => student,
+                        Outcome::Ok(None) => panic!("seeded joined update row is missing"),
+                        failure => return failure.map(|_| ()),
+                    };
+                    if selected != "child" {
+                        student.person.name = "updated parent".into();
+                    }
+                    if selected != "parent" {
+                        student.grade = "updated child".into();
+                    }
+                    session.mark_dirty(&student);
+                    assert_eq!(session.pending_dirty_count(), 2);
+                    session.commit(cx).await
+                },
+            )
+            .await;
+        }
+
         sweep_session("session relationship flush", &family, family_state, async |s, cx| {
             let tag = Tag { id: 99, label: "new linked tag".into() };
             s.add(&tag);

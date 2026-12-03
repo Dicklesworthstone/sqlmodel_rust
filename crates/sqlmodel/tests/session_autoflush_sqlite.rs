@@ -1779,6 +1779,194 @@ struct InsertAckSubtype {
 }
 
 #[test]
+fn trigger_removed_or_rekeyed_updates_preserve_pending_edits_and_prefix_rollback() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for (case, trigger) in [
+            ("deleted", "CREATE TRIGGER alter_update AFTER UPDATE OF name ON collated_records WHEN OLD.id='victim' BEGIN DELETE FROM collated_records WHERE id=NEW.id; END"),
+            ("rekeyed", "CREATE TRIGGER alter_update AFTER UPDATE OF name ON collated_records WHEN OLD.id='victim' BEGIN UPDATE collated_records SET id=id||'_moved' WHERE id=NEW.id; END"),
+        ] {
+            let connection = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE collated_records (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL)",
+                "INSERT INTO collated_records VALUES ('first','stored first'),('victim','stored victim')",
+                trigger,
+            ] {
+                ok(connection.execute(&cx, sql, &[]).await);
+            }
+            let mut session = Session::with_config(connection, SessionConfig {
+                expire_on_commit: false,
+                ..SessionConfig::default()
+            });
+            let first = ok(session.get::<CollatedRecord>(&cx, "first").await).unwrap();
+            let victim = ok(session.get::<CollatedRecord>(&cx, "victim").await).unwrap();
+            let mut changed_first = first.clone();
+            let mut changed_victim = victim.clone();
+            changed_first.name = "acknowledged prefix".into();
+            changed_victim.name = "unverified suffix".into();
+            session.mark_dirty(&changed_first);
+            session.mark_dirty(&changed_victim);
+
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message))
+                if message.contains("expected one surviving typed row")), "{case}");
+            assert_eq!(session.pending_dirty_count(), 2);
+            assert!(!session.is_modified(&changed_first));
+            assert!(session.is_modified(&changed_victim));
+            let affected = ok(session.connection().query_one(&cx,
+                "SELECT changes() AS affected", &[],
+            ).await).unwrap();
+            assert_eq!(affected.get_named::<i64>("affected").unwrap(), 1, "the final UPDATE was acknowledged: {case}");
+            let stored_prefix = ok(session.connection().query_one(&cx,
+                "SELECT name FROM collated_records WHERE id='first'", &[],
+            ).await).unwrap();
+            assert_eq!(stored_prefix.get_named::<String>("name").unwrap(), changed_first.name);
+            assert!(ok(session.connection().query(&cx,
+                "SELECT id FROM collated_records WHERE id='victim'", &[],
+            ).await).is_empty(), "the trigger removed the original identity: {case}");
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+
+            ok(session.rollback(&cx).await);
+            assert_eq!(session.pending_dirty_count(), 0);
+            assert_eq!(ok(session.get::<CollatedRecord>(&cx, "first").await), Some(first));
+            assert_eq!(ok(session.get::<CollatedRecord>(&cx, "victim").await), Some(victim));
+            assert!(ok(session.connection().query(&cx,
+                "SELECT id FROM collated_records WHERE id='victim_moved'", &[],
+            ).await).is_empty());
+        }
+    });
+}
+
+#[test]
+fn update_verification_uses_complete_native_keys_namespaces_and_subtype_ownership() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for (case, trigger) in [
+            ("normal", None),
+            ("deleted", Some("CREATE TRIGGER main.alter_update AFTER UPDATE OF name ON insert_ack_composites WHEN NEW.tenant=7 BEGIN DELETE FROM insert_ack_composites WHERE tenant=NEW.tenant AND code=NEW.code; END")),
+            ("rekeyed", Some("CREATE TRIGGER main.alter_update AFTER UPDATE OF name ON insert_ack_composites WHEN NEW.tenant=7 BEGIN UPDATE insert_ack_composites SET code=code||'_moved' WHERE tenant=NEW.tenant AND code=NEW.code; END")),
+            ("reclassified", Some("CREATE TRIGGER main.alter_update AFTER UPDATE OF name ON insert_ack_composites WHEN NEW.tenant=7 BEGIN UPDATE insert_ack_composites SET kind='other' WHERE tenant=NEW.tenant AND code=NEW.code; END")),
+            ("native alias", Some("CREATE TRIGGER main.alter_update AFTER UPDATE OF name ON insert_ack_composites WHEN NEW.tenant=7 BEGIN UPDATE insert_ack_composites SET code=upper(code) WHERE tenant=NEW.tenant AND code=NEW.code; END")),
+        ] {
+            let connection = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE main.insert_ack_composites (tenant INTEGER, code TEXT COLLATE NOCASE, name TEXT, kind TEXT, PRIMARY KEY (tenant,code))",
+                "INSERT INTO main.insert_ack_composites VALUES (7,'alpha','stored','owned'),(9,'alpha','other tenant','owned')",
+                "CREATE TEMP TABLE insert_ack_composites (tenant INTEGER, code TEXT, name TEXT, kind TEXT)",
+                "INSERT INTO temp.insert_ack_composites VALUES (7,'alpha','shadow','owned')",
+            ] {
+                ok(connection.execute(&cx, sql, &[]).await);
+            }
+            if let Some(trigger) = trigger {
+                ok(connection.execute(&cx, trigger, &[]).await);
+            }
+            let mut session = Session::with_config(connection, SessionConfig {
+                expire_on_commit: false,
+                ..SessionConfig::default()
+            });
+            let key = [Value::BigInt(7), Value::from("alpha")];
+            let mut model = ok(session.get_by_pk::<InsertAckSubtype>(&cx, &key).await).unwrap();
+            model.name = "requested".into();
+            session.mark_dirty(&model);
+            let result = session.flush(&cx).await;
+            if matches!(case, "normal" | "native alias") {
+                ok(result);
+                assert_eq!(session.pending_dirty_count(), 0);
+                assert!(!session.is_modified(&model));
+                let stored = ok(session.connection().query_one(&cx,
+                    "SELECT code,name,kind FROM main.insert_ack_composites WHERE tenant=7", &[],
+                ).await).unwrap();
+                assert_eq!(stored.get_named::<String>("code").unwrap(), if case == "native alias" { "ALPHA" } else { "alpha" });
+                assert_eq!(stored.get_named::<String>("name").unwrap(), "requested");
+                assert_eq!(stored.get_named::<String>("kind").unwrap(), "owned");
+            } else {
+                assert!(matches!(result, Outcome::Err(Error::Custom(message))
+                    if message.contains("expected one surviving typed row")), "{case}");
+                assert_eq!(session.pending_dirty_count(), 1);
+                assert!(session.is_modified(&model));
+                assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                    if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            }
+            ok(session.rollback(&cx).await);
+            let restored = ok(session.get_by_pk::<InsertAckSubtype>(&cx, &key).await).unwrap();
+            assert_eq!(restored.code, "alpha");
+            assert_eq!(restored.name, "stored");
+            let untouched = ok(session.connection().query_one(&cx,
+                "SELECT name FROM main.insert_ack_composites WHERE tenant=9", &[],
+            ).await).unwrap();
+            assert_eq!(untouched.get_named::<String>("name").unwrap(), "other tenant");
+            let shadow = ok(session.connection().query_one(&cx,
+                "SELECT name FROM temp.insert_ack_composites", &[],
+            ).await).unwrap();
+            assert_eq!(shadow.get_named::<String>("name").unwrap(), "shadow");
+        }
+    });
+}
+
+#[test]
+fn joined_updates_verify_both_rows_after_the_final_physical_acknowledgement() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for (case, edit_parent, edit_child, trigger) in [
+            ("parent-only removes child", true, false, "CREATE TRIGGER alter_update AFTER UPDATE OF tag_code ON mapped_tag_bases WHEN NEW.id=1 BEGIN DELETE FROM mapped_tags WHERE id=NEW.id; END"),
+            ("child-only removes parent", false, true, "CREATE TRIGGER alter_update AFTER UPDATE OF label ON mapped_tags WHEN NEW.id=1 BEGIN DELETE FROM mapped_tag_bases WHERE id=NEW.id; END"),
+            ("child-only rekeys parent", false, true, "CREATE TRIGGER alter_update AFTER UPDATE OF label ON mapped_tags WHEN NEW.id=1 BEGIN UPDATE mapped_tag_bases SET id=101 WHERE id=NEW.id; END"),
+            ("both removes parent last", true, true, "CREATE TRIGGER alter_update AFTER UPDATE OF label ON mapped_tags WHEN NEW.id=1 BEGIN DELETE FROM mapped_tag_bases WHERE id=NEW.id; END"),
+        ] {
+            let connection = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE mapped_tag_bases (id INTEGER PRIMARY KEY, tag_code TEXT NOT NULL)",
+                "CREATE TABLE mapped_tags (id INTEGER PRIMARY KEY REFERENCES mapped_tag_bases(id) ON DELETE CASCADE ON UPDATE CASCADE, tenant INTEGER NOT NULL, label TEXT NOT NULL)",
+                "INSERT INTO mapped_tag_bases VALUES (1,'red'),(2,'blue')",
+                "INSERT INTO mapped_tags VALUES (1,7,'stored'),(2,9,'unrelated')",
+                trigger,
+            ] {
+                ok(connection.execute(&cx, sql, &[]).await);
+            }
+            let mut session = Session::with_config(connection, SessionConfig {
+                expire_on_commit: false,
+                ..SessionConfig::default()
+            });
+            let mut model = ok(session.get::<MappedTag>(&cx, 1_i64).await).unwrap();
+            if edit_parent {
+                model.base.tag_code = "requested code".into();
+            }
+            if edit_child {
+                model.label = "requested label".into();
+            }
+            session.mark_dirty(&model);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message))
+                if message.contains("no longer has both its child and parent")), "{case}");
+            assert_eq!(session.pending_dirty_count(), 1);
+            assert!(session.is_modified(&model));
+            let affected = ok(session.connection().query_one(&cx,
+                "SELECT changes() AS affected", &[],
+            ).await).unwrap();
+            assert_eq!(affected.get_named::<i64>("affected").unwrap(), 1, "{case}");
+            assert!(ok(session.connection().query(&cx,
+                "SELECT mapped_tags.id FROM mapped_tags JOIN mapped_tag_bases ON mapped_tag_bases.id=mapped_tags.id WHERE mapped_tags.id=1", &[],
+            ).await).is_empty(), "the typed identity disappeared after its final UPDATE: {case}");
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            ok(session.rollback(&cx).await);
+            let restored = ok(session.get::<MappedTag>(&cx, 1_i64).await).unwrap();
+            assert_eq!(restored.id, Some(1));
+            assert_eq!(restored.base.id, Some(1));
+            assert_eq!(restored.base.tag_code, "red");
+            assert_eq!(restored.label, "stored");
+            let unrelated = ok(session.get::<MappedTag>(&cx, 2_i64).await).unwrap();
+            assert_eq!(unrelated.base.tag_code, "blue");
+            assert_eq!(unrelated.label, "unrelated");
+            assert!(ok(session.connection().query(&cx, "PRAGMA foreign_key_check", &[]).await).is_empty());
+        }
+    });
+}
+
+#[test]
 fn explicit_insert_verification_uses_complete_native_keys_and_subtype_ownership() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();

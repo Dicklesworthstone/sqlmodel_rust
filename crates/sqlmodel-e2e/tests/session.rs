@@ -1100,6 +1100,47 @@ impl OwnedScenario for SessionScenario {
             "{d}: untouched column kept"
         );
 
+        // Another write can already have applied the queued value. MySQL then
+        // reports zero changed rows, while the complete tracked identity still
+        // exists. Verification must accept that row and keep rollback ownership.
+        expect_outcome(s.begin(cx).await, "begin already-applied update");
+        let mut already_applied = bob2.clone();
+        already_applied.name = "already applied".into();
+        expect_outcome(
+            s.connection()
+                .execute(
+                    cx,
+                    &format!(
+                        "UPDATE {authors} SET {} = {} WHERE {} = {}",
+                        dialect.quote_identifier("name"),
+                        dialect.placeholder(1),
+                        dialect.quote_identifier("id"),
+                        dialect.placeholder(2),
+                    ),
+                    &[
+                        already_applied.name.clone().into(),
+                        already_applied.id.into(),
+                    ],
+                )
+                .await,
+            "store queued value before tracked update",
+        );
+        s.mark_dirty(&already_applied);
+        assert_eq!(s.pending_dirty_count(), 1, "{d}");
+        expect_outcome(s.flush(cx).await, "verify already-applied tracked update");
+        assert_eq!(s.pending_dirty_count(), 0, "{d}");
+        assert_eq!(
+            name_and_email(cx, s.connection(), &authors, 2).await.0,
+            "already applied",
+            "{d}: surviving identity accepts an unchanged-row acknowledgement"
+        );
+        expect_outcome(s.rollback(cx).await, "rollback already-applied update");
+        assert_eq!(
+            name_and_email(cx, s.connection(), &authors, 2).await.0,
+            "Robert",
+            "{d}: verification must not commit its caller's transaction"
+        );
+
         // Reading a row queued for deletion must not silently cancel the
         // DELETE. Rollback restores lookup, then every read path preserves a
         // second deletion until commit.

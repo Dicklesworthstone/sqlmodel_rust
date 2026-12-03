@@ -3915,13 +3915,14 @@ impl<C: Connection> Session<C> {
         }
     }
 
-    /// Confirm that an ordinary INSERT left its complete typed identity in the
-    /// database. Affected counts and RETURNING values precede AFTER triggers,
-    /// which may delete, rekey, or reclassify the newly inserted row.
-    async fn verify_inserted_row(
+    /// Confirm that an ordinary keyed write left its complete typed identity
+    /// in the database. Affected counts and RETURNING values precede AFTER
+    /// triggers, which may delete, rekey, or reclassify the written row.
+    async fn verify_written_row(
         connection: &C,
         cx: &Cx,
         tracked: &TrackedObject,
+        operation: &'static str,
     ) -> Outcome<(), Error> {
         // Keyless models can be inserted, but have no identity to read back.
         // Their INSERT still must acknowledge exactly one affected row.
@@ -3934,9 +3935,9 @@ impl<C: Connection> Session<C> {
                 .iter()
                 .any(|key| matches!(key, Value::Null | Value::Default))
         {
-            return Outcome::Err(Error::Custom(
-                "Session INSERT did not supply a complete primary key".into(),
-            ));
+            return Outcome::Err(Error::Custom(format!(
+                "Session {operation} did not supply a complete primary key",
+            )));
         }
         if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
             return outcome;
@@ -3946,7 +3947,11 @@ impl<C: Connection> Session<C> {
         let predicate = tracked.write_predicate(dialect, &mut params);
         let mut sql = format!(
             "SELECT 1 AS {} FROM {} WHERE {predicate}",
-            dialect.quote_identifier("__sqlmodel_inserted"),
+            dialect.quote_identifier(if operation == "INSERT" {
+                "__sqlmodel_inserted"
+            } else {
+                "__sqlmodel_updated"
+            }),
             dialect.quote_table(tracked.table_name),
         );
         // A current read is required on MySQL even under REPEATABLE READ.
@@ -3957,7 +3962,7 @@ impl<C: Connection> Session<C> {
         match connection.query(cx, &sql, &params).await {
             Outcome::Ok(rows) if rows.len() == 1 => Outcome::Ok(()),
             Outcome::Ok(rows) => Outcome::Err(Error::Custom(format!(
-                "Session INSERT in {} expected one surviving typed row, found {}",
+                "Session {operation} in {} expected one surviving typed row, found {}",
                 tracked.table_name,
                 rows.len(),
             ))),
@@ -5870,7 +5875,7 @@ impl<C: Connection> Session<C> {
                         failure => return failure.map(|_| ()),
                     }
                 } else {
-                    match Self::verify_inserted_row(&self.connection, cx, tracked).await {
+                    match Self::verify_written_row(&self.connection, cx, tracked, "INSERT").await {
                         Outcome::Ok(()) => {}
                         failure => return failure,
                     }
@@ -6024,8 +6029,8 @@ impl<C: Connection> Session<C> {
                             "joined Session update did not affect the locked row".into(),
                         ));
                     }
-                    if affected == 0 && (parent.is_none() || tracked.discriminator().is_some()) {
-                        let missing = || {
+                    if affected == 0 && dialect != sqlmodel_core::Dialect::Mysql {
+                        return Outcome::Err(
                             if tracked.discriminator().is_some() {
                                 tracked.missing_subtype()
                             } else {
@@ -6033,36 +6038,28 @@ impl<C: Connection> Session<C> {
                                     "Session update did not affect the tracked row in {}",
                                     tracked.table_name
                                 ))
-                            }
-                        };
-                        // MySQL counts changed rows. A matching row may already
-                        // contain the new values, so distinguish that case from a
-                        // missing row or reclassified subtype with a current
-                        // locking read before acknowledging the new snapshot.
-                        if dialect != sqlmodel_core::Dialect::Mysql {
-                            return Outcome::Err(missing());
-                        }
-                        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) =
-                            enforce_budget(cx)
-                        {
-                            return outcome;
-                        }
-                        let mut bindings = Vec::new();
-                        let predicate = tracked.write_predicate(dialect, &mut bindings);
-                        let lookup = format!(
-                            "SELECT 1 FROM {} WHERE {predicate} FOR UPDATE",
-                            dialect.quote_table(tracked.table_name)
+                            },
                         );
-                        match self.connection.query(cx, &lookup, &bindings).await {
-                            Outcome::Ok(rows) if rows.is_empty() => {
-                                return Outcome::Err(missing());
-                            }
-                            Outcome::Ok(_) => {}
-                            Outcome::Err(error) => return Outcome::Err(error),
-                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-                        }
                     }
+                }
+                // The last physical UPDATE can trigger removal, rekeying or
+                // subtype changes after its affected-row acknowledgement. Do
+                // not advance the snapshot or retire this edit until its full
+                // stored identity survives. The same current read accepts a
+                // legitimate unchanged-row acknowledgement from MySQL.
+                if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                    return outcome;
+                }
+                let verified = if parent.is_some() {
+                    Self::lock_joined_row(&self.connection, cx, tracked)
+                        .await
+                        .map(|_| ())
+                } else {
+                    Self::verify_written_row(&self.connection, cx, tracked, "UPDATE").await
+                };
+                match verified {
+                    Outcome::Ok(()) => {}
+                    failure => return failure,
                 }
                 let previous = tracked.original_state.replace(current_state);
                 if self.in_transaction
@@ -11129,6 +11126,11 @@ mod tests {
         /// Rows acknowledged by the INSERT recording fixture. Presence probes
         /// must match these recorded values instead of inventing a row.
         inserted_rows: Vec<(String, Vec<(String, Value)>)>,
+        /// Ordinary lookup fixtures also establish stored identities. UPDATE
+        /// acknowledgements alone never create a row for verification.
+        observed_rows: Vec<(String, Vec<(String, Value)>)>,
+        update_probe_outcomes: std::collections::VecDeque<Outcome<Vec<Row>, Error>>,
+        stall_update_probe: bool,
         query_outcome: Option<Outcome<Vec<Row>, Error>>,
         query_outcomes: std::collections::VecDeque<Outcome<Vec<Row>, Error>>,
         stall_query: bool,
@@ -11205,6 +11207,55 @@ mod tests {
                 .into_iter()
                 .collect()
         }
+
+        fn record_lookup(&mut self, sql: &str, rows: &[Row]) {
+            if !sql.starts_with("SELECT ")
+                || sql.contains(" JOIN ")
+                || sql.contains("__sqlmodel_inserted")
+                || sql.contains("__sqlmodel_updated")
+            {
+                return;
+            }
+            let Some((_, source)) = sql.split_once(" FROM ") else {
+                return;
+            };
+            let Some(table) = source.split_whitespace().next() else {
+                return;
+            };
+            for row in rows {
+                self.observed_rows.push((
+                    table.to_string(),
+                    row.iter()
+                        .map(|(column, value)| (column.to_string(), value.clone()))
+                        .collect(),
+                ));
+            }
+        }
+
+        fn updated_probe_rows(&self, sql: &str, params: &[Value]) -> Vec<Row> {
+            let (_, source) = sql.split_once(" FROM ").unwrap();
+            let (table, predicate) = source.split_once(" WHERE ").unwrap();
+            let columns: Vec<_> = predicate
+                .split(" AND ")
+                .map(|part| part.split_once(" = ").unwrap().0.trim_matches(['"', '`']))
+                .collect();
+            self.inserted_rows
+                .iter()
+                .chain(&self.observed_rows)
+                .find(|(stored_table, values)| {
+                    stored_table == table
+                        && columns.len() == params.len()
+                        && columns.iter().zip(params).all(|(column, key)| {
+                            values.iter().any(|(name, value)| {
+                                name.trim_matches(['"', '`']) == *column
+                                    && CollectionBatchKeys::equivalent(value, key)
+                            })
+                        })
+                })
+                .map(|_| Row::new(vec!["__sqlmodel_updated".into()], vec![1_i64.into()]))
+                .into_iter()
+                .collect()
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -11242,6 +11293,8 @@ mod tests {
             let state = Arc::clone(&self.state);
             let sql = sql.to_string();
             async move {
+                let update_probe =
+                    sql.starts_with("SELECT 1 AS ") && sql.contains("__sqlmodel_updated");
                 let returning_id = {
                     let mut guard = state.lock().expect("lock poisoned");
                     guard.query_calls += 1;
@@ -11257,11 +11310,15 @@ mod tests {
                         } else {
                             None
                         };
-                    if let Some(outcome) = guard
-                        .query_outcome
-                        .take()
-                        .or_else(|| guard.query_outcomes.pop_front())
-                    {
+                    let scripted = if update_probe {
+                        guard.update_probe_outcomes.pop_front()
+                    } else {
+                        guard
+                            .query_outcome
+                            .take()
+                            .or_else(|| guard.query_outcomes.pop_front())
+                    };
+                    if let Some(outcome) = scripted {
                         if returning_id.is_some()
                             && let Outcome::Ok(rows) = &outcome
                             && rows.len() == 1
@@ -11269,11 +11326,17 @@ mod tests {
                         {
                             guard.record_insert(&sql, &params, Some(id));
                         }
+                        if let Outcome::Ok(rows) = &outcome {
+                            guard.record_lookup(&sql, rows);
+                        }
                         return outcome;
                     }
                     returning_id
                 };
-                let stall = state.lock().expect("lock poisoned").stall_query;
+                let stall = {
+                    let guard = state.lock().expect("lock poisoned");
+                    guard.stall_query || (update_probe && guard.stall_update_probe)
+                };
                 if stall {
                     std::future::pending::<()>().await;
                 }
@@ -11287,6 +11350,10 @@ mod tests {
                 if sql.starts_with("SELECT 1 AS ") && sql.contains("__sqlmodel_inserted") {
                     let guard = state.lock().expect("lock poisoned");
                     return Outcome::Ok(guard.inserted_probe_rows(&sql, &params));
+                }
+                if update_probe {
+                    let guard = state.lock().expect("lock poisoned");
+                    return Outcome::Ok(guard.updated_probe_rows(&sql, &params));
                 }
 
                 let mut rows = Vec::new();
@@ -11334,6 +11401,10 @@ mod tests {
                     }
                 }
 
+                state
+                    .lock()
+                    .expect("lock poisoned")
+                    .record_lookup(&sql, &rows);
                 Outcome::Ok(rows)
             }
         }
@@ -19071,6 +19142,159 @@ mod tests {
     }
 
     #[test]
+    fn final_update_verification_preserves_the_failed_suffix_and_prefix_rollback() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        for dialect in [
+            sqlmodel_core::Dialect::Postgres,
+            sqlmodel_core::Dialect::Sqlite,
+            sqlmodel_core::Dialect::Mysql,
+        ] {
+            for failure in [
+                "success",
+                "missing",
+                "ambiguous",
+                "error",
+                "cancelled",
+                "panicked",
+                "dropped",
+            ] {
+                let cx = Cx::for_testing();
+                let state = Arc::new(Mutex::new(MockState::default()));
+                let mut session = Session::new(MockConnection {
+                    state: Arc::clone(&state),
+                    dialect,
+                });
+                let (original_first, original_second) = rt.block_on(async {
+                    (
+                        unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap(),
+                        unwrap_outcome(session.get::<Team>(&cx, 2_i64).await).unwrap(),
+                    )
+                });
+                let first_key = ObjectKey::from_model(&original_first);
+                let second_key = ObjectKey::from_model(&original_second);
+                let first_baseline = session.identity_map[&first_key].original_state.clone();
+                let second_baseline = session.identity_map[&second_key].original_state.clone();
+                let mut first = original_first.clone();
+                let mut second = original_second.clone();
+                first.name = "acknowledged prefix".into();
+                second.name = "unverified suffix".into();
+                session.mark_dirty(&first);
+                session.mark_dirty(&second);
+                rt.block_on(async { unwrap_outcome(session.begin(&cx).await) });
+                {
+                    let mut guard = state.lock().unwrap();
+                    let row = || Row::new(vec!["__sqlmodel_updated".into()], vec![1_i64.into()]);
+                    // Both rows were loaded above. The first write and its
+                    // existence acknowledgement complete before the suffix.
+                    guard
+                        .update_probe_outcomes
+                        .push_back(Outcome::Ok(vec![row()]));
+                    if failure == "dropped" {
+                        guard.stall_update_probe = true;
+                    } else if failure != "success" {
+                        guard.update_probe_outcomes.push_back(match failure {
+                            "missing" => Outcome::Ok(Vec::new()),
+                            "ambiguous" => Outcome::Ok(vec![row(), row()]),
+                            "error" => {
+                                Outcome::Err(Error::Custom("final update read failed".into()))
+                            }
+                            "cancelled" => Outcome::Cancelled(CancelReason::user(
+                                "final update read cancelled",
+                            )),
+                            _ => Outcome::Panicked(asupersync::types::PanicPayload::new(
+                                "final update read panicked",
+                            )),
+                        });
+                    }
+                }
+                if failure == "dropped" {
+                    drop_pending_flush(&mut session, &cx);
+                } else {
+                    let result = rt.block_on(session.flush(&cx));
+                    assert!(
+                        matches!(
+                            (failure, result),
+                            ("success", Outcome::Ok(()))
+                                | ("missing" | "ambiguous" | "error", Outcome::Err(_))
+                                | ("cancelled", Outcome::Cancelled(_))
+                                | ("panicked", Outcome::Panicked(_))
+                        ),
+                        "{dialect:?}: {failure}"
+                    );
+                }
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(
+                        guard.query_calls, 4,
+                        "two initial loads and two final probes"
+                    );
+                    let (sql, params) = guard.queried.last().unwrap();
+                    assert!(sql.starts_with("SELECT 1 AS ") && sql.contains("__sqlmodel_updated"));
+                    assert_eq!(
+                        sql.ends_with(" FOR UPDATE"),
+                        dialect != sqlmodel_core::Dialect::Sqlite
+                    );
+                    assert_eq!(params, &[Value::BigInt(2)]);
+                    assert_eq!(
+                        guard
+                            .executed
+                            .iter()
+                            .filter(|(sql, _)| sql.starts_with("UPDATE "))
+                            .count(),
+                        2
+                    );
+                }
+                assert!(!session.is_modified(&first));
+                assert_eq!(
+                    session.rollback_snapshots.get(&first_key),
+                    first_baseline.as_ref()
+                );
+                if failure == "success" {
+                    assert!(!session.is_modified(&second));
+                    assert_eq!(session.pending_dirty_count(), 0);
+                    assert!(!session.rollback_required);
+                } else {
+                    assert_eq!(session.pending_dirty_count(), 2);
+                    assert!(session.is_modified(&second));
+                    assert_eq!(
+                        session.identity_map[&second_key].original_state,
+                        second_baseline
+                    );
+                    assert!(session.rollback_required);
+                    let calls = state.lock().unwrap().query_calls;
+                    assert_retry_recovery_error(&rt.block_on(session.commit(&cx)));
+                    assert_retry_recovery_error(&rt.block_on(session.flush(&cx)));
+                    assert_eq!(state.lock().unwrap().query_calls, calls);
+                }
+                state.lock().unwrap().stall_update_probe = false;
+                let recovery = Cx::for_testing();
+                rt.block_on(async { unwrap_outcome(session.rollback(&recovery).await) });
+                assert_eq!(session.pending_dirty_count(), 0);
+                assert_eq!(
+                    session.identity_map[&first_key].original_state,
+                    first_baseline
+                );
+                assert_eq!(
+                    session.identity_map[&second_key].original_state,
+                    second_baseline
+                );
+                assert_eq!(session.object_state(&first), Some(ObjectState::Expired));
+                assert_eq!(session.object_state(&second), Some(ObjectState::Expired));
+                rt.block_on(async {
+                    assert_eq!(
+                        unwrap_outcome(session.get::<Team>(&recovery, 1_i64).await),
+                        Some(original_first)
+                    );
+                    assert_eq!(
+                        unwrap_outcome(session.get::<Team>(&recovery, 2_i64).await),
+                        Some(original_second)
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
     fn zero_row_updates_preserve_dirty_state_unless_mysql_confirms_the_complete_identity() {
         use sqlmodel_core::Dialect;
 
@@ -19101,7 +19325,7 @@ mod tests {
                 {
                     let mut guard = state.lock().unwrap();
                     guard.execute_outcomes.push_back(Outcome::Ok(0));
-                    guard.query_outcome = Some(Outcome::Ok(if present {
+                    guard.update_probe_outcomes.push_back(Outcome::Ok(if present {
                         vec![Row::new(vec!["1".into()], vec![Value::Int(1)])]
                     } else {
                         Vec::new()
@@ -19115,8 +19339,13 @@ mod tests {
                     assert!(!session.rollback_required);
                     unwrap_outcome(session.commit(&cx).await);
                 } else {
+                    let expected = if dialect == Dialect::Mysql {
+                        "expected one surviving typed row"
+                    } else {
+                        "did not affect the tracked row"
+                    };
                     assert!(matches!(outcome, Outcome::Err(Error::Custom(message))
-                        if message.contains("did not affect the tracked row")), "{dialect:?}");
+                        if message.contains(expected)), "{dialect:?}");
                     assert_eq!(session.pending_dirty_count(), 1);
                     assert!(session.is_modified(&model));
                     assert_eq!(session.identity_map[&key].original_state, baseline);
@@ -19132,7 +19361,7 @@ mod tests {
                 if dialect == Dialect::Mysql {
                     assert_eq!(guard.query_calls, 2);
                     assert_eq!(guard.queried[1], (
-                        "SELECT 1 FROM `batch_targets` WHERE `tenant` = ? AND `id` = ? FOR UPDATE".into(),
+                        "SELECT 1 AS `__sqlmodel_updated` FROM `batch_targets` WHERE `tenant` = ? AND `id` = ? FOR UPDATE".into(),
                         vec![Value::BigInt(7), Value::BigInt(1)],
                     ));
                 } else {
@@ -19162,7 +19391,7 @@ mod tests {
             {
                 let mut guard = state.lock().unwrap();
                 guard.execute_outcomes.push_back(Outcome::Ok(0));
-                guard.query_outcome = match failure {
+                let outcome = match failure {
                     "error" => Some(Outcome::Err(Error::Custom("identity read failed".into()))),
                     "cancelled" => Some(Outcome::Cancelled(CancelReason::user(
                         "identity read cancelled",
@@ -19175,6 +19404,7 @@ mod tests {
                         None
                     }
                 };
+                guard.update_probe_outcomes.extend(outcome);
             }
             if failure == "dropped" {
                 drop_pending_flush(&mut session, &cx);
