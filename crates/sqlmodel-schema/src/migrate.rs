@@ -177,9 +177,59 @@ fn is_leap_year(year: i64) -> bool {
 /// (MySQL rejects an empty query).
 /// Block comments use SQLite/MySQL's flat convention. The migration runner
 /// selects PostgreSQL's nested-comment convention from its connection dialect.
+/// It also preserves MySQL/MariaDB executable comments for server-side version
+/// gating, recognizes MySQL `#` and whitespace-qualified `--` comments, and
+/// respects explicit PostgreSQL `E'...'` backslash escapes. Session-dependent
+/// string modes are not inferred; ordinary quotes retain SQL quote doubling.
+/// This standalone helper uses SQLite rules; the runner chooses the dialect.
 #[must_use]
 pub fn split_statements(sql: &str) -> Vec<String> {
     split_statements_with_dialect(sql, Dialect::Sqlite)
+}
+
+fn starts_line_comment(
+    first: Option<char>,
+    second: Option<char>,
+    third: Option<char>,
+    dialect: Dialect,
+) -> bool {
+    (dialect == Dialect::Mysql && first == Some('#'))
+        || (first == Some('-')
+            && second == Some('-')
+            && (dialect != Dialect::Mysql
+                || third.is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())))
+}
+
+fn ends_line_comment(c: char, dialect: Dialect) -> bool {
+    c == '\n' || (dialect == Dialect::Postgres && c == '\r')
+}
+
+fn executable_comment_marker(first: Option<char>, second: Option<char>, dialect: Dialect) -> bool {
+    dialect == Dialect::Mysql && (first == Some('!') || (first == Some('M') && second == Some('!')))
+}
+
+/// PostgreSQL continues one escape string across newline-separated literals,
+/// including intervening -- comments. Block comments do not continue a literal.
+/// Return the next opening quote, leaving every original character intact.
+fn postgres_string_continuation(chars: &[char], mut index: usize) -> Option<usize> {
+    let mut newline = false;
+    while let Some(&c) = chars.get(index) {
+        match c {
+            ' ' | '\t' | '\u{000c}' => index += 1,
+            '\r' | '\n' => {
+                newline = true;
+                index += 1;
+            }
+            '-' if chars.get(index + 1) == Some(&'-') => {
+                while index < chars.len() && !ends_line_comment(chars[index], Dialect::Postgres) {
+                    index += 1;
+                }
+            }
+            '\'' if newline => return Some(index),
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn split_statements_with_dialect(sql: &str, dialect: Dialect) -> Vec<String> {
@@ -215,14 +265,27 @@ fn split_statements_with_dialect(sql: &str, dialect: Dialect) -> Vec<String> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if c == '-' && chars.get(i + 1) == Some(&'-') {
-            while i < chars.len() && chars[i] != '\n' {
+        if starts_line_comment(
+            Some(c),
+            chars.get(i + 1).copied(),
+            chars.get(i + 2).copied(),
+            dialect,
+        ) {
+            while i < chars.len() && !ends_line_comment(chars[i], dialect) {
                 current.push(chars[i]);
                 i += 1;
             }
             continue;
         }
         if c == '/' && chars.get(i + 1) == Some(&'*') {
+            // These blocks can be complete executable migrations. Preserve the
+            // original delimiters and version/flavor guards for the server;
+            // treating them as empty would record unapplied migrations as done.
+            has_content |= executable_comment_marker(
+                chars.get(i + 2).copied(),
+                chars.get(i + 3).copied(),
+                dialect,
+            );
             let start = i;
             i += 2;
             let mut depth = 1;
@@ -242,6 +305,14 @@ fn split_statements_with_dialect(sql: &str, dialect: Dialect) -> Vec<String> {
             continue;
         }
         if c == '\'' || c == '"' || c == '`' || c == '[' {
+            let escape_string = dialect == Dialect::Postgres
+                && c == '\''
+                && i > 0
+                && matches!(chars[i - 1], 'E' | 'e')
+                && (i < 2
+                    || (chars[i - 2].is_ascii()
+                        && !(chars[i - 2].is_ascii_alphanumeric()
+                            || matches!(chars[i - 2], '_' | '$'))));
             if matches!(prefix, Prefix::Trigger) {
                 trigger_header = match trigger_header {
                     TriggerHeader::Table => TriggerHeader::AfterTable,
@@ -258,6 +329,11 @@ fn split_statements_with_dialect(sql: &str, dialect: Dialect) -> Vec<String> {
             i += 1;
             while i < chars.len() {
                 current.push(chars[i]);
+                if escape_string && chars[i] == '\\' && i + 1 < chars.len() {
+                    current.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
                 if chars[i] == closing {
                     if c != '[' && chars.get(i + 1) == Some(&closing) {
                         current.push(closing);
@@ -265,6 +341,11 @@ fn split_statements_with_dialect(sql: &str, dialect: Dialect) -> Vec<String> {
                         continue;
                     }
                     i += 1;
+                    if escape_string && let Some(quote) = postgres_string_continuation(&chars, i) {
+                        current.extend(&chars[i..=quote]);
+                        i = quote + 1;
+                        continue;
+                    }
                     break;
                 }
                 i += 1;
@@ -415,9 +496,16 @@ fn statement_controls_transaction(statement: &str, dialect: Dialect) -> bool {
 fn without_leading_comments(mut statement: &str, dialect: Dialect) -> &str {
     loop {
         statement = statement.trim_start();
-        if let Some(comment) = statement.strip_prefix("--") {
-            statement = comment.find(['\r', '\n']).map_or("", |end| &comment[end..]);
+        let mut prefix = statement.chars();
+        if starts_line_comment(prefix.next(), prefix.next(), prefix.next(), dialect) {
+            statement = statement
+                .find(|c| ends_line_comment(c, dialect))
+                .map_or("", |end| &statement[end..]);
         } else if statement.starts_with("/*") {
+            let mut marker = statement[2..].chars();
+            if executable_comment_marker(marker.next(), marker.next(), dialect) {
+                return statement;
+            }
             let bytes = statement.as_bytes();
             let mut i = 2;
             let mut depth = 1;
@@ -2431,6 +2519,132 @@ mod tests {
         // `from_operations` output: statements joined with ";\n\n" plus a trailing ";".
         let m = Migration::new("1", "d", "A;\n\nB;", "");
         assert_eq!(split_statements(&m.up), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn mysql_executable_comments_remain_complete_server_gated_statements() {
+        let statements = [
+            "/*! CREATE TABLE executable (id INTEGER) */",
+            "/*!40101 INSERT INTO executable VALUES (1) */",
+            "/*M!100100 INSERT INTO executable VALUES (2) */",
+            "/*!999999 INSERT INTO executable VALUES (3) */",
+        ];
+        let script = format!(
+            "{}; /* ordinary trailing comment */",
+            statements.join(";\n")
+        );
+        assert_eq!(
+            split_statements_with_dialect(&script, Dialect::Mysql),
+            statements
+        );
+        for statement in statements {
+            assert_eq!(
+                without_leading_comments(statement, Dialect::Mysql),
+                statement
+            );
+        }
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            assert!(split_statements_with_dialect(&script, dialect).is_empty());
+        }
+
+        let literal =
+            "SELECT '/*! CREATE TABLE fake (id INT); */', '/*M!100100 DROP TABLE fake; */'";
+        assert_eq!(
+            split_statements_with_dialect(&format!("{literal};"), Dialect::Mysql),
+            [literal]
+        );
+        assert!(split_statements_with_dialect(
+            "/* ordinary /*! lookalike */; /*+ hint-only */; -- /*! ignored */\n# /*M! ignored */\n",
+            Dialect::Mysql,
+        ).is_empty());
+        let pieces = "/*!50003 CREATE*/ /*!50003 TABLE pieces (id INT) */";
+        assert_eq!(
+            split_statements_with_dialect(&format!("{pieces};"), Dialect::Mysql),
+            [pieces]
+        );
+        // Let the server reject malformed executable SQL; dropping it would
+        // falsely mark the migration as applied without checking its body.
+        for incomplete in ["/*! CREATE TABLE unfinished (id INT)", "/*M!100100 broken"] {
+            assert_eq!(
+                split_statements_with_dialect(incomplete, Dialect::Mysql),
+                [incomplete]
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_line_comments_do_not_split_commented_sql_or_swallow_subtraction() {
+        let protected = "SELECT 1 # do not execute ; DROP TABLE protected;\n";
+        let script = format!("{protected}; SELECT 5--1; -- trailing ; ignored\nSELECT 9;");
+        assert_eq!(
+            split_statements_with_dialect(&script, Dialect::Mysql),
+            [
+                protected.trim(),
+                "SELECT 5--1",
+                "-- trailing ; ignored\nSELECT 9",
+            ]
+        );
+        for prefix in ["# comment ;\n", "-- comment ;\n", "--\tcomment ;\n", "--\n"] {
+            let sql = format!("{prefix}BEGIN");
+            assert_eq!(without_leading_comments(&sql, Dialect::Mysql), "BEGIN");
+            assert!(statement_controls_transaction(&sql, Dialect::Mysql));
+        }
+        assert_eq!(without_leading_comments("--1", Dialect::Mysql), "--1");
+        assert_eq!(without_leading_comments("--", Dialect::Mysql), "");
+        assert_eq!(
+            without_leading_comments("# comment\rBEGIN", Dialect::Mysql),
+            ""
+        );
+        assert!(split_statements_with_dialect("# comment\rBEGIN;", Dialect::Mysql).is_empty());
+        assert_eq!(
+            without_leading_comments("-- comment\rBEGIN", Dialect::Postgres),
+            "BEGIN"
+        );
+        assert_eq!(
+            split_statements_with_dialect("-- comment\rBEGIN;", Dialect::Postgres),
+            ["-- comment\rBEGIN"]
+        );
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            assert_eq!(
+                without_leading_comments("# preserved", dialect),
+                "# preserved"
+            );
+            assert!(split_statements_with_dialect("--1; SELECT 2;", dialect).is_empty());
+        }
+    }
+
+    #[test]
+    fn postgres_escape_strings_keep_escaped_quotes_and_literal_continuations() {
+        for statement in [
+            r"SELECT E'quote\';still literal'",
+            r"SELECT e'backslash\\'",
+            r"SELECT E'doubled''quote;still literal'",
+            concat!(r"SELECT E'first'", "\n", r"'quote\';still literal'"),
+            concat!(
+                r"SELECT e'first'",
+                " -- separator ; ignored\r\n",
+                r"'quote\';still literal'"
+            ),
+            r"SELECT E'first' || 'trailing\'",
+            r"SELECT titleE'trailing\'",
+            concat!("SELECT \u{0301}", r"E'trailing\'"),
+            r"SELECT $$E'quote\';not executable;$$",
+        ] {
+            let script = format!("{statement}; SELECT 2;");
+            assert_eq!(
+                split_statements_with_dialect(&script, Dialect::Postgres),
+                [statement, "SELECT 2"],
+                "{script}"
+            );
+        }
+        // Explicit escape syntax must not change ordinary string semantics or
+        // assume MySQL's session-dependent NO_BACKSLASH_ESCAPES/ANSI_QUOTES modes.
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            assert_eq!(
+                split_statements_with_dialect(r"SELECT 'trailing\'; SELECT 2;", dialect),
+                [r"SELECT 'trailing\'", "SELECT 2"]
+            );
+        }
     }
 
     #[test]

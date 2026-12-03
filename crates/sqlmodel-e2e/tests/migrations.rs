@@ -26,6 +26,7 @@ impl Scenario for Migrations {
     async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
         let d = driver.name();
         let q = |name: &str| driver.dialect().quote_identifier(name);
+        check_native_migration_lexing(cx, conn, driver).await;
         if driver.dialect() == Dialect::Sqlite {
             check_sqlite_composite_rebuild(cx, conn).await;
         } else {
@@ -266,6 +267,150 @@ impl Scenario for Migrations {
                 &format!("{d}: drop {t}"),
             );
         }
+    }
+}
+
+/// Executable comment bodies must run before their history records are written.
+/// Native servers also establish the lexical meaning of comments and escapes.
+async fn check_native_migration_lexing<C: Connection>(cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+    let dialect = driver.dialect();
+    if dialect == Dialect::Sqlite {
+        return;
+    }
+    let guards = match driver {
+        DriverUnderTest::MariaDb(_) => vec!["/*!40101", "/*M!100100"],
+        DriverUnderTest::MySql(_) => vec!["/*!40101"],
+        _ => vec![""],
+    };
+    let d = driver.name();
+    for guard in guards {
+        let table = dialect.quote_identifier(&unique_table("e2e_lexical_rows"));
+        let history = unique_table("e2e_lexical_history");
+        let wrap = |statement: String| {
+            if guard.is_empty() {
+                statement
+            } else {
+                format!("{guard} {statement} */")
+            }
+        };
+        let create = Migration::new(
+            "0001_lexical_schema",
+            "native executable migration syntax",
+            format!(
+                "{};",
+                wrap(format!(
+                    "CREATE TABLE {table} (id INTEGER PRIMARY KEY, payload VARCHAR(80) NOT NULL)"
+                ))
+            ),
+            format!("{};", wrap(format!("DROP TABLE {table}"))),
+        );
+        let up = if dialect == Dialect::Mysql {
+            format!(
+                "INSERT INTO {table} VALUES (1, 'preserved') # ignored ; UPDATE {table} SET payload='wrong';\n\
+                 ; UPDATE {table} SET id=id--1 WHERE id=1;\n\
+                 INSERT INTO {table} VALUES (3, '/*! literal ; */');"
+            )
+        } else {
+            format!(
+                "INSERT INTO {table} VALUES (1, E'quote\\';still literal');\n\
+                 INSERT INTO {table} VALUES (2, E'first' -- separator ; ignored\n\
+                 'quote\\';continued');"
+            )
+        };
+        let seed = Migration::new(
+            "0002_lexical_seed",
+            "native comment and escape rules",
+            up,
+            format!("{};", wrap(format!("DELETE FROM {table}"))),
+        );
+        let runner = MigrationRunner::new(vec![create.clone(), seed.clone()]).table_name(&history);
+        assert_eq!(
+            expect_outcome(runner.migrate(cx, conn).await, d),
+            ["0001_lexical_schema", "0002_lexical_seed"]
+        );
+        let rows = expect_outcome(
+            conn.query(
+                cx,
+                &format!("SELECT id, payload FROM {table} ORDER BY id"),
+                &[],
+            )
+            .await,
+            &format!("{d}: executed migration bodies, {guard}"),
+        );
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named::<i64>("id").unwrap(),
+                    row.get_named::<String>("payload").unwrap(),
+                )
+            })
+            .collect();
+        let expected = if dialect == Dialect::Mysql {
+            vec![
+                (2, "preserved".to_string()),
+                (3, "/*! literal ; */".to_string()),
+            ]
+        } else {
+            vec![
+                (1, "quote';still literal".to_string()),
+                (2, "firstquote';continued".to_string()),
+            ]
+        };
+        assert_eq!(actual, expected, "{d}: {guard}");
+
+        if dialect == Dialect::Mysql {
+            let missing = dialect.quote_identifier(&unique_table("e2e_lexical_missing"));
+            let broken = Migration::new(
+                "0003_lexical_failure",
+                "executable comment failures must not become applied history",
+                format!(
+                    "{};",
+                    wrap(format!("INSERT INTO {missing} (id) VALUES (1)"))
+                ),
+                "",
+            );
+            let failing = MigrationRunner::new(vec![create, seed, broken]).table_name(&history);
+            match failing.migrate(cx, conn).await {
+                Outcome::Err(error) => {
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("0003_lexical_failure") && message.contains("statement 1"),
+                        "{d}: {message}"
+                    );
+                }
+                other => panic!("{d}: an executable failing statement was skipped: {other:?}"),
+            }
+            assert_eq!(
+                recorded_ids(cx, conn, &history).await,
+                ["0001_lexical_schema", "0002_lexical_seed"],
+                "{d}: failed executable SQL must have no history record"
+            );
+        }
+        assert_eq!(
+            expect_outcome(runner.rollback(cx, conn).await, d).as_deref(),
+            Some("0002_lexical_seed")
+        );
+        let rows = expect_outcome(
+            conn.query(cx, &format!("SELECT id FROM {table}"), &[])
+                .await,
+            d,
+        );
+        assert!(rows.is_empty(), "{d}: executable rollback body ran");
+        assert_eq!(
+            expect_outcome(runner.rollback(cx, conn).await, d).as_deref(),
+            Some("0001_lexical_schema")
+        );
+        assert!(recorded_ids(cx, conn, &history).await.is_empty(), "{d}");
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("DROP TABLE {}", dialect.quote_identifier(&history)),
+                &[],
+            )
+            .await,
+            d,
+        );
     }
 }
 

@@ -91,9 +91,9 @@ impl<M: Model> CreateTable<M> {
             let pk_cols = M::PRIMARY_KEY;
             if pk_cols.len() == 1 {
                 let pk = pk_cols[0];
-                let has_autoinc_pk = fields
-                    .iter()
-                    .any(|f| !f.computed && f.column_name == pk && f.primary_key && f.auto_increment);
+                let has_autoinc_pk = fields.iter().any(|f| {
+                    !f.computed && f.column_name == pk && f.primary_key && f.auto_increment
+                });
                 if has_autoinc_pk { Some(pk) } else { None }
             } else {
                 None

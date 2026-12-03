@@ -332,7 +332,10 @@ impl OwnedScenario for Attributes {
             blue.display_label.is_empty(),
             "{d}: computed value initializes locally"
         );
-        assert!(blue.upper_name.is_empty(), "{d}: hybrid value initializes locally");
+        assert!(
+            blue.upper_name.is_empty(),
+            "{d}: hybrid value initializes locally"
+        );
         let uppercase = expect_outcome(
             select!(Team)
                 .filter(Expr::col("id").eq(2_i64))
