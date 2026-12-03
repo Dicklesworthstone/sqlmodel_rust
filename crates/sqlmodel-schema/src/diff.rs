@@ -789,7 +789,8 @@ pub fn schema_diff(current: &DatabaseSchema, expected: &DatabaseSchema) -> Schem
 /// Order tables so that every table comes after the tables its foreign keys
 /// reference (within the given set); ties and tables outside any dependency
 /// chain are ordered by name, so the result is deterministic. A reference
-/// cycle cannot be satisfied; the tables involved keep name order.
+/// cycle uses a deterministic name-order break. Native migrations install
+/// the resulting forward references only after all target tables exist.
 fn order_tables_by_foreign_keys(mut tables: Vec<&TableInfo>, dialect: Dialect) -> Vec<&TableInfo> {
     tables.sort_by(|a, b| a.name.cmp(&b.name));
     let mut ordered: Vec<&TableInfo> = Vec::with_capacity(tables.len());
@@ -826,6 +827,75 @@ fn order_tables_by_foreign_keys(mut tables: Vec<&TableInfo>, dialect: Dialect) -
         ordered.push(table);
     }
     ordered
+}
+
+/// Foreign-key member indices whose target is created later in this order.
+/// Defer a named composite constraint as one group, even if malformed metadata
+/// gives its members different targets: DDL validation must see the whole rule.
+/// Self references and references outside the created/dropped set stay inline.
+fn forward_foreign_key_groups(
+    table: &TableInfo,
+    position: usize,
+    positions: &HashMap<String, usize>,
+    dialect: Dialect,
+) -> Vec<Vec<usize>> {
+    let forward: HashSet<usize> = table
+        .foreign_keys
+        .iter()
+        .enumerate()
+        .filter_map(|(index, fk)| {
+            let target = crate::introspect::quote_table_reference(
+                &crate::introspect::resolve_table_reference(
+                    &fk.foreign_table,
+                    &table.name,
+                    dialect,
+                ),
+                dialect,
+            );
+            positions
+                .get(&target)
+                .is_some_and(|target| *target > position)
+                .then_some(index)
+        })
+        .collect();
+    let names: HashSet<&str> = forward
+        .iter()
+        .filter_map(|index| table.foreign_keys[*index].name.as_deref())
+        .collect();
+    let mut emitted = HashSet::new();
+    let mut groups = Vec::new();
+    for (index, fk) in table.foreign_keys.iter().enumerate() {
+        if let Some(name) = fk.name.as_deref() {
+            if names.contains(name) && emitted.insert(name) {
+                groups.push(
+                    table
+                        .foreign_keys
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(member, fk)| {
+                            (fk.name.as_deref() == Some(name)).then_some(member)
+                        })
+                        .collect(),
+                );
+            }
+        } else if forward.contains(&index) {
+            groups.push(vec![index]);
+        }
+    }
+    groups
+}
+
+fn table_positions(tables: &[&TableInfo], dialect: Dialect) -> HashMap<String, usize> {
+    tables
+        .iter()
+        .enumerate()
+        .map(|(position, table)| {
+            (
+                crate::introspect::quote_table_reference(&table.name, dialect),
+                position,
+            )
+        })
+        .collect()
 }
 
 /// Compare two schemas and generate operations to transform current to expected.
@@ -935,8 +1005,54 @@ impl SchemaDiffer {
             })
             .map(|(_, table)| table)
             .collect();
-        for table in order_tables_by_foreign_keys(new_tables, expected.dialect) {
-            diff.add_op(SchemaOperation::CreateTable(table.clone()));
+        let new_tables = order_tables_by_foreign_keys(new_tables, expected.dialect);
+        let positions = if expected.dialect == Dialect::Sqlite {
+            HashMap::new()
+        } else {
+            table_positions(&new_tables, expected.dialect)
+        };
+        for (position, table) in new_tables.iter().enumerate() {
+            // SQLite accepts forward REFERENCES at CREATE time. Native
+            // servers require the target to exist, so split only the forward
+            // constraints out of CREATE without disabling FK enforcement.
+            let deferred = if expected.dialect == Dialect::Sqlite {
+                Vec::new()
+            } else {
+                forward_foreign_key_groups(table, position, &positions, expected.dialect)
+            };
+            if deferred.is_empty() {
+                diff.add_op(SchemaOperation::CreateTable((*table).clone()));
+                continue;
+            }
+            let deferred_members: HashSet<usize> = deferred.iter().flatten().copied().collect();
+            let mut created = (*table).clone();
+            created.foreign_keys = table
+                .foreign_keys
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !deferred_members.contains(index))
+                .map(|(_, fk)| fk.clone())
+                .collect();
+            diff.add_op(SchemaOperation::CreateTable(created.clone()));
+            for group in deferred {
+                let members: Vec<_> = group
+                    .into_iter()
+                    .map(|index| table.foreign_keys[index].clone())
+                    .collect();
+                if let [fk] = members.as_slice() {
+                    diff.add_op(SchemaOperation::AddForeignKey {
+                        table: table.name.clone(),
+                        fk: fk.clone(),
+                        table_info: Some(created.clone()),
+                    });
+                } else {
+                    diff.add_op(SchemaOperation::SetCompositeForeignKey {
+                        replaces: None,
+                        members,
+                        table_info: created.clone(),
+                    });
+                }
+            }
         }
 
         // Find dropped tables (in current but not expected), dropped in the
@@ -949,10 +1065,26 @@ impl SchemaDiffer {
             })
             .map(|(_, table)| table)
             .collect();
-        for table in order_tables_by_foreign_keys(dropped_tables, current.dialect)
-            .into_iter()
-            .rev()
+        let dropped_tables = order_tables_by_foreign_keys(dropped_tables, current.dialect);
+        // Break the same forward edges before reverse-order DROP. Removing a
+        // table is skipped as a whole under Skip policy: never weaken its
+        // constraints when the table itself will remain in the database.
+        if current.dialect != Dialect::Sqlite && self.destructive_policy != DestructivePolicy::Skip
         {
+            let positions = table_positions(&dropped_tables, current.dialect);
+            for (position, table) in dropped_tables.iter().enumerate() {
+                for group in
+                    forward_foreign_key_groups(table, position, &positions, current.dialect)
+                {
+                    diff.add_op(SchemaOperation::DropForeignKey {
+                        table: table.name.clone(),
+                        name: fk_effective_name(&table.name, &table.foreign_keys[group[0]]),
+                        table_info: Some((*table).clone()),
+                    });
+                }
+            }
+        }
+        for table in dropped_tables.into_iter().rev() {
             diff.add_destructive_op(
                 SchemaOperation::DropTable(table.name.clone()),
                 WarningSeverity::DataLoss,
@@ -5202,6 +5334,243 @@ mod tests {
             })
             .collect();
         assert_eq!(dropped, ["awards", "players", "teams"]);
+    }
+
+    #[test]
+    fn cyclic_foreign_keys_are_installed_after_creation_and_removed_before_drop() {
+        let mut a = make_table(
+            "cycle_a",
+            vec![
+                make_column("id", "INTEGER", false),
+                make_column("b_id", "INTEGER", true),
+                make_column("parent_id", "INTEGER", true),
+            ],
+        );
+        a.primary_key = vec!["id".into()];
+        a.foreign_keys = vec![
+            ForeignKeyInfo {
+                name: None,
+                column: "b_id".into(),
+                foreign_table: "cycle_b".into(),
+                foreign_column: "id".into(),
+                on_delete: Some("SET NULL".into()),
+                on_update: Some("CASCADE".into()),
+                deferrability: Default::default(),
+            },
+            ForeignKeyInfo {
+                name: Some("fk_a_self".into()),
+                column: "parent_id".into(),
+                foreign_table: "cycle_a".into(),
+                foreign_column: "id".into(),
+                on_delete: None,
+                on_update: None,
+                deferrability: Default::default(),
+            },
+        ];
+        let mut b = make_table(
+            "cycle_b",
+            vec![
+                make_column("id", "INTEGER", false),
+                make_column("a_id", "INTEGER", true),
+            ],
+        );
+        b.primary_key = vec!["id".into()];
+        b.foreign_keys = vec![ForeignKeyInfo {
+            name: Some("fk_b_a".into()),
+            column: "a_id".into(),
+            foreign_table: "cycle_a".into(),
+            foreign_column: "id".into(),
+            on_delete: None,
+            on_update: None,
+            deferrability: Default::default(),
+        }];
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+            let empty = DatabaseSchema::new(dialect);
+            let mut expected = empty.clone();
+            for table in [&a, &b] {
+                expected.tables.insert(table.name.clone(), table.clone());
+            }
+            let create = schema_diff(&empty, &expected);
+            if dialect == Dialect::Sqlite {
+                assert!(matches!(create.operations.as_slice(), [
+                    SchemaOperation::CreateTable(first), SchemaOperation::CreateTable(second)
+                ] if first.foreign_keys.len() == 2 && second.foreign_keys.len() == 1));
+                continue;
+            }
+            let [
+                SchemaOperation::CreateTable(first),
+                SchemaOperation::CreateTable(second),
+                SchemaOperation::AddForeignKey {
+                    table,
+                    fk,
+                    table_info: Some(before),
+                },
+            ] = create.operations.as_slice()
+            else {
+                panic!("unexpected cyclic creation: {:?}", create.operations);
+            };
+            assert_eq!(
+                (first.name.as_str(), second.name.as_str()),
+                ("cycle_a", "cycle_b")
+            );
+            assert_eq!(first.foreign_keys.len(), 1);
+            assert_eq!(first.foreign_keys[0].name.as_deref(), Some("fk_a_self"));
+            assert_eq!(second.foreign_keys[0].name.as_deref(), Some("fk_b_a"));
+            assert_eq!(table, "cycle_a");
+            assert_eq!(fk.column, "b_id");
+            assert_eq!(fk.on_delete.as_deref(), Some("SET NULL"));
+            assert_eq!(fk.on_update.as_deref(), Some("CASCADE"));
+            assert_eq!(before.foreign_keys.len(), 1);
+            let ddl = crate::ddl::generator_for_dialect(dialect);
+            let up = ddl.generate_all(&create.operations);
+            assert_eq!(up.len(), 3);
+            assert!(up[2].starts_with("ALTER TABLE "));
+            assert!(up[2].contains("ON DELETE SET NULL ON UPDATE CASCADE"));
+            let down = ddl.generate_rollback(&create.operations);
+            assert_eq!(down.len(), 3);
+            assert!(down[0].starts_with("ALTER TABLE "));
+            assert!(down[0].contains("fk_cycle_a_b_id"));
+            assert_eq!(
+                down[1],
+                format!(
+                    "DROP TABLE IF EXISTS {}",
+                    dialect.quote_identifier("cycle_b")
+                )
+            );
+            assert_eq!(
+                down[2],
+                format!(
+                    "DROP TABLE IF EXISTS {}",
+                    dialect.quote_identifier("cycle_a")
+                )
+            );
+            let drop = schema_diff(&expected, &empty);
+            assert!(matches!(drop.operations.as_slice(), [
+                SchemaOperation::DropForeignKey { table, name, table_info: Some(before) },
+                SchemaOperation::DropTable(second), SchemaOperation::DropTable(first)
+            ] if table == "cycle_a" && name == "fk_cycle_a_b_id"
+                && before.foreign_keys.len() == 2 && second == "cycle_b" && first == "cycle_a"));
+            let skip = schema_diff_with_policy(&expected, &empty, DestructivePolicy::Skip);
+            assert!(skip.is_empty(), "skipping DROP must retain every FK");
+            assert_eq!(skip.warnings.len(), 2);
+        }
+    }
+
+    #[test]
+    fn cyclic_composite_foreign_keys_keep_namespace_member_order_and_preflight() {
+        let mut a = make_table(
+            "tenant.cycle_a",
+            ["tenant", "id", "remote_tenant", "remote_id"]
+                .into_iter()
+                .map(|column| make_column(column, "INTEGER", false))
+                .collect(),
+        );
+        a.primary_key = vec!["tenant".into(), "id".into()];
+        let mut b = a.clone();
+        b.name = "tenant.cycle_b".into();
+        b.primary_key = vec!["id".into(), "tenant".into()];
+        for (local, remote) in [("remote_id", "id"), ("remote_tenant", "tenant")] {
+            a.foreign_keys.push(ForeignKeyInfo {
+                name: Some("fk_a_pair".into()),
+                column: local.into(),
+                foreign_table: "cycle_b".into(),
+                foreign_column: remote.into(),
+                on_delete: Some("CASCADE".into()),
+                on_update: Some("CASCADE".into()),
+                deferrability: Default::default(),
+            });
+        }
+        for (local, remote) in [("remote_tenant", "tenant"), ("remote_id", "id")] {
+            b.foreign_keys.push(ForeignKeyInfo {
+                name: Some("fk_b_pair".into()),
+                column: local.into(),
+                foreign_table: "tenant.cycle_a".into(),
+                foreign_column: remote.into(),
+                on_delete: Some("CASCADE".into()),
+                on_update: Some("CASCADE".into()),
+                deferrability: Default::default(),
+            });
+        }
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let empty = DatabaseSchema::new(dialect);
+            let mut expected = empty.clone();
+            for table in [&a, &b] {
+                expected.tables.insert(table.name.clone(), table.clone());
+            }
+            if dialect == Dialect::Postgres {
+                for fk in &mut expected
+                    .tables
+                    .get_mut("tenant.cycle_a")
+                    .unwrap()
+                    .foreign_keys
+                {
+                    fk.deferrability = crate::ForeignKeyDeferrability::InitiallyDeferred;
+                }
+            }
+            let diff = schema_diff(&empty, &expected);
+            let [
+                SchemaOperation::CreateTable(first),
+                SchemaOperation::CreateTable(second),
+                SchemaOperation::SetCompositeForeignKey {
+                    replaces: None,
+                    members,
+                    table_info,
+                },
+            ] = diff.operations.as_slice()
+            else {
+                panic!("unexpected composite cycle: {:?}", diff.operations);
+            };
+            assert!(first.foreign_keys.is_empty());
+            assert_eq!(second.foreign_keys.len(), 2);
+            assert_eq!(table_info.name, "tenant.cycle_a");
+            assert!(table_info.foreign_keys.is_empty());
+            assert_eq!(
+                members
+                    .iter()
+                    .map(|fk| fk.column.as_str())
+                    .collect::<Vec<_>>(),
+                ["remote_id", "remote_tenant"]
+            );
+            assert!(
+                members
+                    .iter()
+                    .all(|fk| fk.foreign_table == "tenant.cycle_b")
+            );
+            let ddl = crate::ddl::generator_for_dialect(dialect);
+            let up = ddl.generate_all(&diff.operations);
+            assert_eq!(up.len(), 3);
+            let key = if dialect == Dialect::Postgres {
+                "FOREIGN KEY (\"remote_id\", \"remote_tenant\") REFERENCES \"tenant\".\"cycle_b\"(\"id\", \"tenant\")"
+            } else {
+                "FOREIGN KEY (`remote_id`, `remote_tenant`) REFERENCES `tenant`.`cycle_b`(`id`, `tenant`)"
+            };
+            assert!(up[2].contains(key), "{}", up[2]);
+            if dialect == Dialect::Postgres {
+                assert!(members.iter().all(
+                    |fk| fk.deferrability == crate::ForeignKeyDeferrability::InitiallyDeferred
+                ));
+                assert!(up[2].contains("DEFERRABLE INITIALLY DEFERRED"), "{}", up[2]);
+            }
+            let down = ddl.generate_rollback(&diff.operations);
+            assert_eq!(down.len(), 3);
+            assert!(down[0].contains("fk_a_pair"));
+            let drop = schema_diff(&expected, &empty);
+            assert_eq!(drop.operations.len(), 3);
+            assert!(
+                matches!(&drop.operations[0], SchemaOperation::DropForeignKey { name, .. } if name == "fk_a_pair")
+            );
+            expected
+                .tables
+                .get_mut("tenant.cycle_a")
+                .unwrap()
+                .foreign_keys[1]
+                .foreign_table = "tenant.other".into();
+            let malformed = schema_diff(&empty, &expected);
+            assert_eq!(
+                ddl.generate_all(&malformed.operations),
+                [crate::ddl::UNSUPPORTED_COMPOSITE_FK]
+            );
+        }
     }
 
     #[test]

@@ -30,6 +30,7 @@ impl Scenario for Migrations {
         if driver.dialect() == Dialect::Sqlite {
             check_sqlite_composite_rebuild(cx, conn).await;
         } else {
+            check_native_cyclic_foreign_keys(cx, conn, driver).await;
             check_composite_catalog(cx, conn, driver.dialect()).await;
         }
         let widgets = unique_table("e2e_mig_widgets");
@@ -412,6 +413,183 @@ async fn check_native_migration_lexing<C: Connection>(cx: &Cx, conn: &C, driver:
             d,
         );
     }
+}
+
+/// Create, enforce, roll back and drop a populated native composite FK cycle.
+/// Neither applying the schema nor its inverse may disable FK enforcement.
+async fn check_native_cyclic_foreign_keys<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    driver: &DriverUnderTest,
+) {
+    use sqlmodel_core::{FieldInfo, SqlType};
+    use sqlmodel_schema::diff::schema_diff;
+    use sqlmodel_schema::{DatabaseSchema, table_schema_from_fields};
+
+    let dialect = driver.dialect();
+    let d = driver.name();
+    let a_name = unique_table("e2e_cycle_a");
+    let b_name = unique_table("e2e_cycle_b");
+    let history = unique_table("e2e_cycle_history");
+    let a_sql = dialect.quote_identifier(&a_name);
+    let b_sql = dialect.quote_identifier(&b_name);
+    let fields = [
+        FieldInfo::new("tenant", "tenant", SqlType::Integer).primary_key(true),
+        FieldInfo::new("id", "id", SqlType::Integer).primary_key(true),
+        FieldInfo::new("other_tenant", "other_tenant", SqlType::Integer).nullable(true),
+        FieldInfo::new("other_id", "other_id", SqlType::Integer).nullable(true),
+    ];
+    let mut a = table_schema_from_fields(dialect, &a_name, &fields, &["tenant", "id"]);
+    let mut b = table_schema_from_fields(dialect, &b_name, &fields, &["id", "tenant"]);
+    let a_fk = unique_table("e2e_cycle_a_fk");
+    let b_fk = unique_table("e2e_cycle_b_fk");
+    for (local, remote) in [("other_id", "id"), ("other_tenant", "tenant")] {
+        a.foreign_keys.push(ForeignKeyInfo {
+            name: Some(a_fk.clone()),
+            column: local.into(),
+            foreign_table: b_name.clone(),
+            foreign_column: remote.into(),
+            on_delete: Some("RESTRICT".into()),
+            on_update: Some("CASCADE".into()),
+            deferrability: Default::default(),
+        });
+    }
+    for (local, remote) in [("other_tenant", "tenant"), ("other_id", "id")] {
+        b.foreign_keys.push(ForeignKeyInfo {
+            name: Some(b_fk.clone()),
+            column: local.into(),
+            foreign_table: a_name.clone(),
+            foreign_column: remote.into(),
+            on_delete: Some("RESTRICT".into()),
+            on_update: Some("CASCADE".into()),
+            deferrability: Default::default(),
+        });
+    }
+    let empty = DatabaseSchema::new(dialect);
+    let mut expected = empty.clone();
+    expected.tables.insert(a_name.clone(), a);
+    expected.tables.insert(b_name.clone(), b);
+    let planned = schema_diff(&empty, &expected);
+    assert!(
+        matches!(planned.operations.as_slice(), [
+        SchemaOperation::CreateTable(_), SchemaOperation::CreateTable(_),
+        SchemaOperation::SetCompositeForeignKey { replaces: None, members, .. }
+    ] if members.len() == 2),
+        "{d}: {:?}",
+        planned.operations
+    );
+    let ddl = generator_for_dialect(dialect);
+    let mut migration = Migration::from_operations(&planned.operations, &*ddl, "create FK cycle");
+    migration.id = "0001_cyclic_schema".into();
+    let runner = MigrationRunner::new(vec![migration.clone()]).table_name(&history);
+    let inspector = Introspector::new(dialect);
+    for pass in 0..2 {
+        assert_eq!(
+            expect_outcome(runner.migrate(cx, conn).await, d),
+            ["0001_cyclic_schema"],
+            "{d}: cyclic schema applies"
+        );
+        let mut actual = DatabaseSchema::new(dialect);
+        for name in [&a_name, &b_name] {
+            let table = expect_outcome(inspector.table_info(cx, conn, name).await, d);
+            assert_eq!(table.foreign_keys.len(), 2, "{d}: complete composite key");
+            actual.tables.insert(name.clone(), table);
+        }
+        let remaining = schema_diff(&actual, &expected);
+        assert!(
+            remaining.is_empty(),
+            "{d}: cyclic schema fixpoint: {:?}",
+            remaining.operations
+        );
+        for sql in [
+            format!("INSERT INTO {a_sql} (tenant, id) VALUES (1, 7)"),
+            format!(
+                "INSERT INTO {b_sql} (tenant, id, other_tenant, other_id) VALUES (2, 9, 1, 7), (3, 10, NULL, NULL)"
+            ),
+            format!("UPDATE {a_sql} SET other_id=9, other_tenant=2 WHERE tenant=1 AND id=7"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        // Both remote scalar values exist, but this complete tuple does not.
+        assert!(
+            matches!(
+                conn.execute(
+                    cx,
+                    &format!("UPDATE {a_sql} SET other_tenant=3 WHERE tenant=1 AND id=7"),
+                    &[]
+                )
+                .await,
+                Outcome::Err(_)
+            ),
+            "{d}: the deferred key must enforce the complete pair"
+        );
+        assert!(
+            matches!(
+                conn.execute(
+                    cx,
+                    &format!("DELETE FROM {a_sql} WHERE tenant=1 AND id=7"),
+                    &[]
+                )
+                .await,
+                Outcome::Err(_)
+            ),
+            "{d}: the reverse key remains enforced"
+        );
+        if pass == 0 {
+            assert_eq!(
+                expect_outcome(runner.rollback(cx, conn).await, d).as_deref(),
+                Some("0001_cyclic_schema")
+            );
+            assert!(recorded_ids(cx, conn, &history).await.is_empty(), "{d}");
+        } else {
+            // Dropping an existing cycle must remove its forward edge first.
+            // As with every DROP TABLE migration, its data has no inverse.
+            let drop = schema_diff(&actual, &empty);
+            assert!(
+                matches!(
+                    drop.operations.as_slice(),
+                    [
+                        SchemaOperation::DropForeignKey { .. },
+                        SchemaOperation::DropTable(_),
+                        SchemaOperation::DropTable(_)
+                    ]
+                ),
+                "{d}: {:?}",
+                drop.operations
+            );
+            let mut remove = Migration::from_operations(&drop.operations, &*ddl, "drop FK cycle");
+            remove.id = "0002_drop_cycle".into();
+            let dropper =
+                MigrationRunner::new(vec![migration.clone(), remove]).table_name(&history);
+            assert_eq!(
+                expect_outcome(dropper.migrate(cx, conn).await, d),
+                ["0002_drop_cycle"]
+            );
+            assert!(
+                matches!(dropper.rollback(cx, conn).await, Outcome::Err(error)
+                if error.to_string().contains("has no inverse")),
+                "{d}: DROP remains irreversible"
+            );
+            assert_eq!(
+                recorded_ids(cx, conn, &history).await,
+                ["0001_cyclic_schema", "0002_drop_cycle"]
+            );
+        }
+        let names = expect_outcome(inspector.table_names(cx, conn).await, d);
+        assert!(
+            !names.contains(&a_name) && !names.contains(&b_name),
+            "{d}: both cycle tables removed"
+        );
+    }
+    expect_outcome(
+        conn.execute(
+            cx,
+            &format!("DROP TABLE {}", dialect.quote_identifier(&history)),
+            &[],
+        )
+        .await,
+        d,
+    );
 }
 
 // An unrelated column change reconstructs the child from a live snapshot.
