@@ -849,6 +849,61 @@ fn cancellation_sweep_transaction_and_inheritance_ops_on_c_sqlite_memory() {
             },
         )
         .await;
+
+        // The verification read after each child write is an atomicity
+        // checkpoint too. Include a completed prefix, a real upsert, returned
+        // post-images and an explicitly caller-owned transaction.
+        for operation in ["insert", "upsert", "returning upsert", "borrowed upsert"] {
+            sweep(
+                &format!("joined bulk {operation} including post-write verification"),
+                &people,
+                Oracle::Snapshot,
+                inheritance_state,
+                async |cx, conn| {
+                    let first = if operation == "insert" { 8 } else { 2 };
+                    let enrollments = [
+                        Student {
+                            person: Person { id: first, name: "changed prefix".into() },
+                            id: first,
+                            grade: "B".into(),
+                        },
+                        Student {
+                            person: Person { id: 9, name: "new suffix".into() },
+                            id: 9,
+                            grade: "C".into(),
+                        },
+                    ];
+                    if operation == "insert" {
+                        return insert_many!(&enrollments).execute(cx, conn).await.map(|_| ());
+                    }
+                    let builder = insert_many!(&enrollments).on_conflict_do_update(&[]);
+                    if operation == "returning upsert" {
+                        return builder.execute_returning(cx, conn).await.map(|_| ());
+                    }
+                    if operation == "borrowed upsert" {
+                        let tx = match conn.begin(cx).await {
+                            Outcome::Ok(tx) => tx,
+                            Outcome::Err(error) => return Outcome::Err(error),
+                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                            Outcome::Panicked(info) => return Outcome::Panicked(info),
+                        };
+                        let result = builder
+                            .execute_in_transaction(cx, &tx, conn.dialect())
+                            .await
+                            .map(|_| ());
+                        return match result {
+                            Outcome::Ok(()) => tx.commit(cx).await,
+                            failure => {
+                                let _ = tx.rollback(cx).await;
+                                failure
+                            }
+                        };
+                    }
+                    builder.execute(cx, conn).await.map(|_| ())
+                },
+            )
+            .await;
+        }
     });
 }
 

@@ -174,6 +174,160 @@ fn joined_inserts_reconcile_parent_and_child_identity_before_writing() {
 }
 
 #[test]
+fn joined_writes_verify_trigger_results_before_committing() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for effect in ["redirect child", "remove child", "remove parent"] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            let foreign_keys = if effect == "remove parent" {
+                "OFF"
+            } else {
+                "ON"
+            };
+            unwrap_outcome(
+                conn.execute(&cx, &format!("PRAGMA foreign_keys = {foreign_keys}"), &[])
+                    .await,
+            );
+            for sql in SchemaBuilder::new()
+                .create_table::<Person>()
+                .create_table::<Student>()
+                .build()
+            {
+                unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+            }
+            let people = sqlmodel_core::quote_ident(Person::TABLE_NAME);
+            let students = sqlmodel_core::quote_ident(Student::TABLE_NAME);
+            unwrap_outcome(
+                conn.execute(
+                    &cx,
+                    &format!("INSERT INTO {people} (id, name) VALUES (7, 'unrelated')"),
+                    &[],
+                )
+                .await,
+            );
+            let mutation = match effect {
+                "redirect child" => format!("UPDATE {students} SET id = 7 WHERE id = NEW.id"),
+                "remove child" => format!("DELETE FROM {students} WHERE id = NEW.id"),
+                _ => format!("DELETE FROM {people} WHERE id = NEW.id"),
+            };
+            unwrap_outcome(
+                conn.execute(
+                    &cx,
+                    &format!(
+                        "CREATE TRIGGER disturb_joined_insert AFTER INSERT ON {students}
+                         WHEN NEW.grade = 'bad' BEGIN {mutation}; END"
+                    ),
+                    &[],
+                )
+                .await,
+            );
+            // SQLite reports one changed child even though the trigger moves
+            // or removes part of its identity after that acknowledgement.
+            let invalid = Student {
+                person: Person {
+                    id: None,
+                    name: "candidate".into(),
+                },
+                id: None,
+                grade: "bad".into(),
+            };
+            for builder in [
+                insert!(&invalid),
+                insert!(&invalid).on_conflict_do_nothing(),
+                insert!(&invalid).on_conflict_do_update(&["grade"]),
+                insert!(&invalid).on_conflict_do_update(&["name"]),
+            ] {
+                assert!(
+                    matches!(builder.execute(&cx, &conn).await, Outcome::Err(_)),
+                    "{effect}"
+                );
+                let rows = unwrap_outcome(
+                    conn.query(
+                        &cx,
+                        &format!(
+                            "SELECT (SELECT COUNT(*) FROM {people}),
+                                    (SELECT COUNT(*) FROM {students})"
+                        ),
+                        &[],
+                    )
+                    .await,
+                );
+                assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 1, "{effect}");
+                assert_eq!(rows[0].get_as::<i64>(1).unwrap(), 0, "{effect}");
+            }
+            assert!(matches!(
+                insert!(&invalid).execute_returning(&cx, &conn).await,
+                Outcome::Err(_)
+            ));
+            // A failed verification must release the owned transaction.
+            let valid = Student {
+                person: Person {
+                    id: Some(8),
+                    name: "valid".into(),
+                },
+                id: Some(8),
+                grade: "A".into(),
+            };
+            assert_eq!(unwrap_outcome(insert!(&valid).execute(&cx, &conn).await), 8);
+
+            unwrap_outcome(
+                conn.execute(&cx, "DROP TRIGGER disturb_joined_insert", &[])
+                    .await,
+            );
+            unwrap_outcome(
+                conn.execute(
+                    &cx,
+                    &format!(
+                        "CREATE TRIGGER disturb_joined_upsert AFTER UPDATE ON {students}
+                         WHEN NEW.grade = 'bad' BEGIN {mutation}; END"
+                    ),
+                    &[],
+                )
+                .await,
+            );
+            let mut upsert = Student {
+                person: Person {
+                    id: Some(999),
+                    name: "valid".into(),
+                },
+                id: Some(999),
+                grade: "bad".into(),
+            };
+            assert!(
+                matches!(
+                    insert!(&upsert)
+                        .on_conflict_target_do_update(&["name"], &["grade"])
+                        .execute(&cx, &conn)
+                        .await,
+                    Outcome::Err(_)
+                ),
+                "{effect}"
+            );
+            let stored = unwrap_outcome(select!(Student).one(&cx, &conn).await);
+            assert_eq!(stored, valid, "{effect}");
+
+            // The same alternate target is valid when the surviving key is
+            // retained. Verification must use stored ID 8, not input ID 999.
+            upsert.grade = "B".into();
+            assert_eq!(
+                unwrap_outcome(
+                    insert!(&upsert)
+                        .on_conflict_target_do_update(&["name"], &["grade"])
+                        .execute(&cx, &conn)
+                        .await
+                ),
+                8
+            );
+            let stored = unwrap_outcome(select!(Student).one(&cx, &conn).await);
+            assert_eq!(stored.id, Some(8));
+            assert_eq!(stored.person.id, Some(8));
+            assert_eq!(stored.grade, "B");
+        }
+    });
+}
+
+#[test]
 fn joined_insert_returning_propagates_each_composite_key_component() {
     #[derive(sqlmodel::Model, Debug, Clone)]
     #[sqlmodel(table = "editions", inheritance = "joined")]
@@ -229,6 +383,50 @@ fn joined_insert_returning_propagates_each_composite_key_component() {
                 23
             );
         }
+
+        // Moving just the suffix of a composite key must not pass a partial
+        // parent/child existence check, even with a valid destination parent.
+        unwrap_outcome(
+            conn.execute(&cx, "INSERT INTO editions VALUES ('north', 24)", &[])
+                .await,
+        );
+        unwrap_outcome(
+            conn.execute(
+                &cx,
+                "CREATE TRIGGER redirect_manual AFTER INSERT ON manuals
+                 WHEN NEW.revision = 25 BEGIN
+                   UPDATE manuals SET revision = 24
+                   WHERE tenant = NEW.tenant AND revision = NEW.revision;
+                 END",
+                &[],
+            )
+            .await,
+        );
+        let redirected = Manual {
+            edition: Edition {
+                tenant: Some("north".into()),
+                revision: Some(25),
+            },
+            tenant: Some("north".into()),
+            revision: Some(25),
+        };
+        assert!(matches!(
+            insert!(&redirected).execute(&cx, &conn).await,
+            Outcome::Err(_)
+        ));
+        let rows = unwrap_outcome(
+            conn.query(
+                &cx,
+                "SELECT (SELECT COUNT(*) FROM editions),
+                        (SELECT COUNT(*) FROM manuals),
+                        (SELECT revision FROM manuals WHERE tenant = 'north')",
+                &[],
+            )
+            .await,
+        );
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 2);
+        assert_eq!(rows[0].get_as::<i64>(1).unwrap(), 1);
+        assert_eq!(rows[0].get_as::<i64>(2).unwrap(), 23);
     });
 }
 

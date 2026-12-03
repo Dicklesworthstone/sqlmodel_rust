@@ -2163,6 +2163,59 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     parent_fields: &'static [FieldInfo],
     conflict: Option<&OnConflict>,
 ) -> Outcome<(u64, Option<Vec<Value>>), sqlmodel_core::Error> {
+    let (count, key) = match write_joined_model_in_tx(
+        tx,
+        cx,
+        dialect,
+        model,
+        parent_table,
+        parent_fields,
+        conflict,
+    )
+    .await
+    {
+        Outcome::Ok(result) => result,
+        failure => return failure,
+    };
+    let Some(identity) = key.as_ref() else {
+        // DO NOTHING can skip the parent before attempting any child write.
+        return Outcome::Ok((count, key));
+    };
+
+    // Affected-row counts and INSERT RETURNING can precede AFTER triggers.
+    // Verify that both physical rows still form the same complete identity
+    // before any caller can commit, including non-returning and borrowed
+    // transaction paths. The parent write supplies the surviving key: an
+    // upsert's alternate conflict target may select a different input ID.
+    let filter = joined_identity_filter::<M>(
+        dialect,
+        identity.clone(),
+        crate::select::sti_discriminator_filter::<M>().map(Where::new),
+    );
+    let (sql, params) = match build_joined_pk_select_sql::<M>(dialect, Some(&filter), 0) {
+        Ok(statement) => statement,
+        Err(error) => return Outcome::Err(error),
+    };
+    match tx.query_one_dml(cx, &sql, &params).await {
+        Outcome::Ok(Some(_)) => Outcome::Ok((count, key)),
+        Outcome::Ok(None) => Outcome::Err(sqlmodel_core::Error::Custom(
+            "joined insert or upsert did not preserve the complete parent and child identity; a trigger may have changed or removed a row".into(),
+        )),
+        Outcome::Err(error) => Outcome::Err(error),
+        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+        Outcome::Panicked(info) => Outcome::Panicked(info),
+    }
+}
+
+async fn write_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
+    tx: &Tx,
+    cx: &Cx,
+    dialect: Dialect,
+    model: &M,
+    parent_table: &'static str,
+    parent_fields: &'static [FieldInfo],
+    conflict: Option<&OnConflict>,
+) -> Outcome<(u64, Option<Vec<Value>>), sqlmodel_core::Error> {
     if let Some(conflict) = conflict {
         return upsert_joined_model_in_tx(
             tx,

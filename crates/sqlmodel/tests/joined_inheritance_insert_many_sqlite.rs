@@ -103,6 +103,112 @@ fn joined_bulk_upsert_uses_surviving_keys_and_returns_each_input_post_image() {
 }
 
 #[test]
+fn joined_bulk_writes_roll_back_a_trigger_redirected_suffix() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for path in [
+            "owned insert",
+            "owned upsert",
+            "borrowed insert",
+            "borrowed upsert",
+        ] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            unwrap_outcome(conn.execute(&cx, "PRAGMA foreign_keys = ON", &[]).await);
+            for sql in SchemaBuilder::new()
+                .create_table::<Person>()
+                .create_table::<Student>()
+                .build()
+            {
+                unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+            }
+            let people = sqlmodel_core::quote_ident(Person::TABLE_NAME);
+            let students = sqlmodel_core::quote_ident(Student::TABLE_NAME);
+            unwrap_outcome(
+                conn.execute(
+                    &cx,
+                    &format!("INSERT INTO {people} (id, name) VALUES (7, 'unrelated')"),
+                    &[],
+                )
+                .await,
+            );
+            unwrap_outcome(
+                conn.execute(
+                    &cx,
+                    &format!(
+                        "CREATE TRIGGER redirect_batch_child AFTER INSERT ON {students}
+                         WHEN NEW.grade = 'bad' BEGIN
+                           UPDATE {students} SET id = 7 WHERE id = NEW.id;
+                         END"
+                    ),
+                    &[],
+                )
+                .await,
+            );
+            let batch = [
+                student(Some(10), "successful prefix", "A"),
+                student(None, "redirected suffix", "bad"),
+            ];
+            let builder = if path.ends_with("upsert") {
+                insert_many!(&batch).on_conflict_do_update(&["grade"])
+            } else {
+                insert_many!(&batch)
+            };
+            if path.starts_with("borrowed") {
+                let tx = unwrap_outcome(conn.begin(&cx).await);
+                assert!(
+                    matches!(
+                        builder
+                            .execute_in_transaction(&cx, &tx, conn.dialect())
+                            .await,
+                        Outcome::Err(_)
+                    ),
+                    "{path}"
+                );
+                // The executor still belongs to its caller, which must undo
+                // both the successful prefix and the trigger's redirected row.
+                let prefix = unwrap_outcome(
+                    sqlmodel_core::TransactionOps::query_one(
+                        &tx,
+                        &cx,
+                        &format!("SELECT id FROM {students} WHERE id = 10"),
+                        &[],
+                    )
+                    .await,
+                );
+                assert!(prefix.is_some(), "{path}");
+                unwrap_outcome(sqlmodel_core::TransactionOps::rollback(tx, &cx).await);
+            } else {
+                assert!(
+                    matches!(builder.execute(&cx, &conn).await, Outcome::Err(_)),
+                    "{path}"
+                );
+            }
+            let state = unwrap_outcome(
+                conn.query(
+                    &cx,
+                    &format!(
+                        "SELECT (SELECT COUNT(*) FROM {people}),
+                                (SELECT COUNT(*) FROM {students}),
+                                (SELECT name FROM {people} WHERE id = 7)"
+                    ),
+                    &[],
+                )
+                .await,
+            );
+            assert_eq!(state[0].get_as::<i64>(0).unwrap(), 1, "{path}");
+            assert_eq!(state[0].get_as::<i64>(1).unwrap(), 0, "{path}");
+            assert_eq!(state[0].get_as::<String>(2).unwrap(), "unrelated", "{path}");
+            let retained = [student(Some(20), "retry", "C")];
+            assert_eq!(
+                unwrap_outcome(insert_many!(&retained).execute(&cx, &conn).await),
+                1
+            );
+        }
+    });
+}
+
+#[test]
 fn sqlite_joined_inheritance_insert_many_inserts_base_and_child_rows() {
     let rt = RuntimeBuilder::current_thread()
         .build()
