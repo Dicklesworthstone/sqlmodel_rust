@@ -109,6 +109,10 @@ pub(crate) fn resolve_query_crate(explicit: Option<&syn::Path>) -> proc_macro2::
 /// - Row conversion (to_row, from_row)
 /// - Primary key access
 ///
+/// When no field declares `primary_key`, a stored field named `id` is the
+/// primary key, using its configured database column name. Skipped, computed,
+/// relationship and embedded parent fields do not supply an implicit key.
+///
 /// # Attributes
 ///
 /// - `#[sqlmodel(table = "name")]` - Override table name (defaults to snake_case struct name)
@@ -199,20 +203,7 @@ fn generate_model_impl(model: &ModelDef) -> proc_macro2::TokenStream {
         .iter()
         .map(|f| f.column_name.as_str())
         .collect();
-    let pk_field_names: Vec<_> = pk_fields.clone();
-
-    // If no explicit primary key, default to "id" if present
-    let pk_slice = if pk_field_names.is_empty() {
-        // Only default to "id" if an "id" field actually exists
-        let has_id_field = model.fields.iter().any(|f| f.name == "id" && !f.skip);
-        if has_id_field {
-            quote::quote! { &["id"] }
-        } else {
-            quote::quote! { &[] }
-        }
-    } else {
-        quote::quote! { &[#(#pk_field_names),*] }
-    };
+    let pk_slice = quote::quote! { &[#(#pk_fields),*] };
 
     // Generate static FieldInfo array for fields()
     let field_infos = generate_field_infos(model, &core);
@@ -931,15 +922,10 @@ fn generate_from_row(
             } else if let Some(key) = &rel.foreign_key {
                 vec![key.as_str()]
             } else {
-                let keys = model.primary_key_fields();
-                if keys.is_empty() {
-                    model.fields.iter()
-                        .find(|field| field.name == "id" && !field.skip)
-                        .map(|field| vec![field.column_name.as_str()])
-                        .unwrap_or_default()
-                } else {
-                    keys.iter().map(|field| field.column_name.as_str()).collect()
-                }
+                model.primary_key_fields()
+                    .iter()
+                    .map(|field| field.column_name.as_str())
+                    .collect()
             };
             if local_columns.is_empty() {
                 return default;
@@ -1150,26 +1136,6 @@ fn generate_primary_key_value(
 ) -> proc_macro2::TokenStream {
     let pk_fields = model.primary_key_fields();
 
-    if pk_fields.is_empty() {
-        // Try to use "id" field if it exists
-        let id_field = model.fields.iter().find(|f| f.name == "id");
-        if let Some(field) = id_field {
-            let field_name = &field.name;
-            if parse::is_option_type(&field.ty) {
-                return quote::quote! {
-                    match &self.#field_name {
-                        Some(v) => vec![#core::Value::from(v.clone())],
-                        None => vec![#core::Value::Null],
-                    }
-                };
-            }
-            return quote::quote! {
-                vec![#core::Value::from(self.#field_name.clone())]
-            };
-        }
-        return quote::quote! { vec![] };
-    }
-
     let mut value_exprs = Vec::new();
     for field in pk_fields {
         let field_name = &field.name;
@@ -1194,26 +1160,16 @@ fn generate_primary_key_value(
 
 /// Generate the is_new method body.
 fn generate_is_new(model: &ModelDef) -> proc_macro2::TokenStream {
-    let pk_fields = model.primary_key_fields();
-
-    // If there's an auto_increment primary key field that is Option<T>,
-    // check if it's None
-    for field in &pk_fields {
-        if field.auto_increment && parse::is_option_type(&field.ty) {
-            let field_name = &field.name;
-            return quote::quote! {
-                self.#field_name.is_none()
-            };
-        }
-    }
-
-    // Otherwise, try "id" field if it exists and is Option<T>
-    if let Some(id_field) = model.fields.iter().find(|f| f.name == "id")
-        && parse::is_option_type(&id_field.ty)
-    {
-        return quote::quote! {
-            self.id.is_none()
-        };
+    let optional_keys: Vec<_> = model
+        .primary_key_fields()
+        .into_iter()
+        .filter(|field| parse::is_option_type(&field.ty))
+        .map(|field| &field.name)
+        .collect();
+    if !optional_keys.is_empty() {
+        // Every component must be present; an unrelated Rust `id` field does
+        // not determine the identity of an explicitly keyed model.
+        return quote::quote! { #(self.#optional_keys.is_none())||* };
     }
 
     // Default: cannot determine, always return true
@@ -2373,6 +2329,86 @@ fn is_cx_path(ty: &syn::Type) -> bool {
 mod crate_path_tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn implicit_key_codegen_agrees_on_renamed_metadata_values_and_setters() {
+        let input: syn::DeriveInput = parse_quote! {
+            #[sqlmodel(crate = "custom_facade")]
+            struct RenamedIdentity {
+                #[sqlmodel(column = "public_id", auto_increment)]
+                id: Option<i64>,
+                #[sqlmodel(column = "id")]
+                legacy_id: i64,
+            }
+        };
+        let model = parse_model(&input).unwrap();
+        validate::validate_model(&model).unwrap();
+        let core = quote::quote!(custom_facade::__private::core);
+        let generated = generate_model_impl(&model);
+        let output = generated.to_string();
+        assert!(
+            output.contains(
+                &quote::quote! {
+                    const PRIMARY_KEY: &'static [&'static str] = &["public_id"];
+                }
+                .to_string()
+            ),
+            "{output}"
+        );
+        let fields = generate_field_infos(&model, &core).to_string();
+        assert_eq!(
+            fields
+                .matches(&quote::quote!(.primary_key(true)).to_string())
+                .count(),
+            1
+        );
+        for generated_only in [false, true] {
+            let setter = generate_set_primary_key(&model, &core, generated_only).to_string();
+            assert!(setter.contains("\"public_id\" =>"), "{setter}");
+            assert!(setter.contains("self . id ="), "{setter}");
+            assert!(!setter.contains("self . legacy_id ="), "{setter}");
+        }
+        let values = generate_primary_key_value(&model, &core).to_string();
+        assert!(values.contains("self . id"), "{values}");
+        assert!(!values.contains("self . legacy_id"), "{values}");
+        syn::parse2::<syn::File>(generated).expect("implicit-key derive is valid Rust syntax");
+    }
+
+    #[test]
+    fn primary_key_readiness_uses_only_the_complete_declared_key() {
+        let input: syn::DeriveInput = parse_quote! {
+            struct CompositeIdentity {
+                id: Option<i64>,
+                #[sqlmodel(primary_key)] tenant: Option<i64>,
+                #[sqlmodel(primary_key)] record: Option<i64>,
+            }
+        };
+        let model = parse_model(&input).unwrap();
+        assert_eq!(
+            generate_is_new(&model).to_string(),
+            quote::quote! {
+                self.tenant.is_none() || self.record.is_none()
+            }
+            .to_string()
+        );
+
+        let keyless: syn::DeriveInput = parse_quote! {
+            struct Keyless {
+                #[sqlmodel(skip)] id: Option<i64>,
+                value: i64,
+            }
+        };
+        let model = parse_model(&keyless).unwrap();
+        let core = quote::quote!(custom_facade::__private::core);
+        assert_eq!(
+            generate_primary_key_value(&model, &core).to_string(),
+            quote::quote!(vec![]).to_string()
+        );
+        assert_eq!(
+            generate_is_new(&model).to_string(),
+            quote::quote!(true).to_string()
+        );
+    }
 
     #[test]
     fn composite_relationship_codegen_preserves_keys_in_metadata_and_hydration() {

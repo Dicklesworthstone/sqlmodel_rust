@@ -462,7 +462,7 @@ pub fn parse_model(input: &DeriveInput) -> Result<ModelDef> {
     } = parse_struct_sqlmodel_attrs(&input.attrs, &name)?;
 
     // Get struct fields
-    let fields = match &input.data {
+    let mut fields = match &input.data {
         Data::Struct(data) => parse_fields(&data.fields)?,
         Data::Enum(_) => {
             return Err(Error::new_spanned(
@@ -478,12 +478,20 @@ pub fn parse_model(input: &DeriveInput) -> Result<ModelDef> {
         }
     };
 
-    // Validate: at least one field should be a primary key, or warn
-    // (we don't error because some use cases may not need a PK)
-    let has_pk = fields.iter().any(|f| f.primary_key);
-    if !has_pk {
-        // Check if there's a field named "id" we could implicitly use
-        // For now, just allow it - the generate phase will handle defaults
+    // Resolve the implicit key once so every generator agrees on its stored
+    // column, metadata, value and assignment hooks. Explicit keys always win.
+    // An `id` used only in Rust (or for a relationship/embedded parent) cannot
+    // identify a database row; models without a stored key remain keyless.
+    if !fields.iter().any(|field| field.primary_key)
+        && let Some(field) = fields.iter_mut().find(|field| {
+            field.name == "id"
+                && !field.skip
+                && !field.computed
+                && !field.parent
+                && field.relationship.is_none()
+        })
+    {
+        field.primary_key = true;
     }
 
     let model = ModelDef {
@@ -2157,6 +2165,90 @@ mod tests {
         assert_eq!(derive_table_name("Person"), "people");
         assert_eq!(derive_table_name("Category"), "categories");
         assert_eq!(derive_table_name("User"), "users");
+    }
+
+    #[test]
+    fn implicit_primary_key_uses_the_stored_rust_id_field() {
+        let input: DeriveInput = parse_quote! {
+            struct RenamedIdentity {
+                #[sqlmodel(column = "public_id")]
+                id: i64,
+                #[sqlmodel(column = "id")]
+                legacy_id: i64,
+                name: String,
+            }
+        };
+        let model = parse_model(&input).unwrap();
+        let keys = model.primary_key_fields();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].name, "id");
+        assert_eq!(keys[0].column_name, "public_id");
+        assert!(!model.fields[1].primary_key);
+    }
+
+    #[test]
+    fn explicit_composite_primary_keys_take_precedence_over_id() {
+        let input: DeriveInput = parse_quote! {
+            struct CompositeIdentity {
+                id: Option<i64>,
+                #[sqlmodel(primary_key, column = "tenant_key")]
+                tenant: Option<i64>,
+                #[sqlmodel(primary_key, column = "record_key")]
+                record: Option<i64>,
+            }
+        };
+        let model = parse_model(&input).unwrap();
+        assert_eq!(
+            model
+                .primary_key_fields()
+                .iter()
+                .map(|field| field.column_name.as_str())
+                .collect::<Vec<_>>(),
+            ["tenant_key", "record_key"]
+        );
+        assert!(!model.fields[0].primary_key);
+    }
+
+    #[test]
+    fn nonstored_id_fields_do_not_create_an_implicit_primary_key() {
+        let inputs: [DeriveInput; 5] = [
+            parse_quote! {
+                struct SkippedId {
+                    #[sqlmodel(skip)] id: String,
+                    value: i64,
+                }
+            },
+            parse_quote! {
+                struct ComputedId {
+                    #[sqlmodel(computed)] id: String,
+                    value: i64,
+                }
+            },
+            parse_quote! {
+                struct HybridId {
+                    #[sqlmodel(hybrid, sql = "value + 1")] id: i64,
+                    value: i64,
+                }
+            },
+            parse_quote! {
+                struct RelationshipId {
+                    #[sqlmodel(relationship(model = "User", foreign_key = "value"))]
+                    id: Lazy<User>,
+                    value: i64,
+                }
+            },
+            parse_quote! {
+                #[sqlmodel(table, inherits = "Parent")]
+                struct EmbeddedId {
+                    #[sqlmodel(parent)] id: Parent,
+                    value: i64,
+                }
+            },
+        ];
+        for input in inputs {
+            let model = parse_model(&input).unwrap();
+            assert!(model.primary_key_fields().is_empty(), "{}", model.name);
+        }
     }
 
     #[test]

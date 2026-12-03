@@ -25,6 +25,225 @@ struct User {
 }
 
 #[test]
+fn inferred_primary_keys_keep_metadata_and_key_hooks_consistent() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    struct GeneratedIdentity {
+        #[sqlmodel(column = "record_id", auto_increment)]
+        id: Option<i64>,
+        name: String,
+    }
+
+    let mut generated = GeneratedIdentity {
+        id: None,
+        name: "kept".into(),
+    };
+    assert_eq!(GeneratedIdentity::PRIMARY_KEY, ["record_id"]);
+    assert!(GeneratedIdentity::fields()[0].primary_key);
+    assert!(generated.is_new());
+    generated
+        .set_generated_primary_key("record_id", Value::BigInt(42))
+        .unwrap();
+    assert_eq!(generated.primary_key_value(), [Value::BigInt(42)]);
+    assert!(!generated.is_new());
+    assert_eq!(generated.name, "kept");
+
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    struct CompositeIdentity {
+        id: Option<i64>,
+        #[sqlmodel(primary_key, column = "tenant_key")]
+        tenant: Option<i64>,
+        #[sqlmodel(primary_key, column = "record_key")]
+        record: Option<i64>,
+    }
+
+    let mut composite = CompositeIdentity {
+        id: None,
+        tenant: Some(7),
+        record: Some(8),
+    };
+    assert_eq!(CompositeIdentity::PRIMARY_KEY, ["tenant_key", "record_key"]);
+    assert_eq!(
+        composite.primary_key_value(),
+        [Value::BigInt(7), Value::BigInt(8)]
+    );
+    assert!(!composite.is_new());
+    composite.record = None;
+    assert!(composite.is_new());
+    composite
+        .set_primary_key("record_key", Value::BigInt(9))
+        .unwrap();
+    assert!(!composite.is_new());
+    assert!(composite.set_primary_key("id", Value::BigInt(10)).is_err());
+    assert_eq!(composite.id, None);
+
+    // A skipped Rust identifier need not implement conversion to a SQL Value.
+    #[derive(Debug, Clone, Default)]
+    struct LocalIdentity;
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    struct KeylessSkipped {
+        #[sqlmodel(skip)]
+        id: LocalIdentity,
+        value: i64,
+    }
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    struct KeylessComputed {
+        #[sqlmodel(computed)]
+        id: String,
+        value: i64,
+    }
+
+    let mut skipped = KeylessSkipped {
+        id: LocalIdentity,
+        value: 1,
+    };
+    let mut computed = KeylessComputed {
+        id: "display only".into(),
+        value: 2,
+    };
+    assert!(KeylessSkipped::PRIMARY_KEY.is_empty());
+    assert!(KeylessComputed::PRIMARY_KEY.is_empty());
+    assert!(skipped.primary_key_value().is_empty());
+    assert!(computed.primary_key_value().is_empty());
+    assert!(skipped.set_primary_key("id", Value::BigInt(3)).is_err());
+    assert!(
+        computed
+            .set_primary_key("id", Value::from("changed"))
+            .is_err()
+    );
+    assert!(matches!(skipped.id, LocalIdentity));
+    assert_eq!(computed.id, "display only");
+}
+
+#[test]
+fn renamed_implicit_primary_key_targets_the_requested_row() {
+    #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+    #[sqlmodel(table = "renamed_identities")]
+    struct RenamedIdentity {
+        #[sqlmodel(column = "public_id")]
+        id: i64,
+        #[sqlmodel(column = "id")]
+        legacy_id: i64,
+        name: String,
+    }
+
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for statement in SchemaBuilder::new()
+            .create_table::<RenamedIdentity>()
+            .build()
+        {
+            unwrap_outcome(conn.execute(&cx, &statement, &[]).await).unwrap();
+        }
+        let columns = unwrap_outcome(
+            conn.query(&cx, "PRAGMA table_info(renamed_identities)", &[])
+                .await,
+        )
+        .unwrap();
+        let keys: Vec<String> = columns
+            .iter()
+            .filter(|row| row.get_named::<i64>("pk").unwrap() != 0)
+            .map(|row| row.get_named("name").unwrap())
+            .collect();
+        assert_eq!(keys, ["public_id"]);
+
+        // The unrelated physical `id` values deliberately point at the other
+        // row's public key. Using the Rust field name would mutate that row.
+        let mut first = RenamedIdentity {
+            id: 1,
+            legacy_id: 2,
+            name: "first".into(),
+        };
+        let second = RenamedIdentity {
+            id: 2,
+            legacy_id: 1,
+            name: "second".into(),
+        };
+        let models = [first.clone(), second.clone()];
+        unwrap_outcome(insert_many!(&models).execute(&cx, &conn).await).unwrap();
+        first.name = "updated".into();
+        assert_eq!(
+            unwrap_outcome(
+                update!(&first)
+                    .set_only(&["name"])
+                    .execute(&cx, &conn)
+                    .await
+            )
+            .unwrap(),
+            1
+        );
+        let loaded = unwrap_outcome(
+            select!(RenamedIdentity)
+                .order_by(Expr::col("public_id").asc())
+                .all(&cx, &conn)
+                .await,
+        )
+        .unwrap();
+        assert_eq!(loaded, [first.clone(), second.clone()]);
+
+        assert_eq!(
+            unwrap_outcome(
+                sqlmodel_query::DeleteBuilder::from_model(&first)
+                    .execute(&cx, &conn)
+                    .await
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            unwrap_outcome(select!(RenamedIdentity).one(&cx, &conn).await).unwrap(),
+            second
+        );
+
+        first
+            .set_primary_key("public_id", Value::BigInt(3))
+            .unwrap();
+        assert_eq!(first.legacy_id, 2);
+        let inserted = unwrap_outcome(insert!(&first).execute_returning(&cx, &conn).await)
+            .unwrap()
+            .unwrap();
+        assert_eq!(RenamedIdentity::from_row(&inserted).unwrap(), first);
+    });
+}
+
+#[test]
+fn implicit_primary_key_normalizes_database_alias_during_merge() {
+    #[derive(sqlmodel::Model, Debug, Clone, serde::Serialize, serde::Deserialize)]
+    #[sqlmodel(table = "implicit_aliases")]
+    struct ImplicitAlias {
+        id: String,
+        name: String,
+        #[sqlmodel(skip)]
+        local_note: String,
+    }
+
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        unwrap_outcome(conn.execute(&cx,
+            "CREATE TABLE implicit_aliases (id TEXT COLLATE NOCASE PRIMARY KEY NOT NULL, name TEXT NOT NULL)",
+            &[]).await).unwrap();
+        unwrap_outcome(conn.execute(&cx,
+            "INSERT INTO implicit_aliases VALUES ('StoredKey', 'before')", &[]).await).unwrap();
+
+        let mut session = sqlmodel::Session::new(conn);
+        let merged = unwrap_outcome(session.merge(&cx, ImplicitAlias {
+            id: "storedkey".into(),
+            name: "merged".into(),
+            local_note: "keep this application state".into(),
+        }, true).await).unwrap();
+        assert_eq!(merged.id, "StoredKey");
+        assert_eq!(merged.local_note, "keep this application state");
+        unwrap_outcome(session.commit(&cx).await).unwrap();
+        let conn = session.into_connection();
+        let stored = unwrap_outcome(select!(ImplicitAlias).one(&cx, &conn).await).unwrap();
+        assert_eq!((stored.id.as_str(), stored.name.as_str()), ("StoredKey", "merged"));
+    });
+}
+
+#[test]
 fn sqlite_select_one_enforces_exactly_one_row() {
     let rt = RuntimeBuilder::current_thread()
         .build()
