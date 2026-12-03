@@ -4789,6 +4789,13 @@ impl<C: Connection> Session<C> {
                 // only after its database-assigned parent key has reached the model.
                 loop {
                     let writing_parent = parent.is_some();
+                    let insert_kind = if !joined {
+                        "Session"
+                    } else if writing_parent {
+                        "joined parent"
+                    } else {
+                        "joined child"
+                    };
                     let mut insert = match parent
                         .take()
                         .map_or_else(|| tracked.insert_statement(dialect), Ok)
@@ -4812,9 +4819,9 @@ impl<C: Connection> Session<C> {
                                     .into(),
                             ));
                         };
-                        let id = if joined && dialect != sqlmodel_core::Dialect::Mysql {
+                        let id = if dialect != sqlmodel_core::Dialect::Mysql {
                             // An ignored SQLite INSERT can leave last_insert_rowid
-                            // pointing at an unrelated parent. RETURNING proves
+                            // pointing at an unrelated row. RETURNING proves
                             // that this statement actually supplied the key.
                             if dialect == sqlmodel_core::Dialect::Sqlite {
                                 insert.sql.push_str(" RETURNING ");
@@ -4830,10 +4837,9 @@ impl<C: Connection> Session<C> {
                             };
                             self.inserted_in_transaction.insert(*key);
                             if rows.len() != 1 {
-                                return Outcome::Err(Error::Custom(
-                                    "joined parent INSERT must return exactly one generated key"
-                                        .into(),
-                                ));
+                                return Outcome::Err(Error::Custom(format!(
+                                    "{insert_kind} INSERT must return exactly one generated key"
+                                )));
                             }
                             match rows[0].get_as::<i64>(0) {
                                 Ok(id) => id,
@@ -4850,12 +4856,12 @@ impl<C: Connection> Session<C> {
                                     // MySQL's driver uses the current INSERT's OK
                                     // packet, not a stale SQL LAST_INSERT_ID()
                                     // register. Zero still does not identify a
-                                    // generated parent and must never attach an
-                                    // unrelated child to an existing zero key.
-                                    if joined && id == 0 {
-                                        return Outcome::Err(Error::Custom(
-                                            "joined parent INSERT returned no generated key".into(),
-                                        ));
+                                    // generated row and must never attach the
+                                    // pending model to an existing zero key.
+                                    if id == 0 {
+                                        return Outcome::Err(Error::Custom(format!(
+                                            "{insert_kind} INSERT returned no generated key"
+                                        )));
                                     }
                                     id
                                 }
@@ -4873,10 +4879,9 @@ impl<C: Connection> Session<C> {
                         {
                             Outcome::Ok(count) => {
                                 self.inserted_in_transaction.insert(*key);
-                                if joined && count != 1 {
-                                    let table = if writing_parent { "parent" } else { "child" };
+                                if count != 1 {
                                     return Outcome::Err(Error::Custom(format!(
-                                        "joined {table} INSERT expected one row, affected {count}"
+                                        "{insert_kind} INSERT expected one row, affected {count}"
                                     )));
                                 }
                                 None
@@ -9738,13 +9743,13 @@ mod tests {
                 } else {
                     let outcome = rt.block_on(session.flush(&cx));
                     assert!(
-                        match (failure, outcome) {
+                        matches!(
+                            (failure, outcome),
                             ("success", Outcome::Ok(()))
-                            | ("error" | "missing" | "ambiguous", Outcome::Err(_))
-                            | ("cancelled", Outcome::Cancelled(_))
-                            | ("panicked", Outcome::Panicked(_)) => true,
-                            _ => false,
-                        },
+                                | ("error" | "missing" | "ambiguous", Outcome::Err(_))
+                                | ("cancelled", Outcome::Cancelled(_))
+                                | ("panicked", Outcome::Panicked(_))
+                        ),
                         "{dialect:?}: {failure}"
                     );
                 }
@@ -9798,7 +9803,79 @@ mod tests {
     }
 
     #[test]
-    fn joined_generated_parent_requires_a_current_complete_acknowledgement() {
+    fn generated_inserts_require_a_current_complete_acknowledgement() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for joined in [false, true] {
+            for dialect in [
+                sqlmodel_core::Dialect::Postgres,
+                sqlmodel_core::Dialect::Sqlite,
+                sqlmodel_core::Dialect::Mysql,
+            ] {
+                let cases: &[&str] = if dialect == sqlmodel_core::Dialect::Mysql {
+                    &["zero"]
+                } else {
+                    &["empty", "duplicate", "null", "text", "overflow"]
+                };
+                for case in cases {
+                    let state = Arc::new(Mutex::new(MockState::default()));
+                    let mut session = Session::new(MockConnection {
+                        state: Arc::clone(&state),
+                        dialect,
+                    });
+                    let token = if joined {
+                        session.add(&GeneratedJoinedTeam {
+                            parent: GeneratedTeam::new("parent"),
+                            id: None,
+                            detail: "detail".into(),
+                        })
+                    } else {
+                        session.add(&GeneratedTeam::new("plain"))
+                    };
+                    {
+                        let mut guard = state.lock().unwrap();
+                        if *case == "zero" {
+                            guard.insert_outcomes.push_back(Outcome::Ok(0));
+                        } else {
+                            let row = |value| Row::new(vec!["id".into()], vec![value]);
+                            guard.query_outcomes.push_back(Outcome::Ok(match *case {
+                                "empty" => Vec::new(),
+                                "duplicate" => vec![row(7_i64.into()), row(8_i64.into())],
+                                "null" => vec![row(Value::Null)],
+                                "text" => vec![row("not an integer key".into())],
+                                _ => vec![row(i64::MAX.into())],
+                            }));
+                        }
+                    }
+                    assert!(
+                        matches!(rt.block_on(session.flush(&cx)), Outcome::Err(_)),
+                        "{dialect:?}: {case}, joined={joined}"
+                    );
+                    assert_eq!(
+                        state.lock().unwrap().execute_calls,
+                        1,
+                        "only BEGIN executes when no generated key is acknowledged"
+                    );
+                    assert_eq!(session.pending_new_count(), 1);
+                    assert!(session.rollback_required);
+                    let assigned_id = if joined {
+                        session.tracked::<GeneratedJoinedTeam>(&token).unwrap().id
+                    } else {
+                        session.tracked::<GeneratedTeam>(&token).unwrap().id
+                    };
+                    assert_eq!(assigned_id, None);
+                    assert_eq!(session.identity_map[&token].state, ObjectState::New);
+                    assert!(session.inserted_in_transaction.contains(&token));
+                    assert_retry_recovery_error(&rt.block_on(session.commit(&cx)));
+                    unwrap_outcome(rt.block_on(session.rollback(&cx)));
+                    assert_eq!(session.tracked_count(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_insert_requires_one_affected_row_before_publishing_identity() {
         let rt = RuntimeBuilder::current_thread().build().unwrap();
         let cx = Cx::for_testing();
         for dialect in [
@@ -9806,57 +9883,37 @@ mod tests {
             sqlmodel_core::Dialect::Sqlite,
             sqlmodel_core::Dialect::Mysql,
         ] {
-            let cases: &[&str] = if dialect == sqlmodel_core::Dialect::Mysql {
-                &["zero"]
-            } else {
-                &["empty", "duplicate", "null", "text", "overflow"]
-            };
-            for case in cases {
+            for affected in [0, 2] {
                 let state = Arc::new(Mutex::new(MockState::default()));
                 let mut session = Session::new(MockConnection {
                     state: Arc::clone(&state),
                     dialect,
                 });
-                let token = session.add(&GeneratedJoinedTeam {
-                    parent: GeneratedTeam::new("parent"),
-                    id: None,
-                    detail: "detail".into(),
-                });
-                {
-                    let mut guard = state.lock().unwrap();
-                    if *case == "zero" {
-                        guard.insert_outcomes.push_back(Outcome::Ok(0));
-                    } else {
-                        let row = |value| Row::new(vec!["id".into()], vec![value]);
-                        guard.query_outcomes.push_back(Outcome::Ok(match *case {
-                            "empty" => Vec::new(),
-                            "duplicate" => vec![row(7_i64.into()), row(8_i64.into())],
-                            "null" => vec![row(Value::Null)],
-                            "text" => vec![row("not an integer key".into())],
-                            _ => vec![row(i64::MAX.into())],
-                        }));
-                    }
-                }
+                let mut model = GeneratedTeam::new("explicit");
+                model.id = Some(7);
+                let token = session.add(&model);
+                unwrap_outcome(rt.block_on(session.begin(&cx)));
+                state
+                    .lock()
+                    .unwrap()
+                    .execute_outcomes
+                    .push_back(Outcome::Ok(affected));
                 assert!(
                     matches!(rt.block_on(session.flush(&cx)), Outcome::Err(_)),
-                    "{dialect:?}: {case}"
-                );
-                assert_eq!(
-                    state.lock().unwrap().execute_calls,
-                    1,
-                    "do not INSERT a child without its acknowledged parent key"
+                    "{dialect:?}: affected={affected}"
                 );
                 assert_eq!(session.pending_new_count(), 1);
-                assert!(session.rollback_required);
-                assert_eq!(
-                    session.tracked::<GeneratedJoinedTeam>(&token).unwrap().id,
-                    None
-                );
                 assert_eq!(session.identity_map[&token].state, ObjectState::New);
-                assert!(session.inserted_in_transaction.contains(&token));
+                assert!(session.identity_map[&token].original_state.is_none());
+                assert_eq!(
+                    state.lock().unwrap().query_calls,
+                    0,
+                    "plain explicit INSERT needs only its affected-row acknowledgement"
+                );
+                assert_retry_recovery_error(&rt.block_on(session.flush(&cx)));
                 assert_retry_recovery_error(&rt.block_on(session.commit(&cx)));
                 unwrap_outcome(rt.block_on(session.rollback(&cx)));
-                assert!(session.tracked::<GeneratedJoinedTeam>(&token).is_none());
+                assert!(session.tracked::<GeneratedTeam>(&token).is_none());
             }
         }
     }
@@ -10030,6 +10087,7 @@ mod tests {
         inserted: Vec<(String, Vec<Value>)>,
         insert_outcomes: std::collections::VecDeque<Outcome<i64, Error>>,
         stall_insert_at: Option<usize>,
+        returning_insert_calls: usize,
         query_outcome: Option<Outcome<Vec<Row>, Error>>,
         query_outcomes: std::collections::VecDeque<Outcome<Vec<Row>, Error>>,
         stall_query: bool,
@@ -10084,11 +10142,21 @@ mod tests {
             let state = Arc::clone(&self.state);
             let sql = sql.to_string();
             async move {
-                {
+                let returning_id = {
                     let mut guard = state.lock().expect("lock poisoned");
                     guard.query_calls += 1;
                     guard.last_sql = Some(sql.clone());
                     guard.queried.push((sql.clone(), params.clone()));
+                    let returning_id =
+                        if sql.starts_with("INSERT INTO ") && sql.contains(" RETURNING ") {
+                            guard.returning_insert_calls += 1;
+                            Some(
+                                i64::try_from(guard.returning_insert_calls)
+                                    .expect("mock insert count fits i64"),
+                            )
+                        } else {
+                            None
+                        };
                     if let Some(outcome) = guard
                         .query_outcome
                         .take()
@@ -10096,10 +10164,14 @@ mod tests {
                     {
                         return outcome;
                     }
-                }
+                    returning_id
+                };
                 let stall = state.lock().expect("lock poisoned").stall_query;
                 if stall {
                     std::future::pending::<()>().await;
+                }
+                if let Some(id) = returning_id {
+                    return Outcome::Ok(vec![Row::new(vec!["id".into()], vec![id.into()])]);
                 }
 
                 let mut rows = Vec::new();
@@ -10170,9 +10242,10 @@ mod tests {
             let sql = sql.to_string();
             let params = params.to_vec();
             async move {
-                // Unscripted UPDATEs represent a successful write to one row.
+                // Unscripted INSERTs/UPDATEs represent a successful write to one row.
                 // Explicit outcomes exercise zero-row and failed writes.
-                let default_affected = u64::from(sql.starts_with("UPDATE "));
+                let default_affected =
+                    u64::from(sql.starts_with("UPDATE ") || sql.starts_with("INSERT "));
                 let stall = {
                     let mut guard = state.lock().expect("lock poisoned");
                     guard.execute_calls += 1;
@@ -10692,13 +10765,13 @@ mod tests {
             } else {
                 let result = rt.block_on(session.flush(&cx));
                 assert!(
-                    match (failure, result) {
+                    matches!(
+                        (failure, result),
                         ("success", Outcome::Ok(()))
-                        | ("error" | "ambiguous", Outcome::Err(_))
-                        | ("cancelled", Outcome::Cancelled(_))
-                        | ("panicked", Outcome::Panicked(_)) => true,
-                        _ => false,
-                    },
+                            | ("error" | "ambiguous", Outcome::Err(_))
+                            | ("cancelled", Outcome::Cancelled(_))
+                            | ("panicked", Outcome::Panicked(_))
+                    ),
                     "{failure}"
                 );
             }
@@ -11153,7 +11226,7 @@ mod tests {
             ),
             (
                 sqlmodel_core::Dialect::Sqlite,
-                "INSERT INTO \"generated_teams\" (\"name\") VALUES (?1)",
+                "INSERT INTO \"generated_teams\" (\"name\") VALUES (?1) RETURNING \"id\"",
             ),
             (
                 sqlmodel_core::Dialect::Mysql,
@@ -11185,7 +11258,15 @@ mod tests {
                 assert_eq!(session.tracked_count(), 2);
                 let cached = unwrap_outcome(session.get::<GeneratedTeam>(&cx, 1_i64).await);
                 assert_eq!(cached, Some(saved.clone()));
-                assert_eq!(state.lock().unwrap().query_calls, 0);
+                assert_eq!(
+                    state.lock().unwrap().query_calls,
+                    if dialect == sqlmodel_core::Dialect::Mysql {
+                        0
+                    } else {
+                        2
+                    },
+                    "cached get does not add a query after RETURNING"
+                );
 
                 let mut edited = saved.clone();
                 edited.name = "Changed".to_string();
@@ -11205,8 +11286,17 @@ mod tests {
             });
 
             let guard = state.lock().unwrap();
-            assert_eq!(guard.inserted.len(), 2);
-            for (sql, params) in &guard.inserted {
+            let inserts: Vec<_> = if dialect == sqlmodel_core::Dialect::Mysql {
+                guard.inserted.iter().collect()
+            } else {
+                guard
+                    .queried
+                    .iter()
+                    .filter(|(sql, _)| sql.starts_with("INSERT INTO "))
+                    .collect()
+            };
+            assert_eq!(inserts.len(), 2);
+            for (sql, params) in inserts {
                 assert_eq!(sql, expected_sql);
                 assert_eq!(params, &[Value::Text("Original".to_string())]);
             }
@@ -11255,6 +11345,7 @@ mod tests {
                 let guard = state.lock().unwrap();
                 assert_eq!(guard.execute_calls, 0);
                 assert_eq!(guard.insert_calls, 0);
+                assert_eq!(guard.query_calls, 0);
             }
             unwrap_outcome(session.begin(&cx).await);
             unwrap_outcome(session.flush(&cx).await);
@@ -11792,8 +11883,8 @@ mod tests {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
         let state = Arc::new(Mutex::new(MockState {
-            insert_outcomes: [
-                Outcome::Ok(1),
+            query_outcomes: [
+                Outcome::Ok(vec![Row::new(vec!["id".into()], vec![1_i64.into()])]),
                 Outcome::Err(Error::Custom("second INSERT failed".to_string())),
             ]
             .into(),
@@ -11816,7 +11907,7 @@ mod tests {
                 Outcome::Err(Error::Transaction(error))
                     if error.kind == TransactionErrorKind::RollbackRequired
             ));
-            assert_eq!(state.lock().unwrap().insert_calls, 2);
+            assert_eq!(state.lock().unwrap().query_calls, 2);
             unwrap_outcome(session.rollback(&cx).await);
             assert!(session.tracked::<GeneratedTeam>(&first).is_none());
             assert!(session.tracked::<GeneratedTeam>(&second).is_none());
@@ -11829,7 +11920,10 @@ mod tests {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
         let state = Arc::new(Mutex::new(MockState {
-            insert_outcomes: [Outcome::Ok(i64::from(i32::MAX) + 1)].into(),
+            query_outcome: Some(Outcome::Ok(vec![Row::new(
+                vec!["id".into()],
+                vec![(i64::from(i32::MAX) + 1).into()],
+            )])),
             ..MockState::default()
         }));
         let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
@@ -11843,7 +11937,7 @@ mod tests {
             assert_eq!(session.tracked::<GeneratedTeam>(&key), Some(original));
             assert!(session.rollback_required);
             assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
-            assert_eq!(state.lock().unwrap().insert_calls, 1);
+            assert_eq!(state.lock().unwrap().query_calls, 1);
             unwrap_outcome(session.rollback(&cx).await);
             assert!(session.tracked::<GeneratedTeam>(&key).is_none());
         });
@@ -11854,7 +11948,12 @@ mod tests {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
         let state = Arc::new(Mutex::new(MockState {
-            stall_insert_at: Some(2),
+            query_outcomes: [Outcome::Ok(vec![Row::new(
+                vec!["id".into()],
+                vec![1_i64.into()],
+            )])]
+            .into(),
+            stall_query: true,
             ..MockState::default()
         }));
         let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
@@ -11868,10 +11967,10 @@ mod tests {
         assert_eq!(session.tracked::<GeneratedTeam>(&second).unwrap().id, None);
         assert!(session.rollback_required);
         assert_eq!(session.pending_new_count(), 1);
-        state.lock().unwrap().stall_insert_at = None;
+        state.lock().unwrap().stall_query = false;
         rt.block_on(async {
             assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
-            assert_eq!(state.lock().unwrap().insert_calls, 2);
+            assert_eq!(state.lock().unwrap().query_calls, 2);
             unwrap_outcome(session.rollback(&cx).await);
         });
         assert!(session.tracked::<GeneratedTeam>(&first).is_none());
@@ -14128,8 +14227,10 @@ mod tests {
                 0,
                 "mapping preflight precedes writes"
             );
-            state.lock().unwrap().query_outcome =
-                Some(Outcome::Ok(vec![alternate_team_row(1, "alpha", 0)]));
+            state.lock().unwrap().query_outcomes.extend([
+                Outcome::Ok(vec![Row::new(vec!["id".into()], vec![1_i64.into()])]),
+                Outcome::Ok(vec![alternate_team_row(1, "alpha", 0)]),
+            ]);
             let related = Lazy::<GeneratedTeam>::from_fk_columns("ALPHA", &["name"]);
             assert!(unwrap_outcome(session.load_lazy(&related, &cx).await));
             assert_eq!(related.get().unwrap().id, Some(1));
@@ -14143,8 +14244,8 @@ mod tests {
                 session.tracked::<GeneratedTeam>(&token).unwrap().id,
                 Some(1)
             );
-            assert_eq!(state.lock().unwrap().insert_calls, 1);
-            assert_eq!(state.lock().unwrap().query_calls, 1);
+            assert_eq!(state.lock().unwrap().returning_insert_calls, 1);
+            assert_eq!(state.lock().unwrap().query_calls, 2);
             unwrap_outcome(session.rollback(&cx).await);
         });
     }

@@ -309,6 +309,131 @@ fn ok<T>(outcome: Outcome<T, Error>) -> T {
     }
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[sqlmodel(table = "acknowledged_inserts")]
+struct AcknowledgedInsert {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    label: String,
+}
+
+#[test]
+fn plain_session_insert_requires_a_row_before_publishing_explicit_or_generated_identity() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for generated in [false, true] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE acknowledged_inserts (id INTEGER PRIMARY KEY, label TEXT NOT NULL)",
+                "INSERT INTO acknowledged_inserts VALUES (7,'unrelated')",
+                "CREATE TRIGGER ignore_plain_insert BEFORE INSERT ON acknowledged_inserts WHEN NEW.label = 'ignored' BEGIN SELECT RAISE(IGNORE); END",
+            ] {
+                ok(conn.execute(&cx, sql, &[]).await);
+            }
+            let rejected = AcknowledgedInsert {
+                id: if generated { None } else { Some(9) },
+                label: "ignored".into(),
+            };
+            let mut session = Session::new(conn);
+            let token = session.add(&rejected);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)), "generated={generated}");
+            assert_eq!(session.pending_new_count(), 1);
+            // The generated path must not adopt SQLite's stale rowid 7; the
+            // explicit path must not publish a persistent row that never existed.
+            assert_eq!(session.tracked::<AcknowledgedInsert>(&token), Some(rejected.clone()));
+            for retry in [session.flush(&cx).await, session.commit(&cx).await] {
+                assert!(matches!(retry, Outcome::Err(Error::Transaction(error))
+                    if error.kind == sqlmodel_core::error::TransactionErrorKind::RollbackRequired));
+            }
+            ok(session.rollback(&cx).await);
+            assert_eq!(session.pending_new_count(), 0);
+            assert!(session.tracked::<AcknowledgedInsert>(&token).is_none());
+            let rows = ok(session.connection().query(&cx,
+                "SELECT id,label FROM acknowledged_inserts", &[],
+            ).await);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 7);
+            assert_eq!(rows[0].get_named::<String>("label").unwrap(), "unrelated");
+
+            ok(session.connection().execute(&cx, "DROP TRIGGER ignore_plain_insert", &[]).await);
+            let retried_token = session.add(&rejected);
+            ok(session.commit(&cx).await);
+            let retried = session.tracked::<AcknowledgedInsert>(&retried_token).unwrap();
+            let id = retried.id.expect("acknowledged stored identity");
+            assert_ne!(id, 7);
+            assert_eq!(ok(session.get::<AcknowledgedInsert>(&cx, id).await), Some(retried));
+            assert_eq!(ok(session.get::<AcknowledgedInsert>(&cx, 7_i64).await).unwrap().label, "unrelated");
+            assert_eq!(rejected.id, if generated { None } else { Some(9) });
+        }
+    });
+}
+
+#[test]
+fn plain_session_insert_preserves_failed_suffix_and_rolls_back_its_generated_prefix() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for generated in [false, true] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE acknowledged_inserts (id INTEGER PRIMARY KEY, label TEXT NOT NULL)",
+                "INSERT INTO acknowledged_inserts VALUES (7,'unrelated')",
+                "CREATE TRIGGER ignore_plain_insert BEFORE INSERT ON acknowledged_inserts WHEN NEW.label = 'ignored' BEGIN SELECT RAISE(IGNORE); END",
+            ] {
+                ok(conn.execute(&cx, sql, &[]).await);
+            }
+            let prefix = AcknowledgedInsert { id: None, label: "prefix".into() };
+            let suffix = AcknowledgedInsert {
+                id: if generated { None } else { Some(9) },
+                label: "ignored".into(),
+            };
+            let mut session = Session::new(conn);
+            let prefix_token = session.add(&prefix);
+            let suffix_token = session.add(&suffix);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)), "generated={generated}");
+            assert_eq!(session.pending_new_count(), 1);
+            let acknowledged_prefix = session.tracked::<AcknowledgedInsert>(&prefix_token).unwrap();
+            assert!(acknowledged_prefix.id.is_some());
+            assert_ne!(acknowledged_prefix.id, Some(7));
+            assert_eq!(acknowledged_prefix.label, "prefix");
+            // A suppressed generated suffix otherwise inherits the prefix's
+            // last rowid and mutates its token before detecting the collision.
+            assert_eq!(session.tracked::<AcknowledgedInsert>(&suffix_token), Some(suffix.clone()));
+            let rows = ok(session.connection().query(&cx,
+                "SELECT label FROM acknowledged_inserts ORDER BY id", &[],
+            ).await);
+            assert_eq!(rows.iter().map(|row| row.get_as::<String>(0).unwrap()).collect::<Vec<_>>(), ["unrelated", "prefix"]);
+            for retry in [session.flush(&cx).await, session.commit(&cx).await] {
+                assert!(matches!(retry, Outcome::Err(Error::Transaction(error))
+                    if error.kind == sqlmodel_core::error::TransactionErrorKind::RollbackRequired));
+            }
+            ok(session.rollback(&cx).await);
+            assert_eq!(session.pending_new_count(), 0);
+            assert!(session.tracked::<AcknowledgedInsert>(&prefix_token).is_none());
+            assert!(session.tracked::<AcknowledgedInsert>(&suffix_token).is_none());
+            let rows = ok(session.connection().query(&cx,
+                "SELECT label FROM acknowledged_inserts", &[],
+            ).await);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_as::<String>(0).unwrap(), "unrelated");
+
+            ok(session.connection().execute(&cx, "DROP TRIGGER ignore_plain_insert", &[]).await);
+            let prefix_retry = session.add(&prefix);
+            let suffix_retry = session.add(&suffix);
+            ok(session.commit(&cx).await);
+            let prefix = session.tracked::<AcknowledgedInsert>(&prefix_retry).unwrap();
+            let suffix = session.tracked::<AcknowledgedInsert>(&suffix_retry).unwrap();
+            assert!(prefix.id.is_some() && suffix.id.is_some());
+            assert_ne!(prefix.id, suffix.id);
+            let rows = ok(session.connection().query(&cx,
+                "SELECT label FROM acknowledged_inserts ORDER BY id", &[],
+            ).await);
+            assert_eq!(rows.iter().map(|row| row.get_as::<String>(0).unwrap()).collect::<Vec<_>>(), ["unrelated", "prefix", "ignored"]);
+        }
+    });
+}
+
 #[test]
 fn collated_composite_collections_keep_native_membership_pending_state_and_rollback() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
