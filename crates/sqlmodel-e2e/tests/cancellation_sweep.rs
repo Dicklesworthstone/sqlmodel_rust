@@ -1298,6 +1298,22 @@ fn cancellation_sweep_session_ops_on_c_sqlite_memory() {
         })
         .await;
 
+        // Cross the generated-key RETURNING read and the post-trigger identity
+        // check after a completed INSERT prefix. Every cancellation point must
+        // preserve rollback ownership and restore the original database rows.
+        let generated_items = items_fixture();
+        sweep_session(
+            "session generated INSERTs and surviving-identity verification",
+            &generated_items,
+            items_state,
+            async |session, cx| {
+                session.add(&Item { id: None, name: "first generated".into(), owner: None });
+                session.add(&Item { id: None, name: "second generated".into(), owner: None });
+                session.commit(cx).await
+            },
+        )
+        .await;
+
         sweep_session("session rollback", &family, family_state, async |s, cx| {
             s.add(&parent(9, "rolled back parent"));
             match s.flush(cx).await {

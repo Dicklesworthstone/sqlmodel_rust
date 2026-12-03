@@ -1675,3 +1675,161 @@ fn association_primary_key_permutations_preserve_tenant_boundaries() {
         assert_eq!(rows.iter().map(|row| row.get_named::<i64>("child_tenant").unwrap()).collect::<Vec<_>>(), [1, 2]);
     });
 }
+
+#[test]
+fn trigger_removed_generated_inserts_cannot_publish_a_missing_identity() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for (case, trigger) in [
+            ("deleted", "CREATE TRIGGER alter_insert AFTER INSERT ON acknowledged_inserts WHEN NEW.label='victim' BEGIN DELETE FROM acknowledged_inserts WHERE id=NEW.id; END"),
+            ("rekeyed", "CREATE TRIGGER alter_insert AFTER INSERT ON acknowledged_inserts WHEN NEW.label='victim' BEGIN UPDATE acknowledged_inserts SET id=id+100 WHERE id=NEW.id; END"),
+        ] {
+            let connection = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE acknowledged_inserts (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL)",
+                "INSERT INTO acknowledged_inserts VALUES (41, 'durable')",
+                trigger,
+            ] {
+                ok(connection.execute(&cx, sql, &[]).await);
+            }
+            let mut session = Session::new(connection);
+            let prefix = session.add(&AcknowledgedInsert { id: None, label: "prefix".into() });
+            ok(session.flush(&cx).await);
+            assert_eq!(session.tracked::<AcknowledgedInsert>(&prefix).unwrap().id, Some(42));
+            let victim = session.add(&AcknowledgedInsert { id: None, label: "victim".into() });
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)), "{case}");
+            assert_eq!(session.pending_new_count(), 1);
+            assert_eq!(session.tracked::<AcknowledgedInsert>(&victim).unwrap().id, Some(43));
+            assert_eq!(session.tracked::<AcknowledgedInsert>(&prefix).unwrap().label, "prefix");
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            ok(session.rollback(&cx).await);
+            assert!(session.tracked::<AcknowledgedInsert>(&prefix).is_none());
+            assert!(session.tracked::<AcknowledgedInsert>(&victim).is_none());
+            let rows = ok(session.connection().query(&cx,
+                "SELECT id, label FROM acknowledged_inserts ORDER BY id", &[],
+            ).await);
+            assert_eq!(rows.len(), 1, "rollback must remove the successful prefix and trigger effects: {case}");
+            assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 41);
+            assert_eq!(rows[0].get_named::<String>("label").unwrap(), "durable");
+        }
+    });
+}
+
+#[test]
+fn sqlite_returning_can_acknowledge_a_generated_zero_primary_key() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        ok(connection
+            .execute(
+                &cx,
+                "CREATE TABLE acknowledged_inserts (id INTEGER PRIMARY KEY, label TEXT NOT NULL)",
+                &[],
+            )
+            .await);
+        ok(connection
+            .execute(
+                &cx,
+                "INSERT INTO acknowledged_inserts VALUES (-1, 'negative seed')",
+                &[],
+            )
+            .await);
+        let mut session = Session::new(connection);
+        let token = session.add(&AcknowledgedInsert {
+            id: None,
+            label: "zero".into(),
+        });
+        ok(session.flush(&cx).await);
+        assert_eq!(
+            session.tracked::<AcknowledgedInsert>(&token).unwrap().id,
+            Some(0)
+        );
+        ok(session.commit(&cx).await);
+        let row = ok(session.get::<AcknowledgedInsert>(&cx, 0_i64).await).unwrap();
+        assert_eq!(row.label, "zero");
+    });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(
+    table = "main.insert_ack_composites",
+    inheritance = "single",
+    discriminator = "kind"
+)]
+struct InsertAckBase {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    code: String,
+    name: String,
+    kind: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(inherits = "InsertAckBase", discriminator_value = "owned")]
+struct InsertAckSubtype {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    code: String,
+    name: String,
+}
+
+#[test]
+fn explicit_insert_verification_uses_complete_native_keys_and_subtype_ownership() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for (case, trigger) in [
+            ("ignored", "CREATE TRIGGER main.alter_insert BEFORE INSERT ON insert_ack_composites WHEN NEW.name='victim' BEGIN SELECT RAISE(IGNORE); END"),
+            ("deleted", "CREATE TRIGGER main.alter_insert AFTER INSERT ON insert_ack_composites WHEN NEW.name='victim' BEGIN DELETE FROM insert_ack_composites WHERE tenant=NEW.tenant AND code=NEW.code; END"),
+            ("rekeyed", "CREATE TRIGGER main.alter_insert AFTER INSERT ON insert_ack_composites WHEN NEW.name='victim' BEGIN UPDATE insert_ack_composites SET code=code||'_moved' WHERE tenant=NEW.tenant AND code=NEW.code; END"),
+            ("reclassified", "CREATE TRIGGER main.alter_insert AFTER INSERT ON insert_ack_composites WHEN NEW.name='victim' BEGIN UPDATE insert_ack_composites SET kind='other' WHERE tenant=NEW.tenant AND code=NEW.code; END"),
+            ("native alias", "CREATE TRIGGER main.alter_insert AFTER INSERT ON insert_ack_composites WHEN NEW.name='victim' BEGIN UPDATE insert_ack_composites SET code=upper(code) WHERE tenant=NEW.tenant AND code=NEW.code; END"),
+        ] {
+            let connection = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE main.insert_ack_composites (tenant INTEGER, code TEXT COLLATE NOCASE, name TEXT, kind TEXT, PRIMARY KEY (tenant, code))",
+                "INSERT INTO main.insert_ack_composites VALUES (9, 'alpha', 'different tenant', 'owned')",
+                trigger,
+                "CREATE TEMP TABLE insert_ack_composites (tenant INTEGER, code TEXT, name TEXT, kind TEXT)",
+                "INSERT INTO temp.insert_ack_composites VALUES (7, 'alpha', 'shadow', 'owned')",
+            ] {
+                ok(connection.execute(&cx, sql, &[]).await);
+            }
+            let mut session = Session::new(connection);
+            let prefix = session.add(&InsertAckSubtype { tenant: 1, code: "prefix".into(), name: "prefix".into() });
+            ok(session.flush(&cx).await);
+            let victim = session.add(&InsertAckSubtype { tenant: 7, code: "alpha".into(), name: "victim".into() });
+            let result = session.flush(&cx).await;
+            if case == "native alias" {
+                ok(result);
+                assert_eq!(session.pending_new_count(), 0);
+                let row = ok(session.connection().query_one(&cx,
+                    "SELECT code FROM main.insert_ack_composites WHERE tenant=7", &[],
+                ).await).unwrap();
+                assert_eq!(row.get_named::<String>("code").unwrap(), "ALPHA");
+                ok(session.commit(&cx).await);
+            } else {
+                assert!(matches!(result, Outcome::Err(_)), "{case}");
+                assert_eq!(session.pending_new_count(), 1);
+                assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                    if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+                ok(session.rollback(&cx).await);
+                assert!(session.tracked::<InsertAckSubtype>(&prefix).is_none());
+                assert!(session.tracked::<InsertAckSubtype>(&victim).is_none());
+            }
+            let rows = ok(session.connection().query(&cx,
+                "SELECT tenant, code FROM main.insert_ack_composites ORDER BY tenant", &[],
+            ).await);
+            assert_eq!(rows.len(), if case == "native alias" { 3 } else { 1 }, "{case}");
+            let shadow = ok(session.connection().query_one(&cx,
+                "SELECT name FROM temp.insert_ack_composites", &[],
+            ).await).unwrap();
+            assert_eq!(shadow.get_named::<String>("name").unwrap(), "shadow");
+        }
+    });
+}

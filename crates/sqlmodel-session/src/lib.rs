@@ -3915,6 +3915,56 @@ impl<C: Connection> Session<C> {
         }
     }
 
+    /// Confirm that an ordinary INSERT left its complete typed identity in the
+    /// database. Affected counts and RETURNING values precede AFTER triggers,
+    /// which may delete, rekey, or reclassify the newly inserted row.
+    async fn verify_inserted_row(
+        connection: &C,
+        cx: &Cx,
+        tracked: &TrackedObject,
+    ) -> Outcome<(), Error> {
+        // Keyless models can be inserted, but have no identity to read back.
+        // Their INSERT still must acknowledge exactly one affected row.
+        if tracked.pk_columns.is_empty() {
+            return Outcome::Ok(());
+        }
+        if tracked.pk_columns.len() != tracked.pk_values.len()
+            || tracked
+                .pk_values
+                .iter()
+                .any(|key| matches!(key, Value::Null | Value::Default))
+        {
+            return Outcome::Err(Error::Custom(
+                "Session INSERT did not supply a complete primary key".into(),
+            ));
+        }
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome;
+        }
+        let dialect = connection.dialect();
+        let mut params = Vec::new();
+        let predicate = tracked.write_predicate(dialect, &mut params);
+        let mut sql = format!(
+            "SELECT 1 AS {} FROM {} WHERE {predicate}",
+            dialect.quote_identifier("__sqlmodel_inserted"),
+            dialect.quote_table(tracked.table_name),
+        );
+        // A current read is required on MySQL even under REPEATABLE READ.
+        // Keep the acknowledged row locked until this unit of work ends.
+        if dialect != sqlmodel_core::Dialect::Sqlite {
+            sql.push_str(" FOR UPDATE");
+        }
+        match connection.query(cx, &sql, &params).await {
+            Outcome::Ok(rows) if rows.len() == 1 => Outcome::Ok(()),
+            Outcome::Ok(rows) => Outcome::Err(Error::Custom(format!(
+                "Session INSERT in {} expected one surviving typed row, found {}",
+                tracked.table_name,
+                rows.len(),
+            ))),
+            failure => failure.map(|_| ()),
+        }
+    }
+
     /// Resolve the parent side in relationship declaration order. An alternate
     /// key can change independently of the Session's clone. Read it from the
     /// actual row in the deleting transaction, locking it until finalization.
@@ -5818,6 +5868,11 @@ impl<C: Connection> Session<C> {
                     match Self::lock_joined_row(&self.connection, cx, tracked).await {
                         Outcome::Ok(_) => {}
                         failure => return failure.map(|_| ()),
+                    }
+                } else {
+                    match Self::verify_inserted_row(&self.connection, cx, tracked).await {
+                        Outcome::Ok(()) => {}
+                        failure => return failure,
                     }
                 }
                 tracked.state = ObjectState::Persistent;
@@ -10891,7 +10946,7 @@ mod tests {
                 assert_eq!(
                     state.lock().unwrap().query_calls,
                     0,
-                    "plain explicit INSERT needs only its affected-row acknowledgement"
+                    "a rejected affected-row acknowledgement must not attempt readback"
                 );
                 assert_retry_recovery_error(&rt.block_on(session.flush(&cx)));
                 assert_retry_recovery_error(&rt.block_on(session.commit(&cx)));
@@ -11071,6 +11126,9 @@ mod tests {
         insert_outcomes: std::collections::VecDeque<Outcome<i64, Error>>,
         stall_insert_at: Option<usize>,
         returning_insert_calls: usize,
+        /// Rows acknowledged by the INSERT recording fixture. Presence probes
+        /// must match these recorded values instead of inventing a row.
+        inserted_rows: Vec<(String, Vec<(String, Value)>)>,
         query_outcome: Option<Outcome<Vec<Row>, Error>>,
         query_outcomes: std::collections::VecDeque<Outcome<Vec<Row>, Error>>,
         stall_query: bool,
@@ -11088,6 +11146,65 @@ mod tests {
         rollback_outcome: Option<Outcome<u64, Error>>,
         /// Advance the shared clock once when BEGIN is acknowledged.
         advance_on_begin: Option<(Arc<asupersync::time::VirtualClock>, asupersync::Time)>,
+    }
+
+    impl MockState {
+        fn record_insert(&mut self, sql: &str, params: &[Value], generated: Option<i64>) {
+            let table = sql.split_whitespace().nth(2).unwrap().to_string();
+            let mut values: Vec<_> = sql
+                .split_once('(')
+                .and_then(|(_, suffix)| suffix.split_once(')'))
+                .map(|(columns, _)| {
+                    columns
+                        .split(',')
+                        .zip(params)
+                        .map(|(column, value)| (column.trim().to_string(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(id) = generated {
+                let column = sql.rsplit_once(" RETURNING ").map_or_else(
+                    || {
+                        if table.starts_with('`') {
+                            "`id`"
+                        } else {
+                            "\"id\""
+                        }
+                    },
+                    |(_, column)| column,
+                );
+                values.push((column.to_string(), Value::BigInt(id)));
+            }
+            self.inserted_rows.push((table, values));
+        }
+
+        fn inserted_probe_rows(&self, sql: &str, params: &[Value]) -> Vec<Row> {
+            let (_, source) = sql.split_once(" FROM ").unwrap();
+            let (table, predicate) = source.split_once(" WHERE ").unwrap();
+            let columns: Vec<_> = predicate
+                .split(" AND ")
+                .map(|part| part.split_once(" = ").unwrap().0)
+                .collect();
+            self.inserted_rows
+                .iter()
+                .find(|(stored_table, values)| {
+                    stored_table == table
+                        && columns.len() == params.len()
+                        && columns.iter().zip(params).all(|(column, key)| {
+                            values.iter().any(|(name, value)| {
+                                name.as_str() == *column
+                                    && (value == key
+                                        || value
+                                            .as_i64()
+                                            .zip(key.as_i64())
+                                            .is_some_and(|(a, b)| a == b))
+                            })
+                        })
+                })
+                .map(|_| Row::new(vec!["__sqlmodel_inserted".into()], vec![1_i64.into()]))
+                .into_iter()
+                .collect()
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -11145,6 +11262,13 @@ mod tests {
                         .take()
                         .or_else(|| guard.query_outcomes.pop_front())
                     {
+                        if returning_id.is_some()
+                            && let Outcome::Ok(rows) = &outcome
+                            && rows.len() == 1
+                            && let Some(id) = rows[0].get(0).and_then(Value::as_i64)
+                        {
+                            guard.record_insert(&sql, &params, Some(id));
+                        }
                         return outcome;
                     }
                     returning_id
@@ -11154,7 +11278,15 @@ mod tests {
                     std::future::pending::<()>().await;
                 }
                 if let Some(id) = returning_id {
+                    state
+                        .lock()
+                        .expect("lock poisoned")
+                        .record_insert(&sql, &params, Some(id));
                     return Outcome::Ok(vec![Row::new(vec!["id".into()], vec![id.into()])]);
+                }
+                if sql.starts_with("SELECT 1 AS ") && sql.contains("__sqlmodel_inserted") {
+                    let guard = state.lock().expect("lock poisoned");
+                    return Outcome::Ok(guard.inserted_probe_rows(&sql, &params));
                 }
 
                 let mut rows = Vec::new();
@@ -11256,6 +11388,13 @@ mod tests {
                     } else {
                         None
                     };
+                    if sql.starts_with("INSERT ")
+                        && outcome.as_ref().map_or(default_affected == 1, |outcome| {
+                            matches!(outcome, Outcome::Ok(1))
+                        })
+                    {
+                        guard.record_insert(&sql, &params, None);
+                    }
                     guard.executed.push((sql, params));
                     let stall_after = guard.stall_after_execute_at == Some(guard.execute_calls);
                     (outcome, advance_on_begin, stall_after)
@@ -11289,9 +11428,13 @@ mod tests {
                     std::future::pending::<()>().await;
                 }
                 let mut guard = state.lock().expect("lock poisoned");
-                guard.inserted.push((sql, params));
                 let id = i64::try_from(guard.insert_calls).expect("mock insert count fits i64");
-                guard.insert_outcomes.pop_front().unwrap_or(Outcome::Ok(id))
+                let outcome = guard.insert_outcomes.pop_front().unwrap_or(Outcome::Ok(id));
+                if let Outcome::Ok(id) = &outcome {
+                    guard.record_insert(&sql, &params, Some(*id));
+                }
+                guard.inserted.push((sql, params));
+                outcome
             }
         }
 
@@ -12134,12 +12277,12 @@ mod tests {
             session.add(&retry_team(3));
             session.on_after_flush(|| Err(Error::Custom("reject flush".into())));
             assert!(matches!(session.get::<Team>(&cx, 1_i64).await, Outcome::Err(Error::Custom(_))));
-            assert_eq!(state.lock().unwrap().query_calls, 0);
+            assert_eq!(state.lock().unwrap().query_calls, 1, "INSERT verification only");
             // The INSERT was acknowledged, so the pending queue is now empty.
             // The failed callback still prevents reads from observing that write.
             assert_eq!(session.pending_new_count(), 0);
             assert!(matches!(session.get::<Team>(&cx, 1_i64).await, Outcome::Err(Error::Transaction(error)) if error.kind == TransactionErrorKind::RollbackRequired));
-            assert_eq!(state.lock().unwrap().query_calls, 0);
+            assert_eq!(state.lock().unwrap().query_calls, 1, "blocked lookup must not query");
             unwrap_outcome(session.rollback(&cx).await);
             assert!(unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).is_some());
         });
@@ -12244,11 +12387,11 @@ mod tests {
                 assert_eq!(
                     state.lock().unwrap().query_calls,
                     if dialect == sqlmodel_core::Dialect::Mysql {
-                        0
-                    } else {
                         2
+                    } else {
+                        4
                     },
-                    "cached get does not add a query after RETURNING"
+                    "two INSERT verifications, plus two RETURNING reads outside MySQL; get uses cache"
                 );
 
                 let mut edited = saved.clone();
@@ -12298,6 +12441,117 @@ mod tests {
                 .find(|(sql, _)| sql.starts_with("DELETE"))
                 .expect("generated model DELETE");
             assert_eq!(delete.1, vec![Value::Int(2)]);
+        }
+    }
+
+    #[test]
+    fn ordinary_insert_verification_retains_tokens_and_recovery_until_acknowledged() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for dialect in [
+            sqlmodel_core::Dialect::Postgres,
+            sqlmodel_core::Dialect::Sqlite,
+            sqlmodel_core::Dialect::Mysql,
+        ] {
+            for failure in [
+                "error",
+                "cancelled",
+                "panicked",
+                "missing",
+                "ambiguous",
+                "dropped",
+                "success",
+            ] {
+                let state = Arc::new(Mutex::new(MockState::default()));
+                let mut session = Session::new(MockConnection {
+                    state: Arc::clone(&state),
+                    dialect,
+                });
+                let original = GeneratedTeam::new("inserted");
+                let token = session.add(&original);
+                {
+                    let mut guard = state.lock().unwrap();
+                    if dialect == sqlmodel_core::Dialect::Mysql {
+                        guard.insert_outcomes.push_back(Outcome::Ok(7));
+                    } else {
+                        guard.query_outcomes.push_back(Outcome::Ok(vec![Row::new(
+                            vec!["id".into()],
+                            vec![7_i64.into()],
+                        )]));
+                    }
+                    let row = || Row::new(vec!["__sqlmodel_inserted".into()], vec![1_i64.into()]);
+                    if failure == "dropped" {
+                        guard.stall_query = true;
+                    } else {
+                        guard.query_outcomes.push_back(match failure {
+                            "error" => {
+                                Outcome::Err(Error::Custom("insert verification failed".into()))
+                            }
+                            "cancelled" => Outcome::Cancelled(CancelReason::user(
+                                "insert verification cancelled",
+                            )),
+                            "panicked" => Outcome::Panicked(asupersync::types::PanicPayload::new(
+                                "insert verification panicked",
+                            )),
+                            "missing" => Outcome::Ok(Vec::new()),
+                            "ambiguous" => Outcome::Ok(vec![row(), row()]),
+                            _ => Outcome::Ok(vec![row()]),
+                        });
+                    }
+                }
+                if failure == "dropped" {
+                    drop_pending_flush(&mut session, &cx);
+                } else {
+                    let outcome = rt.block_on(session.flush(&cx));
+                    assert!(
+                        matches!(
+                            (failure, outcome),
+                            ("success", Outcome::Ok(()))
+                                | ("error" | "missing" | "ambiguous", Outcome::Err(_))
+                                | ("cancelled", Outcome::Cancelled(_))
+                                | ("panicked", Outcome::Panicked(_))
+                        ),
+                        "{dialect:?}: {failure}"
+                    );
+                }
+                let assigned = session.tracked::<GeneratedTeam>(&token).unwrap();
+                assert_eq!(assigned.id, Some(7));
+                assert_eq!(assigned.cached, original.cached);
+                let guard = state.lock().unwrap();
+                let (sql, params) = guard.queried.last().unwrap();
+                assert!(sql.starts_with("SELECT 1 AS ") && sql.contains("__sqlmodel_inserted"));
+                assert_eq!(
+                    sql.ends_with(" FOR UPDATE"),
+                    dialect != sqlmodel_core::Dialect::Sqlite
+                );
+                assert_eq!(params, &[Value::Int(7)]);
+                assert_eq!(
+                    guard.query_calls,
+                    if dialect == sqlmodel_core::Dialect::Mysql {
+                        1
+                    } else {
+                        2
+                    }
+                );
+                drop(guard);
+                if failure != "success" {
+                    assert_eq!(session.pending_new_count(), 1);
+                    assert_eq!(session.identity_map[&token].state, ObjectState::New);
+                    assert!(session.identity_map[&token].original_state.is_none());
+                    assert!(session.inserted_in_transaction.contains(&token));
+                    assert_retry_recovery_error(&rt.block_on(session.commit(&cx)));
+                    assert_retry_recovery_error(&rt.block_on(session.flush(&cx)));
+                } else {
+                    assert_eq!(session.pending_new_count(), 0);
+                    assert_eq!(
+                        session.object_state(&assigned),
+                        Some(ObjectState::Persistent)
+                    );
+                }
+                state.lock().unwrap().stall_query = false;
+                unwrap_outcome(rt.block_on(session.rollback(&cx)));
+                assert!(session.tracked::<GeneratedTeam>(&token).is_none());
+            }
         }
     }
 
@@ -12868,6 +13122,10 @@ mod tests {
         let state = Arc::new(Mutex::new(MockState {
             query_outcomes: [
                 Outcome::Ok(vec![Row::new(vec!["id".into()], vec![1_i64.into()])]),
+                Outcome::Ok(vec![Row::new(
+                    vec!["__sqlmodel_inserted".into()],
+                    vec![1_i64.into()],
+                )]),
                 Outcome::Err(Error::Custom("second INSERT failed".to_string())),
             ]
             .into(),
@@ -12890,7 +13148,7 @@ mod tests {
                 Outcome::Err(Error::Transaction(error))
                     if error.kind == TransactionErrorKind::RollbackRequired
             ));
-            assert_eq!(state.lock().unwrap().query_calls, 2);
+            assert_eq!(state.lock().unwrap().query_calls, 3);
             unwrap_outcome(session.rollback(&cx).await);
             assert!(session.tracked::<GeneratedTeam>(&first).is_none());
             assert!(session.tracked::<GeneratedTeam>(&second).is_none());
@@ -12931,10 +13189,13 @@ mod tests {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
         let state = Arc::new(Mutex::new(MockState {
-            query_outcomes: [Outcome::Ok(vec![Row::new(
-                vec!["id".into()],
-                vec![1_i64.into()],
-            )])]
+            query_outcomes: [
+                Outcome::Ok(vec![Row::new(vec!["id".into()], vec![1_i64.into()])]),
+                Outcome::Ok(vec![Row::new(
+                    vec!["__sqlmodel_inserted".into()],
+                    vec![1_i64.into()],
+                )]),
+            ]
             .into(),
             stall_query: true,
             ..MockState::default()
@@ -12953,7 +13214,7 @@ mod tests {
         state.lock().unwrap().stall_query = false;
         rt.block_on(async {
             assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
-            assert_eq!(state.lock().unwrap().query_calls, 2);
+            assert_eq!(state.lock().unwrap().query_calls, 3);
             unwrap_outcome(session.rollback(&cx).await);
         });
         assert!(session.tracked::<GeneratedTeam>(&first).is_none());
@@ -15212,6 +15473,10 @@ mod tests {
             );
             state.lock().unwrap().query_outcomes.extend([
                 Outcome::Ok(vec![Row::new(vec!["id".into()], vec![1_i64.into()])]),
+                Outcome::Ok(vec![Row::new(
+                    vec!["__sqlmodel_inserted".into()],
+                    vec![1_i64.into()],
+                )]),
                 Outcome::Ok(vec![alternate_team_row(1, "alpha", 0)]),
             ]);
             let related = Lazy::<GeneratedTeam>::from_fk_columns("ALPHA", &["name"]);
@@ -15228,7 +15493,7 @@ mod tests {
                 Some(1)
             );
             assert_eq!(state.lock().unwrap().returning_insert_calls, 1);
-            assert_eq!(state.lock().unwrap().query_calls, 2);
+            assert_eq!(state.lock().unwrap().query_calls, 3);
             unwrap_outcome(session.rollback(&cx).await);
         });
     }
