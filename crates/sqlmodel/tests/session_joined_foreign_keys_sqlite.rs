@@ -97,6 +97,101 @@ struct ScopedNote {
     label: String,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "native_parents")]
+struct NativeParent {
+    #[sqlmodel(primary_key)]
+    code: String,
+    #[sqlmodel(foreign_key = "native_parents.code")]
+    ancestor_code: Option<String>,
+    #[serde(skip)]
+    #[sqlmodel(relationship(
+        model = "NativeChild",
+        remote_key = "parent_code",
+        cascade_delete,
+        passive_deletes
+    ))]
+    children: RelatedMany<NativeChild>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "native_children")]
+struct NativeChild {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "native_parents.code", on_delete = "CASCADE")]
+    parent_code: String,
+    label: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "native_composite_parents")]
+struct NativeCompositeParent {
+    #[sqlmodel(primary_key)]
+    tenant: String,
+    #[sqlmodel(primary_key)]
+    code: String,
+    #[serde(skip)]
+    #[sqlmodel(relationship(model = "NativeCompositeChild", local_keys = ["tenant", "code"],
+        remote_keys = ["owner_tenant", "owner_code"], cascade_delete, passive_deletes))]
+    children: RelatedMany<NativeCompositeChild>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "native_composite_children")]
+struct NativeCompositeChild {
+    #[sqlmodel(primary_key)]
+    scope: i64,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_tenant: Option<String>,
+    owner_code: Option<String>,
+    label: String,
+    #[serde(skip)]
+    #[sqlmodel(relationship(model = "NativeCompositeParent",
+        local_keys = ["owner_tenant", "owner_code"], remote_keys = ["tenant", "code"]))]
+    parent: Related<NativeCompositeParent>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "native_alternate_parents")]
+struct NativeAlternateParent {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(unique)]
+    code: Option<String>,
+    #[serde(skip)]
+    #[sqlmodel(relationship(model = "NativeAlternateChild", local_keys = ["code"],
+        remote_key = "owner_code", cascade_delete, passive_deletes))]
+    children: RelatedMany<NativeAlternateChild>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "native_alternate_children")]
+struct NativeAlternateChild {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "native_alternate_parents.code", on_delete = "CASCADE")]
+    owner_code: Option<String>,
+    label: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "native_custom_parents")]
+struct NativeCustomParent {
+    #[sqlmodel(primary_key, sql_type = "TEXT")]
+    code: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "native_custom_children")]
+struct NativeCustomChild {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "native_custom_parents.code")]
+    owner_code: String,
+}
+
 fn ok<T: std::fmt::Debug>(outcome: Outcome<T, Error>) -> T {
     match outcome {
         Outcome::Ok(value) => value,
@@ -385,5 +480,278 @@ fn namespaced_subtype_session_reads_keep_composite_keys_and_rollback_dependencie
             &cx, "SELECT label FROM temp.scoped_records", &[],
         ).await);
         assert_eq!(rows[0].get_as::<String>(0).unwrap(), "temporary");
+    });
+}
+
+#[test]
+fn native_parent_equality_rescues_reparented_children_and_invalidates_cascaded_aliases() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE native_parents (code TEXT COLLATE NOCASE PRIMARY KEY, ancestor_code TEXT COLLATE BINARY REFERENCES native_parents(code))",
+            "CREATE TABLE native_children (id INTEGER PRIMARY KEY, parent_code TEXT COLLATE BINARY NOT NULL REFERENCES native_parents(code) ON DELETE CASCADE, label TEXT NOT NULL)",
+            "INSERT INTO native_parents VALUES ('Alpha',NULL),('Beta',NULL)",
+            "INSERT INTO native_children VALUES (1,'ALPHA','move'),(2,'ALPHA','remove'),(3,'BETA','unrelated'),(4,'ALPHA','same parent'),(5,'ALPHA','explicit delete')",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::with_config(conn, sqlmodel::SessionConfig {
+            expire_on_commit: false,
+            ..Default::default()
+        });
+        for rollback in [true, false] {
+            let parent = ok(session.get::<NativeParent>(&cx, "Alpha").await).unwrap();
+            let mut moved = ok(session.get::<NativeChild>(&cx, 1_i64).await).unwrap();
+            let _doomed = ok(session.get::<NativeChild>(&cx, 2_i64).await).unwrap();
+            let unrelated = ok(session.get::<NativeChild>(&cx, 3_i64).await).unwrap();
+            let mut same_parent = ok(session.get::<NativeChild>(&cx, 4_i64).await).unwrap();
+            let explicitly_deleted = ok(session.get::<NativeChild>(&cx, 5_i64).await).unwrap();
+            moved.parent_code = "bEtA".into();
+            same_parent.parent_code = "alpha".into();
+            session.mark_dirty(&moved);
+            session.mark_dirty(&same_parent);
+            session.delete(&parent);
+            session.delete(&explicitly_deleted);
+            ok(session.flush(&cx).await);
+
+            let rows = ok(session.connection().query(&cx,
+                "SELECT id,parent_code FROM native_children ORDER BY id", &[],
+            ).await);
+            assert_eq!(rows.len(), 2, "only the rescued child and the unrelated child survive");
+            assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 1);
+            assert_eq!(rows[0].get_named::<String>("parent_code").unwrap(), "bEtA");
+            assert_eq!(rows[1].get_named::<i64>("id").unwrap(), unrelated.id);
+            assert!(ok(session.get::<NativeChild>(&cx, 2_i64).await).is_none());
+            assert!(ok(session.get::<NativeChild>(&cx, 4_i64).await).is_none());
+            assert!(ok(session.get::<NativeChild>(&cx, 5_i64).await).is_none());
+            assert_eq!(ok(session.get::<NativeChild>(&cx, 1_i64).await).unwrap().parent_code, "bEtA");
+            if rollback {
+                ok(session.rollback(&cx).await);
+                assert_eq!(ok(session.get::<NativeChild>(&cx, 1_i64).await).unwrap().parent_code, "ALPHA");
+                assert!(ok(session.get::<NativeChild>(&cx, 2_i64).await).is_some());
+                assert!(ok(session.get::<NativeChild>(&cx, 4_i64).await).is_some());
+                assert!(ok(session.get::<NativeChild>(&cx, 5_i64).await).is_some());
+            } else {
+                ok(session.commit(&cx).await);
+                assert!(ok(session.get::<NativeParent>(&cx, "Alpha").await).is_none());
+                assert_eq!(ok(session.get::<NativeChild>(&cx, 1_i64).await).unwrap().parent_code, "bEtA");
+            }
+        }
+    });
+}
+
+#[test]
+fn native_parent_equality_orders_unflushed_destination_chains_before_reparenting() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE native_parents (code TEXT COLLATE NOCASE PRIMARY KEY, ancestor_code TEXT COLLATE BINARY REFERENCES native_parents(code))",
+            "CREATE TABLE native_children (id INTEGER PRIMARY KEY, parent_code TEXT COLLATE BINARY NOT NULL REFERENCES native_parents(code) ON DELETE CASCADE, label TEXT NOT NULL)",
+            "INSERT INTO native_parents VALUES ('Alpha',NULL)",
+            "INSERT INTO native_children VALUES (1,'ALPHA','move')",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let parent = ok(session.get::<NativeParent>(&cx, "Alpha").await).unwrap();
+        let mut child = ok(session.get::<NativeChild>(&cx, 1_i64).await).unwrap();
+        child.parent_code = "bEtA".into();
+        session.mark_dirty(&child);
+        session.delete(&parent);
+        // Caller order opposes the required insert order, and every FK uses
+        // an alias that differs from the referenced parent's stored spelling.
+        session.add(&NativeParent {
+            code: "Beta".into(),
+            ancestor_code: Some("gAmMa".into()),
+            children: RelatedMany::new("parent_code"),
+        });
+        session.add(&NativeParent {
+            code: "Gamma".into(),
+            ancestor_code: None,
+            children: RelatedMany::new("parent_code"),
+        });
+        ok(session.flush(&cx).await);
+        assert_eq!(ok(session.get::<NativeChild>(&cx, 1_i64).await).unwrap().parent_code, "bEtA");
+        assert_eq!(ok(session.get::<NativeParent>(&cx, "Beta").await).unwrap().ancestor_code.as_deref(), Some("gAmMa"));
+        ok(session.rollback(&cx).await);
+        assert_eq!(ok(session.get::<NativeChild>(&cx, 1_i64).await).unwrap().parent_code, "ALPHA");
+        assert!(ok(session.get::<NativeParent>(&cx, "Beta").await).is_none());
+        assert!(ok(session.get::<NativeParent>(&cx, "Gamma").await).is_none());
+        assert!(ok(session.get::<NativeParent>(&cx, "Alpha").await).is_some());
+    });
+}
+
+#[test]
+fn native_parent_equality_keeps_composite_relationships_and_child_identities_complete() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE native_composite_parents (tenant TEXT COLLATE NOCASE NOT NULL, code TEXT COLLATE RTRIM NOT NULL, PRIMARY KEY(tenant,code))",
+            "CREATE TABLE native_composite_children (scope INTEGER NOT NULL, id INTEGER NOT NULL, owner_tenant TEXT COLLATE BINARY, owner_code TEXT COLLATE BINARY, label TEXT NOT NULL, PRIMARY KEY(scope,id), FOREIGN KEY(owner_tenant,owner_code) REFERENCES native_composite_parents(tenant,code) ON DELETE CASCADE)",
+            "INSERT INTO native_composite_parents VALUES ('Tenant','Alpha'),('Tenant','Beta'),('Other','Alpha')",
+            "INSERT INTO native_composite_children VALUES (1,7,'TENANT','Alpha  ','move'),(2,7,'OTHER','Alpha  ','unrelated'),(3,7,'TENANT','Alpha  ','clear'),(4,7,'TENANT','Alpha  ','remove')",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let parent = ok(session.get_by_pk::<NativeCompositeParent>(&cx,
+            &[Value::from("Tenant"), Value::from("Alpha")],
+        ).await).unwrap();
+        let mut moved = ok(session.get_by_pk::<NativeCompositeChild>(&cx,
+            &[Value::BigInt(1), Value::BigInt(7)],
+        ).await).unwrap();
+        let unrelated = ok(session.get_by_pk::<NativeCompositeChild>(&cx,
+            &[Value::BigInt(2), Value::BigInt(7)],
+        ).await).unwrap();
+        let mut cleared = ok(session.get_by_pk::<NativeCompositeChild>(&cx,
+            &[Value::BigInt(3), Value::BigInt(7)],
+        ).await).unwrap();
+        let _doomed = ok(session.get_by_pk::<NativeCompositeChild>(&cx,
+            &[Value::BigInt(4), Value::BigInt(7)],
+        ).await).unwrap();
+        moved.owner_tenant = Some("tenant".into());
+        moved.owner_code = Some("Beta ".into());
+        cleared.owner_tenant = None;
+        session.mark_dirty(&moved);
+        session.mark_dirty(&cleared);
+        session.delete(&parent);
+        ok(session.flush(&cx).await);
+        let rows = ok(session.connection().query(&cx,
+            "SELECT scope,owner_tenant,owner_code FROM native_composite_children ORDER BY scope", &[],
+        ).await);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].get_named::<String>("owner_code").unwrap(), "Beta ");
+        assert_eq!(rows[1].get_named::<i64>("scope").unwrap(), unrelated.scope);
+        assert_eq!(rows[1].get_named::<String>("owner_tenant").unwrap(), "OTHER");
+        assert!(rows[2].get_named::<Option<String>>("owner_tenant").unwrap().is_none());
+        assert!(ok(session.get_by_pk::<NativeCompositeChild>(&cx,
+            &[Value::BigInt(4), Value::BigInt(7)],
+        ).await).is_none());
+        ok(session.rollback(&cx).await);
+        let restored = ok(session.get_by_pk::<NativeCompositeChild>(&cx,
+            &[Value::BigInt(1), Value::BigInt(7)],
+        ).await).unwrap();
+        assert_eq!(restored.owner_tenant.as_deref(), Some("TENANT"));
+        assert_eq!(restored.owner_code.as_deref(), Some("Alpha  "));
+        assert!(ok(session.get_by_pk::<NativeCompositeChild>(&cx,
+            &[Value::BigInt(4), Value::BigInt(7)],
+        ).await).is_some());
+    });
+}
+
+#[test]
+fn native_reference_planning_resolves_stale_null_alternate_keys_by_stored_identity() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE native_alternate_parents (id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE UNIQUE)",
+            "CREATE TABLE native_alternate_children (id INTEGER PRIMARY KEY, owner_code TEXT COLLATE BINARY REFERENCES native_alternate_parents(code) ON DELETE CASCADE, label TEXT NOT NULL)",
+            "INSERT INTO native_alternate_parents VALUES (1,NULL),(2,'Beta')",
+            "INSERT INTO native_alternate_children VALUES (7,NULL,'stored')",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let stale_parent = ok(session.get::<NativeAlternateParent>(&cx, 1_i64).await).unwrap();
+        assert!(stale_parent.code.is_none());
+        ok(session.begin(&cx).await);
+        ok(session.connection().execute(&cx,
+            "UPDATE native_alternate_parents SET code = 'Alpha' WHERE id = 1", &[],
+        ).await);
+        ok(session.connection().execute(&cx,
+            "UPDATE native_alternate_children SET owner_code = 'alpha' WHERE id = 7", &[],
+        ).await);
+        let mut child = ok(session.get::<NativeAlternateChild>(&cx, 7_i64).await).unwrap();
+        child.owner_code = Some("BETA".into());
+        session.mark_dirty(&child);
+        session.delete(&stale_parent);
+        ok(session.flush(&cx).await);
+        assert_eq!(ok(session.get::<NativeAlternateChild>(&cx, 7_i64).await).unwrap().owner_code.as_deref(), Some("BETA"));
+        ok(session.rollback(&cx).await);
+        assert!(ok(session.get::<NativeAlternateParent>(&cx, 1_i64).await).unwrap().code.is_none());
+        assert!(ok(session.get::<NativeAlternateChild>(&cx, 7_i64).await).unwrap().owner_code.is_none());
+    });
+}
+
+#[test]
+fn unrelated_pending_custom_domain_inserts_do_not_block_a_unit_of_work() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE offices (id INTEGER PRIMARY KEY)",
+            "INSERT INTO offices VALUES (1),(2)",
+            "CREATE TABLE native_custom_parents (code TEXT PRIMARY KEY)",
+            "CREATE TABLE native_custom_children (id INTEGER PRIMARY KEY, owner_code TEXT REFERENCES native_custom_parents(code))",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let removed = ok(session.get::<Office>(&cx, 1_i64).await).unwrap();
+        let unchanged = ok(session.get::<Office>(&cx, 2_i64).await).unwrap();
+        session.delete(&removed);
+        session.mark_dirty(&unchanged);
+        session.add(&NativeCustomChild { id: 7, owner_code: "custom".into() });
+        session.add(&NativeCustomParent { code: "custom".into() });
+        ok(session.commit(&cx).await);
+        assert!(ok(session.get::<Office>(&cx, 1_i64).await).is_none());
+        assert!(ok(session.get::<Office>(&cx, 2_i64).await).is_some());
+        assert_eq!(ok(session.get::<NativeCustomChild>(&cx, 7_i64).await).unwrap().owner_code, "custom");
+    });
+}
+
+#[test]
+fn post_cascade_readback_preserves_pending_edits_to_set_null_survivors() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for spelling in ["Alpha", "ALPHA"] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE native_alternate_parents (id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE UNIQUE)",
+                "CREATE TABLE native_alternate_children (id INTEGER PRIMARY KEY, owner_code TEXT COLLATE BINARY REFERENCES native_alternate_parents(code) ON DELETE SET NULL, label TEXT NOT NULL)",
+                "INSERT INTO native_alternate_parents VALUES (1,'Alpha')",
+            ] {
+                ok(conn.execute(&cx, sql, &[]).await);
+            }
+            ok(conn.execute(&cx,
+                "INSERT INTO native_alternate_children VALUES (7,?1,'before'),(8,?1,'clean')", &[spelling.into()],
+            ).await);
+            let mut session = Session::new(conn);
+            let parent = ok(session.get::<NativeAlternateParent>(&cx, 1_i64).await).unwrap();
+            let mut child = ok(session.get::<NativeAlternateChild>(&cx, 7_i64).await).unwrap();
+            let _clean = ok(session.get::<NativeAlternateChild>(&cx, 8_i64).await).unwrap();
+            child.label = "after".into();
+            session.mark_dirty(&child);
+            session.delete(&parent);
+            ok(session.flush(&cx).await);
+            let survivor = ok(session.get::<NativeAlternateChild>(&cx, 7_i64).await).unwrap();
+            assert!(survivor.owner_code.is_none(), "{spelling}: preserve the actual SET NULL result");
+            assert_eq!(survivor.label, "after", "{spelling}: retain its pending non-FK edit");
+            let clean = ok(session.get::<NativeAlternateChild>(&cx, 8_i64).await).unwrap();
+            assert!(clean.owner_code.is_none(), "{spelling}: reload clean tracked survivors too");
+            assert_eq!(clean.label, "clean");
+            ok(session.rollback(&cx).await);
+            let restored = ok(session.get::<NativeAlternateChild>(&cx, 7_i64).await).unwrap();
+            assert_eq!(restored.owner_code.as_deref(), Some(spelling));
+            assert_eq!(restored.label, "before");
+            assert_eq!(ok(session.get::<NativeAlternateChild>(&cx, 8_i64).await).unwrap().owner_code.as_deref(), Some(spelling));
+            assert!(ok(session.get::<NativeAlternateParent>(&cx, 1_i64).await).is_some());
+        }
     });
 }

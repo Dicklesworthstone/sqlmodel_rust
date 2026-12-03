@@ -597,7 +597,7 @@ struct FlushTableRow<'a> {
 
 /// A mapped reference can be scalar field metadata or an ORM relationship
 /// with a complete composite key. Tables name the owning model or physical row.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct FlushReference {
     child_table: &'static str,
     child_columns: Vec<&'static str>,
@@ -647,6 +647,170 @@ struct PreDeleteSaves {
     inserts: Vec<ObjectKey>,
     updates: Vec<ObjectKey>,
     snapshots: HashMap<ObjectKey, Vec<u8>>,
+}
+
+/// Matches established in the referenced parent's SQL domain. A child's
+/// stored spelling is not an identity: foreign keys can use the parent's
+/// collation and affinity even when the child column has different settings.
+#[derive(Default)]
+struct FlushReferenceMatches {
+    deleted: HashSet<usize>,
+    inserts: HashMap<usize, Vec<usize>>,
+    unresolved_inserts: Vec<(usize, String)>,
+}
+
+fn flush_reference_field(
+    tracked: &TrackedObject,
+    table: &str,
+    column: &str,
+) -> Option<(&'static str, &'static sqlmodel_core::FieldInfo)> {
+    let parent = tracked
+        .inheritance
+        .parent
+        .filter(|_| tracked.inheritance.strategy.requires_join())
+        .zip(tracked.inheritance.parent_fields_fn);
+    if table == tracked.table_name
+        && let Some(field) = tracked
+            .fields
+            .iter()
+            .find(|field| field.column_name == column && !field.computed)
+    {
+        return Some((tracked.table_name, field));
+    }
+    let (parent_table, fields) = parent?;
+    if table != tracked.table_name && table != parent_table {
+        return None;
+    }
+    fields()
+        .iter()
+        .find(|field| field.column_name == column && !field.computed)
+        .map(|field| (parent_table, field))
+}
+
+/// The typed lookup keeps inherited projections, subtype predicates, physical
+/// namespaces and the complete stored primary key. Pending parents use a
+/// zero-row projection only to retain catalog types and collations.
+#[allow(clippy::result_large_err)]
+fn flush_reference_source(
+    tracked: &TrackedObject,
+    reference: &FlushReference,
+    dialect: sqlmodel_core::Dialect,
+    pending: bool,
+) -> Result<InheritedRelationshipSource, Error> {
+    if tracked.pk_columns.is_empty()
+        || tracked.pk_columns.len() != tracked.pk_values.len()
+        || (!pending
+            && tracked
+                .pk_values
+                .iter()
+                .any(|value| matches!(value, Value::Null | Value::Default)))
+    {
+        return Err(Error::Custom(
+            "native flush dependency lookup requires the parent's complete primary key".into(),
+        ));
+    }
+    let nulls;
+    let primary_key = if pending {
+        nulls = vec![Value::Null; tracked.pk_columns.len()];
+        &nulls
+    } else {
+        &tracked.pk_values
+    };
+    let (mut sql, params) = (tracked.snapshot_query)(dialect, primary_key);
+    // MySQL requires the lock inside the derived source. Locking just the
+    // outer SELECT does not protect rows read by a nested subquery.
+    if !pending && dialect != sqlmodel_core::Dialect::Sqlite {
+        sql.push_str(" FOR UPDATE");
+    }
+    let alias = dialect.quote_identifier("__sqlmodel_related");
+    let joined =
+        tracked.inheritance.strategy.requires_join() && tracked.inheritance.parent.is_some();
+    let mut columns = Vec::with_capacity(reference.parent_columns.len());
+    for column in &reference.parent_columns {
+        let (table, _) = flush_reference_field(tracked, reference.parent_table, column)
+            .ok_or_else(|| {
+                Error::Custom(format!(
+                    "native flush dependency lookup cannot resolve {}.{column}",
+                    reference.parent_table,
+                ))
+            })?;
+        let name = if joined {
+            format!("{table}__{column}")
+        } else {
+            (*column).to_string()
+        };
+        columns.push((
+            *column,
+            format!("{alias}.{}", dialect.quote_identifier(&name)),
+        ));
+    }
+    Ok(InheritedRelationshipSource {
+        from: format!("({sql}) AS {alias}"),
+        projection: Vec::new(),
+        columns,
+        params: params.into_owned(),
+    })
+}
+
+fn flush_reference_has_exact_integer_domain(
+    tracked: &TrackedObject,
+    reference: &FlushReference,
+) -> bool {
+    reference.parent_columns.iter().all(|column| {
+        flush_reference_field(tracked, reference.parent_table, column).is_some_and(|(_, field)| {
+            field.sql_type_override.is_none()
+                && matches!(
+                    field.sql_type,
+                    sqlmodel_core::SqlType::TinyInt
+                        | sqlmodel_core::SqlType::SmallInt
+                        | sqlmodel_core::SqlType::Integer
+                        | sqlmodel_core::SqlType::BigInt
+                )
+        })
+    })
+}
+
+fn flush_pending_reference_domain_supported(
+    tracked: &TrackedObject,
+    reference: &FlushReference,
+    keys: &[Value],
+) -> bool {
+    reference
+        .parent_columns
+        .iter()
+        .enumerate()
+        .all(|(index, column)| {
+            let Some((_, field)) = flush_reference_field(tracked, reference.parent_table, column)
+            else {
+                return false;
+            };
+            field.sql_type_override.is_none()
+                && keys.iter().all(|key| {
+                    let Value::Array(values) = key else {
+                        return false;
+                    };
+                    values.len() == reference.parent_columns.len()
+                        && values.get(index).is_some_and(|value| {
+                            matches!(
+                                (&field.sql_type, value),
+                                (
+                                    sqlmodel_core::SqlType::Text
+                                        | sqlmodel_core::SqlType::VarChar(_),
+                                    Value::Text(_),
+                                ) | (
+                                    sqlmodel_core::SqlType::TinyInt
+                                        | sqlmodel_core::SqlType::SmallInt
+                                        | sqlmodel_core::SqlType::Integer
+                                        | sqlmodel_core::SqlType::BigInt,
+                                    Value::TinyInt(_)
+                                        | Value::SmallInt(_)
+                                        | Value::Int(_)
+                                        | Value::BigInt(_),
+                                )
+                            )
+                        })
+                })
+        })
 }
 
 fn tracked_parent_row<M: Model + 'static>(tracked: &TrackedObject) -> Option<ModelRow> {
@@ -3435,18 +3599,19 @@ impl<C: Connection> Session<C> {
         Outcome::Ok(Some(values))
     }
 
-    fn detach_cascaded_children(
+    async fn detach_cascaded_children(
         &mut self,
+        cx: &Cx,
         table: &str,
         columns: &[&str],
         parent_tuples: &[Vec<Value>],
         snapshots: &HashMap<ObjectKey, Vec<u8>>,
-    ) {
+    ) -> Outcome<(), Error> {
         let mut parents: HashMap<u64, Vec<&[Value]>> = HashMap::new();
         for tuple in parent_tuples {
             parents.entry(hash_values(tuple)).or_default().push(tuple);
         }
-        let removed: std::collections::HashSet<_> = self
+        let mut removed: std::collections::HashSet<_> = self
             .identity_map
             .iter()
             .filter_map(|(key, child)| {
@@ -3483,12 +3648,146 @@ impl<C: Connection> Session<C> {
                     .then_some(*key)
             })
             .collect();
+        let queued: HashSet<_> = self
+            .pending_dirty
+            .iter()
+            .chain(&self.pending_delete)
+            .copied()
+            .collect();
+        let exact_queued: HashSet<_> = removed.intersection(&queued).copied().collect();
+        // A database-managed action may retain a row (SET NULL), whereas an
+        // actual cascade removes it. A pending UPDATE/DELETE must follow that
+        // acknowledged outcome, including when native FK aliases differ.
+        removed.retain(|key| !queued.contains(key));
         for key in &removed {
             self.forget_deleted_object(key);
+        }
+        // Native FK equality can remove differently spelled/coerced rows that
+        // did not match the Rust tuples above. Keep pending baselines, but make
+        // every possibly affected stored view recheck its actual identity on
+        // the next clean read. An exact integer mismatch remains conclusive.
+        let exact_parent_integers = parent_tuples.iter().all(|tuple| {
+            tuple.iter().all(|value| {
+                matches!(
+                    value,
+                    Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
+                )
+            })
+        });
+        for (key, child) in &mut self.identity_map {
+            if child.table_name != table
+                || !matches!(
+                    child.state,
+                    ObjectState::Persistent | ObjectState::Expired | ObjectState::Deleted
+                )
+            {
+                continue;
+            }
+            let exact_child_integers = columns.iter().all(|column| {
+                child
+                    .column_names
+                    .iter()
+                    .position(|name| name == column)
+                    .and_then(|index| child.values.get(index))
+                    .is_some_and(|value| {
+                        matches!(
+                            value,
+                            Value::TinyInt(_)
+                                | Value::SmallInt(_)
+                                | Value::Int(_)
+                                | Value::BigInt(_)
+                        )
+                    })
+            });
+            if !exact_parent_integers || !exact_child_integers || exact_queued.contains(key) {
+                child.shared_row_stale = true;
+                if child.state != ObjectState::Deleted {
+                    child.state = ObjectState::Expired;
+                }
+                child.expired_attributes = None;
+            }
         }
         self.pending_new.retain(|key| !removed.contains(key));
         self.pending_dirty.retain(|key| !removed.contains(key));
         self.pending_delete.retain(|key| !removed.contains(key));
+
+        let mut seen = HashSet::new();
+        let candidates: Vec<_> = self
+            .pending_dirty
+            .iter()
+            .chain(&self.pending_delete)
+            .filter(|key| seen.insert(**key))
+            .filter(|key| {
+                self.identity_map
+                    .get(key)
+                    .is_some_and(|row| row.table_name == table && row.shared_row_stale)
+            })
+            .copied()
+            .collect();
+        let dialect = self.connection.dialect();
+        let mut missing = Vec::new();
+        for key in candidates {
+            if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                return outcome;
+            }
+            let tracked = &self.identity_map[&key];
+            if tracked.pk_columns.is_empty()
+                || tracked.pk_columns.len() != tracked.pk_values.len()
+                || tracked
+                    .pk_values
+                    .iter()
+                    .any(|value| matches!(value, Value::Null | Value::Default))
+            {
+                return Outcome::Err(Error::Custom(
+                    "cascade reconciliation requires a complete stored primary key".into(),
+                ));
+            }
+            let predicate = tracked
+                .pk_columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| {
+                    format!(
+                        "{} = {}",
+                        dialect.quote_identifier(column),
+                        dialect.placeholder(index + 1)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            // Check the physical row, without a subtype or joined projection:
+            // a surviving sibling/half-row must still reach the normal write
+            // guard instead of being mistaken for an acknowledged deletion.
+            let lock = if dialect == sqlmodel_core::Dialect::Sqlite {
+                ""
+            } else {
+                " FOR UPDATE"
+            };
+            let sql = format!(
+                "SELECT 1 FROM {} WHERE {predicate}{lock}",
+                dialect.quote_table(table)
+            );
+            let rows = match self.connection.query(cx, &sql, &tracked.pk_values).await {
+                Outcome::Ok(rows) => rows,
+                failure => return failure.map(|_| ()),
+            };
+            if rows.len() > 1 {
+                return Outcome::Err(Error::Custom(
+                    "cascade reconciliation returned an ambiguous stored primary key".into(),
+                ));
+            }
+            if rows.is_empty() {
+                missing.push(key);
+            }
+        }
+        // Keep every pending identity until all readbacks succeed. The caller's
+        // flush recovery flag remains armed across these awaits and deletions.
+        for key in &missing {
+            self.forget_deleted_object(key);
+        }
+        self.pending_dirty.retain(|key| !missing.contains(key));
+        self.pending_delete.retain(|key| !missing.contains(key));
+        Outcome::Ok(())
     }
 
     fn rollback_required_error(&self) -> Option<Error> {
@@ -3872,18 +4171,188 @@ impl<C: Connection> Session<C> {
         order.sort_by_key(|&index| ranks[index]);
         order.into_iter().map(|index| objects[index].0).collect()
     }
+    /// Resolve dependency edges through the parent columns themselves. Stored
+    /// parents are constrained by their full typed identity; pending parents
+    /// use bounded, catalog-typed comparisons in supported concrete domains.
+    async fn native_flush_reference_matches(
+        connection: &C,
+        cx: &Cx,
+        reference: &FlushReference,
+        parents: &[(usize, &TrackedObject, Value)],
+        keys: &[Value],
+    ) -> Outcome<FlushReferenceMatches, Error> {
+        let dialect = connection.dialect();
+        let width = reference.parent_columns.len();
+        let to_lookup = |key: &Value| -> Result<Value, Error> {
+            let Value::Array(values) = key else {
+                return Err(Error::Custom(
+                    "flush dependency requires a complete tuple".into(),
+                ));
+            };
+            if values.len() != width || values.is_empty() {
+                return Err(Error::Custom(
+                    "flush dependency tuple has the wrong width".into(),
+                ));
+            }
+            Ok(if width == 1 {
+                values[0].clone()
+            } else {
+                key.clone()
+            })
+        };
+        let requests: Vec<_> = match keys.iter().map(to_lookup).collect::<Result<_, _>>() {
+            Ok(keys) => keys,
+            Err(error) => return Outcome::Err(error),
+        };
+        let mut matches = FlushReferenceMatches::default();
+        for (parent_index, tracked, tuple) in parents {
+            let pending = tracked.state == ObjectState::New;
+            if pending {
+                let mut compared = keys.to_vec();
+                compared.push(tuple.clone());
+                if !flush_pending_reference_domain_supported(tracked, reference, &compared) {
+                    matches.unresolved_inserts.push((*parent_index, format!(
+                        "cannot compare unflushed parent keys for {} through {:?} in their native SQL domain; flush these parent INSERTs before deleting referenced rows",
+                        reference.parent_table, reference.parent_columns,
+                    )));
+                    continue;
+                }
+            }
+            let source = match flush_reference_source(tracked, reference, dialect, pending) {
+                Ok(source) => source,
+                Err(error) if pending => {
+                    matches
+                        .unresolved_inserts
+                        .push((*parent_index, error.to_string()));
+                    continue;
+                }
+                Err(error) => return Outcome::Err(error),
+            };
+            let reserved = if pending && dialect == sqlmodel_core::Dialect::Mysql {
+                source.params.len().saturating_mul(2)
+            } else {
+                source.params.len()
+            };
+            // A pending parent adds one probe tuple to each comparison.
+            let capacity = match relationship_batch_capacity(
+                dialect,
+                width,
+                reserved.saturating_add(if pending { width } else { 0 }),
+                if pending { 499 } else { 500 },
+            ) {
+                Ok(capacity) => capacity,
+                Err(error) => return Outcome::Err(error),
+            };
+            let mut seen = HashSet::new();
+            for (batch, chunk) in requests.chunks(capacity).enumerate() {
+                let first = batch * capacity;
+                let statement = if pending {
+                    let requested: Vec<_> = chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| (first + index, value))
+                        .collect();
+                    let probe = match to_lookup(tuple) {
+                        Ok(probe) => probe,
+                        Err(error) => return Outcome::Err(error),
+                    };
+                    build_pending_relationship_comparison(
+                        dialect,
+                        reference.parent_table,
+                        &reference.parent_columns,
+                        &requested,
+                        &[(*parent_index, &probe)],
+                        Some(&source),
+                    )
+                } else {
+                    let columns: Vec<_> =
+                        source.columns.iter().map(|(_, sql)| sql.clone()).collect();
+                    indexed_relationship_requests(
+                        dialect,
+                        reference.parent_table,
+                        &columns,
+                        chunk,
+                        source.params.len(),
+                        first,
+                    )
+                    .map(|(join, index, bindings)| {
+                        let mut params = source.params.clone();
+                        params.extend(bindings);
+                        (
+                            format!(
+                                "SELECT {index} AS {} FROM {} {join}",
+                                dialect.quote_identifier("__sqlmodel_request_index"),
+                                source.from,
+                            ),
+                            params,
+                        )
+                    })
+                };
+                let (sql, params) = match statement {
+                    Ok(statement) => statement,
+                    Err(error) => return Outcome::Err(error),
+                };
+                if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                    return outcome.map(|()| matches);
+                }
+                let rows = match connection.query(cx, &sql, &params).await {
+                    Outcome::Ok(rows) => rows,
+                    failure => return failure.map(|_| matches),
+                };
+                for row in rows {
+                    let index = match collection_result_index(
+                        &row,
+                        "__sqlmodel_request_index",
+                        requests.len(),
+                    ) {
+                        Ok(index) if (first..first + chunk.len()).contains(&index) => index,
+                        Ok(_) => return Outcome::Err(Error::Custom(
+                            "native flush dependency lookup returned an index outside its batch"
+                                .into(),
+                        )),
+                        Err(error) => return Outcome::Err(error),
+                    };
+                    if !seen.insert(index) {
+                        return Outcome::Err(Error::Custom(
+                            "native flush dependency lookup returned an ambiguous parent identity"
+                                .into(),
+                        ));
+                    }
+                    if pending {
+                        match row.get_named::<i64>("__sqlmodel_probe_index") {
+                            Ok(probe) if usize::try_from(probe).ok() == Some(*parent_index) => {}
+                            Ok(_) => return Outcome::Err(Error::Custom(
+                                "native flush dependency lookup returned an invalid parent index"
+                                    .into(),
+                            )),
+                            Err(error) => return Outcome::Err(error),
+                        }
+                        matches
+                            .inserts
+                            .entry(index)
+                            .or_default()
+                            .push(*parent_index);
+                    } else {
+                        matches.deleted.insert(index);
+                    }
+                }
+            }
+        }
+        Outcome::Ok(matches)
+    }
+
     /// Save reference changes that would otherwise be erased or rejected by
     /// a pending parent DELETE. Insert only the new rows those saves require.
-    #[allow(clippy::result_large_err)]
-    fn saves_before_deletes(
-        &self,
+    async fn saves_before_deletes(
+        &mut self,
+        cx: &Cx,
         locked_snapshots: &HashMap<ObjectKey, Vec<u8>>,
         cascade_targets: &HashMap<FlushReference, CollectionBatchKeys>,
-    ) -> Result<PreDeleteSaves, Error> {
+    ) -> Outcome<PreDeleteSaves, Error> {
         use std::collections::HashSet;
 
         if self.pending_delete.is_empty() || self.pending_dirty.is_empty() {
-            return Ok(PreDeleteSaves::default());
+            return Outcome::Ok(PreDeleteSaves::default());
         }
         let mut seen = HashSet::new();
         let objects: Vec<_> = self
@@ -4028,6 +4497,9 @@ impl<C: Connection> Session<C> {
         let mut updates = HashSet::new();
         let mut still_referenced = HashSet::new();
         let mut prerequisites = vec![HashSet::new(); objects.len()];
+        let mut unresolved_prerequisites = vec![None; objects.len()];
+        let mut references: Vec<_> = references.into_iter().collect();
+        references.sort_unstable();
         for reference in references {
             let mut deleted = CollectionBatchKeys::default();
             if let Some(targets) = cascade_targets.get(&reference) {
@@ -4036,29 +4508,109 @@ impl<C: Connection> Session<C> {
                 }
             }
             let mut inserts: HashMap<u64, Vec<(usize, Value)>> = HashMap::new();
+            let mut parents = Vec::new();
             for (index, (_, tracked)) in objects.iter().enumerate() {
                 let rows = if tracked.state == ObjectState::Deleted {
                     &before
                 } else {
                     &current
                 };
-                let Some(tuple) = FlushReference::tuple(
+                let tuple = FlushReference::tuple(
                     rows,
                     index,
                     reference.parent_table,
                     &reference.parent_columns,
-                ) else {
-                    continue;
-                };
+                );
                 if tracked.state == ObjectState::Deleted {
-                    deleted.insert(tuple);
-                } else if tracked.state == ObjectState::New {
+                    if let Some(tuple) = tuple {
+                        deleted.insert(tuple.clone());
+                        parents.push((index, *tracked, tuple));
+                    } else if reference.parent_columns.iter().all(|column| {
+                        flush_reference_field(tracked, reference.parent_table, column).is_some()
+                    }) {
+                        // A cached nullable alternate key may have changed
+                        // through another view or raw SQL. Its complete primary
+                        // key, not the stale alternate tuple, owns this lookup.
+                        parents.push((
+                            index,
+                            *tracked,
+                            Value::Array(vec![Value::Null; reference.parent_columns.len()]),
+                        ));
+                    }
+                } else if tracked.state == ObjectState::New
+                    && let Some(tuple) = tuple
+                {
                     inserts
                         .entry(CollectionBatchKeys::hash(&tuple))
                         .or_default()
-                        .push((index, tuple));
+                        .push((index, tuple.clone()));
+                    parents.push((index, *tracked, tuple));
                 }
             }
+
+            let mut requested = CollectionBatchKeys::default();
+            let mut tuples = Vec::with_capacity(objects.len());
+            for (index, (_, tracked)) in objects.iter().enumerate() {
+                let eligible = matches!(
+                    tracked.state,
+                    ObjectState::New | ObjectState::Persistent | ObjectState::Expired
+                );
+                let previous = eligible
+                    .then(|| {
+                        FlushReference::tuple(
+                            &before,
+                            index,
+                            reference.child_table,
+                            &reference.child_columns,
+                        )
+                    })
+                    .flatten();
+                let next = eligible
+                    .then(|| {
+                        FlushReference::tuple(
+                            &current,
+                            index,
+                            reference.child_table,
+                            &reference.child_columns,
+                        )
+                    })
+                    .flatten();
+                let previous_index = previous
+                    .as_ref()
+                    .map(|tuple| requested.insert_relationship_lookup(tuple.clone()));
+                let next_index = next
+                    .as_ref()
+                    .map(|tuple| requested.insert_relationship_lookup(tuple.clone()));
+                tuples.push((previous, next, previous_index, next_index));
+            }
+            let integer_tuple = |tuple: &Value| {
+                matches!(
+                    tuple,
+                    Value::Array(values) if values.iter().all(|value| matches!(
+                        value,
+                        Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
+                    ))
+                )
+            };
+            let exact_integer = parents.iter().all(|(_, parent, tuple)| {
+                flush_reference_has_exact_integer_domain(parent, &reference) && integer_tuple(tuple)
+            }) && requested.values.iter().all(integer_tuple);
+            let native = if parents.is_empty() || requested.values.is_empty() || exact_integer {
+                None
+            } else {
+                match Self::native_flush_reference_matches(
+                    &self.connection,
+                    cx,
+                    &reference,
+                    &parents,
+                    &requested.values,
+                )
+                .await
+                {
+                    Outcome::Ok(matches) => Some(matches),
+                    failure => return failure.map(|_| PreDeleteSaves::default()),
+                }
+            };
             for (index, (key, tracked)) in objects.iter().enumerate() {
                 if !matches!(
                     tracked.state,
@@ -4066,41 +4618,57 @@ impl<C: Connection> Session<C> {
                 ) {
                     continue;
                 }
-                let next = FlushReference::tuple(
-                    &current,
-                    index,
-                    reference.child_table,
-                    &reference.child_columns,
+                let (previous, next, previous_index, next_index) = &tuples[index];
+                let next_deleted = native.as_ref().map_or_else(
+                    || {
+                        next.as_ref()
+                            .is_some_and(|tuple| deleted.lookup(tuple).is_some())
+                    },
+                    |native| next_index.is_some_and(|index| native.deleted.contains(&index)),
                 );
-                if next
-                    .as_ref()
-                    .is_some_and(|tuple| deleted.lookup(tuple).is_some())
-                {
+                let previous_deleted = native.as_ref().map_or_else(
+                    || {
+                        previous
+                            .as_ref()
+                            .is_some_and(|tuple| deleted.lookup(tuple).is_some())
+                    },
+                    |native| previous_index.is_some_and(|index| native.deleted.contains(&index)),
+                );
+                if next_deleted {
                     still_referenced.insert(index);
                 }
                 if self.pending_dirty.contains(key)
                     && !removed.contains(&index)
-                    && let Some(previous) = FlushReference::tuple(
-                        &before,
-                        index,
-                        reference.child_table,
-                        &reference.child_columns,
-                    )
-                    && deleted.lookup(&previous).is_some()
+                    && let Some(previous) = previous
+                    && previous_deleted
                     && !next
                         .as_ref()
-                        .is_some_and(|next| CollectionBatchKeys::equivalent(&previous, next))
-                    && !next
-                        .as_ref()
-                        .is_some_and(|next| deleted.lookup(next).is_some())
+                        .is_some_and(|next| CollectionBatchKeys::equivalent(previous, next))
+                    && !next_deleted
                 {
                     updates.insert(index);
                 }
-                if let Some(next) = next
-                    && let Some(parents) = inserts.get(&CollectionBatchKeys::hash(&next))
+                if let Some(native) = &native {
+                    if next.is_some()
+                        && let Some((_, reason)) = native
+                            .unresolved_inserts
+                            .iter()
+                            .find(|(parent, _)| *parent != index)
+                    {
+                        unresolved_prerequisites[index] = Some(reason.clone());
+                    }
+                    if let Some(parents) = next_index.and_then(|index| native.inserts.get(&index)) {
+                        for parent in parents {
+                            if *parent != index {
+                                prerequisites[index].insert(*parent);
+                            }
+                        }
+                    }
+                } else if let Some(next) = next
+                    && let Some(parents) = inserts.get(&CollectionBatchKeys::hash(next))
                 {
                     for (parent, tuple) in parents {
-                        if *parent != index && CollectionBatchKeys::equivalent(&next, tuple) {
+                        if *parent != index && CollectionBatchKeys::equivalent(next, tuple) {
                             prerequisites[index].insert(*parent);
                         }
                     }
@@ -4111,6 +4679,12 @@ impl<C: Connection> Session<C> {
         let mut queue: Vec<_> = updates.iter().copied().collect();
         let mut needed = HashSet::new();
         while let Some(index) = queue.pop() {
+            // An unrelated pending model must not make an ordinary flush
+            // fail. Refuse an unresolved edge only if this row really needs
+            // an early save (or is one of that save's INSERT prerequisites).
+            if let Some(reason) = &unresolved_prerequisites[index] {
+                return Outcome::Err(Error::Custom(reason.clone()));
+            }
             for parent in &prerequisites[index] {
                 if needed.insert(*parent) {
                     queue.push(*parent);
@@ -4175,12 +4749,17 @@ impl<C: Connection> Session<C> {
                         .zip(row.values.iter().cloned())
                         .collect::<Vec<_>>()
                 });
-            let snapshot = snapshot_values(&row.values, parent.as_deref()).map_err(|error| {
-                Error::Custom(format!("cannot snapshot a reference save: {error}"))
-            })?;
+            let snapshot = match snapshot_values(&row.values, parent.as_deref()) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    return Outcome::Err(Error::Custom(format!(
+                        "cannot snapshot a reference save: {error}",
+                    )));
+                }
+            };
             snapshots.insert(key, snapshot);
         }
-        Ok(PreDeleteSaves {
+        Outcome::Ok(PreDeleteSaves {
             inserts: insert_keys,
             updates: update_keys,
             snapshots,
@@ -4418,9 +4997,7 @@ impl<C: Connection> Session<C> {
                             "joined Session update did not affect the locked row".into(),
                         ));
                     }
-                    if affected == 0
-                        && (parent.is_none() || tracked.discriminator().is_some())
-                    {
+                    if affected == 0 && (parent.is_none() || tracked.discriminator().is_some()) {
                         let missing = || {
                             if tracked.discriminator().is_some() {
                                 tracked.missing_subtype()
@@ -4889,9 +5466,20 @@ impl<C: Connection> Session<C> {
 
         // Persist moves away from deleted parents before either ORM or
         // database cascades run. Their new targets may themselves need INSERTs.
-        let saves = match self.saves_before_deletes(&locked_snapshots, &cascade_targets) {
-            Ok(saves) => saves,
-            Err(error) => return Outcome::Err(error),
+        // Dependency reads can acquire locks and can be interrupted before
+        // their acknowledgement. Keep recovery armed across the complete plan.
+        if !self.pending_delete.is_empty()
+            && !self.pending_dirty.is_empty()
+            && let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required)
+        {
+            return Outcome::Err(error);
+        }
+        let saves = match self
+            .saves_before_deletes(cx, &locked_snapshots, &cascade_targets)
+            .await
+        {
+            Outcome::Ok(saves) => saves,
+            failure => return failure.map(|_| ()),
         };
         match self.flush_inserts(cx, &saves.inserts).await {
             Outcome::Ok(()) => {}
@@ -4955,7 +5543,13 @@ impl<C: Connection> Session<C> {
             }
 
             let tuples = pks.into_iter().map(|pk| vec![pk]).collect::<Vec<_>>();
-            self.detach_cascaded_children(child_table, &[fk_col], &tuples, &locked_snapshots);
+            match self
+                .detach_cascaded_children(cx, child_table, &[fk_col], &tuples, &locked_snapshots)
+                .await
+            {
+                Outcome::Ok(()) => {}
+                failure => return failure,
+            }
         }
 
         // (a2) Delete children for composite foreign keys using row-value IN.
@@ -5024,7 +5618,13 @@ impl<C: Connection> Session<C> {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             }
 
-            self.detach_cascaded_children(key.table, &key.fk_cols, &tuples, &locked_snapshots);
+            match self
+                .detach_cascaded_children(cx, key.table, &key.fk_cols, &tuples, &locked_snapshots)
+                .await
+            {
+                Outcome::Ok(()) => {}
+                failure => return failure,
+            }
         }
 
         // (b) Clean up link-table rows for many-to-many relationships (association rows only).
@@ -5190,12 +5790,19 @@ impl<C: Connection> Session<C> {
                     self.forget_deleted_object(&deleted);
                     if let Some(groups) = passive_children.remove(&deleted) {
                         for (target, tuple) in groups {
-                            self.detach_cascaded_children(
-                                target.table,
-                                &target.fk_cols,
-                                std::slice::from_ref(&tuple),
-                                &locked_snapshots,
-                            );
+                            match self
+                                .detach_cascaded_children(
+                                    cx,
+                                    target.table,
+                                    &target.fk_cols,
+                                    std::slice::from_ref(&tuple),
+                                    &locked_snapshots,
+                                )
+                                .await
+                            {
+                                Outcome::Ok(()) => {}
+                                failure => return failure,
+                            }
                         }
                     }
                 }
@@ -9506,6 +10113,315 @@ mod tests {
         )
     }
 
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct NativeFlushRow {
+        id: String,
+        parent_id: Option<String>,
+    }
+
+    impl Model for NativeFlushRow {
+        const TABLE_NAME: &'static str = "native_flush_rows";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        const RELATIONSHIPS: &'static [sqlmodel_core::RelationshipInfo] =
+            &[sqlmodel_core::RelationshipInfo::new(
+                "children",
+                "native_flush_rows",
+                sqlmodel_core::RelationshipKind::OneToMany,
+            )
+            .remote_key("parent_id")
+            .cascade_delete(true)
+            .passive_deletes(sqlmodel_core::PassiveDeletes::Passive)];
+
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            static FIELDS: &[sqlmodel_core::FieldInfo] = &[
+                sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::Text)
+                    .primary_key(true),
+                sqlmodel_core::FieldInfo::new(
+                    "parent_id",
+                    "parent_id",
+                    sqlmodel_core::SqlType::Text,
+                )
+                .nullable(true)
+                .foreign_key("native_flush_rows.id"),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("id", self.id.clone().into()),
+                (
+                    "parent_id",
+                    self.parent_id.clone().map_or(Value::Null, Value::Text),
+                ),
+            ]
+        }
+
+        fn from_row(row: &Row) -> Result<Self, Error> {
+            Ok(Self {
+                id: row.get_named("id")?,
+                parent_id: row.get_named("parent_id")?,
+            })
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![self.id.clone().into()]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn interrupted_native_dependency_planning_retains_the_entire_unit_of_work() {
+        fn require_send<T: Send>(future: T) -> T {
+            future
+        }
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for case in [
+            "error",
+            "cancelled",
+            "panicked",
+            "invalid_index",
+            "duplicate",
+            "dropped",
+            "success",
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let parent = NativeFlushRow {
+                id: "Alpha".into(),
+                parent_id: None,
+            };
+            let mut child = NativeFlushRow {
+                id: "Child".into(),
+                parent_id: Some("ALPHA".into()),
+            };
+            let parent_key = session.add(&parent);
+            let child_key = session.add(&child);
+            unwrap_outcome(rt.block_on(session.commit(&cx)));
+            child.parent_id = Some("Beta".into());
+            session.mark_dirty(&child);
+            session.delete(&parent);
+            let matched = || {
+                Row::new(
+                    vec!["__sqlmodel_request_index".into()],
+                    vec![Value::BigInt(0)],
+                )
+            };
+            {
+                let mut recorded = state.lock().unwrap();
+                recorded.executed.clear();
+                recorded.queried.clear();
+                recorded.query_outcome = match case {
+                    "error" => Some(Outcome::Err(Error::Custom("native query failed".into()))),
+                    "cancelled" => Some(Outcome::Cancelled(CancelReason::user(
+                        "native query cancelled",
+                    ))),
+                    "panicked" => Some(Outcome::Panicked(asupersync::types::PanicPayload::new(
+                        "native query panicked",
+                    ))),
+                    "invalid_index" => Some(Outcome::Ok(vec![Row::new(
+                        vec!["__sqlmodel_request_index".into()],
+                        vec![Value::BigInt(99)],
+                    )])),
+                    "duplicate" => Some(Outcome::Ok(vec![matched(), matched()])),
+                    "success" => Some(Outcome::Ok(vec![matched()])),
+                    _ => None,
+                };
+                recorded.stall_query = case == "dropped";
+            }
+            if case == "dropped" {
+                drop_pending_flush(&mut session, &cx);
+            } else {
+                let result = rt.block_on(require_send(session.flush(&cx)));
+                match case {
+                    "success" => assert!(matches!(result, Outcome::Ok(()))),
+                    "cancelled" => assert!(matches!(result, Outcome::Cancelled(_))),
+                    "panicked" => assert!(matches!(result, Outcome::Panicked(_))),
+                    _ => assert!(matches!(result, Outcome::Err(_))),
+                }
+            }
+            {
+                let recorded = state.lock().unwrap();
+                let statements: Vec<_> = recorded
+                    .executed
+                    .iter()
+                    .map(|(sql, _)| sql.split_whitespace().next().unwrap())
+                    .collect();
+                assert_eq!(recorded.queried.len(), 1, "{case}");
+                let (sql, parameters) = &recorded.queried[0];
+                assert!(
+                    sql.contains("FOR UPDATE) AS"),
+                    "lock the actual parent source: {sql}"
+                );
+                assert_eq!(
+                    parameters,
+                    &[
+                        Value::from("Alpha"),
+                        Value::from("ALPHA"),
+                        Value::from("Beta")
+                    ]
+                );
+                if case == "success" {
+                    assert_eq!(statements, ["BEGIN", "UPDATE", "DELETE"]);
+                } else {
+                    assert_eq!(
+                        statements,
+                        ["BEGIN"],
+                        "no write may precede a valid dependency plan"
+                    );
+                }
+            }
+            if case != "success" {
+                assert!(session.rollback_required);
+                assert_eq!(session.pending_dirty_count(), 1);
+                assert_eq!(session.pending_delete_count(), 1);
+                assert_retry_recovery_error(&rt.block_on(session.flush(&cx)));
+                assert_retry_recovery_error(&rt.block_on(session.commit(&cx)));
+            }
+            state.lock().unwrap().stall_query = false;
+            unwrap_outcome(rt.block_on(session.rollback(&cx)));
+            assert!(session.tracked::<NativeFlushRow>(&parent_key).is_some());
+            assert!(session.tracked::<NativeFlushRow>(&child_key).is_some());
+            assert_eq!(session.pending_dirty_count(), 0);
+            assert_eq!(session.pending_delete_count(), 0);
+        }
+    }
+
+    #[test]
+    fn interrupted_post_cascade_readback_preserves_pending_aliases_until_rollback() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for failure in [
+            "error",
+            "cancelled",
+            "panicked",
+            "ambiguous",
+            "dropped",
+            "success",
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let parent = NativeFlushRow {
+                id: "Alpha".into(),
+                parent_id: None,
+            };
+            let children = ["First", "Second"].map(|id| NativeFlushRow {
+                id: id.into(),
+                parent_id: Some("ALPHA".into()),
+            });
+            let parent_key = session.add(&parent);
+            let child_keys = children.each_ref().map(|child| session.add(child));
+            unwrap_outcome(rt.block_on(session.commit(&cx)));
+            let baselines = child_keys.map(|key| session.identity_map[&key].original_state.clone());
+            for child in &children {
+                let mut edited = child.clone();
+                // Native equality proves this still references the deleted
+                // parent, so no early UPDATE should try to rescue the row.
+                edited.parent_id = Some("alpha".into());
+                session.mark_dirty(&edited);
+            }
+            session.delete(&parent);
+            {
+                let mut guard = state.lock().unwrap();
+                guard.executed.clear();
+                guard.queried.clear();
+                guard.query_outcomes.push_back(Outcome::Ok(
+                    [0_i64, 1]
+                        .map(|index| {
+                            Row::new(vec!["__sqlmodel_request_index".into()], vec![index.into()])
+                        })
+                        .into(),
+                ));
+                // The first alias is absent. Do not retire it until the second
+                // readback has also succeeded: the future may stop here.
+                guard.query_outcomes.push_back(Outcome::Ok(Vec::new()));
+                if failure == "dropped" {
+                    guard.stall_query = true;
+                } else {
+                    guard.query_outcomes.push_back(match failure {
+                        "error" => Outcome::Err(Error::Custom("cascade readback failed".into())),
+                        "cancelled" => {
+                            Outcome::Cancelled(CancelReason::user("cascade readback cancelled"))
+                        }
+                        "panicked" => Outcome::Panicked(asupersync::types::PanicPayload::new(
+                            "cascade readback panicked",
+                        )),
+                        "ambiguous" => {
+                            Outcome::Ok(vec![Row::new(vec!["one".into()], vec![1_i64.into()]); 2])
+                        }
+                        _ => Outcome::Ok(Vec::new()),
+                    });
+                }
+            }
+            if failure == "dropped" {
+                drop_pending_flush(&mut session, &cx);
+            } else {
+                let result = rt.block_on(session.flush(&cx));
+                assert!(
+                    match (failure, result) {
+                        ("success", Outcome::Ok(()))
+                        | ("error" | "ambiguous", Outcome::Err(_))
+                        | ("cancelled", Outcome::Cancelled(_))
+                        | ("panicked", Outcome::Panicked(_)) => true,
+                        _ => false,
+                    },
+                    "{failure}"
+                );
+            }
+            {
+                let guard = state.lock().unwrap();
+                assert_eq!(
+                    guard
+                        .executed
+                        .iter()
+                        .map(|(sql, _)| sql.split_whitespace().next().unwrap())
+                        .collect::<Vec<_>>(),
+                    ["BEGIN", "DELETE"],
+                    "{failure}"
+                );
+                assert_eq!(guard.queried.len(), 3, "{failure}");
+                for (index, id) in ["First", "Second"].iter().enumerate() {
+                    assert_eq!(
+                        guard.queried[index + 1],
+                        (
+                            "SELECT 1 FROM \"native_flush_rows\" WHERE \"id\" = $1 FOR UPDATE"
+                                .into(),
+                            vec![Value::from(*id)],
+                        )
+                    );
+                }
+            }
+            if failure != "success" {
+                assert!(session.rollback_required);
+                assert_eq!(session.pending_dirty_count(), 2);
+                for (key, baseline) in child_keys.iter().zip(&baselines) {
+                    assert_eq!(&session.identity_map[key].original_state, baseline);
+                }
+                assert_retry_recovery_error(&rt.block_on(session.flush(&cx)));
+                assert_retry_recovery_error(&rt.block_on(session.commit(&cx)));
+            } else {
+                assert_eq!(session.pending_dirty_count(), 0);
+                for key in &child_keys {
+                    assert!(!session.identity_map.contains_key(key));
+                }
+            }
+            state.lock().unwrap().stall_query = false;
+            unwrap_outcome(rt.block_on(session.rollback(&cx)));
+            assert!(session.tracked::<NativeFlushRow>(&parent_key).is_some());
+            for (key, baseline) in child_keys.iter().zip(&baselines) {
+                assert_eq!(&session.identity_map[key].original_state, baseline);
+                assert_eq!(session.identity_map[key].state, ObjectState::Expired);
+                assert!(session.tracked::<NativeFlushRow>(key).is_some());
+            }
+            assert_eq!(session.pending_dirty_count(), 0);
+            assert_eq!(session.pending_delete_count(), 0);
+        }
+    }
+
     #[test]
     fn primary_key_aliases_share_actual_identity_and_preserve_pending_state() {
         let rt = RuntimeBuilder::current_thread().build().unwrap();
@@ -13503,7 +14419,12 @@ mod tests {
             .cascade_delete(true)];
 
         fn fields() -> &'static [sqlmodel_core::FieldInfo] {
-            &[]
+            static FIELDS: &[sqlmodel_core::FieldInfo] =
+                &[
+                    sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
+                        .primary_key(true),
+                ];
+            FIELDS
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {
