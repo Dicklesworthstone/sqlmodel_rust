@@ -18,6 +18,17 @@ fn unwrap_outcome<T>(outcome: Outcome<T, Error>) -> T {
     }
 }
 
+async fn assert_joined_counts(cx: &Cx, conn: &SqliteConnection, people: i64, students: i64) {
+    for (table, expected) in [
+        (Person::TABLE_NAME, people),
+        (Student::TABLE_NAME, students),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM {}", sqlmodel_core::quote_ident(table));
+        let rows = unwrap_outcome(conn.query(cx, &sql, &[]).await);
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), expected, "{table}");
+    }
+}
+
 // Joined table inheritance base model (auto-increment PK).
 #[derive(sqlmodel::Model, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[sqlmodel(table, inheritance = "joined")]
@@ -324,6 +335,254 @@ fn joined_writes_verify_trigger_results_before_committing() {
             assert_eq!(stored.person.id, Some(8));
             assert_eq!(stored.grade, "B");
         }
+    });
+}
+
+#[test]
+fn session_joined_insert_rejects_suppressed_parents_without_attaching_existing_rows() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for generated in [false, true] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            unwrap_outcome(conn.execute(&cx, "PRAGMA foreign_keys = ON", &[]).await);
+            for sql in SchemaBuilder::new()
+                .create_table::<Person>()
+                .create_table::<Student>()
+                .build()
+            {
+                unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+            }
+            let people = sqlmodel_core::quote_ident(Person::TABLE_NAME);
+            unwrap_outcome(
+                conn.execute(
+                    &cx,
+                    &format!("INSERT INTO {people} (id, name) VALUES (7, 'unrelated')"),
+                    &[],
+                )
+                .await,
+            );
+            unwrap_outcome(
+                conn.execute(
+                    &cx,
+                    &format!(
+                        "CREATE TRIGGER ignore_session_parent BEFORE INSERT ON {people}
+                 WHEN NEW.name = 'ignored' BEGIN SELECT RAISE(IGNORE); END"
+                    ),
+                    &[],
+                )
+                .await,
+            );
+
+            // An ignored generated INSERT retains SQLite's prior rowid (7).
+            // Both variants used to give that unrelated parent a new child.
+            let id = if generated { None } else { Some(7) };
+            let mut rejected = Student {
+                person: Person {
+                    id,
+                    name: "ignored".into(),
+                },
+                id,
+                grade: "bad".into(),
+            };
+            let mut session = Session::new(conn);
+            let rejected_key = session.add(&rejected);
+            assert!(
+                matches!(session.flush(&cx).await, Outcome::Err(_)),
+                "generated={generated}"
+            );
+            assert_eq!(session.pending_new_count(), 1);
+            assert_joined_counts(&cx, session.connection(), 1, 0).await;
+            for retry in [session.flush(&cx).await, session.commit(&cx).await] {
+                assert!(matches!(retry, Outcome::Err(Error::Transaction(error))
+                    if error.kind == sqlmodel_core::error::TransactionErrorKind::RollbackRequired));
+            }
+            unwrap_outcome(session.rollback(&cx).await);
+            assert_eq!(session.pending_new_count(), 0);
+            assert!(session.tracked::<Student>(&rejected_key).is_none());
+            assert_joined_counts(&cx, session.connection(), 1, 0).await;
+
+            unwrap_outcome(
+                session
+                    .connection()
+                    .execute(&cx, "DROP TRIGGER ignore_session_parent", &[])
+                    .await,
+            );
+            rejected.id = if generated { None } else { Some(8) };
+            rejected.person.id = rejected.id;
+            rejected.person.name = "accepted".into();
+            rejected.grade = "A".into();
+            let accepted_key = session.add(&rejected);
+            unwrap_outcome(session.commit(&cx).await);
+            let accepted = session.tracked::<Student>(&accepted_key).unwrap();
+            assert_ne!(accepted.id, Some(7));
+            assert!(accepted.id.is_some());
+            assert_eq!(accepted.id, accepted.person.id);
+            assert_eq!(
+                unwrap_outcome(session.get::<Person>(&cx, 7_i64).await)
+                    .unwrap()
+                    .name,
+                "unrelated"
+            );
+            assert_joined_counts(&cx, session.connection(), 2, 1).await;
+        }
+    });
+}
+
+#[test]
+fn session_joined_insert_rolls_back_a_successful_prefix_after_child_trigger_changes() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for generated in [false, true] {
+            for effect in ["redirect child", "remove child", "remove parent", "ignore child"] {
+                let conn = SqliteConnection::open_memory().unwrap();
+                let foreign_keys = if effect == "remove parent" { "OFF" } else { "ON" };
+                unwrap_outcome(conn.execute(&cx, &format!("PRAGMA foreign_keys = {foreign_keys}"), &[]).await);
+                for sql in SchemaBuilder::new()
+                    .create_table::<Person>()
+                    .create_table::<Student>()
+                    .build()
+                {
+                    unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+                }
+                let people = sqlmodel_core::quote_ident(Person::TABLE_NAME);
+                let students = sqlmodel_core::quote_ident(Student::TABLE_NAME);
+                unwrap_outcome(conn.execute(&cx,
+                    &format!("INSERT INTO {people} (id, name) VALUES (7, 'unrelated')"), &[],
+                ).await);
+                let action = match effect {
+                    "redirect child" => format!("UPDATE {students} SET id = 7 WHERE id = NEW.id;"),
+                    "remove child" => format!("DELETE FROM {students} WHERE id = NEW.id;"),
+                    "remove parent" => format!("DELETE FROM {people} WHERE id = NEW.id;"),
+                    _ => "SELECT RAISE(IGNORE);".into(),
+                };
+                let timing = if effect == "ignore child" { "BEFORE" } else { "AFTER" };
+                unwrap_outcome(conn.execute(&cx, &format!(
+                    "CREATE TRIGGER change_session_child {timing} INSERT ON {students}
+                     WHEN NEW.grade = 'bad' BEGIN {action} END"
+                ), &[]).await);
+                let prefix = Student {
+                    person: Person { id: Some(8), name: "prefix".into() },
+                    id: Some(8),
+                    grade: "A".into(),
+                };
+                let id = if generated { None } else { Some(9) };
+                let rejected = Student {
+                    person: Person { id, name: "suffix".into() },
+                    id,
+                    grade: "bad".into(),
+                };
+                let mut session = Session::new(conn);
+                let prefix_key = session.add(&prefix);
+                let rejected_key = session.add(&rejected);
+                assert!(matches!(session.flush(&cx).await, Outcome::Err(_)), "{effect}, generated={generated}");
+                assert_eq!(session.pending_new_count(), 1, "only the failed suffix remains queued");
+                assert!(session.tracked::<Student>(&prefix_key).is_some());
+                let rows = unwrap_outcome(session.connection().query(&cx,
+                    &format!("SELECT grade FROM {students} WHERE id = 8"), &[],
+                ).await);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get_as::<String>(0).unwrap(), "A");
+                for retry in [session.flush(&cx).await, session.commit(&cx).await] {
+                    assert!(matches!(retry, Outcome::Err(Error::Transaction(error))
+                        if error.kind == sqlmodel_core::error::TransactionErrorKind::RollbackRequired));
+                }
+                unwrap_outcome(session.rollback(&cx).await);
+                assert_eq!(session.pending_new_count(), 0);
+                assert!(session.tracked::<Student>(&prefix_key).is_none());
+                assert!(session.tracked::<Student>(&rejected_key).is_none());
+                assert_joined_counts(&cx, session.connection(), 1, 0).await;
+
+                unwrap_outcome(session.connection().execute(&cx,
+                    "DROP TRIGGER change_session_child", &[],
+                ).await);
+                session.add(&prefix);
+                let retry_key = session.add(&rejected);
+                unwrap_outcome(session.commit(&cx).await);
+                let retried = session.tracked::<Student>(&retry_key).unwrap();
+                assert!(retried.id.is_some());
+                assert_eq!(retried.id, retried.person.id);
+                assert_ne!(retried.id, Some(7));
+                assert_joined_counts(&cx, session.connection(), 3, 2).await;
+            }
+        }
+    });
+}
+
+#[test]
+fn session_joined_insert_verifies_complete_identity_in_the_database_key_domain() {
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "session_identity_bases", inheritance = "joined")]
+    struct IdentityBase {
+        #[sqlmodel(primary_key)]
+        tenant: String,
+        #[sqlmodel(primary_key)]
+        code: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "session_identity_children", inherits = "IdentityBase")]
+    struct IdentityChild {
+        #[sqlmodel(parent)]
+        parent: IdentityBase,
+        #[sqlmodel(primary_key)]
+        tenant: String,
+        #[sqlmodel(primary_key)]
+        code: String,
+        label: String,
+    }
+
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE session_identity_bases (tenant TEXT COLLATE NOCASE NOT NULL, code TEXT COLLATE RTRIM NOT NULL, PRIMARY KEY(tenant,code))",
+            "CREATE TABLE session_identity_children (tenant TEXT COLLATE NOCASE NOT NULL, code TEXT COLLATE RTRIM NOT NULL, label TEXT NOT NULL, PRIMARY KEY(tenant,code), FOREIGN KEY(tenant,code) REFERENCES session_identity_bases(tenant,code))",
+            "INSERT INTO session_identity_bases VALUES ('Team','other')",
+            "CREATE TRIGGER normalize_session_identity AFTER INSERT ON session_identity_children WHEN NEW.label = 'alias' BEGIN UPDATE session_identity_children SET tenant = upper(NEW.tenant), code = NEW.code || ' ' WHERE tenant = NEW.tenant AND code = NEW.code; END",
+            "CREATE TRIGGER redirect_session_identity AFTER INSERT ON session_identity_children WHEN NEW.label = 'redirect' BEGIN UPDATE session_identity_children SET code = 'other' WHERE tenant = NEW.tenant AND code = NEW.code; END",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let model = |code: &str, label: &str| IdentityChild {
+            parent: IdentityBase { tenant: "Team".into(), code: code.into() },
+            tenant: "Team".into(),
+            code: code.into(),
+            label: label.into(),
+        };
+        let mut session = Session::new(conn);
+        session.add(&model("item", "alias"));
+        // Both stored components change spelling, while NOCASE and RTRIM
+        // preserve the complete database identity. Rust string equality would
+        // incorrectly reject this successful parent/child insertion.
+        unwrap_outcome(session.commit(&cx).await);
+        let rows = unwrap_outcome(session.connection().query(&cx,
+            "SELECT tenant,code FROM session_identity_children", &[],
+        ).await);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<String>("tenant").unwrap(), "TEAM");
+        assert_eq!(rows[0].get_named::<String>("code").unwrap(), "item ");
+
+        // A real change in only the second component points at a different
+        // existing parent. Matching the shared tenant alone is insufficient.
+        let rejected_key = session.add(&model("next", "redirect"));
+        assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+        assert_eq!(session.pending_new_count(), 1);
+        unwrap_outcome(session.rollback(&cx).await);
+        assert!(session.tracked::<IdentityChild>(&rejected_key).is_none());
+        for (table, expected) in [(IdentityBase::TABLE_NAME, 2), (IdentityChild::TABLE_NAME, 1)] {
+            let rows = unwrap_outcome(session.connection().query(&cx,
+                &format!("SELECT COUNT(*) FROM {}", sqlmodel_core::quote_ident(table)), &[],
+            ).await);
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), expected);
+        }
+        let rows = unwrap_outcome(session.connection().query(&cx,
+            "SELECT label FROM session_identity_children", &[],
+        ).await);
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), "alias");
     });
 }
 
