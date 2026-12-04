@@ -84,6 +84,62 @@ assert_eq!(UserOrgRole::PRIMARY_KEY, &["user_id", "org_id"]);
 
 ---
 
+## Composite Foreign Keys
+
+Give related fields the same `foreign_key_group` to declare one named constraint
+over their complete tuple. Each `foreign_key` pairs that field's database column
+with one referenced column; declaration order determines the tuple order.
+
+```rust
+use sqlmodel::prelude::*;
+
+#[derive(Model, Debug, Clone)]
+#[sqlmodel(table = "invoices")]
+struct Invoice {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(
+        foreign_key = "accounts.tenant_id",
+        foreign_key_group = "fk_invoices_account",
+        on_delete = "CASCADE"
+    )]
+    tenant_id: i64,
+    #[sqlmodel(
+        column = "account_number",
+        foreign_key = "accounts.id",
+        foreign_key_group = "fk_invoices_account",
+        on_delete = "CASCADE"
+    )]
+    account_id: i64,
+}
+```
+
+This emits `CONSTRAINT "fk_invoices_account" FOREIGN KEY ("tenant_id",
+"account_number") REFERENCES "accounts"("tenant_id", "id") ON DELETE CASCADE`.
+The referenced columns must form a primary or unique key in the database.
+Independent fields without a group keep their separate scalar constraints.
+
+Repeat the same `on_delete`, `on_update`, and `foreign_key_deferrability` policy
+on every group member. The derive rejects inconsistent policies, different
+target tables, repeated target columns, and nonstored members. Group and target
+names in a derive use plain identifiers; targets can include a schema, such as
+`billing.accounts.id`. A field can belong to one declared group; overlapping
+constraints can be expressed through explicit schema metadata.
+
+Direct table creation, expected-schema extraction, and generated migrations
+preserve the group name, order, and checking policy. Session insert/delete
+ordering and pre-delete reference moves also compare complete tuples. With
+nullable members, a NULL in any component exempts the entire constraint under
+the database's default `MATCH SIMPLE` rules.
+
+SQLite cannot add a composite constraint through `ALTER TABLE ADD COLUMN`.
+When an STI child introduces such a group, `SchemaBuilder` refuses the complete
+batch; use a generated table-rebuild migration. PostgreSQL and MySQL can add
+the table constraint after the child columns. MySQL still refuses deferred
+foreign keys before executing schema changes.
+
+---
+
 ## Field Attributes Cheat Sheet
 
 SQLModel provides fine-grained control over column DDL and ORM behavior via field attributes:
@@ -101,6 +157,7 @@ SQLModel provides fine-grained control over column DDL and ORM behavior via fiel
 | `index` | Emits a secondary index | `#[sqlmodel(index)]` or `#[sqlmodel(index = "idx_name")]` |
 | `sql_type = "..."` | Overrides the SQL type emitted in DDL | `#[sqlmodel(sql_type = "VARCHAR(255)")]` |
 | `foreign_key = "..."` | Declares a foreign key constraint | `#[sqlmodel(foreign_key = "teams.id")]` |
+| `foreign_key_group = "..."` | Joins fields into one named composite constraint | `#[sqlmodel(foreign_key_group = "fk_invoices_account")]` |
 | `on_delete = "..."` | Sets foreign key delete action | `#[sqlmodel(on_delete = "CASCADE")]` |
 | `on_update = "..."` | Sets foreign key update action | `#[sqlmodel(on_update = "CASCADE")]` |
 | `skip` | Completely ignores field for database operations | `#[sqlmodel(skip)]` |

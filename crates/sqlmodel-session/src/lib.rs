@@ -60,7 +60,7 @@ use sqlmodel_core::relationship::{
 };
 use sqlmodel_core::{
     Connection, Error, Lazy, LazyLoader, Model, RetryDecision, RetryPolicy, TransactionErrorKind,
-    TransactionMode, Value,
+    TransactionMode, Value, foreign_key_groups,
 };
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -650,6 +650,67 @@ impl FlushTableRow<'_> {
             .position(|name| *name == column)
             .and_then(|index| self.values.get(index))
     }
+}
+
+/// Resolve a model FK to a tracked physical table without assuming where an
+/// unqualified model lives. In particular, SQLite references stay in the owning
+/// table's schema; an unqualified owner could be in main or temp.
+#[allow(clippy::result_large_err)]
+fn resolve_flush_foreign_table(
+    dialect: sqlmodel_core::Dialect,
+    owner: &'static str,
+    reference: &'static str,
+    tables: impl IntoIterator<Item = &'static str>,
+) -> Result<Option<&'static str>, Error> {
+    fn parts(table: &str) -> Option<(Option<&str>, &str)> {
+        let (schema, name) = table
+            .split_once('.')
+            .map_or((None, table), |(schema, name)| (Some(schema), name));
+        let identifier = |name: &str| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|character| character == '_' || character.is_alphanumeric())
+        };
+        (identifier(name) && schema.is_none_or(identifier)).then_some((schema, name))
+    }
+
+    let same = |left: &str, right: &str| {
+        if dialect == sqlmodel_core::Dialect::Sqlite {
+            left.eq_ignore_ascii_case(right)
+        } else {
+            left == right
+        }
+    };
+    let target = parts(reference);
+    let owner_schema = parts(owner).and_then(|(schema, _)| schema);
+    let mut resolved = None;
+    for table in tables {
+        let matches = match (target, parts(table)) {
+            (Some((declared_schema, name)), Some((candidate_schema, candidate_name))) => {
+                let schema = declared_schema.or(owner_schema);
+                let same_schema = match (schema, candidate_schema) {
+                    (Some(left), Some(right)) => same(left, right),
+                    (None, None) => true,
+                    _ => false,
+                };
+                same(name, candidate_name) && same_schema
+            }
+            // Preserve exact historical spellings of hand-written quoted
+            // metadata, but do not guess their namespace by splitting dots.
+            _ => reference == table,
+        };
+        if !matches {
+            continue;
+        }
+        if resolved.is_some_and(|previous| previous != table) {
+            return Err(Error::Custom(format!(
+                "foreign key from `{owner}` to `{reference}` matches multiple tracked table spellings; use consistent physical table names"
+            )));
+        }
+        resolved = Some(table);
+    }
+    Ok(resolved)
 }
 
 #[derive(Default)]
@@ -4973,12 +5034,13 @@ impl<C: Connection> Session<C> {
     /// self-referential trees still require parents before their children.
     /// If no order can satisfy all required edges, preserve the entire caller
     /// order and let the database enforce its possibly deferred constraints.
+    #[allow(clippy::result_large_err)]
     fn ordered_pending(
         &self,
         keys: &[ObjectKey],
         state: ObjectState,
         locked_snapshots: &HashMap<ObjectKey, Vec<u8>>,
-    ) -> Vec<ObjectKey> {
+    ) -> Result<Vec<ObjectKey>, Error> {
         use std::collections::HashSet;
 
         let objects: Vec<_> = keys
@@ -4990,9 +5052,6 @@ impl<C: Connection> Session<C> {
                     .map(|tracked| (*key, tracked))
             })
             .collect();
-        if objects.len() < 2 {
-            return objects.into_iter().map(|(key, _)| key).collect();
-        }
         let mut rows = Vec::with_capacity(objects.len());
         let children_first = state == ObjectState::Deleted;
         for (object, (key, tracked)) in objects.iter().enumerate() {
@@ -5006,79 +5065,118 @@ impl<C: Connection> Session<C> {
             };
             tracked.flush_table_rows(object, stored_values, &mut rows);
         }
-        let referenced_columns: HashSet<_> = rows
+        let physical_tables: HashSet<_> = rows.iter().map(|row| row.table).collect();
+        let groups: Vec<_> = rows
             .iter()
-            .flat_map(|row| row.fields)
-            .filter_map(|field| field.foreign_key?.rsplit_once('.'))
+            .map(|row| {
+                let mut groups = Vec::new();
+                for mut group in foreign_key_groups(row.fields)? {
+                    if let Some(table) = resolve_flush_foreign_table(
+                        self.connection.dialect(),
+                        row.table,
+                        group.foreign_table,
+                        physical_tables.iter().copied(),
+                    )? {
+                        group.foreign_table = table;
+                        groups.push(group);
+                    }
+                }
+                Ok::<_, Error>(groups)
+            })
+            .collect::<Result<_, _>>()?;
+        if objects.len() < 2 {
+            return Ok(objects.into_iter().map(|(key, _)| key).collect());
+        }
+        let references: HashSet<_> = groups
+            .iter()
+            .flatten()
+            .map(|group| (group.foreign_table, group.foreign_columns.clone()))
             .collect();
-        // Index references to the physical values, retaining the owner whose
-        // entire operation must be ordered. Confirm equality after hashing.
-        let mut candidates: HashMap<(&str, &str, u64), Vec<(usize, &Value)>> = HashMap::new();
+        // Index complete referenced tuples, retaining the owner whose entire
+        // operation must be ordered. A matching tenant or ID on its own is not
+        // a dependency. Confirm tuple equality after hashing.
+        let mut candidates: HashMap<(&str, Vec<&str>, u64), Vec<(usize, Value)>> = HashMap::new();
         for row in &rows {
-            for (&column, value) in row.columns.iter().zip(row.values.iter()) {
-                if !referenced_columns.contains(&(row.table, column))
-                    || matches!(value, Value::Null | Value::Default)
-                    || (!children_first
-                        && row.fields.iter().any(|field| {
-                            field.column_name == column && (field.skip_insert || field.computed)
-                        }))
-                {
+            for (table, columns) in &references {
+                if *table != row.table {
                     continue;
                 }
+                let values: Option<Vec<_>> = columns
+                    .iter()
+                    .map(|column| {
+                        let value = row.value(column)?;
+                        if matches!(value, Value::Null | Value::Default)
+                            || (!children_first
+                                && row.fields.iter().any(|field| {
+                                    field.column_name == *column
+                                        && (field.skip_insert || field.computed)
+                                }))
+                        {
+                            None
+                        } else {
+                            Some(value.clone())
+                        }
+                    })
+                    .collect();
+                let Some(values) = values else {
+                    continue;
+                };
+                let tuple = Value::Array(values);
                 candidates
-                    .entry((row.table, column, hash_values(std::slice::from_ref(value))))
+                    .entry((
+                        row.table,
+                        columns.clone(),
+                        CollectionBatchKeys::hash(&tuple),
+                    ))
                     .or_default()
-                    .push((row.object, value));
+                    .push((row.object, tuple));
             }
         }
 
         let mut outgoing = vec![Vec::new(); objects.len()];
         let mut required = vec![Vec::new(); objects.len()];
         let mut cascading = vec![Vec::new(); objects.len()];
-        for row in &rows {
+        for (row, groups) in rows.iter().zip(&groups) {
             let child = row.object;
-            for field in row.fields {
-                let Some((parent_table, parent_column)) = field
-                    .foreign_key
-                    .and_then(|foreign_key| foreign_key.rsplit_once('.'))
-                else {
-                    continue;
-                };
-                if !children_first && (field.skip_insert || field.computed) {
+            for group in groups {
+                if !children_first
+                    && group
+                        .fields
+                        .iter()
+                        .any(|field| field.skip_insert || field.computed)
+                {
                     continue;
                 }
-                let Some(column_index) = row
-                    .columns
+                let values: Option<Vec<_>> = group
+                    .fields
                     .iter()
-                    .position(|&column| column == field.column_name)
-                else {
+                    .map(|field| {
+                        let value = row.value(field.column_name)?;
+                        // MATCH SIMPLE: any NULL component exempts the entire
+                        // foreign key; DEFAULT is not yet an acknowledged key.
+                        (!matches!(value, Value::Null | Value::Default)).then(|| value.clone())
+                    })
+                    .collect();
+                let Some(values) = values else {
                     continue;
                 };
-                let Some(value) = row.values.get(column_index) else {
-                    continue;
-                };
-                if matches!(value, Value::Null | Value::Default) {
-                    continue;
-                }
+                let tuple = Value::Array(values);
                 let lookup = (
-                    parent_table,
-                    parent_column,
-                    hash_values(std::slice::from_ref(value)),
+                    group.foreign_table,
+                    group.foreign_columns.clone(),
+                    CollectionBatchKeys::hash(&tuple),
                 );
                 let Some(parents) = candidates.get(&lookup) else {
                     continue;
                 };
-                for &(parent, parent_value) in parents {
+                for (parent, parent_tuple) in parents {
+                    let parent = *parent;
                     // One row referring to itself is handled by a single
                     // INSERT or DELETE and needs no ordering edge.
                     if parent == child {
                         continue;
                     }
-                    let same_value = match (value.as_i64(), parent_value.as_i64()) {
-                        (Some(left), Some(right)) => left == right,
-                        _ => value == parent_value,
-                    };
-                    if !same_value {
+                    if !CollectionBatchKeys::equivalent(&tuple, parent_tuple) {
                         continue;
                     }
                     let (before, after) = if children_first {
@@ -5091,11 +5189,11 @@ impl<C: Connection> Session<C> {
                     }
                     let database_managed = children_first
                         && (matches!(
-                            field.on_delete,
+                            group.fields[0].on_delete,
                             Some(sqlmodel_core::ReferentialAction::Cascade)
-                        ) || (field.nullable
+                        ) || (group.fields.iter().all(|field| field.nullable)
                             && matches!(
-                                field.on_delete,
+                                group.fields[0].on_delete,
                                 Some(sqlmodel_core::ReferentialAction::SetNull)
                             )));
                     if !database_managed && !required[before].contains(&after) {
@@ -5103,7 +5201,7 @@ impl<C: Connection> Session<C> {
                     }
                     if children_first
                         && matches!(
-                            field.on_delete,
+                            group.fields[0].on_delete,
                             Some(sqlmodel_core::ReferentialAction::Cascade)
                         )
                         && !cascading[before].contains(&after)
@@ -5123,14 +5221,13 @@ impl<C: Connection> Session<C> {
             flush::dependency_ranks(&tables, &outgoing)
         };
         let Ok(ranks) = ranks else {
-            // Field metadata does not say whether constraints are deferred.
             // A cycle can be legal within a caller-managed transaction, so do
             // not reject it or reorder only its independent prefix.
-            return objects.into_iter().map(|(key, _)| key).collect();
+            return Ok(objects.into_iter().map(|(key, _)| key).collect());
         };
         let mut order: Vec<_> = (0..objects.len()).collect();
         order.sort_by_key(|&index| ranks[index]);
-        order.into_iter().map(|index| objects[index].0).collect()
+        Ok(order.into_iter().map(|index| objects[index].0).collect())
     }
     /// Resolve dependency edges through the parent columns themselves. Stored
     /// parents are constrained by their full typed identity; pending parents
@@ -5385,6 +5482,7 @@ impl<C: Connection> Session<C> {
                 }
             }
         }
+        let physical_tables: HashSet<_> = before.iter().map(|row| row.table).collect();
         for row in &mut current {
             let tracked = objects[row.object].1;
             let prior = before
@@ -5407,17 +5505,29 @@ impl<C: Connection> Session<C> {
                     }
                 }
             }
+            let groups = match foreign_key_groups(row.fields) {
+                Ok(groups) => groups,
+                Err(error) => return Outcome::Err(error),
+            };
+            for group in groups {
+                let parent_table = match resolve_flush_foreign_table(
+                    self.connection.dialect(),
+                    row.table,
+                    group.foreign_table,
+                    physical_tables.iter().copied(),
+                ) {
+                    Ok(Some(table)) => table,
+                    Ok(None) => continue,
+                    Err(error) => return Outcome::Err(error),
+                };
+                references.insert(FlushReference {
+                    child_table: row.table,
+                    child_columns: group.fields.iter().map(|field| field.column_name).collect(),
+                    parent_table,
+                    parent_columns: group.foreign_columns,
+                });
+            }
             for field in row.fields {
-                if let Some((table, column)) =
-                    field.foreign_key.and_then(|key| key.rsplit_once('.'))
-                {
-                    references.insert(FlushReference {
-                        child_table: row.table,
-                        child_columns: vec![field.column_name],
-                        parent_table: table,
-                        parent_columns: vec![column],
-                    });
-                }
                 let Some(index) = row
                     .columns
                     .iter()
@@ -6222,6 +6332,29 @@ impl<C: Connection> Session<C> {
         if let Some(error) = self.rollback_required_error() {
             return Outcome::Err(error);
         }
+        // Hand-written Model metadata is checked as well as derives. Validate
+        // every pending physical table before callbacks, BEGIN, or a write
+        // prefix can make a malformed composite constraint partially effective.
+        for key in self
+            .pending_new
+            .iter()
+            .chain(&self.pending_dirty)
+            .chain(&self.pending_delete)
+        {
+            let Some(tracked) = self.identity_map.get(key) else {
+                continue;
+            };
+            let parent_fields = tracked
+                .inheritance
+                .parent_fields_fn
+                .filter(|_| tracked.inheritance.strategy.requires_join())
+                .map(|fields| fields());
+            for fields in std::iter::once(tracked.fields).chain(parent_fields) {
+                if let Err(error) = foreign_key_groups(fields) {
+                    return Outcome::Err(error);
+                }
+            }
+        }
         if let Err(e) = self.event_callbacks.fire(SessionEvent::BeforeFlush) {
             return Outcome::Err(e);
         }
@@ -6236,7 +6369,11 @@ impl<C: Connection> Session<C> {
 
         // Plan both write groups before a cascading DELETE can detach rows.
         // Keep the original queues owned by the session across every await.
-        let inserts = self.ordered_pending(&self.pending_new, ObjectState::New, &HashMap::new());
+        let inserts =
+            match self.ordered_pending(&self.pending_new, ObjectState::New, &HashMap::new()) {
+                Ok(inserts) => inserts,
+                Err(error) => return Outcome::Err(error),
+            };
         // Auto-begin transaction if configured
         if self.config.auto_begin && !self.in_transaction {
             match self.begin(cx).await {
@@ -6578,7 +6715,11 @@ impl<C: Connection> Session<C> {
                     .collect(),
             )
         };
-        let deletes = self.ordered_pending(&delete_keys, ObjectState::Deleted, &locked_snapshots);
+        let deletes =
+            match self.ordered_pending(&delete_keys, ObjectState::Deleted, &locked_snapshots) {
+                Ok(deletes) => deletes,
+                Err(error) => return Outcome::Err(error),
+            };
 
         let dedup_by_hash = |vals: &mut Vec<Value>| {
             let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
@@ -11030,6 +11171,242 @@ mod tests {
             false
         }
     }
+    #[test]
+    fn flush_foreign_keys_resolve_owned_namespaces_without_borrowing_temp_or_other_schemas() {
+        use sqlmodel_core::Dialect;
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            assert_eq!(
+                resolve_flush_foreign_table(
+                    dialect,
+                    "tenant.children",
+                    "parents",
+                    [
+                        "parents",
+                        "other.parents",
+                        "tenant.parents",
+                        "tenant.parents"
+                    ],
+                )
+                .unwrap(),
+                Some("tenant.parents")
+            );
+            assert_eq!(
+                resolve_flush_foreign_table(
+                    dialect,
+                    "tenant.children",
+                    "parents",
+                    ["parents", "other.parents"],
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                resolve_flush_foreign_table(
+                    dialect,
+                    "children",
+                    "parents",
+                    ["main.parents", "temp.parents"],
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                resolve_flush_foreign_table(
+                    dialect,
+                    "children",
+                    "parents",
+                    ["parents", "main.parents", "temp.parents"],
+                )
+                .unwrap(),
+                Some("parents")
+            );
+        }
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            assert_eq!(
+                resolve_flush_foreign_table(
+                    dialect,
+                    "tenant.children",
+                    "shared.parents",
+                    ["tenant.parents", "shared.parents"],
+                )
+                .unwrap(),
+                Some("shared.parents")
+            );
+        }
+    }
+
+    #[test]
+    fn flush_foreign_keys_reject_ambiguous_physical_spellings() {
+        use sqlmodel_core::Dialect;
+        assert!(matches!(
+            resolve_flush_foreign_table(
+                Dialect::Sqlite,
+                "main.children",
+                "parents",
+                ["main.parents", "MAIN.PARENTS"],
+            ),
+            Err(Error::Custom(message)) if message.contains("multiple tracked table spellings")
+        ));
+        assert_eq!(
+            resolve_flush_foreign_table(
+                Dialect::Sqlite,
+                "MAIN.children",
+                "parents",
+                ["main.parents"],
+            )
+            .unwrap(),
+            Some("main.parents")
+        );
+        assert_eq!(
+            resolve_flush_foreign_table(
+                Dialect::Postgres,
+                "main.children",
+                "parents",
+                ["MAIN.PARENTS", "main.parents"],
+            )
+            .unwrap(),
+            Some("main.parents")
+        );
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct GroupedDependencyRow<const MALFORMED: bool = false> {
+        tenant: i64,
+        id: i64,
+        parent_tenant: Option<i32>,
+        parent_id: Option<i32>,
+    }
+
+    impl<const MALFORMED: bool> Model for GroupedDependencyRow<MALFORMED> {
+        const TABLE_NAME: &'static str = "group_dependency_nodes";
+        const PRIMARY_KEY: &'static [&'static str] = &["tenant", "id"];
+
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            use sqlmodel_core::{FieldInfo, SqlType};
+            &[
+                FieldInfo::new("tenant", "tenant", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("parent_tenant", "parent_tenant", SqlType::Integer)
+                    .nullable(true)
+                    .foreign_key("group_dependency_nodes.tenant")
+                    .foreign_key_group("fk_group_dependency_parent"),
+                FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
+                    .nullable(true)
+                    .foreign_key(if MALFORMED {
+                        "other_nodes.id"
+                    } else {
+                        "group_dependency_nodes.id"
+                    })
+                    .foreign_key_group("fk_group_dependency_parent"),
+            ]
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("tenant", Value::BigInt(self.tenant)),
+                ("id", Value::BigInt(self.id)),
+                (
+                    "parent_tenant",
+                    self.parent_tenant.map_or(Value::Null, Value::Int),
+                ),
+                ("parent_id", self.parent_id.map_or(Value::Null, Value::Int)),
+            ]
+        }
+
+        fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self {
+                tenant: row.get_named("tenant")?,
+                id: row.get_named("id")?,
+                parent_tenant: row.get_named("parent_tenant")?,
+                parent_id: row.get_named("parent_id")?,
+            })
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![Value::BigInt(self.tenant), Value::BigInt(self.id)]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn composite_foreign_key_ordering_uses_complete_tuples_and_ignores_partial_nulls() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(state));
+        let partial: GroupedDependencyRow = GroupedDependencyRow {
+            tenant: 9,
+            id: 9,
+            parent_tenant: Some(1),
+            parent_id: None,
+        };
+        let leaf: GroupedDependencyRow = GroupedDependencyRow {
+            tenant: 2,
+            id: 1,
+            parent_tenant: Some(1),
+            parent_id: Some(2),
+        };
+        let middle: GroupedDependencyRow = GroupedDependencyRow {
+            tenant: 1,
+            id: 2,
+            parent_tenant: Some(1),
+            parent_id: Some(1),
+        };
+        let root: GroupedDependencyRow = GroupedDependencyRow {
+            tenant: 1,
+            id: 1,
+            parent_tenant: None,
+            parent_id: None,
+        };
+        let partial = session.add(&partial);
+        let leaf = session.add(&leaf);
+        let middle = session.add(&middle);
+        let root = session.add(&root);
+        let inserted = session
+            .ordered_pending(&session.pending_new, ObjectState::New, &HashMap::new())
+            .unwrap();
+        assert_eq!(inserted, [partial, root, middle, leaf]);
+        assert_eq!(session.pending_new, [partial, leaf, middle, root]);
+
+        // Per-column matching incorrectly introduces a middle/leaf cycle:
+        // their tenant and ID components match different parent rows.
+        let deleted = [root, middle, leaf, partial];
+        for key in deleted {
+            session.identity_map.get_mut(&key).unwrap().state = ObjectState::Deleted;
+        }
+        assert_eq!(
+            session
+                .ordered_pending(&deleted, ObjectState::Deleted, &HashMap::new())
+                .unwrap(),
+            [leaf, middle, root, partial]
+        );
+    }
+
+    #[test]
+    fn malformed_manual_foreign_key_group_refuses_flush_before_begin_or_writes() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        session.add(&GroupedDependencyRow::<true> {
+            tenant: 1,
+            id: 1,
+            parent_tenant: None,
+            parent_id: None,
+        });
+        assert!(matches!(
+            runtime.block_on(session.flush(&cx)),
+            Outcome::Err(Error::Custom(message)) if message.contains("different tables")
+        ));
+        assert_eq!(session.pending_new_count(), 1);
+        assert!(!session.in_transaction());
+        let recorded = state.lock().unwrap();
+        assert_eq!(recorded.execute_calls, 0);
+        assert_eq!(recorded.query_calls, 0);
+        assert!(recorded.executed.is_empty());
+    }
+
     /// Two non-key columns, so a test can tell "the changed column" from
     /// "every column".
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -13059,7 +13436,9 @@ mod tests {
 
         rt.block_on(async {
             assert_eq!(
-                session.ordered_pending(&session.pending_new, ObjectState::New, &HashMap::new()),
+                session
+                    .ordered_pending(&session.pending_new, ObjectState::New, &HashMap::new())
+                    .unwrap(),
                 keys
             );
             assert_eq!(session.pending_new, keys);
@@ -13078,11 +13457,13 @@ mod tests {
             session.delete(&independent);
             session.delete(&second);
             assert_eq!(
-                session.ordered_pending(
-                    &session.pending_delete,
-                    ObjectState::Deleted,
-                    &HashMap::new()
-                ),
+                session
+                    .ordered_pending(
+                        &session.pending_delete,
+                        ObjectState::Deleted,
+                        &HashMap::new()
+                    )
+                    .unwrap(),
                 keys
             );
             assert_eq!(session.pending_delete, keys);
