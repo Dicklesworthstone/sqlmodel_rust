@@ -652,6 +652,21 @@ impl FlushTableRow<'_> {
     }
 }
 
+fn plain_flush_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|character| character == '_' || character.is_alphanumeric())
+}
+
+fn flush_table_parts(table: &str) -> Option<(Option<&str>, &str)> {
+    let (schema, name) = table
+        .split_once('.')
+        .map_or((None, table), |(schema, name)| (Some(schema), name));
+    (plain_flush_identifier(name) && schema.is_none_or(plain_flush_identifier))
+        .then_some((schema, name))
+}
+
 /// Resolve a model FK to a tracked physical table without assuming where an
 /// unqualified model lives. In particular, SQLite references stay in the owning
 /// table's schema; an unqualified owner could be in main or temp.
@@ -662,19 +677,6 @@ fn resolve_flush_foreign_table(
     reference: &'static str,
     tables: impl IntoIterator<Item = &'static str>,
 ) -> Result<Option<&'static str>, Error> {
-    fn parts(table: &str) -> Option<(Option<&str>, &str)> {
-        let (schema, name) = table
-            .split_once('.')
-            .map_or((None, table), |(schema, name)| (Some(schema), name));
-        let identifier = |name: &str| {
-            !name.is_empty()
-                && name
-                    .chars()
-                    .all(|character| character == '_' || character.is_alphanumeric())
-        };
-        (identifier(name) && schema.is_none_or(identifier)).then_some((schema, name))
-    }
-
     let same = |left: &str, right: &str| {
         if dialect == sqlmodel_core::Dialect::Sqlite {
             left.eq_ignore_ascii_case(right)
@@ -682,11 +684,11 @@ fn resolve_flush_foreign_table(
             left == right
         }
     };
-    let target = parts(reference);
-    let owner_schema = parts(owner).and_then(|(schema, _)| schema);
+    let target = flush_table_parts(reference);
+    let owner_schema = flush_table_parts(owner).and_then(|(schema, _)| schema);
     let mut resolved = None;
     for table in tables {
-        let matches = match (target, parts(table)) {
+        let matches = match (target, flush_table_parts(table)) {
             (Some((declared_schema, name)), Some((candidate_schema, candidate_name))) => {
                 let schema = declared_schema.or(owner_schema);
                 let same_schema = match (schema, candidate_schema) {
@@ -6350,8 +6352,22 @@ impl<C: Connection> Session<C> {
                 .filter(|_| tracked.inheritance.strategy.requires_join())
                 .map(|fields| fields());
             for fields in std::iter::once(tracked.fields).chain(parent_fields) {
-                if let Err(error) = foreign_key_groups(fields) {
-                    return Outcome::Err(error);
+                let groups = match foreign_key_groups(fields) {
+                    Ok(groups) => groups,
+                    Err(error) => return Outcome::Err(error),
+                };
+                for group in groups {
+                    if group.name.is_some()
+                        && (flush_table_parts(group.foreign_table).is_none()
+                            || group
+                                .foreign_columns
+                                .iter()
+                                .any(|column| !plain_flush_identifier(column)))
+                    {
+                        return Outcome::Err(Error::Custom(
+                            "Session grouped foreign keys require unquoted table and column metadata; dialect quoting is applied when SQL is generated".into(),
+                        ));
+                    }
                 }
             }
         }
@@ -11270,14 +11286,14 @@ mod tests {
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    struct GroupedDependencyRow<const MALFORMED: bool = false> {
+    struct GroupedDependencyRow<const MALFORMED: u8 = 0> {
         tenant: i64,
         id: i64,
         parent_tenant: Option<i32>,
         parent_id: Option<i32>,
     }
 
-    impl<const MALFORMED: bool> Model for GroupedDependencyRow<MALFORMED> {
+    impl<const MALFORMED: u8> Model for GroupedDependencyRow<MALFORMED> {
         const TABLE_NAME: &'static str = "group_dependency_nodes";
         const PRIMARY_KEY: &'static [&'static str] = &["tenant", "id"];
 
@@ -11288,14 +11304,18 @@ mod tests {
                 FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
                 FieldInfo::new("parent_tenant", "parent_tenant", SqlType::Integer)
                     .nullable(true)
-                    .foreign_key("group_dependency_nodes.tenant")
+                    .foreign_key(if MALFORMED == 2 {
+                        "\"group_dependency_nodes\".tenant"
+                    } else {
+                        "group_dependency_nodes.tenant"
+                    })
                     .foreign_key_group("fk_group_dependency_parent"),
                 FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
                     .nullable(true)
-                    .foreign_key(if MALFORMED {
-                        "other_nodes.id"
-                    } else {
-                        "group_dependency_nodes.id"
+                    .foreign_key(match MALFORMED {
+                        1 => "other_nodes.id",
+                        2 => "\"group_dependency_nodes\".id",
+                        _ => "group_dependency_nodes.id",
                     })
                     .foreign_key_group("fk_group_dependency_parent"),
             ]
@@ -11385,26 +11405,30 @@ mod tests {
 
     #[test]
     fn malformed_manual_foreign_key_group_refuses_flush_before_begin_or_writes() {
-        let runtime = RuntimeBuilder::current_thread().build().unwrap();
-        let cx = Cx::for_testing();
-        let state = Arc::new(Mutex::new(MockState::default()));
-        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
-        session.add(&GroupedDependencyRow::<true> {
-            tenant: 1,
-            id: 1,
-            parent_tenant: None,
-            parent_id: None,
-        });
-        assert!(matches!(
-            runtime.block_on(session.flush(&cx)),
-            Outcome::Err(Error::Custom(message)) if message.contains("different tables")
-        ));
-        assert_eq!(session.pending_new_count(), 1);
-        assert!(!session.in_transaction());
-        let recorded = state.lock().unwrap();
-        assert_eq!(recorded.execute_calls, 0);
-        assert_eq!(recorded.query_calls, 0);
-        assert!(recorded.executed.is_empty());
+        fn check<const MALFORMED: u8>(expected: &str) {
+            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+            let cx = Cx::for_testing();
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            session.add(&GroupedDependencyRow::<MALFORMED> {
+                tenant: 1,
+                id: 1,
+                parent_tenant: None,
+                parent_id: None,
+            });
+            assert!(matches!(
+                runtime.block_on(session.flush(&cx)),
+                Outcome::Err(Error::Custom(message)) if message.contains(expected)
+            ));
+            assert_eq!(session.pending_new_count(), 1);
+            assert!(!session.in_transaction());
+            let recorded = state.lock().unwrap();
+            assert_eq!(recorded.execute_calls, 0);
+            assert_eq!(recorded.query_calls, 0);
+            assert!(recorded.executed.is_empty());
+        }
+        check::<1>("different tables");
+        check::<2>("unquoted");
     }
 
     /// Two non-key columns, so a test can tell "the changed column" from

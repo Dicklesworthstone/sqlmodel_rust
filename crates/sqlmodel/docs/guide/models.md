@@ -125,6 +125,8 @@ target tables, repeated target columns, and nonstored members. Group and target
 names in a derive use plain identifiers; targets can include a schema, such as
 `billing.accounts.id`. A field can belong to one declared group; overlapping
 constraints can be expressed through explicit schema metadata.
+Hand-written grouped metadata used by a Session must also use plain target
+identifiers; unsupported quoted metadata is rejected before any writes.
 
 Direct table creation, expected-schema extraction, and generated migrations
 preserve the group name, order, and checking policy. Session insert/delete
