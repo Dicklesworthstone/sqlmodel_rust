@@ -38,9 +38,7 @@ use crate::protocol::{
     Command, MAX_PACKET_SIZE, PacketHeader, PacketReader, PacketType, PacketWriter, RowPacket,
     capabilities, charset, parse_result_terminator, prepared, query_error,
 };
-use crate::types::{
-    ColumnDef, FieldType, decode_binary_row, decode_text_row, interpolate_params,
-};
+use crate::types::{ColumnDef, FieldType, decode_binary_row, decode_text_row, interpolate_params};
 
 /// Async MySQL connection.
 ///
@@ -1817,12 +1815,10 @@ impl MySqlAsyncConnection {
                     self.state = ConnectionState::Ready;
                     return Outcome::Err(query_error(&err));
                 }
-                RowPacket::Row => {
-                    match decode_text_row(&payload, &columns) {
-                        Ok(row) => rows.push(row),
-                        Err(message) => return Outcome::Err(protocol_error(message)),
-                    }
-                }
+                RowPacket::Row => match decode_text_row(&payload, &columns) {
+                    Ok(row) => rows.push(row),
+                    Err(message) => return Outcome::Err(protocol_error(message)),
+                },
             }
         }
 
@@ -2292,12 +2288,10 @@ impl MySqlAsyncConnection {
                     self.state = ConnectionState::Ready;
                     return Outcome::Err(query_error(&err));
                 }
-                RowPacket::Row => {
-                    match decode_binary_row(&payload, &result_columns) {
-                        Ok(row) => rows.push(row),
-                        Err(message) => return Outcome::Err(protocol_error(message)),
-                    }
-                }
+                RowPacket::Row => match decode_binary_row(&payload, &result_columns) {
+                    Ok(row) => rows.push(row),
+                    Err(message) => return Outcome::Err(protocol_error(message)),
+                },
             }
         }
 
@@ -4411,6 +4405,8 @@ mod tests {
         for action in RAW_ACTIONS {
             for reply in [
                 vec![0],
+                vec![0xff, 0x28, 0x04],
+                vec![0xff, 0x28, 0x04, b'x', b'4', b'2', b'0', b'0', b'0'],
                 ok_payload(IDLE_STATUS | SERVER_MORE_RESULTS_EXISTS),
             ] {
                 let server = ScriptServer::start(vec![ScriptStep {
@@ -5561,9 +5557,17 @@ mod tests {
                     vec![1, 0, 7, 0, 0, 0],
                     vec![0, 0, 7],
                     vec![0, 0, 7, 0, 0, 0, 99],
+                    vec![0xff, 0x28, 0x04],
+                    vec![0xff, 0x28, 0x04, b'#', b'4', b'2', b'0', b'0'],
                 ]
             } else {
-                vec![vec![3, b'7'], vec![0xfc, 1], vec![1, b'7', 0]]
+                vec![
+                    vec![3, b'7'],
+                    vec![0xfc, 1],
+                    vec![1, b'7', 0],
+                    vec![0xff, 0x28, 0x04],
+                    vec![0xff, 0x28, 0x04, b'#', b'4', b'2', b'0', b'0'],
+                ]
             };
             for row in malformed_rows {
                 let command = if binary { "EXECUTE" } else { "SELECT broken" };
@@ -5616,7 +5620,8 @@ mod tests {
                     let outcome = if binary {
                         seed_raw_prepared(&mut conn, "SELECT ?");
                         let stmt = conn.statement_cache["SELECT ?"].clone();
-                        conn.query_prepared_async(&cx, &stmt, &[Value::Int(1)]).await
+                        conn.query_prepared_async(&cx, &stmt, &[Value::Int(1)])
+                            .await
                     } else {
                         conn.query_async(&cx, "SELECT broken", &[]).await
                     };
@@ -5659,7 +5664,9 @@ mod tests {
                 let rows = if binary {
                     seed_raw_prepared(&mut conn, "SELECT ?");
                     let stmt = conn.statement_cache["SELECT ?"].clone();
-                    ok(conn.query_prepared_async(&cx, &stmt, &[Value::Int(1)]).await)
+                    ok(conn
+                        .query_prepared_async(&cx, &stmt, &[Value::Int(1)])
+                        .await)
                 } else {
                     ok(conn.query_async(&cx, "SELECT complete", &[]).await)
                 };

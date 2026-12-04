@@ -115,6 +115,65 @@ pub struct MySqlConnection {
     console: Option<Arc<SqlModelConsole>>,
 }
 
+/// Keep a connection reusable only after a complete command response.
+/// A failed write/read, malformed packet, or unsupported continuation may leave
+/// unread packets behind. Closing on drop also protects synchronous unwinding.
+struct SyncExchangeGuard<'a> {
+    connection: &'a mut MySqlConnection,
+    completed: bool,
+}
+
+impl<'a> SyncExchangeGuard<'a> {
+    #[allow(clippy::result_large_err)]
+    fn new(connection: &'a mut MySqlConnection) -> Result<Self, Error> {
+        if !matches!(
+            connection.state,
+            ConnectionState::Ready | ConnectionState::InTransaction
+        ) {
+            return Err(connection_error("Connection not ready for queries"));
+        }
+        Ok(Self {
+            connection,
+            completed: false,
+        })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
+        let terminal = matches!(
+            self.connection.state,
+            ConnectionState::Ready | ConnectionState::InTransaction
+        ) && self.connection.status_flags
+            & crate::protocol::server_status::SERVER_MORE_RESULTS_EXISTS
+            == 0;
+        match result {
+            Ok(value) if terminal => {
+                self.completed = true;
+                Ok(value)
+            }
+            Ok(_) => Err(protocol_error(
+                "MySQL operation did not consume a terminal response",
+            )),
+            Err(error) => {
+                // A fully parsed server ERR terminates the command. Local
+                // errors (including refusal of LOCAL INFILE) do not.
+                self.completed =
+                    terminal && matches!(&error, Error::Query(error) if error.sqlstate.is_some());
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for SyncExchangeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.connection.state = ConnectionState::Closed;
+            let _ = self.connection.stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 impl std::fmt::Debug for MySqlConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MySqlConnection")
@@ -570,14 +629,17 @@ impl MySqlConnection {
     /// Parameters are interpolated into the SQL string with proper escaping.
     #[allow(clippy::result_large_err)]
     pub fn query_sync(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, Error> {
+        let mut exchange = SyncExchangeGuard::new(self)?;
+        let result = exchange.connection.query_exchange(sql, params);
+        exchange.finish(result)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn query_exchange(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, Error> {
         #[cfg(feature = "console")]
         let start = std::time::Instant::now();
 
         let sql = interpolate_params(sql, params);
-        if !self.is_ready() && self.state != ConnectionState::InTransaction {
-            return Err(connection_error("Connection not ready for queries"));
-        }
-
         self.state = ConnectionState::InQuery;
         self.sequence_id = 0;
 
@@ -598,21 +660,7 @@ impl MySqlConnection {
         match PacketType::from_first_byte(payload[0], payload.len() as u32) {
             PacketType::Ok => {
                 // Non-result statement (INSERT, UPDATE, DELETE, etc.)
-                let mut reader = PacketReader::new(&payload);
-                if let Some(ok) = reader.parse_ok_packet() {
-                    self.affected_rows = ok.affected_rows;
-                    self.last_insert_id = ok.last_insert_id;
-                    self.status_flags = ok.status_flags;
-                    self.warnings = ok.warnings;
-                }
-                self.state = if self.status_flags
-                    & crate::protocol::server_status::SERVER_STATUS_IN_TRANS
-                    != 0
-                {
-                    ConnectionState::InTransaction
-                } else {
-                    ConnectionState::Ready
-                };
+                self.apply_ok_packet(&payload)?;
 
                 #[cfg(feature = "console")]
                 {
@@ -638,18 +686,34 @@ impl MySqlConnection {
             _ => {
                 // Result set - first byte is column count
                 #[cfg(feature = "console")]
-                let result = self.read_result_set_with_timing(&sql, &payload, start);
-                #[cfg(not(feature = "console"))]
-                let result = self.read_result_set(&payload);
-                if matches!(&result, Err(Error::Protocol(_) | Error::Connection(_))) {
-                    // A malformed row can leave unread packets on the socket.
-                    // Close it before another call can consume a stale reply.
-                    self.state = ConnectionState::Closed;
-                    let _ = self.stream.shutdown(Shutdown::Both);
+                {
+                    self.read_result_set_with_timing(&sql, &payload, start)
                 }
-                result
+                #[cfg(not(feature = "console"))]
+                {
+                    self.read_result_set(&payload)
+                }
             }
         }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn apply_ok_packet(&mut self, payload: &[u8]) -> Result<(), Error> {
+        let mut reader = PacketReader::new(payload);
+        let ok = reader
+            .parse_ok_packet()
+            .ok_or_else(|| protocol_error("Invalid MySQL OK response"))?;
+        self.affected_rows = ok.affected_rows;
+        self.last_insert_id = ok.last_insert_id;
+        self.status_flags = ok.status_flags;
+        self.warnings = ok.warnings;
+        self.state =
+            if self.status_flags & crate::protocol::server_status::SERVER_STATUS_IN_TRANS != 0 {
+                ConnectionState::InTransaction
+            } else {
+                ConnectionState::Ready
+            };
+        Ok(())
     }
 
     /// Read a result set (column definitions and rows).
@@ -888,6 +952,14 @@ impl MySqlConnection {
     /// Ping the server to check connection.
     #[allow(clippy::result_large_err)]
     pub fn ping(&mut self) -> Result<(), Error> {
+        let mut exchange = SyncExchangeGuard::new(self)?;
+        let result = exchange.connection.ping_exchange();
+        exchange.finish(result)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn ping_exchange(&mut self) -> Result<(), Error> {
+        self.state = ConnectionState::InQuery;
         self.sequence_id = 0;
 
         let mut writer = PacketWriter::new();
@@ -896,10 +968,17 @@ impl MySqlConnection {
 
         let (payload, _) = self.read_packet()?;
 
-        if payload.first() == Some(&0x00) {
-            Ok(())
-        } else {
-            Err(connection_error("Ping failed"))
+        match payload.first() {
+            Some(0x00) => self.apply_ok_packet(&payload),
+            Some(0xff) => {
+                let mut reader = PacketReader::new(&payload);
+                let err = reader
+                    .parse_err_packet()
+                    .ok_or_else(|| protocol_error("Invalid error packet"))?;
+                self.state = ConnectionState::Ready;
+                Err(query_error(&err))
+            }
+            _ => Err(protocol_error("Invalid MySQL PING response")),
         }
     }
 
@@ -1322,6 +1401,326 @@ fn query_error_msg(msg: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    const IDLE_STATUS: u16 = crate::protocol::server_status::SERVER_STATUS_AUTOCOMMIT;
+
+    enum ScriptReply {
+        Packets(Vec<Vec<u8>>),
+        /// Deliver an incomplete frame, then close only the server's write half.
+        Truncated(Vec<u8>),
+    }
+
+    struct ScriptServer {
+        worker: JoinHandle<()>,
+    }
+
+    impl ScriptServer {
+        fn start(steps: Vec<(&'static str, ScriptReply)>) -> (Self, MySqlConnection) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind sync MySQL peer");
+            let address = listener.local_addr().expect("peer address");
+            let worker = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept sync MySQL client");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("set peer read timeout");
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .expect("set peer write timeout");
+                for (expected, reply) in steps {
+                    let mut header = [0; 4];
+                    stream.read_exact(&mut header).expect("read command header");
+                    assert_eq!(header[3], 0, "each command starts a new sequence");
+                    let length = usize::from(header[0])
+                        | (usize::from(header[1]) << 8)
+                        | (usize::from(header[2]) << 16);
+                    assert!(length < 1024, "bounded test command");
+                    let mut payload = vec![0; length];
+                    stream.read_exact(&mut payload).expect("read command body");
+                    let command = match payload.first().copied() {
+                        Some(opcode) if opcode == Command::Query as u8 => {
+                            String::from_utf8(payload[1..].to_vec()).expect("query SQL")
+                        }
+                        Some(opcode) if opcode == Command::Ping as u8 => "PING".into(),
+                        other => panic!("unexpected command {other:?}"),
+                    };
+                    assert_eq!(command, expected);
+                    match reply {
+                        ScriptReply::Packets(packets) => {
+                            // Queue the complete response together, including
+                            // any unread terminator following an invalid row.
+                            let mut response = Vec::new();
+                            for (index, payload) in packets.iter().enumerate() {
+                                let length = u8::try_from(payload.len()).expect("small reply");
+                                let sequence = u8::try_from(index + 1).expect("short response");
+                                response.extend_from_slice(&[length, 0, 0, sequence]);
+                                response.extend_from_slice(payload);
+                            }
+                            stream.write_all(&response).expect("write response");
+                        }
+                        ScriptReply::Truncated(prefix) => {
+                            stream.write_all(&prefix).expect("write partial response");
+                            stream
+                                .shutdown(Shutdown::Write)
+                                .expect("finish partial response");
+                        }
+                    }
+                }
+                let mut extra = [0; 1];
+                match stream.read(&mut extra) {
+                    Ok(0) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+                        ) => {}
+                    other => panic!("expected socket closure without another command: {other:?}"),
+                }
+            });
+            let stream = TcpStream::connect(address).expect("connect sync MySQL peer");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set client read timeout");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .expect("set client write timeout");
+            let connection = MySqlConnection {
+                stream,
+                state: ConnectionState::Ready,
+                server_caps: None,
+                connection_id: 1,
+                status_flags: IDLE_STATUS,
+                affected_rows: 0,
+                last_insert_id: 0,
+                warnings: 0,
+                config: MySqlConfig::default(),
+                sequence_id: 0,
+                #[cfg(feature = "console")]
+                console: None,
+            };
+            (Self { worker }, connection)
+        }
+
+        fn finish(self) {
+            self.worker.join().expect("sync MySQL peer assertions");
+        }
+    }
+
+    fn ok_payload(status: u16) -> Vec<u8> {
+        let [low, high] = status.to_le_bytes();
+        vec![0, 1, 0, low, high, 0, 0]
+    }
+
+    fn eof_payload(status: u16) -> Vec<u8> {
+        let [low, high] = status.to_le_bytes();
+        vec![0xfe, 0, 0, low, high]
+    }
+
+    fn error_payload() -> Vec<u8> {
+        let mut payload = vec![0xff, 0x28, 0x04, b'#'];
+        payload.extend_from_slice(b"42000scripted statement error");
+        payload
+    }
+
+    fn column_payload() -> Vec<u8> {
+        vec![
+            3, b'd', b'e', b'f', 0, 0, 0, 1, b'v', 1, b'v', 12, 63, 0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0,
+        ]
+    }
+
+    fn assert_quarantined(connection: &mut MySqlConnection) {
+        assert_eq!(connection.state(), ConnectionState::Closed);
+        assert!(matches!(
+            connection.query_sync("AFTER CLOSE", &[]),
+            Err(Error::Connection(_))
+        ));
+        assert!(matches!(connection.ping(), Err(Error::Connection(_))));
+    }
+
+    #[test]
+    fn malformed_sync_text_rows_close_the_socket_before_reuse() {
+        for row in [
+            vec![3, b'7'],
+            vec![0xfc, 1],
+            vec![1, b'7', 0],
+            vec![],
+            vec![0xff, 0x28, 0x04],
+            vec![0xff, 0x28, 0x04, b'#', b'4', b'2', b'0', b'0'],
+        ] {
+            let (server, mut connection) = ScriptServer::start(vec![(
+                "SELECT broken",
+                ScriptReply::Packets(vec![
+                    vec![1],
+                    column_payload(),
+                    eof_payload(IDLE_STATUS),
+                    row,
+                    eof_payload(IDLE_STATUS),
+                ]),
+            )]);
+            assert!(matches!(
+                connection.query_sync("SELECT broken", &[]),
+                Err(Error::Protocol(_))
+            ));
+            assert_quarantined(&mut connection);
+            // Keep the connection alive: the exchange, not TcpStream::drop,
+            // must have closed the peer and refused both subsequent commands.
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn malformed_or_nonterminal_sync_replies_are_never_acknowledged() {
+        for ping in [false, true] {
+            for payload in [
+                vec![],
+                vec![0],
+                vec![0xff],
+                vec![0xff, 0x28, 0x04],
+                vec![0xff, 0x28, 0x04, b'x', b'4', b'2', b'0', b'0', b'0'],
+                vec![0xfb, b'f'],
+                ok_payload(
+                    IDLE_STATUS | crate::protocol::server_status::SERVER_MORE_RESULTS_EXISTS,
+                ),
+            ] {
+                let command = if ping { "PING" } else { "UPDATE broken" };
+                let (server, mut connection) = ScriptServer::start(vec![(
+                    command,
+                    ScriptReply::Packets(vec![payload, ok_payload(IDLE_STATUS)]),
+                )]);
+                let result = if ping {
+                    connection.ping()
+                } else {
+                    connection.execute_sync(command, &[]).map(|_| ())
+                };
+                assert!(
+                    result.is_err(),
+                    "malformed response acknowledged: {result:?}"
+                );
+                assert_quarantined(&mut connection);
+                server.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_sync_metadata_and_row_terminators_close_the_socket() {
+        let eof = eof_payload(IDLE_STATUS);
+        for (metadata_end, rows_end) in [
+            (vec![0xfe], eof.clone()),
+            (vec![1, b'7'], eof.clone()),
+            (eof.clone(), vec![0xfe]),
+            (eof.clone(), vec![]),
+            (
+                eof,
+                eof_payload(
+                    IDLE_STATUS | crate::protocol::server_status::SERVER_MORE_RESULTS_EXISTS,
+                ),
+            ),
+        ] {
+            let (server, mut connection) = ScriptServer::start(vec![(
+                "SELECT broken",
+                ScriptReply::Packets(vec![vec![1], column_payload(), metadata_end, rows_end]),
+            )]);
+            assert!(matches!(
+                connection.query_sync("SELECT broken", &[]),
+                Err(Error::Protocol(_))
+            ));
+            assert_quarantined(&mut connection);
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn truncated_sync_response_frames_close_the_socket() {
+        for ping in [false, true] {
+            for prefix in [vec![7, 0], vec![7, 0, 0, 1, 0, 1]] {
+                let command = if ping { "PING" } else { "SELECT broken" };
+                let (server, mut connection) =
+                    ScriptServer::start(vec![(command, ScriptReply::Truncated(prefix))]);
+                let result = if ping {
+                    connection.ping()
+                } else {
+                    connection.query_sync(command, &[]).map(|_| ())
+                };
+                assert!(matches!(result, Err(Error::Connection(_))));
+                assert_quarantined(&mut connection);
+                server.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn complete_sync_server_errors_leave_the_connection_reusable() {
+        for rows_started in [false, true] {
+            let replies = if rows_started {
+                vec![
+                    vec![1],
+                    column_payload(),
+                    eof_payload(IDLE_STATUS),
+                    vec![1, b'7'],
+                    error_payload(),
+                ]
+            } else {
+                vec![error_payload()]
+            };
+            let (server, mut connection) = ScriptServer::start(vec![
+                ("SELECT fails", ScriptReply::Packets(replies)),
+                ("PING", ScriptReply::Packets(vec![ok_payload(IDLE_STATUS)])),
+                (
+                    "UPDATE works",
+                    ScriptReply::Packets(vec![ok_payload(IDLE_STATUS)]),
+                ),
+            ]);
+            let error = connection
+                .query_sync("SELECT fails", &[])
+                .expect_err("server error");
+            let Error::Query(error) = error else {
+                panic!("expected server query error")
+            };
+            assert_eq!(error.sqlstate.as_deref(), Some("42000"));
+            assert!(connection.is_ready());
+            connection
+                .ping()
+                .expect("reuse after complete server error");
+            assert_eq!(connection.execute_sync("UPDATE works", &[]).unwrap(), 1);
+            drop(connection);
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn complete_sync_null_and_empty_rows_preserve_values_and_reuse() {
+        let mut text_column = column_payload();
+        text_column[8] = b'w';
+        text_column[10] = b'w';
+        text_column[12] = 255;
+        text_column[18] = FieldType::VarString as u8;
+        let (server, mut connection) = ScriptServer::start(vec![
+            (
+                "SELECT complete",
+                ScriptReply::Packets(vec![
+                    vec![2],
+                    column_payload(),
+                    text_column,
+                    eof_payload(IDLE_STATUS),
+                    vec![0xfb, 0],
+                    eof_payload(IDLE_STATUS),
+                ]),
+            ),
+            ("PING", ScriptReply::Packets(vec![ok_payload(IDLE_STATUS)])),
+        ]);
+        let rows = connection
+            .query_sync("SELECT complete", &[])
+            .expect("valid row");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_by_name("v"), Some(&Value::Null));
+        assert_eq!(rows[0].get_by_name("w"), Some(&Value::Text(String::new())));
+        connection.ping().expect("reuse after complete result");
+        drop(connection);
+        server.finish();
+    }
 
     #[test]
     fn test_connection_state_default() {

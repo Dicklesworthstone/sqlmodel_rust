@@ -344,13 +344,20 @@ impl<'a> PacketReader<'a> {
 
         let error_code = self.read_u16_le()?;
 
-        // Check for '#' marker (SQL state follows)
-        let sql_state = if self.peek() == Some(b'#') {
-            self.skip(1);
-            self.read_string(5)?
-        } else {
-            String::new()
-        };
+        // Both drivers negotiate protocol 4.1. Its SQLSTATE marker and five
+        // ASCII characters are mandatory: accepting a legacy/truncated ERR
+        // here would falsely acknowledge an incomplete exchange as reusable.
+        if self.read_u8()? != b'#' {
+            return None;
+        }
+        let state_bytes = self.read_bytes(5)?;
+        if !state_bytes
+            .iter()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let sql_state = String::from_utf8(state_bytes.to_vec()).ok()?;
 
         let error_message = self.read_rest_string();
 
@@ -478,6 +485,28 @@ mod tests {
     }
 
     #[test]
+    fn error_packets_require_complete_protocol_41_sqlstate() {
+        for bytes in [
+            vec![0xff],
+            vec![0xff, 0x28, 0x04],
+            vec![0xff, 0x28, 0x04, b'x', b'4', b'2', b'0', b'0', b'0'],
+            vec![0xff, 0x28, 0x04, b'#', b'4', b'2', b'0', b'0'],
+            vec![0xff, 0x28, 0x04, b'#', b'H', b'Y', 0, b'0', b'0'],
+            vec![0xff, 0x28, 0x04, b'#', 0xff, b'Y', b'0', b'0', b'0'],
+        ] {
+            assert!(
+                PacketReader::new(&bytes).parse_err_packet().is_none(),
+                "{bytes:?}"
+            );
+        }
+        let packet = [0xff, 0x28, 0x04, b'#', b'H', b'Y', b'0', b'0', b'0'];
+        let error = PacketReader::new(&packet).parse_err_packet().unwrap();
+        assert_eq!(error.error_code, 1064);
+        assert_eq!(error.sql_state, "HY000");
+        assert!(error.error_message.is_empty());
+    }
+
+    #[test]
     fn test_parse_eof_packet() {
         // EOF packet: warnings=0, status=2
         let data = [0xFE, 0x00, 0x00, 0x02, 0x00];
@@ -490,8 +519,8 @@ mod tests {
     #[test]
     fn text_rows_preserve_null_empty_and_length_encoded_fields() {
         let bytes = [
-            0xfb, 0, 0xfc, 1, 0, b'x', 0xfd, 2, 0, 0, 0xfb, 0xff, 0xfe, 1, 0, 0, 0, 0, 0, 0,
-            0, b'z',
+            0xfb, 0, 0xfc, 1, 0, b'x', 0xfd, 2, 0, 0, 0xfb, 0xff, 0xfe, 1, 0, 0, 0, 0, 0, 0, 0,
+            b'z',
         ];
         let mut fields = Vec::new();
         PacketReader::new(&bytes)
@@ -525,7 +554,9 @@ mod tests {
             vec![0xfb, 0],
         ] {
             assert!(
-                PacketReader::new(&bytes).read_text_row(1, |_, _| {}).is_err(),
+                PacketReader::new(&bytes)
+                    .read_text_row(1, |_, _| {})
+                    .is_err(),
                 "malformed row {bytes:?}"
             );
         }
@@ -574,7 +605,10 @@ mod tests {
             .unwrap();
         assert_eq!(fields.first(), Some(&None));
         assert_eq!(fields.last(), Some(&None));
-        assert_eq!(&fields[1..8], &(7..=13).map(|v| Some(vec![v])).collect::<Vec<_>>());
+        assert_eq!(
+            &fields[1..8],
+            &(7..=13).map(|v| Some(vec![v])).collect::<Vec<_>>()
+        );
         PacketReader::new(&[0, 0xfc, 0x07])
             .read_binary_row([FieldType::Null; 9].into_iter(), |_, field| {
                 assert!(field.is_none());
@@ -614,8 +648,8 @@ mod tests {
             for length in 0..=13 {
                 let mut bytes = vec![0, 0, length];
                 bytes.extend(std::iter::repeat_n(0, usize::from(length)));
-                let result = PacketReader::new(&bytes)
-                    .read_binary_row([field_type].into_iter(), |_, _| {});
+                let result =
+                    PacketReader::new(&bytes).read_binary_row([field_type].into_iter(), |_, _| {});
                 let valid = if matches!(field_type, FieldType::Time | FieldType::Time2) {
                     matches!(length, 0 | 8 | 12)
                 } else {
