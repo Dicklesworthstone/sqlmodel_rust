@@ -8,7 +8,7 @@ use crate::introspect::{
     CheckConstraintInfo, ColumnInfo, DatabaseSchema, Dialect, ForeignKeyInfo, IndexInfo,
     ParsedSqlType, TableInfo, UniqueConstraintInfo,
 };
-use sqlmodel_core::{FieldInfo, Model};
+use sqlmodel_core::{FieldInfo, InheritanceStrategy, Model};
 
 // ============================================================================
 // Extension Trait for Model
@@ -52,9 +52,34 @@ impl<M: Model> ModelSchema for M {}
 // Schema Extraction Functions
 // ============================================================================
 
-/// Extract a TableInfo from a Model type.
+/// Extract a TableInfo from a Model type, including the parent constraint that
+/// joined inheritance creates on the child's complete primary key.
 pub fn table_schema_from_model<M: Model>(dialect: Dialect) -> TableInfo {
-    table_schema_from_fields(dialect, M::TABLE_NAME, M::fields(), M::PRIMARY_KEY)
+    let mut table = table_schema_from_fields(dialect, M::TABLE_NAME, M::fields(), M::PRIMARY_KEY);
+    let inheritance = M::inheritance();
+    if inheritance.strategy == InheritanceStrategy::Joined
+        && let Some(parent) = inheritance.parent
+    {
+        // CreateTable emits one constraint over the whole tuple, in the child's
+        // declared key order. Keep the same name on every member so the differ
+        // preserves a composite constraint rather than splitting it into scalar
+        // references. Omitting this implicit constraint makes a model-derived
+        // migration drop the very foreign key that joined CREATE TABLE added.
+        let name = format!("fk_{}_parent", M::TABLE_NAME);
+        let parent = crate::introspect::resolve_table_reference(parent, M::TABLE_NAME, dialect);
+        table
+            .foreign_keys
+            .extend(M::PRIMARY_KEY.iter().map(|column| ForeignKeyInfo {
+                name: Some(name.clone()),
+                column: (*column).to_owned(),
+                foreign_table: parent.clone(),
+                foreign_column: (*column).to_owned(),
+                on_delete: Some("CASCADE".to_owned()),
+                on_update: None,
+                deferrability: sqlmodel_core::ForeignKeyDeferrability::NotDeferrable,
+            }));
+    }
+    table
 }
 
 /// Convert field metadata to a TableInfo.
@@ -541,6 +566,85 @@ mod tests {
         assert_eq!(fk.foreign_table, "teams");
         assert_eq!(fk.foreign_column, "id");
         assert_eq!(fk.on_delete, Some("CASCADE".to_string()));
+    }
+
+    #[derive(sqlmodel_macros::Model)]
+    #[sqlmodel(table = "people", inheritance = "joined")]
+    struct JoinedParent {
+        #[sqlmodel(primary_key)]
+        tenant: i64,
+        #[sqlmodel(primary_key)]
+        id: i64,
+    }
+
+    #[derive(sqlmodel_macros::Model)]
+    #[sqlmodel(table = "tenant.staff", inherits = "JoinedParent")]
+    struct JoinedChild {
+        #[sqlmodel(parent)]
+        parent: JoinedParent,
+        // Deliberately use a different declaration order from the parent.
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(primary_key)]
+        tenant: i64,
+        #[sqlmodel(foreign_key = "reviewers.id", on_delete = "SET NULL")]
+        reviewer: Option<i64>,
+    }
+
+    #[test]
+    fn joined_schema_keeps_one_complete_parent_constraint_and_independent_references() {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let table = JoinedChild::table_schema(dialect);
+            assert_eq!(table.primary_key, ["id", "tenant"]);
+            assert_eq!(table.foreign_keys.len(), 3);
+            assert_eq!(table.foreign_keys[0].column, "reviewer");
+            assert_eq!(table.foreign_keys[0].on_delete.as_deref(), Some("SET NULL"));
+            let members = &table.foreign_keys[1..];
+            assert_eq!(
+                members
+                    .iter()
+                    .map(|fk| fk.column.as_str())
+                    .collect::<Vec<_>>(),
+                ["id", "tenant"]
+            );
+            let parent = if dialect == Dialect::Sqlite {
+                "people"
+            } else {
+                "tenant.people"
+            };
+            for member in members {
+                assert_eq!(member.name.as_deref(), Some("fk_tenant.staff_parent"));
+                assert_eq!(member.foreign_table, parent);
+                assert_eq!(member.foreign_column, member.column);
+                assert_eq!(member.on_delete.as_deref(), Some("CASCADE"));
+                assert!(member.on_update.is_none());
+                assert_eq!(
+                    member.deferrability,
+                    sqlmodel_core::ForeignKeyDeferrability::NotDeferrable
+                );
+            }
+            // A fresh migration and direct model DDL must both contain this
+            // complete constraint, including native namespace qualification.
+            let q = |name: &str| dialect.quote_identifier(name);
+            let clause = format!(
+                "CONSTRAINT {} FOREIGN KEY ({}, {}) REFERENCES {}({}, {}) ON DELETE CASCADE",
+                q("fk_tenant.staff_parent"),
+                q("id"),
+                q("tenant"),
+                crate::introspect::quote_table_reference(parent, dialect),
+                q("id"),
+                q("tenant")
+            );
+            let direct = crate::create_table::<JoinedChild>()
+                .dialect(dialect)
+                .build();
+            assert!(direct.contains(&clause), "{direct}");
+            let generated = crate::generator_for_dialect(dialect)
+                .generate(&crate::diff::SchemaOperation::CreateTable(table))
+                .join("\n");
+            assert!(generated.contains(&clause), "{generated}");
+            assert!(JoinedParent::table_schema(dialect).foreign_keys.is_empty());
+        }
     }
 
     #[test]

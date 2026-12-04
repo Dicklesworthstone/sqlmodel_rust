@@ -242,6 +242,127 @@ fn model_timing_matches_direct_ddl_and_survives_model_migration_and_rollback() {
 }
 
 #[test]
+fn joined_model_migrations_preserve_complete_parent_keys_and_cascades() {
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "joined_schema_people", inheritance = "joined")]
+    struct Person {
+        #[sqlmodel(primary_key)]
+        tenant: i64,
+        #[sqlmodel(primary_key)]
+        id: i64,
+        name: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "joined_schema_staff", inherits = "Person")]
+    struct StaffBefore {
+        #[sqlmodel(parent)]
+        person: Person,
+        // Reversed declaration order must remain one ordered FK tuple.
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(primary_key)]
+        tenant: i64,
+        #[sqlmodel(foreign_key = "model_fk_parents.id")]
+        reviewer: Option<i64>,
+        #[sqlmodel(default = "'before'")]
+        memo: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "joined_schema_staff", inherits = "Person")]
+    struct StaffAfter {
+        #[sqlmodel(parent)]
+        person: Person,
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(primary_key)]
+        tenant: i64,
+        #[sqlmodel(foreign_key = "model_fk_parents.id")]
+        reviewer: Option<i64>,
+        #[sqlmodel(default = "'after'")]
+        memo: String,
+    }
+
+    async fn staff_schema(cx: &Cx, conn: &SqliteConnection) -> DatabaseSchema {
+        let mut schema = DatabaseSchema::new(Dialect::Sqlite);
+        let table = ok(Introspector::new(Dialect::Sqlite)
+            .table_info(cx, conn, "joined_schema_staff")
+            .await);
+        schema.tables.insert(table.name.clone(), table);
+        schema
+    }
+
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("PRAGMA foreign_keys=ON").unwrap();
+        for statement in SchemaBuilder::new()
+            .create_table::<Parent>()
+            .create_table::<Person>()
+            .create_table::<StaffBefore>()
+            .build()
+        {
+            ok(conn.execute(&cx, &statement, &[]).await);
+        }
+        ok(conn.execute(&cx,
+            "INSERT INTO joined_schema_people (tenant, id, name) VALUES (1, 10, 'one'), (2, 10, 'two'), (2, 20, 'three')",
+            &[]).await);
+        ok(conn.execute(&cx,
+            "INSERT INTO joined_schema_staff (tenant, id) VALUES (1, 10), (2, 10)", &[]).await);
+
+        let before = expected_schema::<StaffBefore>(Dialect::Sqlite);
+        let after = expected_schema::<StaffAfter>(Dialect::Sqlite);
+        let actual = staff_schema(&cx, &conn).await;
+        let unchanged = sqlmodel_schema::diff::schema_diff(&actual, &before);
+        assert!(unchanged.is_empty(), "{:#?}", unchanged.operations);
+        let diff = sqlmodel_schema::diff::schema_diff(&actual, &after);
+        assert!(matches!(diff.operations.as_slice(),
+            [sqlmodel_schema::diff::SchemaOperation::AlterColumnDefault { .. }]),
+            "{:#?}", diff.operations);
+        let generator = generator_for_dialect(Dialect::Sqlite);
+        let runner = MigrationRunner::new(vec![Migration::from_operations(
+            &diff.operations, &*generator, "retain joined parent references while changing a default",
+        )]);
+        ok(runner.migrate(&cx, &conn).await);
+        assert!(sqlmodel_schema::diff::schema_diff(&staff_schema(&cx, &conn).await, &after).is_empty());
+
+        // Both components exist individually, but never as this parent tuple.
+        assert!(matches!(conn.execute(&cx,
+            "INSERT INTO joined_schema_staff (tenant, id) VALUES (1, 20)", &[]).await,
+            Outcome::Err(_)));
+        ok(conn.execute(&cx,
+            "INSERT INTO joined_schema_staff (tenant, id) VALUES (2, 20)", &[]).await);
+        assert_eq!(ok(conn.query(&cx,
+            "SELECT memo FROM joined_schema_staff WHERE tenant=2 AND id=20", &[]).await)[0]
+            .get_as::<String>(0).unwrap(), "after");
+
+        assert!(ok(runner.rollback(&cx, &conn).await).is_some());
+        assert!(sqlmodel_schema::diff::schema_diff(&staff_schema(&cx, &conn).await, &before).is_empty());
+        assert!(matches!(conn.execute(&cx,
+            "INSERT INTO joined_schema_staff (tenant, id) VALUES (1, 20)", &[]).await,
+            Outcome::Err(_)));
+        // The independent scalar constraint also survives both rebuilds.
+        assert!(matches!(conn.execute(&cx,
+            "UPDATE joined_schema_staff SET reviewer=999 WHERE tenant=2 AND id=10", &[]).await,
+            Outcome::Err(_)));
+        ok(conn.execute(&cx,
+            "DELETE FROM joined_schema_people WHERE tenant=1 AND id=10", &[]).await);
+        let survivors = ok(conn.query(&cx,
+            "SELECT tenant, id, memo FROM joined_schema_staff ORDER BY id", &[]).await);
+        assert_eq!(survivors.len(), 2);
+        assert_eq!(survivors[0].get_as::<i64>(0).unwrap(), 2);
+        assert_eq!(survivors[0].get_as::<i64>(1).unwrap(), 10);
+        assert_eq!(survivors[0].get_as::<String>(2).unwrap(), "before");
+        assert_eq!(survivors[1].get_as::<i64>(0).unwrap(), 2);
+        assert_eq!(survivors[1].get_as::<i64>(1).unwrap(), 20);
+        assert_eq!(survivors[1].get_as::<String>(2).unwrap(), "after");
+        assert!(ok(conn.query(&cx, "PRAGMA foreign_key_check", &[]).await).is_empty());
+    });
+}
+
+#[test]
 fn every_declared_timing_mode_round_trips_through_model_sqlite_schema() {
     use ForeignKeyDeferrability::{InitiallyDeferred, InitiallyImmediate, NotDeferrable};
     let expected_modes = [
