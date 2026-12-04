@@ -1233,6 +1233,304 @@ fn sqlite_joined_inheritance_dml_inserts_updates_deletes_base_and_child() {
 }
 
 #[test]
+fn joined_mutations_preserve_distinct_native_parent_and_child_keys() {
+    #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+    #[sqlmodel(table = "main.native_dml_parents", inheritance = "joined")]
+    struct NativeParent {
+        #[sqlmodel(primary_key)]
+        tenant: String,
+        #[sqlmodel(primary_key)]
+        id: i64,
+        label: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+    #[sqlmodel(table = "main.native_dml_children", inherits = "NativeParent")]
+    struct NativeChild {
+        #[sqlmodel(parent)]
+        parent: NativeParent,
+        #[sqlmodel(primary_key)]
+        tenant: String,
+        #[sqlmodel(primary_key)]
+        id: String,
+        score: i64,
+    }
+
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE main.native_dml_parents (
+                tenant TEXT COLLATE NOCASE NOT NULL, id INTEGER NOT NULL, label TEXT NOT NULL,
+                PRIMARY KEY (tenant, id))",
+            "CREATE TABLE main.native_dml_children (
+                tenant TEXT COLLATE BINARY NOT NULL, id TEXT COLLATE BINARY NOT NULL,
+                score INTEGER NOT NULL, PRIMARY KEY (id, tenant),
+                FOREIGN KEY (tenant, id) REFERENCES native_dml_parents (tenant, id))",
+            "INSERT INTO main.native_dml_parents VALUES
+                ('North', 1, 'original'), ('North', 2, 'neighbor'), ('South', 1, 'other tenant')",
+            "INSERT INTO main.native_dml_children VALUES
+                ('north', '01', 10), ('north', '02', 20), ('south', '01', 30)",
+            "CREATE TEMP TABLE native_dml_parents (tenant TEXT, id INTEGER, label TEXT)",
+            "CREATE TEMP TABLE native_dml_children (tenant TEXT, id TEXT, score INTEGER)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let filter = || {
+            Expr::table_column(NativeChild::TABLE_NAME, "tenant")
+                .eq("north")
+                .and(Expr::table_column(NativeChild::TABLE_NAME, "id").eq("01"))
+        };
+        let original = unwrap_outcome(select!(NativeChild).filter(filter()).one(&cx, &conn).await);
+        assert_eq!(original.parent.tenant, "North");
+        assert_eq!(original.tenant, "north");
+        assert_eq!(original.parent.id, 1);
+        assert_eq!(original.id, "01");
+
+        // A decoded model has different physical keys. Rust value equality
+        // cannot reject it, and neither table may borrow the other's key.
+        let mut changed = original.clone();
+        changed.parent.label = "changed".into();
+        changed.score = 11;
+        assert_eq!(
+            unwrap_outcome(update!(&changed).execute(&cx, &conn).await),
+            2
+        );
+        let rows = unwrap_outcome(update!(&changed).execute_returning(&cx, &conn).await);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(NativeChild::from_row(&rows[0]).unwrap(), changed);
+
+        // Borrowed transactions use the same native identities and leave the
+        // lifecycle to the caller; rollback restores both physical images.
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        let mut transient = changed.clone();
+        transient.parent.label = "temporary".into();
+        transient.score = 99;
+        assert_eq!(
+            unwrap_outcome(
+                update!(&transient)
+                    .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
+                    .await
+            ),
+            2
+        );
+        unwrap_outcome(tx.rollback(&cx).await);
+        assert_eq!(
+            unwrap_outcome(select!(NativeChild).filter(filter()).one(&cx, &conn).await),
+            changed
+        );
+
+        // Both supplied identities are guards. A different embedded parent
+        // cannot donate its values to this child or widen a model DELETE.
+        let mut wrong_parent = changed.clone();
+        wrong_parent.parent.id = 2;
+        assert_eq!(
+            unwrap_outcome(update!(&wrong_parent).execute(&cx, &conn).await),
+            0
+        );
+        assert_eq!(
+            unwrap_outcome(
+                DeleteBuilder::from_model(&wrong_parent)
+                    .execute(&cx, &conn)
+                    .await
+            ),
+            0
+        );
+
+        let neighbor_rows = unwrap_outcome(
+            UpdateBuilder::<NativeChild>::empty()
+                .set("label", "neighbor changed")
+                .set_expr("score", Expr::col("score").add(2_i64))
+                .filter(Expr::table_column(NativeParent::TABLE_NAME, "id").eq(2_i64))
+                .execute_returning(&cx, &conn)
+                .await,
+        );
+        assert_eq!(neighbor_rows.len(), 1);
+        let neighbor = NativeChild::from_row(&neighbor_rows[0]).unwrap();
+        assert_eq!(neighbor.id, "02");
+        assert_eq!(neighbor.parent.id, 2);
+        assert_eq!(neighbor.parent.label, "neighbor changed");
+        assert_eq!(neighbor.score, 22);
+
+        assert_eq!(
+            unwrap_outcome(
+                DeleteBuilder::from_model(&changed)
+                    .execute(&cx, &conn)
+                    .await
+            ),
+            2
+        );
+        let deleted = unwrap_outcome(
+            DeleteBuilder::<NativeChild>::new()
+                .filter(Expr::table_column(NativeParent::TABLE_NAME, "id").eq(2_i64))
+                .execute_returning(&cx, &conn)
+                .await,
+        );
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(NativeChild::from_row(&deleted[0]).unwrap(), neighbor);
+        let survivors = unwrap_outcome(select!(NativeChild).all(&cx, &conn).await);
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].parent.label, "other tenant");
+        assert_eq!(survivors[0].score, 30);
+        assert!(unwrap_outcome(conn.query(&cx, "PRAGMA foreign_key_check", &[]).await).is_empty());
+    });
+}
+
+#[test]
+fn joined_mutation_filters_do_not_attach_numeric_children_to_distinct_text_parents() {
+    #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+    #[sqlmodel(table = "native_text_parents", inheritance = "joined")]
+    struct TextParent {
+        #[sqlmodel(primary_key)]
+        id: String,
+        label: String,
+    }
+    #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+    #[sqlmodel(table = "native_integer_children", inherits = "TextParent")]
+    struct IntegerChild {
+        #[sqlmodel(parent)]
+        parent: TextParent,
+        #[sqlmodel(primary_key)]
+        id: i64,
+        score: i64,
+    }
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE native_text_parents (id TEXT COLLATE BINARY PRIMARY KEY, label TEXT NOT NULL)",
+            "CREATE TABLE native_integer_children (id INTEGER PRIMARY KEY REFERENCES native_text_parents(id), score INTEGER NOT NULL)",
+            "INSERT INTO native_text_parents VALUES ('1', 'selected'), ('01', 'unrelated')",
+            "INSERT INTO native_integer_children VALUES (1, 10)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let unrelated = || Expr::table_column(TextParent::TABLE_NAME, "id").eq("01");
+        let update = || UpdateBuilder::<IntegerChild>::empty()
+            .set("label", "corrupted")
+            .set("score", 99_i64)
+            .filter(unrelated());
+        assert_eq!(unwrap_outcome(update().execute(&cx, &conn).await), 0);
+        assert!(unwrap_outcome(update().execute_returning(&cx, &conn).await).is_empty());
+        assert_eq!(
+            unwrap_outcome(DeleteBuilder::<IntegerChild>::new().filter(unrelated()).execute(&cx, &conn).await),
+            0
+        );
+        assert!(unwrap_outcome(
+            DeleteBuilder::<IntegerChild>::new().filter(unrelated()).execute_returning(&cx, &conn).await
+        ).is_empty());
+        let mut model = unwrap_outcome(select!(IntegerChild).one(&cx, &conn).await);
+        assert_eq!(model.parent.id, "1");
+        assert_eq!(model.parent.label, "selected");
+        assert_eq!(model.score, 10);
+        model.parent.label = "updated".into();
+        model.score = 11;
+        let returned = unwrap_outcome(update!(&model).execute_returning(&cx, &conn).await);
+        assert_eq!(returned.len(), 1);
+        assert_eq!(IntegerChild::from_row(&returned[0]).unwrap(), model);
+        let deleted = unwrap_outcome(DeleteBuilder::from_model(&model).execute_returning(&cx, &conn).await);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(IntegerChild::from_row(&deleted[0]).unwrap(), model);
+        let survivors = unwrap_outcome(select!(TextParent).all(&cx, &conn).await);
+        assert_eq!(survivors, vec![TextParent { id: "01".into(), label: "unrelated".into() }]);
+    });
+}
+
+#[test]
+fn joined_filtered_mutations_reject_parents_shared_with_unselected_native_aliases() {
+    #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+    #[sqlmodel(table = "scope_parents", inheritance = "joined")]
+    struct ScopeParent {
+        #[sqlmodel(primary_key)]
+        id: String,
+        label: String,
+    }
+    #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+    #[sqlmodel(table = "scope_children", inherits = "ScopeParent")]
+    struct ScopeChild {
+        #[sqlmodel(parent)]
+        parent: ScopeParent,
+        #[sqlmodel(primary_key)]
+        id: String,
+        score: i64,
+    }
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE scope_parents (id TEXT COLLATE NOCASE PRIMARY KEY, label TEXT NOT NULL)",
+            "CREATE TABLE scope_children (id TEXT COLLATE BINARY PRIMARY KEY REFERENCES scope_parents(id) ON DELETE CASCADE, score INTEGER NOT NULL)",
+            "INSERT INTO scope_parents VALUES ('Alpha', 'original')",
+            "INSERT INTO scope_children VALUES ('Alpha', 10), ('alpha', 20)",
+            "CREATE TABLE scope_audit (operation TEXT NOT NULL)",
+            "CREATE TRIGGER scope_parent_update AFTER UPDATE ON scope_parents BEGIN INSERT INTO scope_audit VALUES ('update'); END",
+            "CREATE TRIGGER scope_child_delete AFTER DELETE ON scope_children BEGIN INSERT INTO scope_audit VALUES ('delete'); END",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let filter = || Expr::table_column(ScopeChild::TABLE_NAME, "id").eq("alpha");
+        let original = unwrap_outcome(select!(ScopeChild).filter(filter()).one(&cx, &conn).await);
+        assert_eq!(original.parent.id, "Alpha");
+        assert_eq!(original.id, "alpha");
+        let mut changed = original.clone();
+        changed.parent.label = "must not write".into();
+        changed.score = 99;
+        for explicit in [false, true] {
+            for returning in [false, true] {
+                let update = if explicit {
+                    UpdateBuilder::<ScopeChild>::empty()
+                        .set("label", "must not write")
+                        .set("score", 99_i64)
+                        .filter(filter())
+                } else {
+                    update!(&changed)
+                };
+                let outcome = if returning {
+                    update.execute_returning(&cx, &conn).await.map(|_| ())
+                } else {
+                    update.execute(&cx, &conn).await.map(|_| ())
+                };
+                assert!(matches!(outcome, Outcome::Err(_)), "{outcome:?}");
+                let delete = if explicit {
+                    DeleteBuilder::<ScopeChild>::new().filter(filter())
+                } else {
+                    DeleteBuilder::from_model(&original)
+                };
+                let outcome = if returning {
+                    delete.execute_returning(&cx, &conn).await.map(|_| ())
+                } else {
+                    delete.execute(&cx, &conn).await.map(|_| ())
+                };
+                assert!(matches!(outcome, Outcome::Err(_)), "{outcome:?}");
+                let remaining = unwrap_outcome(select!(ScopeChild).order_by(
+                    Expr::table_column(ScopeChild::TABLE_NAME, "id").asc()
+                ).all(&cx, &conn).await);
+                assert_eq!(remaining.len(), 2);
+                assert_eq!(remaining[0].id, "Alpha");
+                assert_eq!(remaining[0].score, 10);
+                assert_eq!(remaining[1], original);
+                assert!(remaining.iter().all(|child| child.parent.label == "original"));
+            }
+        }
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        assert!(matches!(
+            update!(&changed).execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite).await,
+            Outcome::Err(_)
+        ));
+        // Inspect before rollback to prove the guard runs before either write.
+        let audit = unwrap_outcome(tx.query(&cx, "SELECT operation FROM scope_audit", &[]).await);
+        assert!(audit.is_empty());
+        unwrap_outcome(tx.rollback(&cx).await);
+    });
+}
+
+#[test]
 fn joined_instance_returning_reads_stored_composite_rows_and_trigger_effects() {
     #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
     #[sqlmodel(table = "main.returning_parents", inheritance = "joined")]
@@ -1489,6 +1787,97 @@ fn joined_update_returning_rolls_back_disappearing_or_redirected_identities() {
                 assert_eq!(parents, vec![original.person.clone(), decoy.clone()]);
             }
         }
+    });
+}
+
+#[test]
+fn joined_mutations_roll_back_when_a_trigger_suppresses_one_physical_write() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in SchemaBuilder::new()
+            .create_table::<Person>()
+            .create_table::<Student>()
+            .build()
+        {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        let original = Student {
+            person: Person {
+                id: Some(1),
+                name: "original".into(),
+            },
+            id: Some(1),
+            grade: "A".into(),
+        };
+        unwrap_outcome(insert!(&original).execute(&cx, &conn).await);
+        for sql in [
+            format!(
+                "CREATE TRIGGER suppress_joined_update BEFORE UPDATE ON {}
+                 WHEN NEW.grade = 'skip' BEGIN SELECT RAISE(IGNORE); END",
+                sqlmodel_core::quote_ident(Student::TABLE_NAME)
+            ),
+            format!(
+                "CREATE TRIGGER suppress_joined_delete BEFORE DELETE ON {}
+                 BEGIN SELECT RAISE(IGNORE); END",
+                sqlmodel_core::quote_ident(Person::TABLE_NAME)
+            ),
+        ] {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        let mut changed = original.clone();
+        changed.person.name = "must roll back".into();
+        changed.grade = "skip".into();
+        for explicit in [false, true] {
+            for returning in [false, true] {
+                let update = if explicit {
+                    UpdateBuilder::<Student>::empty()
+                        .set("name", changed.person.name.clone())
+                        .set("grade", changed.grade.clone())
+                } else {
+                    update!(&changed)
+                };
+                let outcome = if returning {
+                    update.execute_returning(&cx, &conn).await.map(|_| ())
+                } else {
+                    update.execute(&cx, &conn).await.map(|_| ())
+                };
+                assert!(matches!(outcome, Outcome::Err(_)), "{outcome:?}");
+                assert_eq!(
+                    unwrap_outcome(select!(Student).one(&cx, &conn).await),
+                    original
+                );
+
+                let delete = if explicit {
+                    DeleteBuilder::<Student>::new()
+                } else {
+                    DeleteBuilder::from_model(&original)
+                };
+                let outcome = if returning {
+                    delete.execute_returning(&cx, &conn).await.map(|_| ())
+                } else {
+                    delete.execute(&cx, &conn).await.map(|_| ())
+                };
+                assert!(matches!(outcome, Outcome::Err(_)), "{outcome:?}");
+                assert_eq!(
+                    unwrap_outcome(select!(Student).one(&cx, &conn).await),
+                    original
+                );
+            }
+        }
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        assert!(matches!(
+            update!(&changed)
+                .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
+                .await,
+            Outcome::Err(_)
+        ));
+        unwrap_outcome(tx.rollback(&cx).await);
+        assert_eq!(
+            unwrap_outcome(select!(Student).one(&cx, &conn).await),
+            original
+        );
     });
 }
 

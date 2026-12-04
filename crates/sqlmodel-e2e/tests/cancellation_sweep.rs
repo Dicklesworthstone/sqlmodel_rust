@@ -905,6 +905,46 @@ fn cancellation_sweep_transaction_and_inheritance_ops_on_c_sqlite_memory() {
             .await;
         }
 
+        // Native key capture, each physical write and the final identity
+        // verification all participate in the same rollback boundary.
+        for operation in [
+            "instance update", "explicit update", "explicit update returning",
+            "delete", "delete returning",
+        ] {
+            sweep(
+                &format!("joined mutation {operation}"),
+                &people,
+                Oracle::Snapshot,
+                inheritance_state,
+                async |cx, conn| {
+                    if operation == "instance update" {
+                        let enrollment = Student {
+                            person: Person { id: 2, name: "updated parent".into() },
+                            id: 2,
+                            grade: "updated child".into(),
+                        };
+                        return update!(&enrollment).execute(cx, conn).await.map(|count| assert_eq!(count, 2));
+                    }
+                    if operation.starts_with("explicit update") {
+                        let update = sqlmodel::UpdateBuilder::<Student>::empty()
+                            .set("name", "updated parent")
+                            .set("grade", "updated child");
+                        return if operation.ends_with("returning") {
+                            update.execute_returning(cx, conn).await.map(|rows| assert_eq!(rows.len(), 1))
+                        } else {
+                            update.execute(cx, conn).await.map(|count| assert_eq!(count, 2))
+                        };
+                    }
+                    let delete = sqlmodel::DeleteBuilder::<Student>::new();
+                    if operation.ends_with("returning") {
+                        delete.execute_returning(cx, conn).await.map(|rows| assert_eq!(rows.len(), 1))
+                    } else {
+                        delete.execute(cx, conn).await.map(|count| assert_eq!(count, 2))
+                    }
+                },
+            ).await;
+        }
+
         // UPDATE RETURNING must reconstruct both halves of the model after
         // writing them. Cancelling at either write, the joined readback, or
         // commit must restore both tables, including for one-table updates.

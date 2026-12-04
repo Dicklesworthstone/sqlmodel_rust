@@ -8,11 +8,12 @@
 //! - Model-based deletes
 
 use crate::clause::Where;
-use crate::expr::{Dialect, Expr};
+use crate::expr::{Dialect, Expr, build_referenced_key_equality};
 use asupersync::{Cx, Outcome};
 use sqlmodel_core::{
     Connection, FieldInfo, InheritanceStrategy, Model, Row, TransactionOps, Value,
 };
+use std::collections::HashMap;
 use std::future::Future;
 use std::marker::PhantomData;
 
@@ -172,6 +173,21 @@ fn classify_joined_column<M: Model>(
     }
 }
 
+fn joined_key_join(dialect: Dialect, columns: &[&str], parent: &str, child: &str) -> String {
+    columns
+        .iter()
+        .map(|column| {
+            let column = dialect.quote_identifier(column);
+            build_referenced_key_equality(
+                dialect,
+                &format!("{parent}.{column}"),
+                &format!("{child}.{column}"),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
 #[allow(clippy::result_large_err)]
 fn build_joined_pk_select_sql<M: Model>(
     dialect: Dialect,
@@ -190,11 +206,17 @@ fn build_joined_pk_select_sql<M: Model>(
     let parent_q = dialect.quote_table(parent_table);
     let mut sql = String::new();
     sql.push_str("SELECT ");
-    // Always select PK columns from the child table to avoid ambiguity.
+    // Retain both physical identities. Foreign-key equality can relate
+    // differently spelled or typed values, so child bindings cannot identify
+    // the parent under a different native collation or affinity.
     sql.push_str(
-        &pk_cols
-            .iter()
-            .map(|c| format!("{child_q}.{}", dialect.quote_identifier(c)))
+        &[&child_q, &parent_q]
+            .into_iter()
+            .flat_map(|table| {
+                pk_cols
+                    .iter()
+                    .map(move |c| format!("{table}.{}", dialect.quote_identifier(c)))
+            })
             .collect::<Vec<_>>()
             .join(", "),
     );
@@ -203,16 +225,7 @@ fn build_joined_pk_select_sql<M: Model>(
     sql.push_str(" JOIN ");
     sql.push_str(&parent_q);
     sql.push_str(" ON ");
-    sql.push_str(
-        &pk_cols
-            .iter()
-            .map(|c| {
-                let c = dialect.quote_identifier(c);
-                format!("{child_q}.{c} = {parent_q}.{c}")
-            })
-            .collect::<Vec<_>>()
-            .join(" AND "),
-    );
+    sql.push_str(&joined_key_join(dialect, pk_cols, &parent_q, &child_q));
 
     let mut params = Vec::new();
     if let Some(w) = where_clause {
@@ -228,32 +241,83 @@ fn build_joined_pk_select_sql<M: Model>(
     Ok((sql, params))
 }
 
+struct JoinedKeys {
+    child: Vec<Vec<Value>>,
+    parent: Vec<Vec<Value>>,
+}
+
+fn same_stored_key(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Float(left), Value::Float(right)) => left.to_bits() == right.to_bits(),
+        (Value::Double(left), Value::Double(right)) => left.to_bits() == right.to_bits(),
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_stored_key(left, right))
+        }
+        _ => left == right,
+    }
+}
+
 #[allow(clippy::result_large_err)]
-fn extract_pk_values_from_rows(
+fn extract_joined_keys(
     rows: Vec<Row>,
     pk_col_count: usize,
-) -> Result<Vec<Vec<Value>>, sqlmodel_core::Error> {
-    let mut pk_values = Vec::with_capacity(rows.len());
+) -> Result<JoinedKeys, sqlmodel_core::Error> {
+    let mut keys = JoinedKeys {
+        child: Vec::with_capacity(rows.len()),
+        parent: Vec::with_capacity(rows.len()),
+    };
+    let mut seen_parents = HashMap::<Vec<u8>, Vec<usize>>::with_capacity(rows.len());
     for row in rows {
-        if row.len() < pk_col_count {
+        if pk_col_count == 0 || row.len() != pk_col_count * 2 {
             return Err(sqlmodel_core::Error::Custom(format!(
-                "primary-key lookup returned {} columns; expected at least {}",
+                "joined primary-key lookup returned {} columns; expected {}",
                 row.len(),
-                pk_col_count
+                pk_col_count * 2
             )));
         }
-        let mut vals = Vec::with_capacity(pk_col_count);
-        for i in 0..pk_col_count {
+        let mut values = Vec::with_capacity(row.len());
+        for i in 0..row.len() {
             let Some(v) = row.get(i) else {
                 return Err(sqlmodel_core::Error::Custom(format!(
                     "primary-key lookup missing column index {i}"
                 )));
             };
-            vals.push(v.clone());
+            if matches!(v, Value::Null | Value::Default) {
+                return Err(sqlmodel_core::Error::Custom(
+                    "joined primary-key lookup returned an incomplete physical identity".into(),
+                ));
+            }
+            values.push(v.clone());
         }
-        pk_values.push(vals);
+        let parent = values.split_off(pk_col_count);
+        // Stored values from the same physical row have identical encodings.
+        // Reject a non-injective inheritance mapping before writing: otherwise
+        // a parent expression could run once per child, even in different batches.
+        let encoded = serde_json::to_vec(&parent).map_err(|error| {
+            sqlmodel_core::Error::Custom(format!("cannot identify joined parent key: {error}"))
+        })?;
+        // Serialization only selects a bucket: non-finite floats can share a
+        // JSON encoding, so actual values decide equality within that bucket.
+        let candidates = seen_parents.entry(encoded).or_default();
+        if candidates.iter().any(|&index| {
+            keys.parent[index]
+                .iter()
+                .zip(&parent)
+                .all(|(left, right)| same_stored_key(left, right))
+        }) {
+            return Err(sqlmodel_core::Error::Custom(
+                "joined mutation matched multiple children for one parent identity".into(),
+            ));
+        }
+        candidates.push(keys.parent.len());
+        keys.child.push(values);
+        keys.parent.push(parent);
     }
-    Ok(pk_values)
+    Ok(keys)
 }
 
 async fn select_joined_pk_values_in_tx<Tx: TransactionOps, M: Model>(
@@ -261,15 +325,17 @@ async fn select_joined_pk_values_in_tx<Tx: TransactionOps, M: Model>(
     cx: &Cx,
     dialect: Dialect,
     where_clause: Option<&Where>,
-) -> Outcome<Vec<Vec<Value>>, sqlmodel_core::Error> {
+) -> Outcome<JoinedKeys, sqlmodel_core::Error> {
     let pk_cols = M::PRIMARY_KEY;
     let (pk_sql, pk_params) = match build_joined_pk_select_sql::<M>(dialect, where_clause, 0) {
         Ok(v) => v,
         Err(e) => return Outcome::Err(e),
     };
     match tx.query(cx, &pk_sql, &pk_params).await {
-        Outcome::Ok(rows) => match extract_pk_values_from_rows(rows, pk_cols.len()) {
-            Ok(vals) => Outcome::Ok(vals),
+        Outcome::Ok(rows) => match extract_joined_keys(rows, pk_cols.len()) {
+            Ok(keys) => verify_joined_mutation_scope::<_, M>(tx, cx, dialect, &keys)
+                .await
+                .map(|()| keys),
             Err(e) => Outcome::Err(e),
         },
         Outcome::Err(e) => Outcome::Err(e),
@@ -561,6 +627,94 @@ fn build_pk_in_where_qualified(
     (format!("{cols_tuple} IN ({})", groups.join(", ")), params)
 }
 
+/// A native parent key can match several distinct child primary keys when
+/// their collations or affinities differ. A filtered mutation must not write
+/// their shared parent or cascade-delete children outside its selected scope.
+async fn verify_joined_mutation_scope<E: DmlExecutor, M: Model>(
+    executor: &E,
+    cx: &Cx,
+    dialect: Dialect,
+    keys: &JoinedKeys,
+) -> Outcome<(), sqlmodel_core::Error> {
+    let (parent, _) = match joined_parent_meta::<M>() {
+        Ok(metadata) => metadata,
+        Err(error) => return Outcome::Err(error),
+    };
+    let size = match keys_per_statement(dialect, M::PRIMARY_KEY.len().saturating_mul(2), 0) {
+        Ok(size) => size,
+        Err(error) => return Outcome::Err(error),
+    };
+    let child_q = dialect.quote_table(M::TABLE_NAME);
+    let parent_q = dialect.quote_table(parent);
+    let join = joined_key_join(dialect, M::PRIMARY_KEY, &parent_q, &child_q);
+    let lock = if dialect == Dialect::Sqlite {
+        ""
+    } else {
+        " FOR UPDATE"
+    };
+    for (children, parents) in keys.child.chunks(size).zip(keys.parent.chunks(size)) {
+        let (parent_where, mut params) =
+            build_pk_in_where_qualified(dialect, parent, M::PRIMARY_KEY, parents, 0);
+        let (child_where, child_params) = build_pk_in_where_qualified(
+            dialect,
+            M::TABLE_NAME,
+            M::PRIMARY_KEY,
+            children,
+            params.len(),
+        );
+        params.extend(child_params);
+        let sql = format!(
+            "SELECT 1 FROM {child_q} JOIN {parent_q} ON {join} WHERE ({parent_where}) AND NOT ({child_where}) LIMIT 1{lock}"
+        );
+        match executor.query_one_dml(cx, &sql, &params).await {
+            Outcome::Ok(None) => {}
+            Outcome::Ok(Some(_)) => {
+                return Outcome::Err(sqlmodel_core::Error::Custom(
+                    "joined mutation would affect a parent shared by an unselected child identity"
+                        .into(),
+                ));
+            }
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
+    }
+    Outcome::Ok(())
+}
+
+/// Verify existence without fetching full model payloads for an UPDATE that
+/// does not request RETURNING. Every complete key remains in one bind batch.
+async fn verify_joined_identities<Tx: TransactionOps, M: Model>(
+    tx: &Tx,
+    cx: &Cx,
+    dialect: Dialect,
+    keys: &[Vec<Value>],
+) -> Outcome<(), sqlmodel_core::Error> {
+    let size = match keys_per_statement(dialect, M::PRIMARY_KEY.len(), 0) {
+        Ok(size) => size,
+        Err(error) => return Outcome::Err(error),
+    };
+    for batch in keys.chunks(size) {
+        let (predicate, params) =
+            build_pk_in_where_qualified(dialect, M::TABLE_NAME, M::PRIMARY_KEY, batch, 0);
+        let filter = Where::new(Expr::raw(predicate));
+        let (sql, _) = match build_joined_pk_select_sql::<M>(dialect, Some(&filter), 0) {
+            Ok(statement) => statement,
+            Err(error) => return Outcome::Err(error),
+        };
+        match tx.query(cx, &sql, &params).await {
+            Outcome::Ok(rows) if rows.len() == batch.len() => {}
+            Outcome::Ok(_) => return Outcome::Err(sqlmodel_core::Error::Custom(
+                "joined UPDATE could not identify every selected row; a trigger may have changed its primary key or removed a joined row".into(),
+            )),
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
+    }
+    Outcome::Ok(())
+}
+
 fn build_update_sql_for_table_pk_in(
     dialect: Dialect,
     table: &str,
@@ -660,16 +814,7 @@ fn build_joined_child_select_sql_by_pk_in<M: Model>(
     sql.push_str(" JOIN ");
     sql.push_str(&parent_q);
     sql.push_str(" ON ");
-    sql.push_str(
-        &pk_cols
-            .iter()
-            .map(|c| {
-                let c = dialect.quote_identifier(c);
-                format!("{child_q}.{c} = {parent_q}.{c}")
-            })
-            .collect::<Vec<_>>()
-            .join(" AND "),
-    );
+    sql.push_str(&joined_key_join(dialect, pk_cols, &parent_q, &child_q));
 
     let (pk_where, pk_params) =
         build_pk_in_where_qualified(dialect, M::TABLE_NAME, pk_cols, pk_values, 0);
@@ -725,14 +870,19 @@ async fn write_joined_rows<Tx: TransactionOps, M: Model>(
     tx: &Tx,
     cx: &Cx,
     dialect: Dialect,
-    keys: &[Vec<Value>],
+    keys: &JoinedKeys,
     writes: [(&str, JoinedWrite<'_>); 2],
 ) -> Outcome<u64, sqlmodel_core::Error> {
-    if keys.is_empty() {
+    if keys.child.is_empty() {
         return Outcome::Ok(0);
     }
     let mut total = 0_u64;
     for (table, write) in writes {
+        let physical_keys = if table == M::TABLE_NAME {
+            &keys.child
+        } else {
+            &keys.parent
+        };
         let (reserved, operation) = match write {
             JoinedWrite::Update(sets) if sets.is_empty() => continue,
             JoinedWrite::Update(sets) => {
@@ -748,7 +898,7 @@ async fn write_joined_rows<Tx: TransactionOps, M: Model>(
             Ok(size) => size,
             Err(error) => return Outcome::Err(error),
         };
-        for batch in keys.chunks(size) {
+        for batch in physical_keys.chunks(size) {
             let (sql, params) = match write {
                 JoinedWrite::Update(sets) => {
                     build_update_sql_for_table_pk_in(dialect, table, M::PRIMARY_KEY, batch, sets)
@@ -763,7 +913,19 @@ async fn write_joined_rows<Tx: TransactionOps, M: Model>(
                 "joined DML statement"
             );
             match tx.execute(cx, &sql, &params).await {
-                Outcome::Ok(count) => total = total.saturating_add(count),
+                Outcome::Ok(count)
+                    if count == batch.len() as u64
+                        || (dialect == Dialect::Mysql
+                            && matches!(write, JoinedWrite::Update(_))
+                            && count < batch.len() as u64) =>
+                {
+                    total = total.saturating_add(count);
+                }
+                Outcome::Ok(_) => {
+                    return Outcome::Err(sqlmodel_core::Error::Custom(format!(
+                        "joined {operation} could not identify every selected row; a trigger may have suppressed a write or removed a row"
+                    )));
+                }
                 Outcome::Err(error) => return Outcome::Err(error),
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
@@ -1880,7 +2042,7 @@ fn joined_write_input<M: Model>(
                 }
             }
             Some((_, value)) if child_missing => *child_key = value.clone(),
-            Some((_, value)) if value != child_key => {
+            Some((_, value)) if inserting && value != child_key => {
                 // The two model fields can use different integer widths.
                 if value.as_i64().is_none() || value.as_i64() != child_key.as_i64() {
                     return Err(sqlmodel_core::Error::Custom(format!(
@@ -1915,6 +2077,33 @@ fn joined_identity_filter<M: Model>(
         Some(filter) => filter.and_guard(identity),
         None => Where::new(identity),
     }
+}
+
+/// An instance supplies two identities. Database comparison decides whether
+/// they denote the referenced pair; Rust value equality cannot model native
+/// collations or affinity. Requiring both guards still rejects an embedded
+/// parent that actually belongs to a different row.
+fn joined_mutation_filter<M: Model>(
+    dialect: Dialect,
+    parent_table: &str,
+    parent_row: &[(&str, Value)],
+    child_key: Vec<Value>,
+    filter: Option<Where>,
+) -> Where {
+    let parent_key = M::PRIMARY_KEY
+        .iter()
+        .map(|key| {
+            parent_row
+                .iter()
+                .find(|(column, _)| column == key)
+                .map_or(Value::Null, |(_, value)| value.clone())
+        })
+        .collect();
+    joined_identity_filter::<M>(dialect, child_key, filter).and_guard(model_key_predicate(
+        M::PRIMARY_KEY,
+        parent_key,
+        Some((parent_table, dialect)),
+    ))
 }
 
 async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
@@ -3686,41 +3875,81 @@ pub struct UpdateBuilder<'a, M: Model> {
 
 struct JoinedModelUpdate {
     target: (String, Vec<Value>),
-    statements: Vec<(String, Vec<Value>)>,
-    key: Vec<Value>,
+    tables: [(&'static str, JoinedSetPairs); 2],
+    dialect: Dialect,
 }
 
 impl JoinedModelUpdate {
+    fn is_empty(&self) -> bool {
+        self.tables.iter().all(|(_, sets)| sets.is_empty())
+    }
+
     /// None means that no fields were writable or the requested child did
     /// not exist. A matching but unchanged MySQL row can yield Some(0).
-    async fn apply<E: DmlExecutor>(
+    async fn apply<E: DmlExecutor, M: Model>(
         &self,
         cx: &Cx,
         executor: &E,
-    ) -> Outcome<Option<u64>, sqlmodel_core::Error> {
-        if self.statements.is_empty() {
+    ) -> Outcome<Option<(u64, Vec<Value>)>, sqlmodel_core::Error> {
+        if self.is_empty() {
             return Outcome::Ok(None);
         }
-        match executor
+        let keys = match executor
             .query_one_dml(cx, &self.target.0, &self.target.1)
             .await
         {
-            Outcome::Ok(Some(_)) => {}
+            Outcome::Ok(Some(row)) => match extract_joined_keys(vec![row], M::PRIMARY_KEY.len()) {
+                Ok(keys) => keys,
+                Err(error) => return Outcome::Err(error),
+            },
             Outcome::Ok(None) => return Outcome::Ok(None),
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        match verify_joined_mutation_scope::<_, M>(executor, cx, self.dialect, &keys).await {
+            Outcome::Ok(()) => {}
+            failure => return failure.map(|()| None),
         }
         let mut total = 0_u64;
-        for (sql, params) in &self.statements {
-            match executor.execute_dml(cx, sql, params).await {
-                Outcome::Ok(count) => total = total.saturating_add(count),
+        for ((table, sets), key) in self.tables.iter().zip([&keys.parent[0], &keys.child[0]]) {
+            let (sql, params) =
+                match build_update_sql_for_table(self.dialect, table, M::PRIMARY_KEY, key, sets) {
+                    Ok(statement) => statement,
+                    Err(error) => return Outcome::Err(error),
+                };
+            if sql.is_empty() {
+                continue;
+            }
+            match executor.execute_dml(cx, &sql, &params).await {
+                Outcome::Ok(count)
+                    if count == 1 || (self.dialect == Dialect::Mysql && count == 0) =>
+                {
+                    total = total.saturating_add(count);
+                }
+                Outcome::Ok(_) => return Outcome::Err(sqlmodel_core::Error::Custom(
+                    "joined UPDATE could not identify every selected row; a trigger may have suppressed a write or removed a row".into(),
+                )),
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             }
         }
-        Outcome::Ok(Some(total))
+        let key = keys.child[0].clone();
+        let filter = joined_identity_filter::<M>(self.dialect, key.clone(), None);
+        let (sql, params) = match build_joined_pk_select_sql::<M>(self.dialect, Some(&filter), 0) {
+            Ok(statement) => statement,
+            Err(error) => return Outcome::Err(error),
+        };
+        match executor.query_one_dml(cx, &sql, &params).await {
+            Outcome::Ok(Some(_)) => Outcome::Ok(Some((total, key))),
+            Outcome::Ok(None) => Outcome::Err(sqlmodel_core::Error::Custom(
+                "joined UPDATE could not identify every selected row; a trigger may have changed its primary key or removed a joined row".into(),
+            )),
+            Outcome::Err(error) => Outcome::Err(error),
+            Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => Outcome::Panicked(info),
+        }
     }
 }
 
@@ -3961,6 +4190,13 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         let (parent_table, parent_fields) = joined_parent_meta::<M>()?;
         let (parent_row, pk_vals) = joined_write_input(model, false)?;
         let pk_cols = M::PRIMARY_KEY;
+        let filter = joined_mutation_filter::<M>(
+            dialect,
+            parent_table,
+            &parent_row,
+            pk_vals.clone(),
+            self.where_clause.clone(),
+        );
         let writable = |fields: &[FieldInfo], column: &'static str| {
             !pk_cols.contains(&column)
                 && fields.iter().any(|field| {
@@ -3984,20 +4220,15 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             .filter(|(column, _)| writable(M::fields(), column))
             .collect();
 
-        let mut statements = Vec::new();
-        for (table, sets) in [(parent_table, parent_sets), (M::TABLE_NAME, child_sets)] {
-            let (sql, params) =
-                build_update_sql_for_table(dialect, table, pk_cols, &pk_vals, &sets)?;
-            if !sql.is_empty() {
-                statements.push((sql, params));
-            }
+        let tables = [(parent_table, parent_sets), (M::TABLE_NAME, child_sets)];
+        for (table, sets) in &tables {
+            // Validate every assignment before beginning the transaction.
+            build_update_sql_for_table(dialect, table, pk_cols, &pk_vals, sets)?;
         }
-        let filter =
-            joined_identity_filter::<M>(dialect, pk_vals.clone(), self.where_clause.clone());
         Ok(JoinedModelUpdate {
             target: build_joined_pk_select_sql::<M>(dialect, Some(&filter), 0)?,
-            statements,
-            key: pk_vals,
+            tables,
+            dialect,
         })
     }
 
@@ -4020,9 +4251,9 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         if is_joined_inheritance_child::<M>() {
             return match self.build_joined_model_update(dialect) {
                 Ok(update) => update
-                    .apply(cx, executor)
+                    .apply::<_, M>(cx, executor)
                     .await
-                    .map(Option::unwrap_or_default),
+                    .map(|result| result.map_or(0, |(count, _)| count)),
                 Err(error) => Outcome::Err(error),
             };
         }
@@ -4102,7 +4333,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                     }
                 };
 
-                let result = write_joined_rows::<_, M>(
+                let result = match write_joined_rows::<_, M>(
                     &tx,
                     cx,
                     dialect,
@@ -4112,7 +4343,15 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                         (M::TABLE_NAME, JoinedWrite::Update(&child_sets)),
                     ],
                 )
-                .await;
+                .await
+                {
+                    Outcome::Ok(count) => {
+                        verify_joined_identities::<_, M>(&tx, cx, dialect, &pk_values.child)
+                            .await
+                            .map(|()| count)
+                    }
+                    failure => failure,
+                };
                 return finish_dml_transaction(tx, cx, result).await;
             }
 
@@ -4121,7 +4360,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 Ok(update) => update,
                 Err(error) => return Outcome::Err(error),
             };
-            if update.statements.is_empty() {
+            if update.is_empty() {
                 return Outcome::Ok(0);
             }
             let tx = match conn.begin(cx).await {
@@ -4130,7 +4369,10 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            let result = update.apply(cx, &tx).await.map(Option::unwrap_or_default);
+            let result = update
+                .apply::<_, M>(cx, &tx)
+                .await
+                .map(|result| result.map_or(0, |(count, _)| count));
             finish_dml_transaction(tx, cx, result).await
         } else {
             let (sql, params) = match self.try_build_with_dialect(conn.dialect()) {
@@ -4231,7 +4473,9 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 )
                 .await
                 {
-                    Outcome::Ok(_) => read_joined_rows::<_, M>(&tx, cx, dialect, &pk_values).await,
+                    Outcome::Ok(_) => {
+                        read_joined_rows::<_, M>(&tx, cx, dialect, &pk_values.child).await
+                    }
                     Outcome::Err(error) => Outcome::Err(error),
                     Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
                     Outcome::Panicked(info) => Outcome::Panicked(info),
@@ -4244,7 +4488,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 Ok(update) => update,
                 Err(e) => return Outcome::Err(e),
             };
-            if update.statements.is_empty() {
+            if update.is_empty() {
                 return Outcome::Ok(Vec::new());
             }
             let tx = match conn.begin(cx).await {
@@ -4253,10 +4497,9 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-            let result = match update.apply(cx, &tx).await {
-                Outcome::Ok(Some(_)) => {
-                    read_joined_rows::<_, M>(&tx, cx, dialect, std::slice::from_ref(&update.key))
-                        .await
+            let result = match update.apply::<_, M>(cx, &tx).await {
+                Outcome::Ok(Some((_, key))) => {
+                    read_joined_rows::<_, M>(&tx, cx, dialect, std::slice::from_ref(&key)).await
                 }
                 Outcome::Ok(None) => Outcome::Ok(Vec::new()),
                 Outcome::Err(e) => Outcome::Err(e),
@@ -4434,16 +4677,22 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
         tx: &Tx,
         cx: &Cx,
         dialect: Dialect,
-    ) -> Outcome<Vec<Vec<Value>>, sqlmodel_core::Error> {
+    ) -> Outcome<JoinedKeys, sqlmodel_core::Error> {
         // A parent can outlive a child, or belong to another subtype. Even a
         // supplied model ID must still exist in this child table.
         let filter = if let Some(model) = self.model {
-            let (_, key) = match joined_write_input(model, false) {
+            let (parent, key) = match joined_write_input(model, false) {
                 Ok(input) => input,
                 Err(error) => return Outcome::Err(error),
             };
-            Some(joined_identity_filter::<M>(
+            let (parent_table, _) = match joined_parent_meta::<M>() {
+                Ok(metadata) => metadata,
+                Err(error) => return Outcome::Err(error),
+            };
+            Some(joined_mutation_filter::<M>(
                 dialect,
+                parent_table,
+                &parent,
                 key,
                 self.where_clause.clone(),
             ))
@@ -4556,7 +4805,7 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 }
             };
 
-            let result = match read_joined_rows::<_, M>(&tx, cx, dialect, &pk_values).await {
+            let result = match read_joined_rows::<_, M>(&tx, cx, dialect, &pk_values.child).await {
                 Outcome::Ok(rows) => write_joined_rows::<_, M>(
                     &tx,
                     cx,
@@ -4677,6 +4926,44 @@ mod tests {
     use crate::expr::Dialect;
     use sqlmodel_core::field::FieldInfo;
     use sqlmodel_core::types::SqlType;
+
+    #[test]
+    fn joined_key_capture_retains_both_complete_physical_tuples() {
+        let row = |values: Vec<Value>| {
+            Row::new(
+                (0..values.len()).map(|i| format!("key{i}")).collect(),
+                values,
+            )
+        };
+        let values = vec![
+            Value::from("north"),
+            Value::from("01"),
+            Value::from("North"),
+            Value::BigInt(1),
+        ];
+        let keys = extract_joined_keys(vec![row(values.clone())], 2).unwrap();
+        assert_eq!(keys.child, [vec![Value::from("north"), Value::from("01")]]);
+        assert_eq!(keys.parent, [vec![Value::from("North"), Value::BigInt(1)]]);
+        assert!(extract_joined_keys(vec![row(values[..3].to_vec())], 2).is_err());
+        for invalid in [Value::Null, Value::Default] {
+            let mut incomplete = values.clone();
+            incomplete[3] = invalid;
+            assert!(extract_joined_keys(vec![row(incomplete)], 2).is_err());
+        }
+        let mut same_parent = values.clone();
+        same_parent[0] = Value::from("NORTH");
+        assert!(extract_joined_keys(vec![row(values), row(same_parent)], 2).is_err());
+        let floats = [f64::INFINITY, f64::NEG_INFINITY]
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| row(vec![Value::from(index.to_string()), Value::Double(value)]))
+            .collect();
+        assert!(extract_joined_keys(floats, 1).is_ok());
+        let nan_parent = (0..2)
+            .map(|index| row(vec![Value::Int(index), Value::Double(f64::NAN)]))
+            .collect();
+        assert!(extract_joined_keys(nan_parent, 1).is_err());
+    }
 
     // Mock model for testing
     struct TestHero {
