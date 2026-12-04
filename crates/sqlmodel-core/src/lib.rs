@@ -64,8 +64,8 @@ pub use error::{
     ValidationErrorKind,
 };
 pub use field::{
-    Column, Field, FieldInfo, ForeignKeyDeferrability, InheritanceInfo, InheritanceStrategy,
-    ReferentialAction,
+    Column, Field, FieldInfo, ForeignKeyDeferrability, ForeignKeyGroup, InheritanceInfo,
+    InheritanceStrategy, ReferentialAction, foreign_key_groups,
 };
 pub use fields_set::FieldsSet;
 pub use hybrid::Hybrid;

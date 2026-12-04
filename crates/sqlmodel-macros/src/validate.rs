@@ -3,7 +3,7 @@
 //! This module provides comprehensive validation with clear, actionable
 //! error messages that point to the correct source locations.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use proc_macro2::Span;
 use quote::ToTokens;
@@ -32,6 +32,7 @@ pub fn validate_model(model: &ModelDef) -> Result<(), Error> {
     validate_auto_increment_has_pk(model, &mut errors);
     validate_joined_inheritance_parent_field(model, &mut errors);
     validate_joined_identity_checking_policy(model, &mut errors);
+    validate_foreign_key_groups(model, &mut errors);
 
     // Combine all errors
     if errors.is_empty() {
@@ -42,6 +43,110 @@ pub fn validate_model(model: &ModelDef) -> Result<(), Error> {
             combined.combine(err);
         }
         Err(combined)
+    }
+}
+
+/// A table constraint is one tuple, not independent column references.
+fn validate_foreign_key_groups(model: &ModelDef, errors: &mut Vec<Error>) {
+    struct Group<'a> {
+        first: &'a FieldDef,
+        table: &'a str,
+        columns: HashSet<&'a str>,
+    }
+    let mut groups = BTreeMap::<&str, Group<'_>>::new();
+    for field in &model.fields {
+        let Some(group) = field.foreign_key_group.as_deref() else {
+            continue;
+        };
+        let reference = field.foreign_key.as_deref().unwrap_or_default();
+        let parts: Vec<_> = reference.split('.').collect();
+        let valid_identifier = |name: &str| {
+            let mut chars = name.chars();
+            chars
+                .next()
+                .is_some_and(|first| first == '_' || first.is_alphabetic())
+                && chars.all(|character| character == '_' || character.is_alphanumeric())
+        };
+        if !(2..=3).contains(&parts.len()) || !parts.iter().all(|part| valid_identifier(part)) {
+            errors.push(Error::new(
+                field.name.span(),
+                "grouped foreign keys require unquoted `table.column` or `schema.table.column` identifiers",
+            ));
+            continue;
+        }
+        let (table, column) = reference
+            .rsplit_once('.')
+            .expect("validated reference parts");
+        if let Some(existing) = groups.get_mut(group) {
+            let first = existing.first;
+            if existing.table != table {
+                errors.push(Error::new(
+                    field.name.span(),
+                    format!("foreign-key group `{group}` references different tables"),
+                ));
+            }
+            if !existing.columns.insert(column) {
+                errors.push(Error::new(
+                    field.name.span(),
+                    format!("foreign-key group `{group}` repeats referenced column `{column}`"),
+                ));
+            }
+            if effective_action(first.on_delete.as_deref())
+                != effective_action(field.on_delete.as_deref())
+                || effective_action(first.on_update.as_deref())
+                    != effective_action(field.on_update.as_deref())
+                || first
+                    .foreign_key_deferrability
+                    .unwrap_or(crate::parse::ForeignKeyDeferrabilityAttr::NotDeferrable)
+                    != field
+                        .foreign_key_deferrability
+                        .unwrap_or(crate::parse::ForeignKeyDeferrabilityAttr::NotDeferrable)
+            {
+                errors.push(Error::new(
+                    field.name.span(),
+                    format!("foreign-key group `{group}` has inconsistent referential actions or checking policies; declare the same policy on every member"),
+                ));
+            }
+        } else {
+            groups.insert(
+                group,
+                Group {
+                    first: field,
+                    table,
+                    columns: HashSet::from([column]),
+                },
+            );
+        }
+    }
+    for (group, members) in groups {
+        let collides_with_scalar = model.fields.iter().any(|field| {
+            !field.skip
+                && !field.computed
+                && !field.parent
+                && field.relationship.is_none()
+                && field.foreign_key.is_some()
+                && field.foreign_key_group.is_none()
+                && group == format!("fk_{}_{}", model.table_name, field.column_name)
+        });
+        let collides_with_parent = model.config.inheritance
+            == crate::parse::InheritanceStrategy::Joined
+            && model.config.inherits.is_some()
+            && group == format!("fk_{}_parent", model.table_name);
+        if collides_with_scalar || collides_with_parent {
+            errors.push(Error::new(
+                members.first.name.span(),
+                format!("foreign-key group `{group}` collides with an automatically generated constraint name; choose a distinct group name"),
+            ));
+        }
+    }
+}
+
+fn effective_action(action: Option<&str>) -> &str {
+    match action.unwrap_or("NO ACTION") {
+        "NOACTION" | "NO_ACTION" => "NO ACTION",
+        "SETNULL" | "SET_NULL" => "SET NULL",
+        "SETDEFAULT" | "SET_DEFAULT" => "SET DEFAULT",
+        action => action,
     }
 }
 
@@ -264,6 +369,83 @@ fn type_to_string(ty: &Type) -> String {
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn composite_foreign_keys_validate_the_complete_constraint() {
+        let input = parse_quote! {
+            #[sqlmodel(table = "children")]
+            struct Child {
+                id: i64,
+                #[sqlmodel(foreign_key = "public.parents.id", foreign_key_group = "fk_parent")]
+                parent_id: i64,
+                #[sqlmodel(foreign_key = "public.parents.tenant", foreign_key_group = "fk_parent", on_delete = "NO_ACTION", on_update = "NOACTION", foreign_key_deferrability = "not_deferrable")]
+                tenant: Option<i64>,
+            }
+        };
+        let model = crate::parse::parse_model(&input).unwrap();
+        validate_model(&model).unwrap();
+
+        for (reference, extra, message) in [
+            ("others.id", quote::quote!(), "different tables"),
+            (
+                "parents.tenant",
+                quote::quote!(),
+                "repeats referenced column",
+            ),
+            (
+                "parents.id",
+                quote::quote!(on_delete = "CASCADE",),
+                "inconsistent referential actions",
+            ),
+            (
+                "parents.id",
+                quote::quote!(on_update = "SET NULL",),
+                "inconsistent referential actions",
+            ),
+            (
+                "parents.id",
+                quote::quote!(foreign_key_deferrability = "initially_deferred",),
+                "checking policies",
+            ),
+            ("parents.", quote::quote!(), "require unquoted"),
+            ("a.b.c.d", quote::quote!(), "require unquoted"),
+            ("\"parents\".id", quote::quote!(), "require unquoted"),
+        ] {
+            let input = parse_quote! {
+                struct Child {
+                    id: i64,
+                    #[sqlmodel(foreign_key = "parents.tenant", foreign_key_group = "fk_parent")]
+                    tenant: i64,
+                    #[sqlmodel(foreign_key = #reference, foreign_key_group = "fk_parent", #extra)]
+                    parent_id: i64,
+                }
+            };
+            let model = crate::parse::parse_model(&input).unwrap();
+            let error = validate_model(&model).unwrap_err().to_string();
+            assert!(error.contains(message), "{reference}: {error}");
+        }
+    }
+
+    #[test]
+    fn named_foreign_keys_cannot_merge_with_generated_scalar_or_parent_constraints() {
+        for name in ["fk_children_owner", "fk_children_parent"] {
+            let input = parse_quote! {
+                #[sqlmodel(table = "children", inherits = "Parent")]
+                struct Child {
+                    #[sqlmodel(parent)] parent: Parent,
+                    id: i64,
+                    #[sqlmodel(foreign_key = "owners.id")] owner: i64,
+                    #[sqlmodel(foreign_key = "accounts.id", foreign_key_group = #name)] account_id: i64,
+                }
+            };
+            let model = crate::parse::parse_model(&input).unwrap();
+            let error = validate_model(&model).unwrap_err().to_string();
+            assert!(
+                error.contains("collides with an automatically generated constraint"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn joined_identity_cannot_silently_keep_an_immediate_parent_link() {

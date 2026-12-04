@@ -8,7 +8,7 @@ use crate::introspect::{
     CheckConstraintInfo, ColumnInfo, DatabaseSchema, Dialect, ForeignKeyInfo, IndexInfo,
     ParsedSqlType, TableInfo, UniqueConstraintInfo,
 };
-use sqlmodel_core::{FieldInfo, InheritanceStrategy, Model};
+use sqlmodel_core::{Error, FieldInfo, InheritanceStrategy, Model, Result};
 
 // ============================================================================
 // Extension Trait for Model
@@ -40,8 +40,18 @@ use sqlmodel_core::{FieldInfo, InheritanceStrategy, Model};
 /// ```
 pub trait ModelSchema: Model {
     /// Get the expected table schema for this model, typed for `dialect`.
+    ///
+    /// # Panics
+    /// Panics when manually implemented model metadata contains invalid foreign
+    /// keys. Use [`Self::try_table_schema`] to report that error to a caller.
     fn table_schema(dialect: Dialect) -> TableInfo {
         table_schema_from_model::<Self>(dialect)
+    }
+
+    /// Validate model foreign keys and extract their complete expected schema.
+    #[allow(clippy::result_large_err)]
+    fn try_table_schema(dialect: Dialect) -> Result<TableInfo> {
+        try_table_schema_from_model::<Self>(dialect)
     }
 }
 
@@ -54,11 +64,24 @@ impl<M: Model> ModelSchema for M {}
 
 /// Extract a TableInfo from a Model type, including the parent constraint that
 /// joined inheritance creates on the child's complete primary key.
+///
+/// # Panics
+/// Panics for invalid manual foreign-key metadata. The fallible equivalent is
+/// [`try_table_schema_from_model`]. No invalid member is silently discarded.
 pub fn table_schema_from_model<M: Model>(dialect: Dialect) -> TableInfo {
-    let mut table = table_schema_from_fields(dialect, M::TABLE_NAME, M::fields(), M::PRIMARY_KEY);
+    try_table_schema_from_model::<M>(dialect).expect("invalid model foreign-key metadata")
+}
+
+/// Validate foreign-key metadata and extract a TableInfo from a Model type,
+/// including the implicit parent constraint of a joined child.
+#[allow(clippy::result_large_err)]
+pub fn try_table_schema_from_model<M: Model>(dialect: Dialect) -> Result<TableInfo> {
+    let mut table =
+        try_table_schema_from_fields(dialect, M::TABLE_NAME, M::fields(), M::PRIMARY_KEY)?;
     let inheritance = M::inheritance();
     if inheritance.strategy == InheritanceStrategy::Joined
         && let Some(parent) = inheritance.parent
+        && !M::PRIMARY_KEY.is_empty()
     {
         // CreateTable emits one constraint over the whole tuple, in the child's
         // declared key order. Keep the same name on every member so the differ
@@ -66,6 +89,17 @@ pub fn table_schema_from_model<M: Model>(dialect: Dialect) -> TableInfo {
         // references. Omitting this implicit constraint makes a model-derived
         // migration drop the very foreign key that joined CREATE TABLE added.
         let name = format!("fk_{}_parent", M::TABLE_NAME);
+        if table.foreign_keys.iter().any(|key| {
+            key.name.as_deref().is_some_and(|existing| match dialect {
+                Dialect::Postgres => existing == name,
+                Dialect::Sqlite | Dialect::Mysql => existing.eq_ignore_ascii_case(&name),
+            })
+        }) {
+            return Err(Error::Custom(format!(
+                "duplicate constraint name {name:?} on joined model table {}",
+                M::TABLE_NAME
+            )));
+        }
         let parent = crate::introspect::resolve_table_reference(parent, M::TABLE_NAME, dialect);
         table
             .foreign_keys
@@ -79,7 +113,7 @@ pub fn table_schema_from_model<M: Model>(dialect: Dialect) -> TableInfo {
                 deferrability: sqlmodel_core::ForeignKeyDeferrability::NotDeferrable,
             }));
     }
-    table
+    Ok(table)
 }
 
 /// Convert field metadata to a TableInfo.
@@ -91,14 +125,34 @@ pub fn table_schema_from_model<M: Model>(dialect: Dialect) -> TableInfo {
 /// (`FieldInfo::effective_sql_type_for`), so the schema this produces is what
 /// the generated DDL creates: for example a keyed `String` is `VARCHAR(255)`
 /// on MySQL, where a `TEXT` column cannot carry a key.
+///
+/// # Panics
+/// Panics for invalid foreign-key metadata. Use [`try_table_schema_from_fields`]
+/// when accepting manually constructed metadata from callers.
 pub fn table_schema_from_fields(
     dialect: Dialect,
     table_name: &str,
     fields: &[FieldInfo],
     primary_key_cols: &[&str],
 ) -> TableInfo {
+    try_table_schema_from_fields(dialect, table_name, fields, primary_key_cols)
+        .expect("invalid model foreign-key metadata")
+}
+
+/// Fallible schema extraction that preserves every declared foreign-key group.
+///
+/// Named group members retain field declaration order. Invalid references,
+/// inconsistent groups and constraint-name collisions fail before a schema is
+/// returned, so migration planning cannot accidentally enforce a shorter tuple.
+#[allow(clippy::result_large_err)]
+pub fn try_table_schema_from_fields(
+    dialect: Dialect,
+    table_name: &str,
+    fields: &[FieldInfo],
+    primary_key_cols: &[&str],
+) -> Result<TableInfo> {
     let mut columns = Vec::with_capacity(fields.len());
-    let mut foreign_keys = Vec::new();
+    let foreign_keys = model_foreign_keys(dialect, table_name, fields)?;
     let mut unique_constraints = Vec::new();
     let mut indexes = Vec::new();
     let mut check_constraints = Vec::new();
@@ -142,23 +196,6 @@ pub fn table_schema_from_fields(
             });
         }
 
-        // Extract foreign key if present
-        if let Some(fk_ref) = field.foreign_key
-            && let Some((ref_table, ref_col)) = parse_fk_reference(fk_ref, dialect)
-        {
-            foreign_keys.push(ForeignKeyInfo {
-                deferrability: field.foreign_key_deferrability.unwrap_or_default(),
-                name: Some(format!("fk_{}_{}", table_name, field.column_name)),
-                column: field.column_name.to_string(),
-                foreign_table: crate::introspect::resolve_table_reference(
-                    &ref_table, table_name, dialect,
-                ),
-                foreign_column: ref_col,
-                on_delete: field.on_delete.map(|a| a.as_sql().to_string()),
-                on_update: field.on_update.map(|a| a.as_sql().to_string()),
-            });
-        }
-
         // Extract unique constraint if present (and not part of PK)
         if field.unique && !field.primary_key {
             unique_constraints.push(UniqueConstraintInfo {
@@ -184,7 +221,7 @@ pub fn table_schema_from_fields(
         }
     }
 
-    TableInfo {
+    Ok(TableInfo {
         name: table_name.to_string(),
         columns,
         primary_key: primary_key_cols.iter().map(|s| s.to_string()).collect(),
@@ -199,7 +236,83 @@ pub fn table_schema_from_fields(
         sqlite_strict: false,
         sqlite_without_rowid: false,
         sqlite_inline_desc_pk: None,
+    })
+}
+
+/// Resolve validated model groups in the dialect's identifier domain. Keep this
+/// shared by direct CREATE and expected schemas so they cannot disagree about
+/// whether annotated columns form one constraint or several independent ones.
+#[allow(clippy::result_large_err)]
+pub(crate) fn model_foreign_keys(
+    dialect: Dialect,
+    table_name: &str,
+    fields: &[FieldInfo],
+) -> Result<Vec<ForeignKeyInfo>> {
+    let groups = sqlmodel_core::foreign_key_groups(fields)?;
+    let same_name = |left: &str, right: &str| match dialect {
+        Dialect::Postgres => left == right,
+        Dialect::Sqlite | Dialect::Mysql => left.eq_ignore_ascii_case(right),
+    };
+    let mut names: Vec<String> = fields
+        .iter()
+        .filter(|field| !field.computed && field.unique && !field.primary_key)
+        .map(|field| format!("uk_{table_name}_{}", field.column_name))
+        .collect();
+    let mut result = Vec::new();
+    for group in groups {
+        let Some(first) = group.fields.first() else {
+            return Err(Error::Custom("foreign-key group has no members".into()));
+        };
+        let name = group.name.map_or_else(
+            || format!("fk_{table_name}_{}", first.column_name),
+            str::to_owned,
+        );
+        // Core validation compares effective policies, so an omitted action and
+        // explicit NO ACTION may coexist. Store one consistent spelling for all
+        // members to keep every migration consumer's group contract identical.
+        let on_delete = first.on_delete.map(|action| action.as_sql().to_owned());
+        let on_update = first.on_update.map(|action| action.as_sql().to_owned());
+        let deferrability = first.foreign_key_deferrability.unwrap_or_default();
+        if names.iter().any(|previous| same_name(previous, &name)) {
+            return Err(Error::Custom(format!(
+                "duplicate constraint name {name:?} on model table {table_name}"
+            )));
+        }
+        names.push(name.clone());
+        let start = result.len();
+        for field in group.fields {
+            let reference = field.foreign_key.ok_or_else(|| {
+                Error::Custom(format!(
+                    "foreign-key group {name:?} has a member without a target"
+                ))
+            })?;
+            let (target, column) = parse_fk_reference(reference, dialect).ok_or_else(|| {
+                Error::Custom(format!(
+                    "invalid foreign-key reference {reference:?} in group {name:?} for {dialect:?}"
+                ))
+            })?;
+            let target = crate::introspect::resolve_table_reference(&target, table_name, dialect);
+            if result[start..].iter().any(|previous: &ForeignKeyInfo| {
+                !same_name(&previous.foreign_table, &target)
+                    || same_name(&previous.column, field.column_name)
+                    || same_name(&previous.foreign_column, &column)
+            }) {
+                return Err(Error::Custom(format!(
+                    "foreign-key group {name:?} has duplicate columns or incompatible targets"
+                )));
+            }
+            result.push(ForeignKeyInfo {
+                name: Some(name.clone()),
+                column: field.column_name.to_owned(),
+                foreign_table: target,
+                foreign_column: column,
+                on_delete: on_delete.clone(),
+                on_update: on_update.clone(),
+                deferrability,
+            });
+        }
     }
+    Ok(result)
 }
 
 /// Parse a foreign key reference string (e.g., "users.id") into (table, column).
@@ -644,6 +757,269 @@ mod tests {
                 .join("\n");
             assert!(generated.contains(&clause), "{generated}");
             assert!(JoinedParent::table_schema(dialect).foreign_keys.is_empty());
+        }
+    }
+
+    #[test]
+    fn joined_schema_rejects_explicit_groups_colliding_with_the_parent_constraint() {
+        struct JoinedNameCollision<const UPPERCASE: bool>;
+
+        impl<const UPPERCASE: bool> Model for JoinedNameCollision<UPPERCASE> {
+            const TABLE_NAME: &'static str = "staff";
+            const PRIMARY_KEY: &'static [&'static str] = &["id", "tenant"];
+
+            fn fields() -> &'static [FieldInfo] {
+                static EXACT: &[FieldInfo] = &[
+                    FieldInfo::new("id", "id", SqlType::BigInt)
+                        .primary_key(true)
+                        .foreign_key("reviewers.id")
+                        .foreign_key_group("fk_staff_parent"),
+                    FieldInfo::new("tenant", "tenant", SqlType::BigInt)
+                        .primary_key(true)
+                        .foreign_key("reviewers.tenant")
+                        .foreign_key_group("fk_staff_parent"),
+                ];
+                static UPPER: &[FieldInfo] = &[
+                    FieldInfo::new("id", "id", SqlType::BigInt)
+                        .primary_key(true)
+                        .foreign_key("reviewers.id")
+                        .foreign_key_group("FK_STAFF_PARENT"),
+                    FieldInfo::new("tenant", "tenant", SqlType::BigInt)
+                        .primary_key(true)
+                        .foreign_key("reviewers.tenant")
+                        .foreign_key_group("FK_STAFF_PARENT"),
+                ];
+                if UPPERCASE { UPPER } else { EXACT }
+            }
+
+            fn inheritance() -> sqlmodel_core::InheritanceInfo {
+                JoinedChild::inheritance()
+            }
+
+            fn to_row(&self) -> Vec<(&'static str, Value)> {
+                vec![]
+            }
+
+            fn from_row(_row: &Row) -> sqlmodel_core::Result<Self> {
+                Ok(Self)
+            }
+
+            fn primary_key_value(&self) -> Vec<Value> {
+                vec![]
+            }
+
+            fn is_new(&self) -> bool {
+                true
+            }
+        }
+
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let error = try_table_schema_from_model::<JoinedNameCollision<false>>(dialect)
+                .expect_err("an explicit group must not absorb the implicit parent group");
+            assert!(error.to_string().contains("duplicate constraint name"));
+            assert!(error.to_string().contains("fk_staff_parent"));
+        }
+        for dialect in [Dialect::Sqlite, Dialect::Mysql] {
+            assert!(JoinedNameCollision::<true>::try_table_schema(dialect).is_err());
+        }
+        let postgres = JoinedNameCollision::<true>::try_table_schema(Dialect::Postgres)
+            .expect("quoted PostgreSQL constraint names are case-sensitive");
+        assert_eq!(postgres.foreign_keys.len(), 4);
+        assert_eq!(
+            postgres.foreign_keys[0].name.as_deref(),
+            Some("FK_STAFF_PARENT")
+        );
+        assert_eq!(
+            postgres.foreign_keys[2].name.as_deref(),
+            Some("fk_staff_parent")
+        );
+    }
+
+    #[test]
+    fn grouped_model_keys_preserve_order_and_independent_constraints() {
+        let fields = [
+            FieldInfo::new("parent", "parent_ref", SqlType::BigInt)
+                .nullable(true)
+                .foreign_key("parents.id")
+                .foreign_key_group("child_parent")
+                .on_delete(ReferentialAction::Cascade),
+            FieldInfo::new("audit", "audit", SqlType::BigInt).foreign_key("audits.id"),
+            FieldInfo::new("tenant", "tenant", SqlType::BigInt)
+                .nullable(true)
+                .foreign_key("parents.tenant")
+                .foreign_key_group("child_parent")
+                .on_delete(ReferentialAction::Cascade),
+        ];
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let schema = try_table_schema_from_fields(dialect, "children", &fields, &[])
+                .expect("complete grouped model schema");
+            let grouped: Vec<_> = schema
+                .foreign_keys
+                .iter()
+                .filter(|key| key.name.as_deref() == Some("child_parent"))
+                .collect();
+            assert_eq!(grouped.len(), 2);
+            assert_eq!(grouped[0].column, "parent_ref");
+            assert_eq!(grouped[0].foreign_column, "id");
+            assert_eq!(grouped[1].column, "tenant");
+            assert_eq!(grouped[1].foreign_column, "tenant");
+            assert!(grouped.iter().all(|key| {
+                key.foreign_table == "parents" && key.on_delete.as_deref() == Some("CASCADE")
+            }));
+            assert!(schema.foreign_keys.iter().any(|key| {
+                key.name.as_deref() == Some("fk_children_audit") && key.foreign_table == "audits"
+            }));
+
+            let mut current = DatabaseSchema::new(dialect);
+            current.tables.insert(schema.name.clone(), schema);
+            let mut target = current.clone();
+            for key in &mut target.tables.get_mut("children").unwrap().foreign_keys {
+                if key.name.as_deref() == Some("child_parent") {
+                    key.on_delete = Some("SET NULL".into());
+                }
+            }
+            let diff = crate::diff::schema_diff(&current, &target);
+            assert!(diff.operations.iter().any(|operation| matches!(
+                operation,
+                crate::diff::SchemaOperation::SetCompositeForeignKey { members, .. }
+                    if members.len() == 2
+            )));
+            let ddl = crate::generator_for_dialect(dialect);
+            for (statements, action) in [
+                (ddl.generate_all(&diff.operations), "SET NULL"),
+                (ddl.generate_rollback(&diff.operations), "CASCADE"),
+            ] {
+                let sql = statements.join("\n");
+                let q = |column| dialect.quote_identifier(column);
+                assert!(
+                    sql.contains(&format!(
+                        "FOREIGN KEY ({}, {}) REFERENCES {}({}, {}) ON DELETE {action}",
+                        q("parent_ref"),
+                        q("tenant"),
+                        q("parents"),
+                        q("id"),
+                        q("tenant"),
+                    )),
+                    "{sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_grouped_metadata_never_returns_a_partial_schema() {
+        let first = FieldInfo::new("a", "a", SqlType::BigInt)
+            .foreign_key("parents.a")
+            .foreign_key_group("grouped");
+        let second = FieldInfo::new("b", "b", SqlType::BigInt)
+            .foreign_key("parents.b")
+            .foreign_key_group("grouped");
+        let invalid_members = [
+            second.clone().foreign_key("parents.a"),
+            second.clone().foreign_key("others.b"),
+            second.clone().on_delete(ReferentialAction::Cascade),
+            second.clone().computed(true),
+            second.foreign_key("parents."),
+            FieldInfo::new("b", "b", SqlType::BigInt).foreign_key_group("grouped"),
+        ];
+        for member in invalid_members {
+            let fields = [first.clone(), member];
+            for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+                assert!(try_table_schema_from_fields(dialect, "children", &fields, &[]).is_err());
+            }
+        }
+        let collision = [
+            first.clone().foreign_key_group("fk_children_b"),
+            FieldInfo::new("b", "b", SqlType::BigInt).foreign_key("parents.b"),
+        ];
+        let unique_collision = [
+            first.foreign_key_group("uk_children_b"),
+            FieldInfo::new("b", "b", SqlType::BigInt).unique(true),
+        ];
+        for fields in [collision, unique_collision] {
+            assert!(
+                try_table_schema_from_fields(Dialect::Sqlite, "children", &fields, &[]).is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(|| {
+                    table_schema_from_fields(Dialect::Sqlite, "children", &fields, &[])
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_expected_keys_resolve_namespaces_and_quoted_column_names() {
+        let native = [
+            FieldInfo::new("a", "a", SqlType::BigInt)
+                .foreign_key("catalog.parents.a")
+                .foreign_key_group("scoped"),
+            FieldInfo::new("b", "b", SqlType::BigInt)
+                .foreign_key("catalog.parents.b")
+                .foreign_key_group("scoped"),
+        ];
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let schema = try_table_schema_from_fields(dialect, "catalog.children", &native, &[])
+                .expect("native qualified group");
+            assert!(
+                schema
+                    .foreign_keys
+                    .iter()
+                    .all(|key| key.foreign_table == "catalog.parents")
+            );
+        }
+        assert!(try_table_schema_from_fields(Dialect::Sqlite, "children", &native, &[]).is_err());
+
+        let quoted = [
+            FieldInfo::new("a", "a", SqlType::BigInt)
+                .foreign_key("\"parent.with.dot\".\"a.with.dot\"")
+                .foreign_key_group("quoted"),
+            FieldInfo::new("b", "b", SqlType::BigInt)
+                .foreign_key("\"parent.with.dot\".\"b.with.dot\"")
+                .foreign_key_group("quoted"),
+        ];
+        let schema = try_table_schema_from_fields(Dialect::Sqlite, "children", &quoted, &[])
+            .expect("quoted group");
+        assert_eq!(schema.foreign_keys[0].foreign_column, "a.with.dot");
+        assert_eq!(schema.foreign_keys[1].foreign_column, "b.with.dot");
+        let sql = crate::generator_for_dialect(Dialect::Sqlite)
+            .generate(&crate::diff::SchemaOperation::CreateTable(schema))
+            .join("\n");
+        assert!(
+            sql.contains("REFERENCES \"parent.with.dot\"(\"a.with.dot\", \"b.with.dot\")"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn grouped_effective_default_actions_have_consistent_schema_metadata() {
+        let fields = [
+            FieldInfo::new("a", "a", SqlType::BigInt)
+                .foreign_key("parents.a")
+                .foreign_key_group("grouped"),
+            FieldInfo::new("b", "b", SqlType::BigInt)
+                .foreign_key("parents.b")
+                .foreign_key_group("grouped")
+                .on_delete(ReferentialAction::NoAction)
+                .on_update(ReferentialAction::NoAction),
+        ];
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let schema = try_table_schema_from_fields(dialect, "children", &fields, &[])
+                .expect("equivalent default group actions");
+            assert_eq!(
+                schema.foreign_keys[0].on_delete,
+                schema.foreign_keys[1].on_delete
+            );
+            assert_eq!(
+                schema.foreign_keys[0].on_update,
+                schema.foreign_keys[1].on_update
+            );
+            let sql = crate::generator_for_dialect(dialect)
+                .generate(&crate::diff::SchemaOperation::CreateTable(schema))
+                .join("\n");
+            assert!(sql.starts_with("CREATE TABLE"), "{sql}");
+            assert_eq!(sql.matches("FOREIGN KEY").count(), 1);
         }
     }
 

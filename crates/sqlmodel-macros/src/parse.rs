@@ -110,6 +110,8 @@ pub struct FieldDef {
     pub unique: bool,
     /// Foreign key reference (e.g., `"teams.id"`).
     pub foreign_key: Option<String>,
+    /// Explicit table-level foreign-key constraint shared by tuple members.
+    pub foreign_key_group: Option<String>,
     /// Checking policy for the field's foreign key, when explicitly declared.
     pub foreign_key_deferrability: Option<ForeignKeyDeferrabilityAttr>,
     /// ON DELETE referential action (e.g., "CASCADE", "SET NULL").
@@ -1001,6 +1003,7 @@ fn parse_field(field: &Field) -> Result<FieldDef> {
         auto_increment: attrs.auto_increment,
         unique: attrs.unique,
         foreign_key: attrs.foreign_key,
+        foreign_key_group: attrs.foreign_key_group,
         foreign_key_deferrability: attrs.foreign_key_deferrability,
         on_delete: attrs.on_delete,
         on_update: attrs.on_update,
@@ -1044,6 +1047,7 @@ struct FieldAttrs {
     auto_increment: bool,
     unique: bool,
     foreign_key: Option<String>,
+    foreign_key_group: Option<String>,
     foreign_key_deferrability: Option<ForeignKeyDeferrabilityAttr>,
     on_delete: Option<String>,
     on_update: Option<String>,
@@ -1186,6 +1190,22 @@ fn parse_field_attrs(
                         "expected string literal for foreign_key",
                     ));
                 }
+            } else if path.is_ident("foreign_key_group") {
+                if result.foreign_key_group.is_some() {
+                    return Err(meta.error("duplicate foreign_key_group"));
+                }
+                let value: syn::LitStr = meta.value()?.parse()?;
+                let group = value.value();
+                let mut chars = group.chars();
+                if !chars.next().is_some_and(|first| first == '_' || first.is_alphabetic())
+                    || !chars.all(|character| character == '_' || character.is_alphanumeric())
+                {
+                    return Err(Error::new_spanned(
+                        value,
+                        "foreign_key_group must be a nonempty constraint name starting with a letter or underscore and containing only letters, digits or underscores",
+                    ));
+                }
+                result.foreign_key_group = Some(group);
             } else if path.is_ident("foreign_key_deferrability") {
                 if result.foreign_key_deferrability.is_some() {
                     return Err(meta.error("duplicate foreign_key_deferrability"));
@@ -1460,7 +1480,7 @@ fn parse_field_attrs(
                     format!(
                         "unknown sqlmodel attribute `{attr_name}`. \
                          Valid attributes are: primary_key, auto_increment, column, nullable, \
-                         unique, foreign_key, foreign_key_deferrability, on_delete, on_update, default, sql_type, index, \
+                         unique, foreign_key, foreign_key_group, foreign_key_deferrability, on_delete, on_update, default, sql_type, index, \
                          skip, skip_insert, skip_update, relationship, alias, validation_alias, \
                          serialization_alias, computed, max_digits, decimal_places, default_json, repr, \
                          const_field, column_constraints, column_comment, column_info, sa_column, \
@@ -1977,6 +1997,20 @@ fn parse_sa_column_content(meta: &syn::meta::ParseNestedMeta<'_>) -> Result<SaCo
 
 /// Validate that attribute combinations make sense.
 fn validate_field_attrs(attrs: &FieldAttrs, field_name: &Ident, field_type: &Type) -> Result<()> {
+    if attrs.foreign_key_group.is_some()
+        && (attrs.foreign_key.is_none()
+            || attrs.skip
+            || attrs.computed
+            || attrs.hybrid
+            || attrs.parent
+            || attrs.relationship.is_some()
+            || detect_relationship_kind(field_type).is_some())
+    {
+        return Err(Error::new_spanned(
+            field_name,
+            "`foreign_key_group` requires `foreign_key` on a stored database column",
+        ));
+    }
     if attrs.foreign_key_deferrability.is_some()
         && (attrs.foreign_key.is_none()
             || attrs.skip
@@ -2034,6 +2068,7 @@ fn validate_field_attrs(attrs: &FieldAttrs, field_name: &Ident, field_type: &Typ
             || attrs.auto_increment
             || attrs.unique
             || attrs.foreign_key.is_some()
+            || attrs.foreign_key_group.is_some()
             || attrs.foreign_key_deferrability.is_some()
             || attrs.on_delete.is_some()
             || attrs.on_update.is_some()
@@ -2091,6 +2126,9 @@ fn validate_field_attrs(attrs: &FieldAttrs, field_name: &Ident, field_type: &Typ
         }
         if attrs.foreign_key.is_some() {
             conflicts.push("foreign_key");
+        }
+        if attrs.foreign_key_group.is_some() {
+            conflicts.push("foreign_key_group");
         }
         if attrs.foreign_key_deferrability.is_some() {
             conflicts.push("foreign_key_deferrability");
@@ -2154,6 +2192,93 @@ pub fn is_option_type(ty: &Type) -> bool {
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn foreign_key_groups_preserve_field_order_and_renamed_columns() {
+        let input = parse_quote! {
+            struct Child {
+                id: i64,
+                #[sqlmodel(column = "account_id", foreign_key = "accounts.id", foreign_key_group = "fk_account")]
+                account: i64,
+                #[sqlmodel(foreign_key = "users.id")]
+                reviewer: Option<i64>,
+                #[sqlmodel(column = "account_tenant", foreign_key = "accounts.tenant", foreign_key_group = "fk_account")]
+                tenant: i64,
+            }
+        };
+        let model = parse_model(&input).unwrap();
+        let members: Vec<_> = model
+            .fields
+            .iter()
+            .filter_map(|field| {
+                field
+                    .foreign_key_group
+                    .as_deref()
+                    .map(|group| (group, field.column_name.as_str()))
+            })
+            .collect();
+        assert_eq!(
+            members,
+            [
+                ("fk_account", "account_id"),
+                ("fk_account", "account_tenant")
+            ]
+        );
+        assert!(model.fields[2].foreign_key_group.is_none());
+    }
+
+    #[test]
+    fn foreign_key_groups_reject_missing_targets_nonstored_members_and_bad_names() {
+        for extra in [
+            quote::quote!(skip),
+            quote::quote!(computed),
+            quote::quote!(parent),
+            quote::quote!(hybrid, sql = "1"),
+        ] {
+            let input = parse_quote! {
+                struct Child {
+                    id: i64,
+                    #[sqlmodel(foreign_key = "parents.id", foreign_key_group = "fk_parent", #extra)]
+                    parent_id: i64,
+                }
+            };
+            let error = parse_model(&input).unwrap_err().to_string();
+            assert!(
+                error.contains("requires `foreign_key` on a stored database column"),
+                "{error}"
+            );
+        }
+        for attributes in [
+            quote::quote!(foreign_key_group = "fk_parent"),
+            quote::quote!(foreign_key = "parents.id", foreign_key_group = ""),
+            quote::quote!(foreign_key = "parents.id", foreign_key_group = "bad name"),
+            quote::quote!(foreign_key = "parents.id", foreign_key_group = "1bad"),
+            quote::quote!(foreign_key = "parents.id", foreign_key_group = true),
+            quote::quote!(
+                foreign_key = "parents.id",
+                foreign_key_group = "fk_parent",
+                foreign_key_group = "fk_other"
+            ),
+            quote::quote!(
+                foreign_key = "parents.id",
+                foreign_key_group = "fk_parent",
+                sa_column(sql_type = "INTEGER")
+            ),
+        ] {
+            let input = parse_quote! {
+                struct Child { id: i64, #[sqlmodel(#attributes)] parent_id: i64 }
+            };
+            assert!(parse_model(&input).is_err(), "{attributes}");
+        }
+        let input = parse_quote! {
+            struct Child {
+                id: i64,
+                #[sqlmodel(foreign_key = "parents.id", foreign_key_group = "fk_parent")]
+                parent: Related<Parent>,
+            }
+        };
+        assert!(parse_model(&input).is_err());
+    }
 
     #[test]
     fn foreign_key_checking_policy_accepts_each_explicit_mode() {

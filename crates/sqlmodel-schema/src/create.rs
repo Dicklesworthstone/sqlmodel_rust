@@ -5,6 +5,8 @@ use sqlmodel_core::quote_ident;
 use sqlmodel_core::{Dialect, FieldInfo, ForeignKeyDeferrability, InheritanceStrategy, Model};
 use std::marker::PhantomData;
 
+use crate::introspect::ForeignKeyInfo;
+
 /// Builder for CREATE TABLE statements.
 ///
 /// Output is generated for a [`Dialect`]: identifier quoting and the spelling of
@@ -48,8 +50,9 @@ impl<M: Model> CreateTable<M> {
     /// - **Joined Table Inheritance (child)**: Adds FK constraint to parent table
     /// - **Concrete Table Inheritance**: Each model gets independent table (normal behavior)
     ///
-    /// MySQL cannot defer foreign keys. A model requesting deferral produces
-    /// a refusal statement, which [`crate::create_all`] checks before any DDL.
+    /// Invalid foreign-key groups, unsupported inheritance changes and MySQL
+    /// deferral requests produce a refusal statement. [`crate::create_all`]
+    /// checks these statements before executing any DDL in its batch.
     pub fn build(&self) -> String {
         let fields = M::fields();
         if let Some(refusal) = unsupported_model_fk_policy::<M>(self.dialect) {
@@ -75,6 +78,12 @@ impl<M: Model> CreateTable<M> {
             return String::new();
         }
 
+        let foreign_keys =
+            match crate::expected::model_foreign_keys(self.dialect, M::TABLE_NAME, fields) {
+                Ok(keys) => keys,
+                Err(_) => return crate::ddl::UNSUPPORTED_COMPOSITE_FK.into(),
+            };
+
         let mut sql = String::from("CREATE TABLE ");
 
         if self.if_not_exists {
@@ -89,6 +98,8 @@ impl<M: Model> CreateTable<M> {
 
         let mut column_defs = Vec::new();
         let mut constraints = Vec::new();
+        let mut foreign_clauses = foreign_key_clauses(self.dialect, &foreign_keys).into_iter();
+        let mut rendered_groups = std::collections::HashSet::new();
 
         // SQLite auto-increment requires `INTEGER PRIMARY KEY` on the column itself.
         // When we detect a single-column PK marked `auto_increment`, we embed the PK
@@ -124,39 +135,13 @@ impl<M: Model> CreateTable<M> {
                 );
                 constraints.push(constraint);
             }
-
-            if let Some(fk) = field.foreign_key
-                && let Some((table, column)) = crate::expected::parse_fk_reference(fk, self.dialect)
+            if field.foreign_key.is_some()
+                && field
+                    .foreign_key_group
+                    .is_none_or(|name| rendered_groups.insert(name))
+                && let Some(clause) = foreign_clauses.next()
             {
-                let table =
-                    crate::introspect::resolve_table_reference(&table, M::TABLE_NAME, self.dialect);
-                let constraint_name = format!("fk_{}_{}", M::TABLE_NAME, field.column_name);
-                let mut fk_sql = format!(
-                    "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}({})",
-                    q(&constraint_name),
-                    q(field.column_name),
-                    crate::introspect::quote_table_reference(&table, self.dialect),
-                    q(&column)
-                );
-
-                // Add ON DELETE action if specified
-                if let Some(on_delete) = field.on_delete {
-                    fk_sql.push_str(" ON DELETE ");
-                    fk_sql.push_str(on_delete.as_sql());
-                }
-
-                // Add ON UPDATE action if specified
-                if let Some(on_update) = field.on_update {
-                    fk_sql.push_str(" ON UPDATE ");
-                    fk_sql.push_str(on_update.as_sql());
-                }
-                let policy = field.foreign_key_deferrability.unwrap_or_default();
-                if policy != ForeignKeyDeferrability::NotDeferrable {
-                    fk_sql.push(' ');
-                    fk_sql.push_str(policy.as_sql());
-                }
-
-                constraints.push(fk_sql);
+                constraints.push(clause);
             }
         }
 
@@ -171,6 +156,13 @@ impl<M: Model> CreateTable<M> {
                 let quoted_child_cols: Vec<String> = pk_cols.iter().map(|c| q(c)).collect();
                 let quoted_parent_cols = quoted_child_cols.clone();
                 let constraint_name = format!("fk_{}_parent", M::TABLE_NAME);
+                if foreign_keys.iter().any(|key| {
+                    key.name.as_deref().is_some_and(|name| {
+                        constraint_names_equal(self.dialect, name, &constraint_name)
+                    })
+                }) {
+                    return crate::ddl::UNSUPPORTED_COMPOSITE_FK.into();
+                }
                 let fk_sql = format!(
                     "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}({}) ON DELETE CASCADE",
                     q(&constraint_name),
@@ -294,6 +286,58 @@ impl<M: Model> CreateTable<M> {
     }
 }
 
+fn constraint_names_equal(dialect: Dialect, left: &str, right: &str) -> bool {
+    match dialect {
+        Dialect::Postgres => left == right,
+        Dialect::Sqlite | Dialect::Mysql => left.eq_ignore_ascii_case(right),
+    }
+}
+
+/// The expected-schema extractor returns each validated group contiguously,
+/// retaining declaration order. Render complete groups, never scalar fragments.
+fn foreign_key_clauses(dialect: Dialect, keys: &[ForeignKeyInfo]) -> Vec<String> {
+    let mut clauses = Vec::new();
+    let mut start = 0;
+    while let Some(first) = keys.get(start) {
+        let end = start
+            + keys[start..]
+                .iter()
+                .take_while(|member| member.name == first.name)
+                .count();
+        let members = &keys[start..end];
+        let local: Vec<_> = members
+            .iter()
+            .map(|member| dialect.quote_identifier(&member.column))
+            .collect();
+        let remote: Vec<_> = members
+            .iter()
+            .map(|member| dialect.quote_identifier(&member.foreign_column))
+            .collect();
+        let mut clause = format!(
+            "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}({})",
+            dialect.quote_identifier(first.name.as_deref().unwrap_or_default()),
+            local.join(", "),
+            crate::introspect::quote_table_reference(&first.foreign_table, dialect),
+            remote.join(", "),
+        );
+        if let Some(action) = &first.on_delete {
+            clause.push_str(" ON DELETE ");
+            clause.push_str(action);
+        }
+        if let Some(action) = &first.on_update {
+            clause.push_str(" ON UPDATE ");
+            clause.push_str(action);
+        }
+        if first.deferrability != ForeignKeyDeferrability::NotDeferrable {
+            clause.push(' ');
+            clause.push_str(first.deferrability.as_sql());
+        }
+        clauses.push(clause);
+        start = end;
+    }
+    clauses
+}
+
 impl<M: Model> Default for CreateTable<M> {
     fn default() -> Self {
         Self::new()
@@ -305,6 +349,25 @@ impl<M: Model> Default for CreateTable<M> {
 fn unsupported_model_fk_policy<M: Model>(dialect: Dialect) -> Option<&'static str> {
     let fields = M::fields();
     let inheritance = M::inheritance();
+    let physical_table = if CreateTable::<M>::should_skip_table_creation() {
+        inheritance.parent.unwrap_or(M::TABLE_NAME)
+    } else {
+        M::TABLE_NAME
+    };
+    let keys = match crate::expected::model_foreign_keys(dialect, physical_table, fields) {
+        Ok(keys) => keys,
+        Err(_) => return Some(crate::ddl::UNSUPPORTED_COMPOSITE_FK),
+    };
+    if inheritance.strategy == InheritanceStrategy::Joined
+        && inheritance.parent.is_some()
+        && keys.iter().any(|key| {
+            key.name.as_deref().is_some_and(|name| {
+                constraint_names_equal(dialect, name, &format!("fk_{}_parent", M::TABLE_NAME))
+            })
+        })
+    {
+        return Some(crate::ddl::UNSUPPORTED_COMPOSITE_FK);
+    }
     if inheritance.strategy == InheritanceStrategy::Joined
         && inheritance.parent.is_some()
         && fields.iter().any(|field| {
@@ -323,7 +386,13 @@ fn unsupported_model_fk_policy<M: Model>(dialect: Dialect) -> Option<&'static st
         let parent_fields = inheritance
             .parent_fields_fn
             .map_or(&[][..], |fields| fields());
-        for field in fields.iter().filter(|field| !field.computed) {
+        if sti_group_additions::<M>(dialect).is_err() {
+            return Some(crate::ddl::UNSUPPORTED_COMPOSITE_FK);
+        }
+        for field in fields
+            .iter()
+            .filter(|field| !field.computed && field.foreign_key_group.is_none())
+        {
             let Some(policy) = field.foreign_key_deferrability else {
                 continue;
             };
@@ -367,6 +436,93 @@ fn unsupported_model_fk_policy<M: Model>(dialect: Dialect) -> Option<&'static st
         return Some(crate::ddl::UNSUPPORTED_FK_DEFERRABILITY);
     }
     None
+}
+
+/// Determine which explicitly named constraints an STI child adds to its
+/// parent's physical table. Repeated inherited definitions must be complete
+/// and identical; SQLite can only add a new single-column inline reference.
+fn sti_group_additions<M: Model>(dialect: Dialect) -> Result<Vec<ForeignKeyInfo>, ()> {
+    let inheritance = M::inheritance();
+    let Some(parent_table) = inheritance.parent else {
+        return Ok(Vec::new());
+    };
+    let parent_fields = inheritance
+        .parent_fields_fn
+        .map_or(&[][..], |fields| fields());
+    let child_fields = M::fields();
+    let child_keys =
+        crate::expected::model_foreign_keys(dialect, parent_table, child_fields).map_err(|_| ())?;
+    let parent_keys = crate::expected::model_foreign_keys(dialect, parent_table, parent_fields)
+        .map_err(|_| ())?;
+    let mut additions = Vec::new();
+    let mut visited = Vec::new();
+    for name in child_fields
+        .iter()
+        .filter_map(|field| field.foreign_key_group)
+    {
+        if visited.contains(&name) {
+            continue;
+        }
+        visited.push(name);
+        let members: Vec<_> = child_keys
+            .iter()
+            .filter(|key| key.name.as_deref() == Some(name))
+            .collect();
+        let inherited: Vec<_> = parent_keys
+            .iter()
+            .filter(|key| {
+                key.name
+                    .as_deref()
+                    .is_some_and(|previous| constraint_names_equal(dialect, previous, name))
+            })
+            .collect();
+        if !inherited.is_empty() {
+            if members.len() != inherited.len()
+                || members.iter().zip(&inherited).any(|(member, previous)| {
+                    member.column != previous.column
+                        || member.foreign_table != previous.foreign_table
+                        || member.foreign_column != previous.foreign_column
+                        || member.deferrability != previous.deferrability
+                        || member.on_delete.as_deref().unwrap_or("NO ACTION")
+                            != previous.on_delete.as_deref().unwrap_or("NO ACTION")
+                        || member.on_update.as_deref().unwrap_or("NO ACTION")
+                            != previous.on_update.as_deref().unwrap_or("NO ACTION")
+                })
+            {
+                return Err(());
+            }
+            continue;
+        }
+        if parent_fields.iter().any(|field| {
+            !field.computed
+                && field.unique
+                && !field.primary_key
+                && constraint_names_equal(
+                    dialect,
+                    name,
+                    &format!("uk_{parent_table}_{}", field.column_name),
+                )
+        }) {
+            return Err(());
+        }
+        for member in &members {
+            let existing = parent_fields
+                .iter()
+                .any(|field| !field.computed && field.column_name == member.column);
+            let child = child_fields
+                .iter()
+                .find(|field| field.column_name == member.column)
+                .ok_or(())?;
+            if !existing && (child.primary_key || M::PRIMARY_KEY.contains(&child.column_name)) {
+                return Err(());
+            }
+            if dialect == Dialect::Sqlite && (members.len() > 1 || existing) {
+                return Err(());
+            }
+        }
+        additions.extend(members.into_iter().cloned());
+    }
+    Ok(additions)
 }
 
 #[cfg(test)]
@@ -800,6 +956,225 @@ mod tests {
             assert!(schema.unique_constraints.is_empty());
             assert!(schema.check_constraints.is_empty());
             assert!(schema.indexes.is_empty());
+        }
+    }
+
+    #[derive(sqlmodel_macros::Model)]
+    #[sqlmodel(table = "grouped_children")]
+    struct GroupedSchemaChild {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(
+            column = "parent_ref",
+            foreign_key = "parents.id",
+            foreign_key_group = "fk_grouped_parent",
+            on_delete = "CASCADE",
+            on_update = "RESTRICT"
+        )]
+        parent_id: i64,
+        #[sqlmodel(foreign_key = "audits.id")]
+        audit_id: i64,
+        #[sqlmodel(
+            foreign_key = "parents.tenant_id",
+            foreign_key_group = "fk_grouped_parent",
+            on_delete = "CASCADE",
+            on_update = "RESTRICT"
+        )]
+        tenant_id: i64,
+    }
+
+    #[test]
+    fn derived_groups_create_one_complete_constraint_in_each_dialect() {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let q = |name| dialect.quote_identifier(name);
+            let sql = CreateTable::<GroupedSchemaChild>::new()
+                .dialect(dialect)
+                .build();
+            let expected = format!(
+                "CONSTRAINT {} FOREIGN KEY ({}, {}) REFERENCES {}({}, {}) ON DELETE CASCADE ON UPDATE RESTRICT",
+                q("fk_grouped_parent"),
+                q("parent_ref"),
+                q("tenant_id"),
+                q("parents"),
+                q("id"),
+                q("tenant_id"),
+            );
+            assert!(sql.contains(&expected), "{dialect:?}: {sql}");
+            assert_eq!(sql.matches("FOREIGN KEY").count(), 2, "{sql}");
+            assert!(sql.contains(&q("fk_grouped_children_audit_id")));
+
+            let table = crate::try_table_schema_from_model::<GroupedSchemaChild>(dialect)
+                .expect("derived schema");
+            let generated = crate::generator_for_dialect(dialect)
+                .generate(&crate::diff::SchemaOperation::CreateTable(table))
+                .join("\n");
+            assert!(generated.contains(&expected), "{generated}");
+            assert_eq!(generated.matches("FOREIGN KEY").count(), 2);
+        }
+    }
+
+    #[derive(sqlmodel_macros::Model)]
+    #[sqlmodel(table = "deferred_group_children")]
+    struct DeferredGroupChild {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(
+            foreign_key = "parents.id",
+            foreign_key_group = "deferred_parent",
+            foreign_key_deferrability = "initially_deferred"
+        )]
+        parent_id: i64,
+        #[sqlmodel(
+            foreign_key = "parents.tenant_id",
+            foreign_key_group = "deferred_parent",
+            foreign_key_deferrability = "initially_deferred"
+        )]
+        tenant_id: i64,
+    }
+
+    #[test]
+    fn grouped_deferral_is_rendered_once_and_mysql_refuses_the_entire_batch() {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            let sql = CreateTable::<DeferredGroupChild>::new()
+                .dialect(dialect)
+                .build();
+            assert_eq!(sql.matches("FOREIGN KEY").count(), 1);
+            assert_eq!(sql.matches("DEFERRABLE INITIALLY DEFERRED").count(), 1);
+        }
+        assert_eq!(
+            SchemaBuilder::new()
+                .dialect(Dialect::Mysql)
+                .raw("CREATE TABLE before_group (id INTEGER)")
+                .create_table::<DeferredGroupChild>()
+                .build(),
+            [crate::ddl::UNSUPPORTED_FK_DEFERRABILITY],
+        );
+    }
+
+    struct InvalidGroupedSchema;
+
+    impl Model for InvalidGroupedSchema {
+        const TABLE_NAME: &'static str = "invalid_grouped_schema";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        fn fields() -> &'static [FieldInfo] {
+            &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("a", "a", SqlType::BigInt)
+                    .foreign_key("parents.a")
+                    .foreign_key_group("grouped"),
+                FieldInfo::new("b", "b", SqlType::BigInt).foreign_key_group("grouped"),
+            ]
+        }
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            Vec::new()
+        }
+        fn from_row(_: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self)
+        }
+        fn primary_key_value(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn is_new(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn invalid_manual_group_refuses_direct_and_prefixed_schema_creation() {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            assert_eq!(
+                CreateTable::<InvalidGroupedSchema>::new()
+                    .dialect(dialect)
+                    .build(),
+                crate::ddl::UNSUPPORTED_COMPOSITE_FK,
+            );
+            assert_eq!(
+                SchemaBuilder::new()
+                    .dialect(dialect)
+                    .raw("CREATE TABLE before_group (id INTEGER)")
+                    .create_table::<InvalidGroupedSchema>()
+                    .build(),
+                [crate::ddl::UNSUPPORTED_COMPOSITE_FK],
+            );
+        }
+    }
+
+    struct GroupedSti<const NEW: bool>;
+
+    impl<const NEW: bool> Model for GroupedSti<NEW> {
+        const TABLE_NAME: &'static str = "grouped_sti_child";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        fn fields() -> &'static [FieldInfo] {
+            GroupedSchemaChild::fields()
+        }
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            Vec::new()
+        }
+        fn from_row(_: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self)
+        }
+        fn primary_key_value(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn is_new(&self) -> bool {
+            true
+        }
+        fn inheritance() -> sqlmodel_core::InheritanceInfo {
+            sqlmodel_core::InheritanceInfo {
+                strategy: InheritanceStrategy::None,
+                parent: Some("employees"),
+                parent_fields_fn: Some(if NEW {
+                    SingleTableBase::fields
+                } else {
+                    GroupedSchemaChild::fields
+                }),
+                discriminator_column: Some("type_"),
+                discriminator_value: Some("grouped"),
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_groups_are_reused_and_new_native_groups_are_added_atomically() {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            assert!(
+                SchemaBuilder::new()
+                    .dialect(dialect)
+                    .create_table::<GroupedSti<false>>()
+                    .build()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            SchemaBuilder::new()
+                .raw("CREATE TABLE before_group (id INTEGER)")
+                .create_table::<GroupedSti<true>>()
+                .build(),
+            [crate::ddl::UNSUPPORTED_COMPOSITE_FK],
+        );
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let statements = SchemaBuilder::new()
+                .dialect(dialect)
+                .create_table::<GroupedSti<true>>()
+                .build();
+            assert_eq!(statements.len(), 1, "{statements:?}");
+            let sql = &statements[0];
+            let q = |name| dialect.quote_identifier(name);
+            assert!(sql.starts_with(&format!("ALTER TABLE {} ", q("employees"))));
+            assert_eq!(sql.matches("ADD COLUMN").count(), 3, "{sql}");
+            assert!(
+                sql.contains(&format!(
+                    "ADD CONSTRAINT {} FOREIGN KEY ({}, {}) REFERENCES {}({}, {})",
+                    q("fk_grouped_parent"),
+                    q("parent_ref"),
+                    q("tenant_id"),
+                    q("parents"),
+                    q("id"),
+                    q("tenant_id"),
+                )),
+                "{sql}"
+            );
+            assert_eq!(sql.matches(&q("fk_grouped_parent")).count(), 1);
         }
     }
 
@@ -1668,6 +2043,9 @@ impl SchemaBuilder {
     /// For single table inheritance child models, this emits `ALTER TABLE .. ADD COLUMN ..`
     /// statements for the child-specific fields, since the child's logical table is the
     /// parent's physical table.
+    /// Native databases add new grouped foreign keys together with the new columns in
+    /// one ALTER. SQLite cannot add a composite constraint this way and refuses the
+    /// complete batch; use a generated table-rebuild migration for that change.
     pub fn create_table<M: Model>(mut self) -> Self {
         if let Some(refusal) = unsupported_model_fk_policy::<M>(self.dialect) {
             self.statements.push(refusal.into());
@@ -1689,6 +2067,20 @@ impl SchemaBuilder {
             // that redeclares them (the natural way to give a child model access to
             // inherited columns such as `name`) must not try to ADD them again.
             let parent_columns: &[FieldInfo] = inheritance.parent_fields_fn.map_or(&[], |f| f());
+            let additions = match sti_group_additions::<M>(self.dialect) {
+                Ok(additions) => additions,
+                Err(()) => {
+                    self.statements
+                        .push(crate::ddl::UNSUPPORTED_COMPOSITE_FK.into());
+                    return self;
+                }
+            };
+            let combine = self.dialect != Dialect::Sqlite && !additions.is_empty();
+            let prefix = format!(
+                "ALTER TABLE {} ",
+                crate::introspect::quote_table_reference(parent_table, self.dialect)
+            );
+            let mut alterations = Vec::new();
             for field in M::fields().iter().filter(|field| !field.computed) {
                 // Avoid trying to re-add PK columns that are expected to be on the base table.
                 if field.primary_key || pk_cols.contains(&field.column_name) {
@@ -1700,8 +2092,27 @@ impl SchemaBuilder {
                 {
                     continue;
                 }
+                let mut column = field.clone();
+                if combine && column.foreign_key_group.is_some() {
+                    // The complete table constraint follows all new columns.
+                    column.foreign_key = None;
+                    column.foreign_key_group = None;
+                }
+                let statement = alter_table_add_column(self.dialect, parent_table, &column);
+                if combine {
+                    alterations.push(statement[prefix.len()..].to_owned());
+                } else {
+                    self.statements.push(statement);
+                }
+            }
+            if combine {
+                alterations.extend(
+                    foreign_key_clauses(self.dialect, &additions)
+                        .into_iter()
+                        .map(|constraint| format!("ADD {constraint}")),
+                );
                 self.statements
-                    .push(alter_table_add_column(self.dialect, parent_table, field));
+                    .push(format!("{prefix}{}", alterations.join(", ")));
             }
             return self;
         }
@@ -1778,6 +2189,7 @@ impl SchemaBuilder {
                 sql.as_str(),
                 crate::ddl::UNSUPPORTED_FK_DEFERRABILITY
                     | crate::ddl::UNSUPPORTED_INHERITED_FK_DEFERRABILITY
+                    | crate::ddl::UNSUPPORTED_COMPOSITE_FK
             )
         }) {
             return vec![refusal.clone()];
@@ -1820,7 +2232,11 @@ fn alter_table_add_column(dialect: Dialect, table: &str, field: &FieldInfo) -> S
     {
         let foreign_table =
             crate::introspect::resolve_table_reference(&foreign_table, table, dialect);
-        let constraint = dialect.quote_identifier(&format!("fk_{table}_{}", field.column_name));
+        let constraint_name = field.foreign_key_group.map_or_else(
+            || format!("fk_{table}_{}", field.column_name),
+            str::to_owned,
+        );
+        let constraint = dialect.quote_identifier(&constraint_name);
         if dialect == Dialect::Mysql {
             stmt.push_str(&format!(
                 ", ADD CONSTRAINT {constraint} FOREIGN KEY ({})",

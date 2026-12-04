@@ -79,6 +79,180 @@ impl ForeignKeyDeferrability {
     }
 }
 
+/// The ordered column pairs belonging to one foreign-key constraint.
+///
+/// Names and references retain their declared spelling; consumers that render
+/// SQL resolve and quote them for their dialect. An unnamed group always
+/// contains exactly one field and represents an independent scalar constraint.
+#[derive(Debug)]
+pub struct ForeignKeyGroup<'a> {
+    /// Explicit constraint name, or `None` for an ordinary scalar foreign key.
+    pub name: Option<&'static str>,
+    /// Local members, in model field declaration order.
+    pub fields: Vec<&'a FieldInfo>,
+    /// Referenced table, including any declared namespace or identifier quotes.
+    pub foreign_table: &'static str,
+    /// Referenced columns paired with `fields`, in the same order.
+    pub foreign_columns: Vec<&'static str>,
+}
+
+/// Collect complete foreign-key constraints without splitting composite keys.
+///
+/// Groups appear at their first member's position and keep member declaration
+/// order. A group is rejected when its members disagree about the target table,
+/// actions or checking policy, repeat a column, or describe a nonstored field.
+/// Ungrouped computed fields remain serialization-only and are ignored.
+#[allow(clippy::result_large_err)]
+pub fn foreign_key_groups(fields: &[FieldInfo]) -> crate::Result<Vec<ForeignKeyGroup<'_>>> {
+    let mut groups: Vec<ForeignKeyGroup<'_>> = Vec::new();
+    let mut named = std::collections::HashMap::new();
+    for field in fields {
+        if let Some(name) = field.foreign_key_group {
+            if !valid_foreign_key_group_name(name) {
+                return Err(crate::Error::Custom(format!(
+                    "invalid foreign-key group name `{name}`: use a letter or underscore followed by letters, digits or underscores"
+                )));
+            }
+            if field.computed || field.foreign_key.is_none() {
+                return Err(crate::Error::Custom(format!(
+                    "foreign-key group `{name}` requires a foreign key on stored column `{}`",
+                    field.column_name
+                )));
+            }
+        }
+        if field.computed {
+            continue;
+        }
+        let Some(reference) = field.foreign_key else {
+            continue;
+        };
+        let (table, column) = split_foreign_key_reference(reference).ok_or_else(|| {
+            crate::Error::Custom(format!(
+                "invalid foreign-key reference `{reference}` on column `{}`",
+                field.column_name
+            ))
+        })?;
+        let existing = field
+            .foreign_key_group
+            .and_then(|name| named.get(name).copied());
+        if let Some(index) = existing {
+            let group: &mut ForeignKeyGroup<'_> = &mut groups[index];
+            let first = group.fields[0];
+            let name = field.foreign_key_group.unwrap_or_default();
+            if group.foreign_table != table {
+                return Err(crate::Error::Custom(format!(
+                    "foreign-key group `{name}` references different tables"
+                )));
+            }
+            if group
+                .fields
+                .iter()
+                .any(|member| member.column_name == field.column_name)
+                || group.foreign_columns.contains(&column)
+            {
+                return Err(crate::Error::Custom(format!(
+                    "foreign-key group `{name}` repeats a local or referenced column"
+                )));
+            }
+            if first.on_delete.unwrap_or_default() != field.on_delete.unwrap_or_default()
+                || first.on_update.unwrap_or_default() != field.on_update.unwrap_or_default()
+                || first.foreign_key_deferrability.unwrap_or_default()
+                    != field.foreign_key_deferrability.unwrap_or_default()
+            {
+                return Err(crate::Error::Custom(format!(
+                    "foreign-key group `{name}` has inconsistent referential actions or checking policies"
+                )));
+            }
+            group.fields.push(field);
+            group.foreign_columns.push(column);
+        } else {
+            if let Some(name) = field.foreign_key_group {
+                named.insert(name, groups.len());
+            }
+            groups.push(ForeignKeyGroup {
+                name: field.foreign_key_group,
+                fields: vec![field],
+                foreign_table: table,
+                foreign_columns: vec![column],
+            });
+        }
+    }
+    Ok(groups)
+}
+
+fn valid_foreign_key_group_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_alphabetic())
+        && chars.all(|character| character == '_' || character.is_alphanumeric())
+}
+
+/// Keep dots inside quoted identifiers out of the table/column separator.
+/// Dialect-specific decoding and namespace resolution belongs to the consumer.
+fn split_foreign_key_reference(reference: &'static str) -> Option<(&'static str, &'static str)> {
+    let reference = reference.trim();
+    let bytes = reference.as_bytes();
+    let mut cursor = 0;
+    let mut last_separator = None;
+    let mut component_start = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor] == 0 {
+            return None;
+        }
+        if matches!(bytes[cursor], b'"' | b'`' | b'[') {
+            // A quote must enclose the whole identifier, not a suffix.
+            if !reference[component_start..cursor].trim().is_empty() {
+                return None;
+            }
+            let close = if bytes[cursor] == b'[' {
+                b']'
+            } else {
+                bytes[cursor]
+            };
+            cursor += 1;
+            let content_start = cursor;
+            loop {
+                let byte = *bytes.get(cursor)?;
+                if byte == 0 {
+                    return None;
+                }
+                if byte == close {
+                    if bytes.get(cursor + 1) == Some(&close) {
+                        cursor += 2;
+                        continue;
+                    }
+                    if cursor == content_start {
+                        return None;
+                    }
+                    cursor += 1;
+                    break;
+                }
+                cursor += 1;
+            }
+            while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && bytes[cursor] != b'.' {
+                return None;
+            }
+            continue;
+        }
+        if bytes[cursor] == b'.' {
+            if reference[component_start..cursor].trim().is_empty() {
+                return None;
+            }
+            last_separator = Some(cursor);
+            component_start = cursor + 1;
+        }
+        cursor += 1;
+    }
+    let separator = last_separator?;
+    let table = reference[..separator].trim();
+    let column = reference[separator + 1..].trim();
+    (!column.is_empty()).then_some((table, column))
+}
+
 /// Metadata about a model field/column.
 #[derive(Debug, Clone)]
 pub struct FieldInfo {
@@ -107,6 +281,12 @@ pub struct FieldInfo {
     pub default: Option<&'static str>,
     /// Foreign key reference (table.column)
     pub foreign_key: Option<&'static str>,
+    /// Name of the table-level foreign-key constraint containing this column.
+    ///
+    /// Fields with the same name form one ordered composite constraint. The
+    /// order follows their declaration in [`Model::fields`](crate::Model::fields).
+    /// Without a group, this field declares an independent scalar constraint.
+    pub foreign_key_group: Option<&'static str>,
     /// Explicit checking policy for this field's foreign key.
     /// `None` uses the immediate default and distinguishes an unannotated
     /// inherited column from an explicitly requested policy override.
@@ -216,6 +396,7 @@ impl FieldInfo {
             unique: false,
             default: None,
             foreign_key: None,
+            foreign_key_group: None,
             foreign_key_deferrability: None,
             on_delete: None,
             on_update: None,
@@ -435,6 +616,21 @@ impl FieldInfo {
     /// Set foreign key reference from optional.
     pub const fn foreign_key_opt(mut self, reference: Option<&'static str>) -> Self {
         self.foreign_key = reference;
+        self
+    }
+
+    /// Join a named table-level foreign-key constraint.
+    ///
+    /// Every member must name the same target table and use the same effective
+    /// referential actions and checking policy. Column pairs keep field order.
+    pub const fn foreign_key_group(mut self, name: &'static str) -> Self {
+        self.foreign_key_group = Some(name);
+        self
+    }
+
+    /// Set an optional foreign-key constraint group.
+    pub const fn foreign_key_group_opt(mut self, name: Option<&'static str>) -> Self {
+        self.foreign_key_group = name;
         self
     }
 
@@ -1062,6 +1258,109 @@ impl InheritanceInfo {
 mod tests {
     use super::*;
     use crate::SqlType;
+
+    #[test]
+    fn foreign_key_groups_keep_complete_ordered_tuples_and_independent_scalars() {
+        let fields = [
+            FieldInfo::new("customer", "customer_id", SqlType::BigInt)
+                .foreign_key("accounts.id")
+                .foreign_key_group("fk_order_account"),
+            FieldInfo::new("owner", "owner_id", SqlType::BigInt).foreign_key("users.id"),
+            FieldInfo::new("tenant", "tenant_id", SqlType::BigInt)
+                .foreign_key("accounts.tenant")
+                .foreign_key_group("fk_order_account")
+                .on_delete(ReferentialAction::NoAction)
+                .on_update(ReferentialAction::NoAction)
+                .foreign_key_deferrability(ForeignKeyDeferrability::NotDeferrable),
+            FieldInfo::new("reviewer", "reviewer_id", SqlType::BigInt).foreign_key("users.id"),
+            FieldInfo::new("virtual", "virtual", SqlType::BigInt)
+                .computed(true)
+                .foreign_key("ignored.id"),
+        ];
+        let groups = foreign_key_groups(&fields).unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].name, Some("fk_order_account"));
+        assert_eq!(groups[0].foreign_table, "accounts");
+        assert_eq!(groups[0].foreign_columns, ["id", "tenant"]);
+        assert_eq!(
+            groups[0]
+                .fields
+                .iter()
+                .map(|field| field.column_name)
+                .collect::<Vec<_>>(),
+            ["customer_id", "tenant_id"]
+        );
+        assert_eq!(groups[1].name, None);
+        assert_eq!(groups[1].fields[0].column_name, "owner_id");
+        assert_eq!(groups[2].fields[0].column_name, "reviewer_id");
+        assert!(foreign_key_groups(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn foreign_key_groups_reject_incomplete_or_inconsistent_constraints() {
+        let first = FieldInfo::new("tenant", "tenant", SqlType::BigInt)
+            .foreign_key("parents.tenant")
+            .foreign_key_group("fk_parent");
+        let second = FieldInfo::new("parent", "parent_id", SqlType::BigInt)
+            .foreign_key("parents.id")
+            .foreign_key_group("fk_parent");
+        for invalid in [
+            second.clone().foreign_key("others.id"),
+            second.clone().foreign_key("parents.tenant"),
+            second.clone().column("tenant"),
+            second.clone().on_delete(ReferentialAction::Cascade),
+            second.clone().on_update(ReferentialAction::Cascade),
+            second
+                .clone()
+                .foreign_key_deferrability(ForeignKeyDeferrability::InitiallyDeferred),
+            second.clone().computed(true),
+            second.clone().foreign_key_opt(None),
+            second.clone().foreign_key_group(""),
+            second.clone().foreign_key_group("1bad"),
+            second.clone().foreign_key_group("two groups"),
+        ] {
+            let error = foreign_key_groups(&[first.clone(), invalid]).unwrap_err();
+            assert!(error.to_string().contains("foreign-key"), "{error}");
+        }
+        let named_scalar = [second];
+        assert_eq!(
+            foreign_key_groups(&named_scalar).unwrap()[0].fields.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn foreign_key_reference_splitting_preserves_quoted_dots_and_namespaces() {
+        for (reference, table, column) in [
+            ("accounts.tenant", "accounts", "tenant"),
+            ("public.accounts.tenant", "public.accounts", "tenant"),
+            (
+                "\"odd.schema\".\"accounts\".\"tenant.id\"",
+                "\"odd.schema\".\"accounts\"",
+                "\"tenant.id\"",
+            ),
+            ("`odd``table`.`key.part`", "`odd``table`", "`key.part`"),
+            ("[odd.table].[key]]part]", "[odd.table]", "[key]]part]"),
+        ] {
+            let fields = [FieldInfo::new("key", "key", SqlType::BigInt).foreign_key(reference)];
+            let groups = foreign_key_groups(&fields).unwrap();
+            assert_eq!(groups[0].foreign_table, table);
+            assert_eq!(groups[0].foreign_columns, [column]);
+        }
+        for reference in [
+            "parents",
+            "parents.",
+            ".id",
+            "parents..id",
+            "\"parents.id",
+            "parents.\"\"",
+            "par\"ents\".id",
+            "parents.\0id",
+        ] {
+            let fields = [FieldInfo::new("key", "key", SqlType::BigInt).foreign_key(reference)];
+            assert!(foreign_key_groups(&fields).is_err(), "{reference:?}");
+        }
+    }
 
     #[test]
     fn foreign_key_checking_policy_is_available_in_const_field_metadata() {

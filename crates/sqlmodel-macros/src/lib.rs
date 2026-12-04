@@ -123,6 +123,9 @@ pub(crate) fn resolve_query_crate(explicit: Option<&syn::Path>) -> proc_macro2::
 /// - `#[sqlmodel(unique)]` - Add unique constraint
 /// - `#[sqlmodel(default = "expr")]` - Set default SQL expression
 /// - `#[sqlmodel(foreign_key = "table.column")]` - Add foreign key reference
+/// - `#[sqlmodel(foreign_key_group = "fk_name")]` - Group annotated column pairs
+///   into one named composite foreign key, ordered by field declaration. All
+///   members must use the same target table, actions, and checking policy.
 /// - `#[sqlmodel(foreign_key_deferrability = "initially_deferred")]` - Check that
 ///   foreign key at commit; also accepts `initially_immediate` or `not_deferrable`
 /// - `#[sqlmodel(index = "name")]` - Add to named index
@@ -606,6 +609,11 @@ fn generate_field_infos(
         } else {
             quote::quote! { None }
         };
+        let fk_group_ts = if let Some(group) = &field.foreign_key_group {
+            quote::quote! { Some(#group) }
+        } else {
+            quote::quote! { None }
+        };
         let fk_deferrability_ts = match field.foreign_key_deferrability {
             None => quote::quote! { None },
             Some(parse::ForeignKeyDeferrabilityAttr::NotDeferrable) => {
@@ -767,6 +775,7 @@ fn generate_field_infos(
                 .unique(#unique)
                 .default_opt(#default_ts)
                 .foreign_key_opt(#fk_ts)
+                .foreign_key_group_opt(#fk_group_ts)
                 .foreign_key_deferrability_opt(#fk_deferrability_ts)
                 .on_delete_opt(#on_delete_ts)
                 .on_update_opt(#on_update_ts)
@@ -2344,6 +2353,46 @@ fn is_cx_path(ty: &syn::Type) -> bool {
 mod crate_path_tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn composite_foreign_key_codegen_retains_names_pairs_and_policy() {
+        let input = parse_quote! {
+            #[sqlmodel(crate = "custom_facade")]
+            struct Child {
+                id: i64,
+                #[sqlmodel(column = "account_id", foreign_key = "accounts.id", foreign_key_group = "fk_account", on_delete = "CASCADE", foreign_key_deferrability = "initially_deferred")]
+                account: i64,
+                #[sqlmodel(foreign_key = "accounts.tenant", foreign_key_group = "fk_account", on_delete = "CASCADE", foreign_key_deferrability = "initially_deferred")]
+                tenant: i64,
+            }
+        };
+        let model = parse_model(&input).unwrap();
+        validate::validate_model(&model).unwrap();
+        let core = quote::quote!(custom_facade::__private::core);
+        let fields = generate_field_infos(&model, &core).to_string();
+        assert_eq!(
+            fields
+                .matches(&quote::quote!(.foreign_key_group_opt(Some("fk_account"))).to_string())
+                .count(),
+            2
+        );
+        assert!(fields.contains(&quote::quote!(.foreign_key_opt(Some("accounts.id"))).to_string()));
+        assert!(
+            fields.contains(&quote::quote!(.foreign_key_opt(Some("accounts.tenant"))).to_string())
+        );
+        assert_eq!(
+            fields
+                .matches(
+                    &quote::quote!(.on_delete_opt(Some(#core::ReferentialAction::Cascade)))
+                        .to_string()
+                )
+                .count(),
+            2
+        );
+        assert_eq!(fields.matches(&quote::quote!(.foreign_key_deferrability_opt(Some(#core::ForeignKeyDeferrability::InitiallyDeferred))).to_string()).count(), 2);
+        syn::parse2::<syn::File>(generate_model_impl(&model))
+            .expect("composite FK derive is valid Rust syntax");
+    }
 
     #[test]
     fn implicit_key_codegen_agrees_on_renamed_metadata_values_and_setters() {
