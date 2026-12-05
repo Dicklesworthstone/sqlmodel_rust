@@ -45,6 +45,35 @@ assert!(sql.contains("FROM \"students\" INNER JOIN \"persons\" ON \"students\".\
 
 When inserting or updating a JTI child, the session and query builders coordinate writes across both tables in the correct parent-to-child order within a transaction.
 
+### Bulk updates inside an application transaction
+
+Use `UpdateBuilder::execute_in_transaction` to combine joined-table updates with
+other application writes in an already-open transaction. Explicit assignments
+can update parent and child columns together, including SQL expressions:
+
+```rust,ignore
+let outcome = sqlmodel::UpdateBuilder::<Student>::empty()
+    .set_expr("name", Expr::col("name").upper())
+    .set("grade", "A")
+    .filter(Expr::table_column("students", "id").in_list([1_i64, 2]))
+    .execute_in_transaction(cx, &tx, conn.dialect())
+    .await;
+```
+
+The builder captures the complete matching child and parent identities before
+writing, then applies both sets of assignments to those same rows. A parent
+assignment that changes the original filter does not drop its child from the
+update. Shared-parent aliases outside the selected scope and incomplete write
+acknowledgements return an error. Expression assignments may reference stored
+columns of their own physical table; cross-table expression reads are rejected
+before either table is changed.
+
+This method leaves commit and rollback to the caller. Roll back the entire
+application transaction after an error or cancellation, using a live cleanup
+context when the operation's context is cancelled. The returned count includes
+affected physical rows: updating both tables for two students normally reports
+four; MySQL's unchanged-row counts retain its native behavior.
+
 ### Relationships declared on the parent
 
 A joined child inherits the relationship metadata of its embedded

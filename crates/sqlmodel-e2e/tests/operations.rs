@@ -3364,6 +3364,78 @@ impl Scenario for JoinedModelReturning {
             "{}",
             driver.name()
         );
+
+        // Compose a bulk joined UPDATE with application-owned work. Both the
+        // parent and child writes must remain in the caller's transaction,
+        // and the composite filter must not touch another tenant's row.
+        for commit in [false, true] {
+            let tx = expect_outcome(conn.begin(cx).await, "begin caller transaction");
+            let marker = format!(
+                "UPDATE {parent} SET {} = {} WHERE {} = 8 AND {} = 1",
+                dialect.quote_identifier("name"),
+                dialect.placeholder(1),
+                dialect.quote_identifier("tenant"),
+                dialect.quote_identifier("id"),
+            );
+            expect_outcome(
+                tx.execute(cx, &marker, &[Value::Text("application prefix".into())])
+                    .await,
+                "write before joined bulk update",
+            );
+            let changed = expect_outcome(
+                UpdateBuilder::<JoinedReturningLeaf>::empty()
+                    .set_expr("name", Expr::col("name").upper())
+                    .set_expr("score", Expr::col("score").add(5_i64))
+                    .filter(Expr::table_column(JoinedReturningLeaf::TABLE_NAME, "tenant").eq(7_i64))
+                    .execute_in_transaction(cx, &tx, dialect)
+                    .await,
+                "bulk joined expression update in caller transaction",
+            );
+            assert_eq!(changed, 2, "{}: one parent and one child", driver.name());
+            let read_score = format!(
+                "SELECT {} FROM {child} WHERE {} = 7 AND {} = 2",
+                dialect.quote_identifier("score"),
+                dialect.quote_identifier("tenant"),
+                dialect.quote_identifier("id"),
+            );
+            let row = expect_outcome(
+                tx.query_one(cx, &read_score, &[]).await,
+                "caller still owns transaction after joined update",
+            )
+            .expect("updated child visible to its transaction");
+            assert_eq!(row.get::<i64>(0).expect("score"), 16);
+            if commit {
+                expect_outcome(
+                    tx.commit(cx).await,
+                    "commit complete application transaction",
+                );
+            } else {
+                expect_outcome(
+                    tx.rollback(cx).await,
+                    "rollback complete application transaction",
+                );
+            }
+            let mut rows = expect_outcome(
+                select!(JoinedReturningLeaf).all(cx, conn).await,
+                "read application transaction outcome",
+            )
+            .into_iter()
+            .map(|model| (model.tenant, model.id, model.base.name, model.score))
+            .collect::<Vec<_>>();
+            rows.sort();
+            let expected = if commit {
+                vec![
+                    (7, 2, "NEIGHBOR".into(), 16),
+                    (8, 1, "application prefix".into(), 12),
+                ]
+            } else {
+                vec![
+                    (7, 2, "neighbor".into(), 11),
+                    (8, 1, "other tenant".into(), 12),
+                ]
+            };
+            assert_eq!(rows, expected, "{}: commit={commit}", driver.name());
+        }
         for table in [&child, &parent] {
             expect_outcome(
                 conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,

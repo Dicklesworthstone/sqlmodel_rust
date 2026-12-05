@@ -122,6 +122,18 @@ impl<C: Connection> sqlmodel_query::builder::DmlExecutor for SessionWriteExecuto
         self.connection.execute(cx, sql, params).await
     }
 
+    async fn query_dml(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> Outcome<Vec<sqlmodel_core::Row>, Error> {
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome.map(|()| Vec::new());
+        }
+        self.connection.query(cx, sql, params).await
+    }
+
     async fn query_one_dml(
         &self,
         cx: &Cx,

@@ -61,6 +61,144 @@ struct Note {
 }
 
 #[test]
+fn explicit_joined_updates_compose_with_caller_transaction_commit_and_rollback() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for commit in [false, true] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            for sql in SchemaBuilder::new()
+                .create_table::<Person>()
+                .create_table::<Student>()
+                .create_table::<Note>()
+                .build()
+            {
+                unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+            }
+            let people = sqlmodel_core::quote_ident(Person::TABLE_NAME);
+            let students = sqlmodel_core::quote_ident(Student::TABLE_NAME);
+            for sql in [
+                format!(
+                    "INSERT INTO {people} (id, name) VALUES
+                     (1, 'selected-one'), (2, 'selected-two'), (3, 'neighbor')"
+                ),
+                format!("INSERT INTO {students} (id, grade) VALUES (1, 'A'), (2, 'B'), (3, 'C')"),
+            ] {
+                unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+            }
+            let tx = unwrap_outcome(conn.begin(&cx).await);
+            unwrap_outcome(tx.execute(&cx, "INSERT INTO notes VALUES ('before')", &[]).await);
+            let count = unwrap_outcome(
+                UpdateBuilder::<Student>::empty()
+                    .set_expr("name", Expr::lit("updated-").concat(Expr::col("name")))
+                    .set_expr("grade", Expr::col("grade").concat(Expr::lit("+")))
+                    .filter(Expr::table_column(Person::TABLE_NAME, "name").starts_with("selected-"))
+                    .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
+                    .await,
+            );
+            assert_eq!(count, 4, "both tables must update for every selected model");
+            // Parent writes remove the original predicate. Child writes must
+            // still use the frozen keys, and the caller's transaction is open.
+            unwrap_outcome(tx.execute(&cx, "INSERT INTO notes VALUES ('after')", &[]).await);
+            let read = format!(
+                "SELECT p.name, s.grade FROM {people} p JOIN {students} s ON p.id = s.id ORDER BY s.id"
+            );
+            let rows = unwrap_outcome(tx.query(&cx, &read, &[]).await);
+            assert_eq!(rows.len(), 3);
+            for (row, (name, grade)) in rows.iter().zip([
+                ("updated-selected-one", "A+"),
+                ("updated-selected-two", "B+"),
+                ("neighbor", "C"),
+            ]) {
+                assert_eq!(row.get_as::<String>(0).unwrap(), name);
+                assert_eq!(row.get_as::<String>(1).unwrap(), grade);
+            }
+            // An empty match also leaves lifecycle ownership with the caller.
+            assert_eq!(
+                unwrap_outcome(
+                    UpdateBuilder::<Student>::empty()
+                        .set("grade", "absent")
+                        .filter(Expr::table_column(Student::TABLE_NAME, "id").eq(99_i64))
+                        .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
+                        .await,
+                ),
+                0
+            );
+            if commit {
+                unwrap_outcome(tx.commit(&cx).await);
+            } else {
+                unwrap_outcome(tx.rollback(&cx).await);
+            }
+            let rows = unwrap_outcome(conn.query(&cx, &read, &[]).await);
+            for (row, (name, grade)) in rows.iter().take(2).zip([
+                ("selected-one", "A"),
+                ("selected-two", "B"),
+            ]) {
+                let expected_name = if commit { format!("updated-{name}") } else { name.into() };
+                let expected_grade = if commit { format!("{grade}+") } else { grade.into() };
+                assert_eq!(row.get_as::<String>(0).unwrap(), expected_name);
+                assert_eq!(row.get_as::<String>(1).unwrap(), expected_grade);
+            }
+            let notes = unwrap_outcome(conn.query(&cx, "SELECT body FROM notes ORDER BY body", &[]).await);
+            assert_eq!(notes.len(), if commit { 2 } else { 0 });
+            if commit {
+                assert_eq!(notes[0].get_as::<String>(0).unwrap(), "after");
+                assert_eq!(notes[1].get_as::<String>(0).unwrap(), "before");
+            }
+        }
+    });
+}
+
+#[test]
+fn explicit_joined_update_preflights_all_assignments_in_a_borrowed_transaction() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in SchemaBuilder::new()
+            .create_table::<Person>()
+            .create_table::<Student>()
+            .create_table::<Note>()
+            .build()
+        {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        let original = Student {
+            person: Person {
+                id: Some(1),
+                name: "original".into(),
+            },
+            id: Some(1),
+            grade: "A".into(),
+        };
+        unwrap_outcome(insert!(&original).execute(&cx, &conn).await);
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        unwrap_outcome(
+            tx.execute(&cx, "INSERT INTO notes VALUES ('caller-owned')", &[])
+                .await,
+        );
+        let invalid = UpdateBuilder::<Student>::empty()
+            .set("name", "must not write")
+            .set_expr("grade", Expr::table_column(Person::TABLE_NAME, "name"))
+            .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
+            .await;
+        assert!(matches!(invalid, Outcome::Err(_)), "{invalid:?}");
+        let (sql, params) = select!(Student).build_with_dialect(sqlmodel_core::Dialect::Sqlite);
+        let rows = unwrap_outcome(tx.query(&cx, &sql, &params).await);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(Student::from_row(&rows[0]).unwrap(), original);
+        let notes = unwrap_outcome(tx.query(&cx, "SELECT body FROM notes", &[]).await);
+        assert_eq!(
+            notes.len(),
+            1,
+            "the builder must not roll back its owner's writes"
+        );
+        unwrap_outcome(tx.rollback(&cx).await);
+        assert!(unwrap_outcome(conn.query(&cx, "SELECT body FROM notes", &[]).await).is_empty());
+    });
+}
+
+#[test]
 fn joined_inserts_reconcile_parent_and_child_identity_before_writing() {
     let rt = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();
@@ -1304,23 +1442,39 @@ fn joined_mutations_preserve_distinct_native_parent_and_child_keys() {
 
         // Borrowed transactions use the same native identities and leave the
         // lifecycle to the caller; rollback restores both physical images.
-        let tx = unwrap_outcome(conn.begin(&cx).await);
         let mut transient = changed.clone();
         transient.parent.label = "temporary".into();
         transient.score = 99;
-        assert_eq!(
-            unwrap_outcome(
+        for explicit in [false, true] {
+            let tx = unwrap_outcome(conn.begin(&cx).await);
+            let update = if explicit {
+                UpdateBuilder::<NativeChild>::empty()
+                    .set_expr("label", Expr::lit("temporary"))
+                    .set_expr("score", Expr::col("score").add(88_i64))
+                    .filter(filter())
+            } else {
                 update!(&transient)
-                    .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
-                    .await
-            ),
-            2
-        );
-        unwrap_outcome(tx.rollback(&cx).await);
-        assert_eq!(
-            unwrap_outcome(select!(NativeChild).filter(filter()).one(&cx, &conn).await),
-            changed
-        );
+            };
+            assert_eq!(
+                unwrap_outcome(
+                    update
+                        .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
+                        .await
+                ),
+                2
+            );
+            let (sql, params) = select!(NativeChild)
+                .filter(filter())
+                .build_with_dialect(sqlmodel_core::Dialect::Sqlite);
+            let rows = unwrap_outcome(tx.query(&cx, &sql, &params).await);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(NativeChild::from_row(&rows[0]).unwrap(), transient);
+            unwrap_outcome(tx.rollback(&cx).await);
+            assert_eq!(
+                unwrap_outcome(select!(NativeChild).filter(filter()).one(&cx, &conn).await),
+                changed
+            );
+        }
 
         // Both supplied identities are guards. A different embedded parent
         // cannot donate its values to this child or widen a model DELETE.
@@ -1518,15 +1672,23 @@ fn joined_filtered_mutations_reject_parents_shared_with_unselected_native_aliase
                 assert!(remaining.iter().all(|child| child.parent.label == "original"));
             }
         }
-        let tx = unwrap_outcome(conn.begin(&cx).await);
-        assert!(matches!(
-            update!(&changed).execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite).await,
-            Outcome::Err(_)
-        ));
-        // Inspect before rollback to prove the guard runs before either write.
-        let audit = unwrap_outcome(tx.query(&cx, "SELECT operation FROM scope_audit", &[]).await);
-        assert!(audit.is_empty());
-        unwrap_outcome(tx.rollback(&cx).await);
+        for explicit in [false, true] {
+            let tx = unwrap_outcome(conn.begin(&cx).await);
+            let update = if explicit {
+                UpdateBuilder::<ScopeChild>::empty()
+                    .set("label", "must not write")
+                    .set_expr("score", Expr::col("score").add(1_i64))
+                    .filter(filter())
+            } else {
+                update!(&changed)
+            };
+            let outcome = update.execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite).await;
+            assert!(matches!(outcome, Outcome::Err(_)), "{outcome:?}");
+            // Inspect before rollback to prove the guard runs before either write.
+            let audit = unwrap_outcome(tx.query(&cx, "SELECT operation FROM scope_audit", &[]).await);
+            assert!(audit.is_empty());
+            unwrap_outcome(tx.rollback(&cx).await);
+        }
     });
 }
 
@@ -1785,6 +1947,42 @@ fn joined_update_returning_rolls_back_disappearing_or_redirected_identities() {
                         .await,
                 );
                 assert_eq!(parents, vec![original.person.clone(), decoy.clone()]);
+
+                let tx = unwrap_outcome(conn.begin(&cx).await);
+                let update = if explicit {
+                    UpdateBuilder::<Student>::empty()
+                        .set("name", changed.person.name.clone())
+                        .set("grade", changed.grade.clone())
+                        .filter(Expr::table_column(Student::TABLE_NAME, "id").eq(1_i64))
+                } else {
+                    update!(&changed)
+                };
+                match update
+                    .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
+                    .await
+                {
+                    Outcome::Err(error) => assert!(
+                        error
+                            .to_string()
+                            .contains("could not identify every selected row"),
+                        "unexpected failure: {error}"
+                    ),
+                    other => panic!("expected borrowed joined update failure, got {other:?}"),
+                }
+                unwrap_outcome(tx.rollback(&cx).await);
+                assert_eq!(
+                    unwrap_outcome(select!(Student).all(&cx, &conn).await),
+                    vec![original.clone()]
+                );
+                assert_eq!(
+                    unwrap_outcome(
+                        select!(Person)
+                            .order_by(Expr::col("id").asc())
+                            .all(&cx, &conn)
+                            .await
+                    ),
+                    vec![original.person.clone(), decoy.clone()]
+                );
             }
         }
     });
@@ -1866,18 +2064,39 @@ fn joined_mutations_roll_back_when_a_trigger_suppresses_one_physical_write() {
                 );
             }
         }
-        let tx = unwrap_outcome(conn.begin(&cx).await);
-        assert!(matches!(
-            update!(&changed)
+        for explicit in [false, true] {
+            let tx = unwrap_outcome(conn.begin(&cx).await);
+            let update = if explicit {
+                UpdateBuilder::<Student>::empty()
+                    .set("name", changed.person.name.clone())
+                    .set("grade", changed.grade.clone())
+            } else {
+                update!(&changed)
+            };
+            let outcome = update
                 .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
+                .await;
+            assert!(matches!(outcome, Outcome::Err(_)), "{outcome:?}");
+            // The successful parent write is still uncommitted and visible
+            // only inside this transaction. The owner must roll it back.
+            let parent = unwrap_outcome(
+                tx.query(
+                    &cx,
+                    &format!(
+                        "SELECT name FROM {}",
+                        sqlmodel_core::quote_ident(Person::TABLE_NAME)
+                    ),
+                    &[],
+                )
                 .await,
-            Outcome::Err(_)
-        ));
-        unwrap_outcome(tx.rollback(&cx).await);
-        assert_eq!(
-            unwrap_outcome(select!(Student).one(&cx, &conn).await),
-            original
-        );
+            );
+            assert_eq!(parent[0].get_as::<String>(0).unwrap(), changed.person.name);
+            unwrap_outcome(tx.rollback(&cx).await);
+            assert_eq!(
+                unwrap_outcome(select!(Student).one(&cx, &conn).await),
+                original
+            );
+        }
     });
 }
 

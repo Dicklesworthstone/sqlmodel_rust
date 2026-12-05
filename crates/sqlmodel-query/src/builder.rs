@@ -35,6 +35,14 @@ pub trait DmlExecutor {
         params: &[Value],
     ) -> impl Future<Output = Outcome<u64, sqlmodel_core::Error>> + Send;
 
+    /// Execute a query and return every row, preserving complete mutation scopes.
+    fn query_dml(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Vec<Row>, sqlmodel_core::Error>> + Send;
+
     /// Execute a query and return its first row.
     fn query_one_dml(
         &self,
@@ -52,6 +60,15 @@ impl<Tx: TransactionOps> DmlExecutor for Tx {
         params: &[Value],
     ) -> impl Future<Output = Outcome<u64, sqlmodel_core::Error>> + Send {
         TransactionOps::execute(self, cx, sql, params)
+    }
+
+    fn query_dml(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Vec<Row>, sqlmodel_core::Error>> + Send {
+        TransactionOps::query(self, cx, sql, params)
     }
 
     fn query_one_dml(
@@ -320,7 +337,7 @@ fn extract_joined_keys(
     Ok(keys)
 }
 
-async fn select_joined_pk_values_in_tx<Tx: TransactionOps, M: Model>(
+async fn select_joined_pk_values_in_tx<Tx: DmlExecutor, M: Model>(
     tx: &Tx,
     cx: &Cx,
     dialect: Dialect,
@@ -331,7 +348,7 @@ async fn select_joined_pk_values_in_tx<Tx: TransactionOps, M: Model>(
         Ok(v) => v,
         Err(e) => return Outcome::Err(e),
     };
-    match tx.query(cx, &pk_sql, &pk_params).await {
+    match tx.query_dml(cx, &pk_sql, &pk_params).await {
         Outcome::Ok(rows) => match extract_joined_keys(rows, pk_cols.len()) {
             Ok(keys) => verify_joined_mutation_scope::<_, M>(tx, cx, dialect, &keys)
                 .await
@@ -684,7 +701,7 @@ async fn verify_joined_mutation_scope<E: DmlExecutor, M: Model>(
 
 /// Verify existence without fetching full model payloads for an UPDATE that
 /// does not request RETURNING. Every complete key remains in one bind batch.
-async fn verify_joined_identities<Tx: TransactionOps, M: Model>(
+async fn verify_joined_identities<Tx: DmlExecutor, M: Model>(
     tx: &Tx,
     cx: &Cx,
     dialect: Dialect,
@@ -702,7 +719,7 @@ async fn verify_joined_identities<Tx: TransactionOps, M: Model>(
             Ok(statement) => statement,
             Err(error) => return Outcome::Err(error),
         };
-        match tx.query(cx, &sql, &params).await {
+        match tx.query_dml(cx, &sql, &params).await {
             Outcome::Ok(rows) if rows.len() == batch.len() => {}
             Outcome::Ok(_) => return Outcome::Err(sqlmodel_core::Error::Custom(
                 "joined UPDATE could not identify every selected row; a trigger may have changed its primary key or removed a joined row".into(),
@@ -866,7 +883,7 @@ enum JoinedWrite<'a> {
 
 /// Execute all batches for one physical table before starting the other.
 /// Callers pass parents first for UPDATE and children first for DELETE.
-async fn write_joined_rows<Tx: TransactionOps, M: Model>(
+async fn write_joined_rows<Tx: DmlExecutor, M: Model>(
     tx: &Tx,
     cx: &Cx,
     dialect: Dialect,
@@ -912,7 +929,7 @@ async fn write_joined_rows<Tx: TransactionOps, M: Model>(
                 table, op = operation, pk_values = ?batch,
                 "joined DML statement"
             );
-            match tx.execute(cx, &sql, &params).await {
+            match tx.execute_dml(cx, &sql, &params).await {
                 Outcome::Ok(count)
                     if count == batch.len() as u64
                         || (dialect == Dialect::Mysql
@@ -3879,6 +3896,59 @@ struct JoinedModelUpdate {
     dialect: Dialect,
 }
 
+/// A complete explicit joined UPDATE, independent of transaction ownership.
+/// Plan both physical tables before executing either one, then use the same
+/// locked identity set for every write and its final acknowledgement.
+struct JoinedExplicitUpdate {
+    parent_table: &'static str,
+    parent_sets: Vec<SetClause>,
+    child_sets: Vec<SetClause>,
+    filter: Option<Where>,
+    dialect: Dialect,
+}
+
+impl JoinedExplicitUpdate {
+    async fn apply<E: DmlExecutor, M: Model>(
+        &self,
+        cx: &Cx,
+        executor: &E,
+    ) -> Outcome<(u64, JoinedKeys), sqlmodel_core::Error> {
+        let keys = match select_joined_pk_values_in_tx::<_, M>(
+            executor,
+            cx,
+            self.dialect,
+            self.filter.as_ref(),
+        )
+        .await
+        {
+            Outcome::Ok(keys) => keys,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        };
+        let count = match write_joined_rows::<_, M>(
+            executor,
+            cx,
+            self.dialect,
+            &keys,
+            [
+                (self.parent_table, JoinedWrite::Update(&self.parent_sets)),
+                (M::TABLE_NAME, JoinedWrite::Update(&self.child_sets)),
+            ],
+        )
+        .await
+        {
+            Outcome::Ok(count) => count,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        };
+        verify_joined_identities::<_, M>(executor, cx, self.dialect, &keys.child)
+            .await
+            .map(|()| (count, keys))
+    }
+}
+
 impl JoinedModelUpdate {
     fn is_empty(&self) -> bool {
         self.tables.iter().all(|(_, sets)| sets.is_empty())
@@ -4172,6 +4242,33 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
     }
 
     #[allow(clippy::result_large_err)]
+    fn build_joined_explicit_update(
+        &self,
+        dialect: Dialect,
+    ) -> Result<JoinedExplicitUpdate, sqlmodel_core::Error> {
+        if self.explicit_sets.is_empty() {
+            return Err(sqlmodel_core::Error::Custom(
+                "joined-table inheritance explicit update requires at least one SET clause"
+                    .to_string(),
+            ));
+        }
+        let (parent_table, parent_fields) = joined_parent_meta::<M>()?;
+        let (parent_sets, child_sets) = split_explicit_joined_sets::<M>(
+            dialect,
+            &self.explicit_sets,
+            parent_table,
+            parent_fields,
+        )?;
+        Ok(JoinedExplicitUpdate {
+            parent_table,
+            parent_sets,
+            child_sets,
+            filter: self.where_clause.clone(),
+            dialect,
+        })
+    }
+
+    #[allow(clippy::result_large_err)]
     fn build_joined_model_update(
         &self,
         dialect: Dialect,
@@ -4235,9 +4332,10 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
     /// Execute an update inside a transaction owned by the caller.
     ///
     /// Normal models support the same filters and assignments as the builder.
-    /// Joined-table models support model-based updates and route writable
-    /// columns to both their parent and child tables. For explicit joined
-    /// WHERE/SET operations use the transaction-owning execute method.
+    /// Joined-table models support both model-based and explicit WHERE/SET
+    /// updates, including SQL expressions. Their complete matching identities
+    /// are locked once and writable columns are routed to the parent and child
+    /// tables. The final identity check includes trigger effects.
     ///
     /// The executor must refer to an active transaction in the supplied
     /// dialect. This method has no lifecycle effects; after an error or
@@ -4249,6 +4347,15 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         dialect: Dialect,
     ) -> Outcome<u64, sqlmodel_core::Error> {
         if is_joined_inheritance_child::<M>() {
+            if self.model.is_none() {
+                return match self.build_joined_explicit_update(dialect) {
+                    Ok(update) => update
+                        .apply::<_, M>(cx, executor)
+                        .await
+                        .map(|(count, _)| count),
+                    Err(error) => Outcome::Err(error),
+                };
+            }
             return match self.build_joined_model_update(dialect) {
                 Ok(update) => update
                     .apply::<_, M>(cx, executor)
@@ -4280,78 +4387,18 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
     ) -> Outcome<u64, sqlmodel_core::Error> {
         if is_joined_inheritance_child::<M>() {
             if self.model.is_none() {
-                if self.explicit_sets.is_empty() {
-                    return Outcome::Err(sqlmodel_core::Error::Custom(
-                        "joined-table inheritance explicit update requires at least one SET clause"
-                            .to_string(),
-                    ));
-                }
-
                 let dialect = conn.dialect();
-                let (parent_table, parent_fields) = match joined_parent_meta::<M>() {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(e),
+                let update = match self.build_joined_explicit_update(dialect) {
+                    Ok(update) => update,
+                    Err(error) => return Outcome::Err(error),
                 };
-                let (parent_sets, child_sets) = match split_explicit_joined_sets::<M>(
-                    dialect,
-                    &self.explicit_sets,
-                    parent_table,
-                    parent_fields,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(e),
-                };
-
-                let tx_out = conn.begin(cx).await;
-                let tx = match tx_out {
+                let tx = match conn.begin(cx).await {
                     Outcome::Ok(t) => t,
                     Outcome::Err(e) => return Outcome::Err(e),
                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                     Outcome::Panicked(p) => return Outcome::Panicked(p),
                 };
-
-                let pk_values = match select_joined_pk_values_in_tx::<_, M>(
-                    &tx,
-                    cx,
-                    dialect,
-                    self.where_clause.as_ref(),
-                )
-                .await
-                {
-                    Outcome::Ok(v) => v,
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                };
-
-                let result = match write_joined_rows::<_, M>(
-                    &tx,
-                    cx,
-                    dialect,
-                    &pk_values,
-                    [
-                        (parent_table, JoinedWrite::Update(&parent_sets)),
-                        (M::TABLE_NAME, JoinedWrite::Update(&child_sets)),
-                    ],
-                )
-                .await
-                {
-                    Outcome::Ok(count) => {
-                        verify_joined_identities::<_, M>(&tx, cx, dialect, &pk_values.child)
-                            .await
-                            .map(|()| count)
-                    }
-                    failure => failure,
-                };
+                let result = update.apply::<_, M>(cx, &tx).await.map(|(count, _)| count);
                 return finish_dml_transaction(tx, cx, result).await;
             }
 
@@ -4408,73 +4455,20 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         self.returning = true;
         if is_joined_inheritance_child::<M>() {
             if self.model.is_none() {
-                if self.explicit_sets.is_empty() {
-                    return Outcome::Err(sqlmodel_core::Error::Custom(
-                        "joined-table inheritance explicit update_returning requires at least one SET clause"
-                            .to_string(),
-                    ));
-                }
-
                 let dialect = conn.dialect();
-                let (parent_table, parent_fields) = match joined_parent_meta::<M>() {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(e),
+                let update = match self.build_joined_explicit_update(dialect) {
+                    Ok(update) => update,
+                    Err(error) => return Outcome::Err(error),
                 };
-                let (parent_sets, child_sets) = match split_explicit_joined_sets::<M>(
-                    dialect,
-                    &self.explicit_sets,
-                    parent_table,
-                    parent_fields,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(e),
-                };
-
-                let tx_out = conn.begin(cx).await;
-                let tx = match tx_out {
+                let tx = match conn.begin(cx).await {
                     Outcome::Ok(t) => t,
                     Outcome::Err(e) => return Outcome::Err(e),
                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                     Outcome::Panicked(p) => return Outcome::Panicked(p),
                 };
-
-                let pk_values = match select_joined_pk_values_in_tx::<_, M>(
-                    &tx,
-                    cx,
-                    dialect,
-                    self.where_clause.as_ref(),
-                )
-                .await
-                {
-                    Outcome::Ok(v) => v,
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                };
-
-                let result = match write_joined_rows::<_, M>(
-                    &tx,
-                    cx,
-                    dialect,
-                    &pk_values,
-                    [
-                        (parent_table, JoinedWrite::Update(&parent_sets)),
-                        (M::TABLE_NAME, JoinedWrite::Update(&child_sets)),
-                    ],
-                )
-                .await
-                {
-                    Outcome::Ok(_) => {
-                        read_joined_rows::<_, M>(&tx, cx, dialect, &pk_values.child).await
+                let result = match update.apply::<_, M>(cx, &tx).await {
+                    Outcome::Ok((_, keys)) => {
+                        read_joined_rows::<_, M>(&tx, cx, dialect, &keys.child).await
                     }
                     Outcome::Err(error) => Outcome::Err(error),
                     Outcome::Cancelled(reason) => Outcome::Cancelled(reason),

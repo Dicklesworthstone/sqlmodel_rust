@@ -905,6 +905,44 @@ fn cancellation_sweep_transaction_and_inheritance_ops_on_c_sqlite_memory() {
             .await;
         }
 
+        // The application owns this transaction and has already made a write.
+        // A cancelled bulk joined UPDATE must leave that entire transaction
+        // recoverable, including cancellation at its post-write identity check.
+        sweep(
+            "caller-owned joined expression UPDATE with preceding write",
+            &people,
+            Oracle::Snapshot,
+            inheritance_state,
+            async |cx, conn| {
+                let tx = match conn.begin(cx).await {
+                    Outcome::Ok(tx) => tx,
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(info) => return Outcome::Panicked(info),
+                };
+                let result = match tx
+                    .execute(cx, "UPDATE person SET name = 'application prefix' WHERE id = 1", &[])
+                    .await
+                {
+                    Outcome::Ok(_) => sqlmodel::UpdateBuilder::<Student>::empty()
+                        .set_expr("name", Expr::col("name").upper())
+                        .set("grade", "updated child")
+                        .execute_in_transaction(cx, &tx, conn.dialect())
+                        .await
+                        .map(|count| assert_eq!(count, 2)),
+                    failure => failure.map(|_| ()),
+                };
+                match result {
+                    Outcome::Ok(()) => tx.commit(cx).await,
+                    failure => {
+                        let _ = tx.rollback(&Cx::for_testing()).await;
+                        failure
+                    }
+                }
+            },
+        )
+        .await;
+
         // Native key capture, each physical write and the final identity
         // verification all participate in the same rollback boundary.
         for operation in [
