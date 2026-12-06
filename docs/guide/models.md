@@ -169,6 +169,14 @@ Ordinary SQL UNIQUE semantics apply: rows with a NULL group member do not
 conflict. Adding `unique` to a member declares an additional independent
 single-column constraint.
 
+Use all mapped column names with `on_conflict_target_do_update` to select a
+composite key for an upsert. The target may list the columns in either order.
+MySQL accepts complete primary keys, scalar UNIQUE fields, and declared UNIQUE
+groups; incomplete or repeated target columns are rejected. A matching alternate
+key keeps the stored row's primary key, including for bulk writes and
+`RETURNING`. NULL, DEFAULT, or omitted tuple members do not identify an existing
+row through a partial key, and unrelated uniqueness violations fail the write.
+
 Named groups flow through direct table creation, expected schemas, and generated
 migrations. Group names must be plain identifiers and cannot collide with other
 constraints or indexes on the table. A field can belong to one named group;

@@ -1284,6 +1284,342 @@ fn bulk_inserts_preserve_nulls_and_rollback_failed_batches() {
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+#[sqlmodel(table = "e2e_ops_grouped_unique_values")]
+struct GroupedUniqueValue {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(unique_group = "uq_ops_tenant_email")]
+    tenant: i64,
+    #[sqlmodel(column = "email_address", unique_group = "uq_ops_tenant_email")]
+    email: Option<String>,
+    #[sqlmodel(unique)]
+    external_key: String,
+    revision: i64,
+}
+
+fn grouped_unique_value(
+    id: Option<i64>,
+    tenant: i64,
+    email: Option<&str>,
+    external_key: &str,
+    revision: i64,
+) -> GroupedUniqueValue {
+    GroupedUniqueValue {
+        id,
+        tenant,
+        email: email.map(str::to_owned),
+        external_key: external_key.into(),
+        revision,
+    }
+}
+
+async fn grouped_unique_values<C: Connection>(cx: &Cx, conn: &C) -> Vec<GroupedUniqueValue> {
+    expect_outcome(
+        select!(GroupedUniqueValue)
+            .order_by(Expr::col("id").asc())
+            .all(cx, conn)
+            .await,
+        "read complete grouped unique state",
+    )
+}
+
+struct GroupedUniqueUpserts;
+
+impl sqlmodel_e2e::OwnedScenario for GroupedUniqueUpserts {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let conn = sqlmodel_e2e::CapturingConnection::new(conn);
+        let table = dialect.quote_table(GroupedUniqueValue::TABLE_NAME);
+        let email = Some("shared@example.test");
+        let target = ["tenant", "email_address"];
+        let reversed = ["email_address", "tenant"];
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await,
+            &format!("{d}: reset grouped unique fixture"),
+        );
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<GroupedUniqueValue>()
+            .build()
+        {
+            expect_outcome(
+                conn.execute(cx, &sql, &[]).await,
+                &format!("{d}: create grouped unique fixture"),
+            );
+        }
+        for tenant in [1, 2] {
+            expect_outcome(
+                insert!(&grouped_unique_value(
+                    None,
+                    tenant,
+                    email,
+                    &format!("external-{tenant}"),
+                    1,
+                ))
+                .execute(cx, &conn)
+                .await,
+                &format!("{d}: separate tenants may share an email"),
+            );
+        }
+        let mut expected = grouped_unique_values(cx, &conn).await;
+        assert_eq!(expected.len(), 2, "{d}");
+        let first_id = expected[0].id.expect("generated first key");
+        let second_id = expected[1].id.expect("generated second key");
+        assert!(first_id > 0 && second_id > first_id, "{d}: {expected:?}");
+        assert_eq!(expected[0].tenant, 1, "{d}");
+        assert_eq!(expected[1].tenant, 2, "{d}");
+
+        // Candidate keys intentionally differ from every stored key. Negative
+        // values cannot collide with later positive generated identities.
+        let candidate = grouped_unique_value(Some(-101), 1, email, "unused-single", 2);
+        let saved_id = expect_outcome(
+            insert!(&candidate)
+                .on_conflict_target_do_update(&reversed, &["revision"])
+                .execute(cx, &conn)
+                .await,
+            &format!("{d}: ordinary composite-target upsert"),
+        );
+        if dialect == sqlmodel_core::Dialect::Mysql {
+            assert_eq!(saved_id, first_id, "{d}: return the surviving identity");
+        }
+        expected[0].revision = 2;
+        assert_eq!(grouped_unique_values(cx, &conn).await, expected, "{d}");
+
+        let mixed = [
+            grouped_unique_value(Some(-102), 2, email, "unused-bulk", 3),
+            grouped_unique_value(None, 3, email, "external-3", 4),
+        ];
+        expect_outcome(
+            insert_many!(&mixed)
+                .on_conflict_target_do_update(&target, &["revision"])
+                .execute(cx, &conn)
+                .await,
+            &format!("{d}: ordinary bulk composite update and insert"),
+        );
+        let stored = grouped_unique_values(cx, &conn).await;
+        assert_eq!(stored.len(), 3, "{d}");
+        expected[1].revision = 3;
+        assert_eq!(&stored[..2], expected.as_slice(), "{d}");
+        let third_id = stored[2].id.expect("generated third key");
+        assert!(third_id > second_id, "{d}");
+        expected.push(grouped_unique_value(
+            Some(third_id),
+            3,
+            email,
+            "external-3",
+            4,
+        ));
+        assert_eq!(stored, expected, "{d}");
+
+        let candidate = grouped_unique_value(Some(-103), 1, email, "unused-returning", 5);
+        let returned = expect_outcome(
+            insert!(&candidate)
+                .on_conflict_target_do_update(&target, &["revision"])
+                .execute_returning(cx, &conn)
+                .await,
+            &format!("{d}: single composite upsert RETURNING"),
+        )
+        .expect("one surviving row");
+        expected[0].revision = 5;
+        assert_eq!(
+            GroupedUniqueValue::from_row(&returned).expect("complete returned model"),
+            expected[0],
+            "{d}: preserve generated key and unselected scalar UNIQUE"
+        );
+        assert_eq!(grouped_unique_values(cx, &conn).await, expected, "{d}");
+
+        let mixed = [
+            grouped_unique_value(Some(-104), 2, email, "unused-returning-bulk", 6),
+            grouped_unique_value(None, 4, email, "external-4", 7),
+            grouped_unique_value(None, 3, email, "unused-generated-candidate", 8),
+        ];
+        let rows = expect_outcome(
+            insert_many!(&mixed)
+                .on_conflict_target_do_update(&reversed, &["revision"])
+                .execute_returning(cx, &conn)
+                .await,
+            &format!("{d}: bulk composite upsert RETURNING"),
+        );
+        assert_eq!(rows.len(), 3, "{d}");
+        let mut returned: Vec<_> = rows
+            .iter()
+            .map(|row| GroupedUniqueValue::from_row(row).expect("complete returned model"))
+            .collect();
+        returned.sort_by_key(|row| row.tenant);
+        expected[1].revision = 6;
+        expected[2].revision = 8;
+        assert_eq!(&returned[..2], &expected[1..], "{d}");
+        let fourth_id = returned[2].id.expect("generated fourth key");
+        assert!(fourth_id > third_id, "{d}");
+        expected.push(grouped_unique_value(
+            Some(fourth_id),
+            4,
+            email,
+            "external-4",
+            7,
+        ));
+        assert_eq!(returned[2], expected[3], "{d}");
+        assert_eq!(grouped_unique_values(cx, &conn).await, expected, "{d}");
+
+        // A NULL in either UNIQUE tuple prevents a match, even when another
+        // stored row has the same tenant. Both inputs must insert independently.
+        let nulls = [
+            grouped_unique_value(None, 1, None, "null-a", 1),
+            grouped_unique_value(None, 1, None, "null-b", 1),
+        ];
+        let rows = expect_outcome(
+            insert_many!(&nulls)
+                .on_conflict_target_do_update(&target, &["revision"])
+                .execute_returning(cx, &conn)
+                .await,
+            &format!("{d}: NULL composite members insert independently"),
+        );
+        assert_eq!(rows.len(), 2, "{d}");
+        let mut returned: Vec<_> = rows
+            .iter()
+            .map(|row| GroupedUniqueValue::from_row(row).expect("complete NULL-key model"))
+            .collect();
+        returned.sort_by(|left, right| left.external_key.cmp(&right.external_key));
+        assert_ne!(returned[0].id, returned[1].id, "{d}");
+        for (row, input) in returned.iter().zip(&nulls) {
+            assert!(row.id.is_some_and(|id| id > fourth_id), "{d}");
+            let mut input = input.clone();
+            input.id = row.id;
+            assert_eq!(*row, input, "{d}: NULL key must not update a partial match");
+        }
+        expected.extend(returned);
+        expected.sort_by_key(|row| row.id);
+        assert_eq!(grouped_unique_values(cx, &conn).await, expected, "{d}");
+
+        // First update an existing row, then insert a new explicit key. The
+        // final generated-key row has another column shape on SQLite and hits
+        // only the independent scalar UNIQUE. Every prior write must roll back.
+        let failing = [
+            grouped_unique_value(Some(-201), 1, email, "unused-rollback", 99),
+            grouped_unique_value(Some(-202), 50, email, "rollback-insert", 88),
+            grouped_unique_value(None, 51, email, "external-2", 77),
+        ];
+        assert!(
+            matches!(
+                insert_many!(&failing)
+                    .on_conflict_target_do_update(&target, &["revision"])
+                    .execute(cx, &conn)
+                    .await,
+                Outcome::Err(_)
+            ),
+            "{d}: unrelated scalar uniqueness must fail ordinary bulk upsert"
+        );
+        assert_eq!(grouped_unique_values(cx, &conn).await, expected, "{d}");
+        assert!(
+            matches!(
+                insert_many!(&failing)
+                    .on_conflict_target_do_update(&reversed, &["revision"])
+                    .execute_returning(cx, &conn)
+                    .await,
+                Outcome::Err(_)
+            ),
+            "{d}: unrelated scalar uniqueness must fail RETURNING bulk upsert"
+        );
+        assert_eq!(grouped_unique_values(cx, &conn).await, expected, "{d}");
+
+        if dialect == sqlmodel_core::Dialect::Mysql {
+            // MySQL executes each input against the prior input's post-image;
+            // include a no-op so affected-row counts cannot identify survivors.
+            let repeated = [
+                grouped_unique_value(None, 1, email, "unused-repeat-a", 10),
+                grouped_unique_value(None, 1, email, "unused-repeat-b", 11),
+                grouped_unique_value(None, 1, email, "unused-repeat-c", 11),
+            ];
+            let rows = expect_outcome(
+                insert_many!(&repeated)
+                    .on_conflict_target_do_update(&reversed, &["revision"])
+                    .execute_returning(cx, &conn)
+                    .await,
+                &format!("{d}: complete-key sequential post-images"),
+            );
+            assert_eq!(rows.len(), 3, "{d}");
+            for (row, revision) in rows.iter().zip([10, 11, 11]) {
+                let mut saved = expected[0].clone();
+                saved.revision = revision;
+                assert_eq!(
+                    GroupedUniqueValue::from_row(row).expect("complete repeated post-image"),
+                    saved,
+                    "{d}"
+                );
+            }
+            expected[0].revision = 11;
+            assert_eq!(grouped_unique_values(cx, &conn).await, expected, "{d}");
+
+            let candidate = grouped_unique_value(None, 1, email, "unused-invalid", 100);
+            for invalid in [
+                &["tenant"][..],
+                &["email_address"][..],
+                &["tenant", "email_address", "tenant"][..],
+                &["tenant", "email"][..],
+            ] {
+                conn.clear();
+                assert!(matches!(
+                    insert!(&candidate)
+                        .on_conflict_target_do_update(invalid, &["revision"])
+                        .execute(cx, &conn)
+                        .await,
+                    Outcome::Err(_)
+                ));
+                assert!(
+                    conn.statements().is_empty(),
+                    "{d}: invalid single target {invalid:?}"
+                );
+                conn.clear();
+                assert!(matches!(
+                    insert!(&candidate)
+                        .on_conflict_target_do_update(invalid, &["revision"])
+                        .execute_returning(cx, &conn)
+                        .await,
+                    Outcome::Err(_)
+                ));
+                assert!(
+                    conn.statements().is_empty(),
+                    "{d}: invalid RETURNING target {invalid:?}"
+                );
+                conn.clear();
+                assert!(matches!(
+                    insert_many!(std::slice::from_ref(&candidate))
+                        .on_conflict_target_do_update(invalid, &["revision"])
+                        .execute_returning(cx, &conn)
+                        .await,
+                    Outcome::Err(_)
+                ));
+                assert!(
+                    conn.statements().is_empty(),
+                    "{d}: invalid bulk RETURNING target {invalid:?}"
+                );
+                assert!(matches!(
+                    insert_many!(std::slice::from_ref(&candidate))
+                        .on_conflict_target_do_update(invalid, &["revision"])
+                        .execute(cx, &conn)
+                        .await,
+                    Outcome::Err(_)
+                ));
+                assert_eq!(grouped_unique_values(cx, &conn).await, expected, "{d}");
+            }
+        }
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+            &format!("{d}: cleanup grouped unique fixture"),
+        );
+    }
+}
+
+#[test]
+fn grouped_unique_upserts_preserve_tenant_identity_and_atomicity_on_every_driver() {
+    let ran = sqlmodel_e2e::run_owned_on_every_driver(&Cx::for_testing(), &GroupedUniqueUpserts);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+}
+
 #[derive(sqlmodel::Model, Debug, Clone)]
 #[sqlmodel(table = "e2e_ops_composite_teams")]
 struct CompositeTeam {

@@ -1164,6 +1164,104 @@ enum MysqlReturningPlan {
     },
 }
 
+/// Resolve a complete declared constraint to its canonical column order.
+/// `None` selects the primary key; alternate keys include every UNIQUE member.
+#[allow(clippy::result_large_err)]
+fn mysql_unique_conflict_target(
+    fields: &[FieldInfo],
+    keys: &[&str],
+    target: &[String],
+) -> Result<Option<Vec<&'static str>>, sqlmodel_core::Error> {
+    let groups = sqlmodel_core::unique_groups(fields)?;
+    if !groups.is_empty() {
+        let mut physical_columns = std::collections::HashSet::new();
+        if fields
+            .iter()
+            .filter(|field| !field.computed)
+            .any(|field| !physical_columns.insert(field.column_name.to_ascii_lowercase()))
+        {
+            return Err(sqlmodel_core::Error::Custom(
+                "MySQL upsert UNIQUE metadata repeats a physical column".into(),
+            ));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut folded = std::collections::HashSet::new();
+    if target
+        .iter()
+        .any(|name| !seen.insert(name.as_str()) || !folded.insert(name.to_ascii_lowercase()))
+    {
+        return Err(sqlmodel_core::Error::Custom(
+            "MySQL upsert conflict target repeats a column".into(),
+        ));
+    }
+    if target.is_empty()
+        || (target.len() == keys.len() && keys.iter().all(|key| seen.contains(key)))
+    {
+        return Ok(None);
+    }
+    if target.len() == 1
+        && let Some(field) = fields
+            .iter()
+            .find(|field| field.unique && !field.computed && field.column_name == target[0])
+    {
+        return Ok(Some(vec![field.column_name]));
+    }
+    for group in groups {
+        if group.fields.len() == target.len()
+            && group
+                .fields
+                .iter()
+                .all(|field| seen.contains(field.column_name))
+        {
+            return Ok(Some(
+                group.fields.iter().map(|field| field.column_name).collect(),
+            ));
+        }
+    }
+    Err(sqlmodel_core::Error::Custom(
+        "MySQL upsert requires a complete primary key or declared UNIQUE constraint as its conflict target".into(),
+    ))
+}
+
+/// Lock the complete alternate key, or let INSERT handle an unknown/NULL key.
+/// Values remain bound in canonical key order, followed by subtype ownership.
+fn mysql_unique_lookup(
+    table: &str,
+    keys: &[&str],
+    target: &[&str],
+    row: &[(&str, Value)],
+    ownership: Option<&Expr>,
+) -> Option<(String, Vec<Value>)> {
+    if target.is_empty() || keys.is_empty() {
+        return None;
+    }
+    let values = target
+        .iter()
+        .map(|name| {
+            row.iter()
+                .find(|(column, _)| column == name)
+                .map(|(_, value)| value)
+                .filter(|value| !matches!(value, Value::Default | Value::Null))
+                .cloned()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let dialect = Dialect::Mysql;
+    let mut filter = Where::new(model_key_predicate(target, values, None));
+    if let Some(guard) = ownership {
+        filter = filter.and_guard(guard.clone());
+    }
+    let (predicate, params) = filter.build_with_dialect(dialect, 0);
+    Some((
+        format!(
+            "SELECT {} FROM {} WHERE {predicate} FOR UPDATE",
+            quoted_list(dialect, keys),
+            dialect.quote_table(table),
+        ),
+        params,
+    ))
+}
+
 impl MysqlReturningPlan {
     #[allow(clippy::result_large_err)]
     fn plan<M: Model>(
@@ -1193,21 +1291,7 @@ impl MysqlReturningPlan {
             &row,
             (String::new(), Vec::new()),
         )?;
-        let target_is_pk = target.is_empty()
-            || (target.len() == keys.len()
-                && keys
-                    .iter()
-                    .all(|key| target.iter().any(|name| name.as_str() == *key)));
-        if !target_is_pk
-            && (target.len() != 1
-                || !fields
-                    .iter()
-                    .any(|field| field.unique && field.column_name == target[0]))
-        {
-            return Err(sqlmodel_core::Error::Custom(
-                "MySQL upsert requires a primary key or a declared unique field as its conflict target".into(),
-            ));
-        }
+        mysql_unique_conflict_target(fields, keys, target)?;
         if keys.len() == 1
             && fields
                 .iter()
@@ -1902,35 +1986,16 @@ async fn mysql_upsert_table<Tx: DmlExecutor>(
             "use NULL to generate a MySQL upsert key, or supply a nonzero key".into(),
         ));
     }
-    let target_is_pk = target.is_empty()
-        || (target.len() == keys.len()
-            && keys.iter().all(|k| target.iter().any(|t| t.as_str() == *k)));
-    if !target_is_pk {
-        if target.len() != 1
-            || !fields
-                .iter()
-                .any(|f| f.unique && f.column_name == target[0])
-        {
-            return Outcome::Err(sqlmodel_core::Error::Custom(
-                "MySQL upsert requires a primary key or a declared unique field".into(),
-            ));
-        }
-        let name = &target[0];
-        let value = row
-            .iter()
-            .find(|(col, _)| *col == name.as_str())
-            .map(|(_, v)| v);
-        if let Some(value) = value.filter(|v| !matches!(v, Value::Default | Value::Null)) {
-            let mut filter = Where::new(Expr::col(name).eq(value.clone()));
-            if let Some(guard) = ownership {
-                filter = filter.and_guard(guard.clone());
-            }
-            let (predicate, params) = filter.build_with_dialect(dialect, 0);
-            let sql = format!(
-                "SELECT {} FROM {} WHERE {predicate} FOR UPDATE",
-                quoted_list(dialect, keys),
-                dialect.quote_table(table),
-            );
+    let unique_target = match mysql_unique_conflict_target(fields, keys, target) {
+        Ok(target) => target,
+        Err(error) => return Outcome::Err(error),
+    };
+    let target_is_pk = unique_target.is_none();
+    if let Some(target) = unique_target {
+        // Ordinary UNIQUE constraints do not conflict if any component is
+        // NULL. DEFAULT and omitted values are not known before insertion;
+        // leave those to the database rather than choosing an unrelated row.
+        if let Some((sql, params)) = mysql_unique_lookup(table, keys, &target, row, ownership) {
             match tx.query_one_dml(cx, &sql, &params).await {
                 Outcome::Ok(Some(survivor)) => {
                     let Some(found) = (0..keys.len())
@@ -3398,8 +3463,9 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     /// active-transaction requirements as [`Self::execute`]. Returned rows
     /// are published to the caller only after that transaction commits.
     /// MySQL re-reads successful rows in input order inside the same transaction.
-    /// DO UPDATE locks the requested primary key or declared unique field and
-    /// preserves the surviving row's primary key; other unique collisions fail.
+    /// DO UPDATE locks the complete requested primary key or declared UNIQUE
+    /// constraint and preserves the surviving row's primary key; other unique
+    /// collisions fail. Composite conflict targets may use any column order.
     /// Its update columns must be writable non-key columns. Returned images
     /// are captured before a later input can update that same row again.
     /// Joined DO NOTHING skips duplicate parent keys.
@@ -5221,6 +5287,131 @@ mod tests {
                 assert!(NativeSubtypeUpsert::plan(&model, dialect, &invalid).is_err());
             }
         }
+    }
+
+    #[test]
+    fn mysql_unique_targets_require_complete_declared_keys() {
+        let fields = [
+            FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+            FieldInfo::new("tenant", "tenant_id", SqlType::BigInt).unique_group("uq_tenant_email"),
+            FieldInfo::new("email", "email_address", SqlType::Text).unique_group("uq_tenant_email"),
+            FieldInfo::new("external", "external_key", SqlType::Text).unique(true),
+        ];
+        let resolve = |names: &[&str]| {
+            let target = names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>();
+            mysql_unique_conflict_target(&fields, &["id"], &target)
+        };
+        assert_eq!(resolve(&[]).unwrap(), None);
+        assert_eq!(resolve(&["id"]).unwrap(), None);
+        assert_eq!(
+            resolve(&["external_key"]).unwrap(),
+            Some(vec!["external_key"])
+        );
+        for target in [
+            ["tenant_id", "email_address"],
+            ["email_address", "tenant_id"],
+        ] {
+            assert_eq!(
+                resolve(&target).unwrap(),
+                Some(vec!["tenant_id", "email_address"])
+            );
+        }
+        for target in [
+            &["tenant_id"][..],
+            &["email_address"][..],
+            &["tenant", "email"][..],
+            &["tenant_id", "email_address", "id"][..],
+            &["tenant_id", "email_address", "tenant_id"][..],
+            &["id", "ID"][..],
+        ] {
+            assert!(resolve(target).is_err(), "{target:?}");
+        }
+        let composite = ["external_key".to_owned(), "id".to_owned()];
+        assert_eq!(
+            mysql_unique_conflict_target(&fields, &["id", "external_key"], &composite).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn mysql_unique_targets_reject_case_ambiguous_physical_metadata() {
+        let fields = [
+            FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+            FieldInfo::new("lower", "code", SqlType::Text).unique_group("uq_key"),
+            FieldInfo::new("upper", "CODE", SqlType::Text).unique_group("uq_key"),
+        ];
+        let error =
+            mysql_unique_conflict_target(&fields, &["id"], &["code".to_owned(), "CODE".to_owned()])
+                .unwrap_err();
+        assert!(error.to_string().contains("physical column"), "{error}");
+    }
+
+    #[test]
+    fn mysql_unique_lookup_locks_whole_tuple_and_binds_ownership_last() {
+        let row = [
+            ("email_address", Value::from("a'quoted@example.test")),
+            ("tenant_id", Value::BigInt(7)),
+        ];
+        let guard = Expr::col("kind").eq("member");
+        let (sql, params) = mysql_unique_lookup(
+            "billing.contacts",
+            &["region", "id"],
+            &["tenant_id", "email_address"],
+            &row,
+            Some(&guard),
+        )
+        .unwrap();
+        assert!(
+            sql.starts_with("SELECT `region`, `id` FROM `billing`.`contacts` WHERE "),
+            "{sql}"
+        );
+        assert!(sql.contains("`tenant_id` = ?"), "{sql}");
+        assert!(sql.contains("`email_address` = ?"), "{sql}");
+        assert!(sql.contains("`kind` = ?"), "{sql}");
+        assert!(sql.ends_with(" FOR UPDATE"), "{sql}");
+        assert!(!sql.contains("quoted@example.test"), "{sql}");
+        assert_eq!(
+            params,
+            [
+                Value::BigInt(7),
+                Value::from("a'quoted@example.test"),
+                Value::from("member")
+            ]
+        );
+    }
+
+    #[test]
+    fn mysql_unique_lookup_never_matches_a_partial_or_null_tuple() {
+        for values in [
+            [Value::BigInt(7), Value::Null],
+            [Value::Null, Value::from("email")],
+            [Value::BigInt(7), Value::Default],
+        ] {
+            let row = [("tenant", values[0].clone()), ("email", values[1].clone())];
+            assert!(
+                mysql_unique_lookup("contacts", &["id"], &["tenant", "email"], &row, None)
+                    .is_none()
+            );
+        }
+        assert!(
+            mysql_unique_lookup(
+                "contacts",
+                &["id"],
+                &["tenant", "email"],
+                &[("tenant", Value::BigInt(7))],
+                None,
+            )
+            .is_none()
+        );
+        let row = [
+            ("tenant", Value::BigInt(7)),
+            ("email", Value::from("email")),
+        ];
+        assert!(mysql_unique_lookup("contacts", &[], &["tenant", "email"], &row, None).is_none());
+        assert!(mysql_unique_lookup("contacts", &["id"], &[], &row, None).is_none());
     }
 
     #[test]

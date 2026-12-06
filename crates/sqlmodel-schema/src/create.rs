@@ -414,7 +414,7 @@ fn unsupported_model_unique_policy<M: Model>(dialect: Dialect) -> Option<&'stati
     None
 }
 
-/// Adding a UNIQUE group to an existing SQLite table needs the rebuild path.
+/// Adding any UNIQUE constraint to an existing SQLite table needs the rebuild path.
 /// Native engines can add it atomically with any new subtype columns.
 fn sti_unique_additions<M: Model>(dialect: Dialect) -> Result<Vec<UniqueConstraintInfo>, ()> {
     let inheritance = M::inheritance();
@@ -428,22 +428,37 @@ fn sti_unique_additions<M: Model>(dialect: Dialect) -> Result<Vec<UniqueConstrai
         .map_err(|_| ())?;
     let child = crate::expected::model_unique_constraints(dialect, parent_table, M::fields())
         .map_err(|_| ())?;
-    let additions: Vec<_> = child
-        .into_iter()
-        .filter(|constraint| {
-            constraint.name.as_deref().is_some_and(|name| {
-                M::fields()
-                    .iter()
-                    .any(|field| field.unique_group == Some(name))
-                    && !parent.iter().any(|previous| {
-                        previous
-                            .name
-                            .as_deref()
-                            .is_some_and(|previous| constraint_names_equal(dialect, previous, name))
-                    })
-            })
-        })
-        .collect();
+    let parent_foreign_keys =
+        crate::expected::model_foreign_keys(dialect, parent_table, parent_fields)
+            .map_err(|_| ())?;
+    let mut additions = Vec::new();
+    for constraint in child {
+        let name = constraint.name.as_deref().ok_or(())?;
+        if let Some(previous) = parent.iter().find(|previous| {
+            previous
+                .name
+                .as_deref()
+                .is_some_and(|previous| constraint_names_equal(dialect, previous, name))
+        }) {
+            if constraint.name != previous.name || constraint.columns != previous.columns {
+                return Err(());
+            }
+            continue;
+        }
+        if parent_foreign_keys.iter().any(|key| {
+            key.name
+                .as_deref()
+                .is_some_and(|previous| constraint_names_equal(dialect, previous, name))
+        }) || parent_fields.iter().any(|field| {
+            !field.computed
+                && field
+                    .index
+                    .is_some_and(|previous| constraint_names_equal(dialect, previous, name))
+        }) {
+            return Err(());
+        }
+        additions.push(constraint);
+    }
     if dialect == Dialect::Sqlite && !additions.is_empty() {
         return Err(());
     }
@@ -1178,12 +1193,16 @@ mod tests {
             static EXISTING: &[FieldInfo] = &[
                 FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
                 FieldInfo::new("tenant", "tenant_ref", SqlType::Text).unique_group("uq_existing"),
-                FieldInfo::new("code", "code", SqlType::Text).unique_group("uq_existing"),
+                FieldInfo::new("code", "code", SqlType::Text)
+                    .unique(true)
+                    .unique_group("uq_existing"),
             ];
             static NEW: &[FieldInfo] = &[
                 FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
                 FieldInfo::new("tenant", "tenant_ref", SqlType::Text).unique_group("uq_new"),
-                FieldInfo::new("extra", "extra_code", SqlType::Text).unique_group("uq_new"),
+                FieldInfo::new("extra", "extra_code", SqlType::Text)
+                    .unique(true)
+                    .unique_group("uq_new"),
             ];
             static PARTIAL: &[FieldInfo] = &[
                 FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
@@ -1199,11 +1218,28 @@ mod tests {
             static IMPLICIT: &[FieldInfo] = &[FieldInfo::new("id", "id", SqlType::BigInt)
                 .primary_key(true)
                 .unique_group("fk_unique_child_parent")];
+            static SCALAR_ONLY: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("tenant", "tenant_ref", SqlType::Text).unique(true),
+            ];
+            static SCALAR_COLLISION: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("code", "code", SqlType::Text).unique(true),
+            ];
+            static COLLISION_PARENT: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("tenant", "tenant_ref", SqlType::Text)
+                    .unique_group("uk_unique_base_code"),
+                FieldInfo::new("code", "code", SqlType::Text).unique_group("uk_unique_base_code"),
+            ];
             match MODE {
                 0 => EXISTING,
                 1 => NEW,
                 2 | 3 => PARTIAL,
                 5 => IMPLICIT,
+                6 => SCALAR_ONLY,
+                8 => SCALAR_COLLISION,
+                9 => COLLISION_PARENT,
                 _ => COMPUTED,
             }
         }
@@ -1215,7 +1251,11 @@ mod tests {
                     InheritanceStrategy::None
                 },
                 parent: Some("unique_base"),
-                parent_fields_fn: Some(UniqueInheritance::<0>::fields),
+                parent_fields_fn: Some(if MODE == 8 {
+                    UniqueInheritance::<9>::fields
+                } else {
+                    UniqueInheritance::<0>::fields
+                }),
                 discriminator_column: Some("type_"),
                 discriminator_value: if MODE == 3 || MODE == 5 {
                     None
@@ -1315,6 +1355,59 @@ mod tests {
                     q("extra_code")
                 )),
                 "{sql}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "ADD CONSTRAINT {} UNIQUE ({})",
+                    q("uk_unique_base_extra_code"),
+                    q("extra_code")
+                )),
+                "{sql}"
+            );
+            assert_eq!(sql.matches(" UNIQUE (").count(), 2, "{sql}");
+            assert!(!sql.contains("uq_existing"), "{sql}");
+            assert!(!sql.contains("uk_unique_base_code"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn sti_scalar_unique_additions_preserve_existing_columns_and_reject_name_conflicts() {
+        // An existing base column can gain scalar uniqueness without being
+        // re-added. The new rule still needs a rebuild on SQLite.
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let statements = SchemaBuilder::new()
+                .dialect(dialect)
+                .create_table::<UniqueInheritance<6>>()
+                .build();
+            let q = |name| dialect.quote_identifier(name);
+            assert_eq!(
+                statements,
+                [format!(
+                    "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({})",
+                    q("unique_base"),
+                    q("uk_unique_base_tenant_ref"),
+                    q("tenant_ref")
+                )]
+            );
+        }
+        assert_eq!(
+            SchemaBuilder::new()
+                .raw("CREATE TABLE earlier (id INTEGER)")
+                .create_table::<UniqueInheritance<6>>()
+                .build(),
+            [crate::ddl::UNSUPPORTED_UNIQUE]
+        );
+
+        // A generated scalar name must not reuse the name of a different
+        // complete constraint already owned by the base table.
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            assert_eq!(
+                SchemaBuilder::new()
+                    .dialect(dialect)
+                    .raw("CREATE TABLE earlier (id INTEGER)")
+                    .create_table::<UniqueInheritance<8>>()
+                    .build(),
+                [crate::ddl::UNSUPPORTED_UNIQUE]
             );
         }
     }
