@@ -793,6 +793,552 @@ fn model_events_control_native_session_writes_and_preserve_rollback_state() {
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
 }
 
+const LIFECYCLE_LOAD_LINKS: LinkTableInfo =
+    LinkTableInfo::new("e2e_session_event_load_links", "owner_id", "item_id");
+
+static LIFECYCLE_LOAD_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_event_load_owners")]
+struct LifecycleLoadOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    favorite_id: i64,
+    #[sqlmodel(relationship(model = "LifecycleLoadItem", foreign_key = "favorite_id"))]
+    favorite: Lazy<LifecycleLoadItem>,
+    #[sqlmodel(relationship(model = "LifecycleLoadItem", foreign_key = "owner_id"))]
+    items: RelatedMany<LifecycleLoadItem>,
+    #[sqlmodel(relationship(
+        model = "LifecycleLoadItem",
+        many_to_many,
+        link_table(
+            table = "e2e_session_event_load_links",
+            local_column = "owner_id",
+            remote_column = "item_id"
+        )
+    ))]
+    shared: RelatedMany<LifecycleLoadItem>,
+}
+
+impl LifecycleLoadOwner {
+    fn new(id: i64, favorite_id: i64) -> Self {
+        Self {
+            id,
+            favorite_id,
+            favorite: Lazy::from_fk(favorite_id),
+            items: RelatedMany::new("owner_id"),
+            shared: RelatedMany::with_link_table(LIFECYCLE_LOAD_LINKS),
+        }
+    }
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_event_load_items")]
+struct LifecycleLoadItem {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "e2e_session_event_load_owners.id")]
+    owner_id: i64,
+    label: String,
+    behavior: i64,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    events: Vec<String>,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    load_sequence: usize,
+}
+
+impl LifecycleLoadItem {
+    fn new(id: i64, owner_id: i64, label: &str) -> Self {
+        Self {
+            id,
+            owner_id,
+            label: label.into(),
+            behavior: 0,
+            events: Vec::new(),
+            load_sequence: 0,
+        }
+    }
+}
+
+impl sqlmodel::ModelEvents for LifecycleLoadItem {
+    fn on_load(&mut self) -> sqlmodel_core::Result<()> {
+        self.events.push("load".into());
+        // A unique invocation marker distinguishes a shared staged result
+        // from rerunning the callback for another relationship occurrence.
+        self.load_sequence = LIFECYCLE_LOAD_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        match self.behavior {
+            1 => Err(sqlmodel_core::Error::Custom("batch load veto".into())),
+            2 => {
+                self.label = "illegal mapped load mutation".into();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_event_load_links")]
+struct LifecycleLoadLink {
+    #[sqlmodel(primary_key, foreign_key = "e2e_session_event_load_owners.id")]
+    owner_id: i64,
+    #[sqlmodel(primary_key, foreign_key = "e2e_session_event_load_items.id")]
+    item_id: i64,
+}
+
+async fn lifecycle_load_behavior<C: Connection>(cx: &Cx, conn: &C, id: i64, behavior: i64) {
+    let dialect = conn.dialect();
+    expect_outcome(
+        conn.execute(
+            cx,
+            &format!(
+                "UPDATE {} SET {} = {} WHERE {} = {}",
+                dialect.quote_table(LifecycleLoadItem::TABLE_NAME),
+                dialect.quote_identifier("behavior"),
+                dialect.placeholder(1),
+                dialect.quote_identifier("id"),
+                dialect.placeholder(2)
+            ),
+            &[Value::BigInt(behavior), Value::BigInt(id)],
+        )
+        .await,
+        "set batch load behavior",
+    );
+}
+
+async fn lifecycle_load_rows<C: Connection>(cx: &Cx, conn: &C) -> Vec<(i64, i64, String, i64)> {
+    let dialect = conn.dialect();
+    let columns = ["id", "owner_id", "label", "behavior"]
+        .map(|name| dialect.quote_identifier(name))
+        .join(", ");
+    let rows = expect_outcome(
+        conn.query(
+            cx,
+            &format!(
+                "SELECT {columns} FROM {} ORDER BY {}",
+                dialect.quote_table(LifecycleLoadItem::TABLE_NAME),
+                dialect.quote_identifier("id")
+            ),
+            &[],
+        )
+        .await,
+        "read batch load rows",
+    );
+    rows.iter()
+        .map(|row| {
+            (
+                row.get_as::<i64>(0).unwrap(),
+                row.get_as::<i64>(1).unwrap(),
+                row.get_as::<String>(2).unwrap(),
+                row.get_as::<i64>(3).unwrap(),
+            )
+        })
+        .collect()
+}
+
+struct ModelLifecycleLoads;
+
+impl OwnedScenario for ModelLifecycleLoads {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let tables = [
+            LifecycleLoadLink::TABLE_NAME,
+            LifecycleLoadItem::TABLE_NAME,
+            LifecycleLoadOwner::TABLE_NAME,
+        ];
+        for table in tables {
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("DROP TABLE IF EXISTS {}", dialect.quote_table(table)),
+                    &[],
+                )
+                .await,
+                d,
+            );
+        }
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<LifecycleLoadOwner>()
+            .create_table::<LifecycleLoadItem>()
+            .create_table::<LifecycleLoadLink>()
+            .build()
+        {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let config = sqlmodel::SessionConfig {
+            auto_flush: false,
+            expire_on_commit: false,
+            ..Default::default()
+        };
+        let mut s = Session::with_config(CapturingConnection::new(conn), config.clone());
+        s.add(&LifecycleLoadOwner::new(1, 1));
+        s.add(&LifecycleLoadOwner::new(2, 2));
+        for item in [
+            LifecycleLoadItem::new(1, 1, "one"),
+            LifecycleLoadItem::new(2, 2, "two"),
+            LifecycleLoadItem::new(4, 1, "four"),
+        ] {
+            s.add(&item);
+        }
+        for (owner_id, item_id) in [(1, 1), (1, 2), (2, 1), (2, 2), (2, 4)] {
+            s.add(&LifecycleLoadLink { owner_id, item_id });
+        }
+        expect_outcome(s.commit(cx).await, d);
+        let baseline = lifecycle_load_rows(cx, s.connection()).await;
+        let mut s = Session::with_config(s.into_connection(), config);
+        s.enable_model_events::<LifecycleLoadItem>();
+
+        let mut cached = LifecycleLoadItem::new(98, 99, "cached sentinel");
+        cached.events = vec!["cached".into()];
+        let lazy = vec![
+            LifecycleLoadOwner::new(1, 1),
+            LifecycleLoadOwner::new(2, 2),
+            LifecycleLoadOwner::new(99, 98),
+        ];
+        lazy[2].favorite.set_loaded(Some(cached.clone())).unwrap();
+        lifecycle_load_behavior(cx, s.connection(), 2, 1).await;
+        assert!(
+            matches!(
+                s.load_many(cx, &lazy, |p| &p.favorite).await,
+                Outcome::Err(_)
+            ),
+            "{d}"
+        );
+        assert_eq!(s.tracked_count(), 0, "{d}: no successful prefix is tracked");
+        assert!(!lazy[0].favorite.is_loaded(), "{d}");
+        assert!(!lazy[1].favorite.is_loaded(), "{d}");
+        assert_eq!(lazy[2].favorite.get().unwrap().events, ["cached"], "{d}");
+        lifecycle_load_behavior(cx, s.connection(), 2, 0).await;
+        assert_eq!(
+            expect_outcome(s.load_many(cx, &lazy, |p| &p.favorite).await, d),
+            2,
+            "{d}"
+        );
+        assert_eq!(s.tracked_count(), 2, "{d}");
+        for parent in &lazy[..2] {
+            let item = parent.favorite.get().unwrap();
+            assert_eq!(item.events, ["load"], "{d}");
+            assert_eq!(
+                s.tracked::<LifecycleLoadItem>(&ObjectKey::from_model(item))
+                    .unwrap()
+                    .events,
+                ["load"],
+                "{d}: callback state reaches the identity map"
+            );
+        }
+        let before = s.connection().statements().len();
+        assert_eq!(
+            expect_outcome(s.load_many(cx, &lazy, |p| &p.favorite).await, d),
+            0,
+            "{d}"
+        );
+        assert_eq!(s.connection().statements().len(), before, "{d}");
+
+        // Alternate-key lookups dispatch through a separate batch resolver.
+        // Repeated requests for one identity must share its callback result.
+        for owner in &lazy[..2] {
+            s.expunge(owner.favorite.get().unwrap());
+        }
+        let alternate = [
+            LifecycleLoadOwner {
+                favorite: Lazy::from_fk_columns("one", &["label"]),
+                ..LifecycleLoadOwner::new(21, 1)
+            },
+            LifecycleLoadOwner {
+                favorite: Lazy::from_fk_columns("two", &["label"]),
+                ..LifecycleLoadOwner::new(22, 2)
+            },
+            LifecycleLoadOwner {
+                favorite: Lazy::from_fk_columns("one", &["label"]),
+                ..LifecycleLoadOwner::new(23, 1)
+            },
+        ];
+        lifecycle_load_behavior(cx, s.connection(), 2, 1).await;
+        assert!(
+            matches!(
+                s.load_many(cx, &alternate, |p| &p.favorite).await,
+                Outcome::Err(_)
+            ),
+            "{d}"
+        );
+        assert_eq!(s.tracked_count(), 0, "{d}");
+        assert!(
+            alternate.iter().all(|owner| !owner.favorite.is_loaded()),
+            "{d}: alternate-key failure publishes no caller cache"
+        );
+        lifecycle_load_behavior(cx, s.connection(), 2, 0).await;
+        assert_eq!(
+            expect_outcome(s.load_many(cx, &alternate, |p| &p.favorite).await, d),
+            3,
+            "{d}"
+        );
+        assert_eq!(s.tracked_count(), 2, "{d}");
+        let first = alternate[0].favorite.get().unwrap();
+        let repeated = alternate[2].favorite.get().unwrap();
+        assert_eq!(first.events, ["load"], "{d}");
+        assert_eq!(alternate[1].favorite.get().unwrap().events, ["load"], "{d}");
+        assert_ne!(first.load_sequence, 0, "{d}");
+        assert_eq!(
+            first.load_sequence, repeated.load_sequence,
+            "{d}: repeated alternate lookup fires on_load once per identity"
+        );
+        assert_eq!(
+            s.tracked::<LifecycleLoadItem>(&ObjectKey::from_model(first))
+                .unwrap()
+                .load_sequence,
+            first.load_sequence,
+            "{d}"
+        );
+
+        let mut dirty = lazy[0].favorite.get().unwrap().clone();
+        dirty.label = "local one".into();
+        dirty.behavior = 1;
+        dirty.events = vec!["pending".into()];
+        s.mark_dirty(&dirty);
+        let mut new_item = LifecycleLoadItem::new(3, 2, "new three");
+        new_item.behavior = 1;
+        new_item.events = vec!["new".into()];
+        let new_key = s.add(&new_item);
+        let local = [
+            LifecycleLoadOwner::new(11, 1),
+            LifecycleLoadOwner::new(12, 3),
+        ];
+        assert_eq!(
+            expect_outcome(s.load_many(cx, &local, |p| &p.favorite).await, d),
+            2,
+            "{d}: pending known identities win even without a database row"
+        );
+        assert_eq!(local[0].favorite.get().unwrap().label, "local one", "{d}");
+        assert_eq!(local[0].favorite.get().unwrap().events, ["pending"], "{d}");
+        assert_eq!(local[1].favorite.get().unwrap().events, ["new"], "{d}");
+        assert_eq!(s.pending_dirty_count(), 1, "{d}");
+        assert_eq!(s.pending_new_count(), 1, "{d}");
+
+        let mut owners = vec![
+            LifecycleLoadOwner::new(1, 1),
+            LifecycleLoadOwner::new(2, 2),
+            LifecycleLoadOwner::new(99, 98),
+        ];
+        owners[0].items.set_parent_pk(777i64);
+        owners[2].items.set_loaded(vec![cached.clone()]).unwrap();
+        lifecycle_load_behavior(cx, s.connection(), 2, 2).await;
+        assert!(
+            matches!(
+                s.load_one_to_many(cx, &mut owners, |p| &mut p.items, |p| Value::from(p.id))
+                    .await,
+                Outcome::Err(_)
+            ),
+            "{d}: mapped changes in a load callback are rejected"
+        );
+        assert_eq!(s.tracked_count(), 3, "{d}");
+        assert!(!s.contains(&LifecycleLoadItem::new(4, 1, "four")), "{d}");
+        assert_eq!(s.pending_dirty_count(), 1, "{d}");
+        assert_eq!(s.pending_new_count(), 1, "{d}");
+        assert_eq!(
+            s.tracked::<LifecycleLoadItem>(&new_key).unwrap().events,
+            ["new"],
+            "{d}"
+        );
+        assert!(!owners[0].items.is_loaded(), "{d}");
+        assert!(!owners[1].items.is_loaded(), "{d}");
+        assert_eq!(
+            owners[0].items.parent_pk(),
+            Some(&Value::BigInt(777)),
+            "{d}"
+        );
+        assert_eq!(owners[1].items.parent_pk(), None, "{d}");
+        assert_eq!(owners[2].items.get().unwrap()[0].events, ["cached"], "{d}");
+        let second_key = ObjectKey::from_pk::<LifecycleLoadItem>(&[Value::BigInt(2)]);
+        let retained = s.tracked::<LifecycleLoadItem>(&second_key).unwrap();
+        assert_eq!(retained.label, "two", "{d}");
+        assert_eq!(retained.events, ["load"], "{d}");
+        lifecycle_load_behavior(cx, s.connection(), 2, 0).await;
+        assert_eq!(
+            expect_outcome(
+                s.load_one_to_many(cx, &mut owners, |p| &mut p.items, |p| Value::from(p.id))
+                    .await,
+                d
+            ),
+            4,
+            "{d}: pending insert and dirty child participate without hooks"
+        );
+        let first_items = owners[0].items.get().unwrap();
+        assert_eq!(first_items.len(), 2, "{d}");
+        assert!(
+            first_items.iter().any(|item| {
+                item.id == 1 && item.label == "local one" && item.events == ["pending"]
+            }),
+            "{d}"
+        );
+        let fresh_four = first_items
+            .iter()
+            .find(|item| item.id == 4)
+            .unwrap()
+            .clone();
+        assert_eq!(fresh_four.events, ["load"], "{d}");
+        let second_items = owners[1].items.get().unwrap();
+        assert_eq!(second_items.len(), 2, "{d}");
+        assert!(
+            second_items
+                .iter()
+                .any(|item| item.id == 2 && item.events == ["load"]),
+            "{d}"
+        );
+        assert!(
+            second_items
+                .iter()
+                .any(|item| item.id == 3 && item.events == ["new"]),
+            "{d}"
+        );
+        let before = s.connection().statements().len();
+        assert_eq!(
+            expect_outcome(
+                s.load_one_to_many(cx, &mut owners, |p| &mut p.items, |p| Value::from(p.id))
+                    .await,
+                d
+            ),
+            0,
+            "{d}"
+        );
+        assert_eq!(s.connection().statements().len(), before, "{d}");
+
+        // A failure in a different relationship shape also preserves caller
+        // metadata, pending link intent, and every preexisting identity.
+        s.expunge(&fresh_four);
+        let mut shared = vec![
+            LifecycleLoadOwner::new(1, 1),
+            LifecycleLoadOwner::new(2, 2),
+            LifecycleLoadOwner::new(99, 98),
+        ];
+        shared[0].shared.set_parent_pk(888i64);
+        shared[0].shared.link(&new_item);
+        let pending_links = shared[0].shared.pending_changes();
+        shared[2].shared.set_loaded(vec![cached]).unwrap();
+        lifecycle_load_behavior(cx, s.connection(), 2, 1).await;
+        assert!(
+            matches!(
+                s.load_many_to_many(
+                    cx,
+                    &mut shared,
+                    |p| &mut p.shared,
+                    |p| Value::from(p.id),
+                    &LIFECYCLE_LOAD_LINKS
+                )
+                .await,
+                Outcome::Err(_)
+            ),
+            "{d}"
+        );
+        assert_eq!(s.tracked_count(), 3, "{d}");
+        assert!(!s.contains(&fresh_four), "{d}");
+        assert_eq!(s.pending_dirty_count(), 1, "{d}");
+        assert_eq!(s.pending_new_count(), 1, "{d}");
+        assert_eq!(
+            s.tracked::<LifecycleLoadItem>(&second_key).unwrap().events,
+            ["load"],
+            "{d}"
+        );
+        assert!(!shared[0].shared.is_loaded(), "{d}");
+        assert!(!shared[1].shared.is_loaded(), "{d}");
+        assert_eq!(
+            shared[0].shared.parent_pk(),
+            Some(&Value::BigInt(888)),
+            "{d}"
+        );
+        assert_eq!(shared[1].shared.parent_pk(), None, "{d}");
+        assert_eq!(shared[0].shared.pending_changes(), pending_links, "{d}");
+        assert_eq!(shared[2].shared.get().unwrap()[0].events, ["cached"], "{d}");
+        lifecycle_load_behavior(cx, s.connection(), 2, 0).await;
+        assert_eq!(
+            expect_outcome(
+                s.load_many_to_many(
+                    cx,
+                    &mut shared,
+                    |p| &mut p.shared,
+                    |p| Value::from(p.id),
+                    &LIFECYCLE_LOAD_LINKS
+                )
+                .await,
+                d
+            ),
+            5,
+            "{d}: database links determine membership before link flush"
+        );
+        for owner in &shared[..2] {
+            let items = owner.shared.get().unwrap();
+            assert_eq!(items.len(), if owner.id == 1 { 2 } else { 3 }, "{d}");
+            let pending = items.iter().find(|item| item.id == 1).unwrap();
+            assert_eq!(pending.label, "local one", "{d}");
+            assert_eq!(pending.events, ["pending"], "{d}");
+            assert!(
+                items
+                    .iter()
+                    .filter(|item| item.id != 1)
+                    .all(|item| item.events == ["load"]),
+                "{d}"
+            );
+        }
+        assert_eq!(shared[0].shared.pending_changes(), pending_links, "{d}");
+        let first_shared = shared[0]
+            .shared
+            .get()
+            .unwrap()
+            .iter()
+            .find(|item| item.id == 2)
+            .unwrap();
+        let repeated_shared = shared[1]
+            .shared
+            .get()
+            .unwrap()
+            .iter()
+            .find(|item| item.id == 2)
+            .unwrap();
+        assert_ne!(first_shared.load_sequence, 0, "{d}");
+        assert_eq!(
+            first_shared.load_sequence, repeated_shared.load_sequence,
+            "{d}: a fresh child shared by two groups fires on_load once"
+        );
+        assert_eq!(
+            s.tracked::<LifecycleLoadItem>(&second_key)
+                .unwrap()
+                .load_sequence,
+            first_shared.load_sequence,
+            "{d}: both collections use the tracked callback result"
+        );
+        assert_eq!(
+            lifecycle_load_rows(cx, s.connection()).await,
+            baseline,
+            "{d}"
+        );
+        assert_eq!(s.pending_dirty_count(), 1, "{d}");
+        assert_eq!(s.pending_new_count(), 1, "{d}");
+        expect_outcome(s.rollback(cx).await, d);
+        for table in tables {
+            expect_outcome(
+                s.connection()
+                    .execute(
+                        cx,
+                        &format!("DROP TABLE {}", dialect.quote_table(table)),
+                        &[],
+                    )
+                    .await,
+                d,
+            );
+        }
+    }
+}
+
+#[test]
+fn model_load_events_are_atomic_across_native_relationship_batches() {
+    let ran = run_owned_on_every_driver(&Cx::for_testing(), &ModelLifecycleLoads);
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+}
+
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "e2e_session_generated_only")]
 struct GeneratedOnly {

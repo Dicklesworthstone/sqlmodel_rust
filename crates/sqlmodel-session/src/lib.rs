@@ -3267,11 +3267,11 @@ impl<C: Connection> Session<C> {
     /// Attribute snapshots retain non-finite floats as JSON null. Their payloads
     /// preserve that null and cannot distinguish historical NaN from infinity.
     ///
-    /// These are instance events for tracked Session writes and single-object
-    /// get/refresh/merge materialization. Direct query builders, raw/bulk SQL,
-    /// unmaterialized cascades and relationship batch loaders bypass them.
-    /// A tracked child removed only by a cascade receives instance delete events
-    /// only when its deletion was explicitly queued.
+    /// These are instance events for tracked Session writes, single-object
+    /// get/refresh/merge and relationship materialization. Batch loaders prepare
+    /// every selected fresh model before publishing any identity or caller cache.
+    /// Direct query builders, raw/bulk SQL, and cascade deletes without an
+    /// explicitly queued instance delete bypass these hooks.
     pub fn enable_model_events<M>(&mut self)
     where
         M: sqlmodel_core::ModelEvents + Clone + Send + Sync + 'static,
@@ -3299,6 +3299,41 @@ impl<C: Connection> Session<C> {
             .downcast::<M>()
             .map(|model| *model)
             .map_err(|_| Error::Custom("model-event adapter changed the loaded model type".into()))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn prepare_relationship_model<M>(
+        &self,
+        model: M,
+        key: Option<ObjectKey>,
+        initialized: &mut HashMap<ObjectKey, M>,
+    ) -> Result<M, Error>
+    where
+        M: Model + Clone + Send + Sync + 'static,
+    {
+        if !self.model_events.dispatch.contains_key(&TypeId::of::<M>()) {
+            return Ok(model);
+        }
+        if let Some(key) = key {
+            // The caller reconciles local membership and deletion. Database
+            // candidates that cannot replace those identities receive no hook.
+            if self.identity_map.get(&key).is_some_and(|tracked| {
+                matches!(tracked.state, ObjectState::New | ObjectState::Deleted)
+                    || self.pending_dirty.contains(&key)
+            }) {
+                return Ok(model);
+            }
+            // One child may occur in several collection groups. Initialize its
+            // fresh identity once and use the same candidate in every result.
+            if let Some(model) = initialized.get(&key) {
+                return Ok(model.clone());
+            }
+        }
+        let model = self.prepare_loaded_model(model, ModelEvent::Load)?;
+        if let Some(key) = key {
+            initialized.insert(key, model.clone());
+        }
+        Ok(model)
     }
 
     #[allow(clippy::result_large_err)]
@@ -8267,7 +8302,17 @@ impl<C: Connection> Session<C> {
                 lookup.entry(key.pk_hash()).or_insert_with(|| local.clone());
             }
         }
+        // A callback veto, like a decode failure, must not publish a prefix.
+        let mut initialized = HashMap::new();
+        let mut prepared = Vec::with_capacity(hydrated.len());
         for (obj, key, pk_values) in hydrated {
+            let obj = match self.prepare_relationship_model(obj, Some(key), &mut initialized) {
+                Ok(obj) => obj,
+                Err(error) => return Outcome::Err(error),
+            };
+            prepared.push((obj, key, pk_values));
+        }
+        for (obj, key, pk_values) in prepared {
             let pk_hash = key.pk_hash();
 
             // Resolving a foreign key must not undo pending writes
@@ -8727,6 +8772,19 @@ impl<C: Connection> Session<C> {
             }
         }
 
+        // Complete native matching and pending-write reconciliation before
+        // invoking callbacks. This map already deduplicates stored identities.
+        if self.model_events.dispatch.contains_key(&TypeId::of::<T>()) {
+            for (model, _, refresh) in staged.values_mut() {
+                if *refresh {
+                    *model = match self.prepare_loaded_model(model.clone(), ModelEvent::Load) {
+                        Ok(model) => model,
+                        Err(error) => return Outcome::Err(error),
+                    };
+                }
+            }
+        }
+
         let results = requests
             .into_iter()
             .map(|(group, index)| {
@@ -9145,10 +9203,21 @@ impl<C: Connection> Session<C> {
             }
         }
 
-        // Every row and identity is valid before any Session state changes.
+        // Finish all callbacks before enrolling even the first identity.
+        let mut initialized = HashMap::new();
+        let mut prepared = Vec::with_capacity(hydrated.len());
+        for (group, child, pk_values, key) in hydrated {
+            let child = match self.prepare_relationship_model(child, Some(key), &mut initialized) {
+                Ok(child) => child,
+                Err(error) => return Outcome::Err(error),
+            };
+            prepared.push((group, child, pk_values, key));
+        }
+
+        // Every row, identity and callback is valid before Session state changes.
         let mut by_parent = vec![Vec::new(); keys.values.len()];
         let mut seen = vec![std::collections::HashSet::new(); keys.values.len()];
-        for (group, child, pk_values, key) in hydrated {
+        for (group, child, pk_values, key) in prepared {
             if !seen[group].insert(key) {
                 continue;
             }
@@ -9547,10 +9616,23 @@ impl<C: Connection> Session<C> {
             };
         }
 
+        // Initialize the complete fresh batch after all native comparisons.
+        // Keyless projections get an event per row; keyed children share one
+        // initialized candidate across every matching parent group.
+        let mut initialized = HashMap::new();
+        let mut prepared = Vec::with_capacity(hydrated.len());
+        for (group, child, pk_values, key) in hydrated {
+            let child = match self.prepare_relationship_model(child, key, &mut initialized) {
+                Ok(child) => child,
+                Err(error) => return Outcome::Err(error),
+            };
+            prepared.push((group, child, pk_values, key));
+        }
+
         // Group by the current parent tuple and enroll only clean database rows.
         let mut by_parent = vec![Vec::new(); requested_count];
         let mut seen = vec![std::collections::HashSet::new(); requested_count];
-        for (group, child, pk_values, key) in hydrated {
+        for (group, child, pk_values, key) in prepared {
             // A keyless projection can populate a collection, but cannot
             // safely share a persistent identity with another result row.
             let Some(key) = key else {

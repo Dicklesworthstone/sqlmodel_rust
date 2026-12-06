@@ -147,9 +147,13 @@ Before-write hooks also cannot change fields skipped for that write operation.
 
 After-insert receives the checked generated key. After-update and after-delete
 run after the required physical writes, once per logical tracked instance.
-Fresh `get` materialization calls `on_load`; explicit `refresh` calls
-`on_refresh`. Identity-map cache hits and preserved pending edits do not call
-load hooks.
+Fresh `get` and relationship materialization call `on_load`; explicit
+`refresh` calls `on_refresh`. Identity-map cache hits and preserved pending
+edits do not call load hooks. Lazy to-one, batch to-one, one-to-many and
+many-to-many loaders stage every selected fresh callback before publishing
+identities or caller caches. A rejected child leaves the whole batch
+unpublished. Shared child identities receive one callback per materialization
+batch, even when several parent collections include them.
 
 A failed before hook publishes no prepared candidates. Models must independently
 clone mutable state changed by hooks; shared interior state and external side
