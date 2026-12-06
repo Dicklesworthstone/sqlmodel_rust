@@ -108,7 +108,7 @@ pub use types::{SqlEnum, SqlType, TypeInfo};
 pub use validate::{
     DumpMode, DumpOptions, DumpResult, ModelDump, ModelValidate, SqlModelDump, SqlModelUpdate,
     SqlModelValidate, UpdateInput, UpdateOptions, ValidateInput, ValidateOptions, ValidateResult,
-    apply_serialization_aliases, apply_validation_aliases,
+    apply_serialization_aliases, apply_validation_aliases, value_to_json,
 };
 pub use value::Value;
 

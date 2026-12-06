@@ -100,6 +100,7 @@ pub use sqlmodel_core::connection::{
     TransactionOps, TransactionOptions,
 };
 pub use sqlmodel_core::{
+    AttributeChange,
     // asupersync re-exports
     Budget,
     // Core types
@@ -124,6 +125,7 @@ pub use sqlmodel_core::{
     LinkTableInfo,
     Model,
     ModelDump,
+    ModelEvents,
     Outcome,
     RegionId,
     // Relationship field types
@@ -680,6 +682,7 @@ mod shard_key_tests {
 /// ```
 pub mod prelude {
     pub use crate::{
+        AttributeChange,
         // asupersync
         Budget,
         // Core traits and types (Model is the trait)
@@ -706,6 +709,7 @@ pub mod prelude {
         MigrationRunner,
         Model,
         ModelDump,
+        ModelEvents,
         ObjectKey,
         ObjectState,
         OrderBy,

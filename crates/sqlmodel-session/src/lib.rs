@@ -214,6 +214,304 @@ pub enum SessionEvent {
     AfterRollback,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelEvent {
+    BeforeInsert,
+    AfterInsert,
+    BeforeUpdate,
+    AfterUpdate,
+    BeforeDelete,
+    AfterDelete,
+    Load,
+    Refresh,
+}
+
+type ModelEventDispatch =
+    fn(&(dyn Any + Send + Sync), Option<&[u8]>, ModelEvent) -> Result<PreparedModelEvent, Error>;
+
+/// Type-specific adapters keep ModelEvents opt-in without requiring every
+/// Model to implement it or relying on specialization after type erasure.
+#[derive(Default)]
+struct ModelEventRegistry {
+    dispatch: HashMap<TypeId, ModelEventDispatch>,
+}
+
+#[allow(clippy::result_large_err)]
+impl ModelEventRegistry {
+    fn prepare(
+        &self,
+        type_id: TypeId,
+        object: &(dyn Any + Send + Sync),
+        original_state: Option<&[u8]>,
+        event: ModelEvent,
+    ) -> Result<Option<PreparedModelEvent>, Error> {
+        self.dispatch
+            .get(&type_id)
+            .map(|dispatch| dispatch(object, original_state, event))
+            .transpose()
+    }
+
+    fn fire(
+        &self,
+        type_id: TypeId,
+        tracked: &mut TrackedObject,
+        event: ModelEvent,
+    ) -> Result<bool, Error> {
+        let Some(prepared) = self.prepare(
+            type_id,
+            tracked.object.as_ref(),
+            tracked.original_state.as_deref(),
+            event,
+        )?
+        else {
+            return Ok(false);
+        };
+        prepared.publish(tracked);
+        Ok(true)
+    }
+}
+
+/// A successful callback is still unpublished until every callback in its
+/// preflight or hydration batch succeeds.
+struct PreparedModelEvent {
+    object: Box<dyn Any + Send + Sync>,
+    column_names: Vec<&'static str>,
+    values: Vec<Value>,
+    pk_values: Vec<Value>,
+}
+
+impl PreparedModelEvent {
+    fn publish(self, tracked: &mut TrackedObject) {
+        tracked.object = self.object;
+        tracked.column_names = self.column_names;
+        tracked.values = self.values;
+        tracked.pk_values = self.pk_values;
+    }
+}
+
+/// Preserve actual bound values, including non-finite floating-point values
+/// that JSON snapshots cannot distinguish from one another.
+fn same_model_event_value(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Float(left), Value::Float(right)) => left.to_bits() == right.to_bits(),
+        (Value::Double(left), Value::Double(right)) => left.to_bits() == right.to_bits(),
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_model_event_value(left, right))
+        }
+        _ => left == right,
+    }
+}
+
+/// Decode the payload of an older tagged SQL-value snapshot. JSON stores
+/// non-finite floats as null, so their original NaN/infinity identity is lost.
+/// Preserve that unknown payload as null, including inside SQL arrays.
+#[allow(clippy::result_large_err)]
+fn model_event_snapshot_json(raw: serde_json::Value) -> Result<serde_json::Value, Error> {
+    if let serde_json::Value::Object(tagged) = &raw
+        && tagged.len() == 1
+    {
+        if tagged
+            .get("Float")
+            .or_else(|| tagged.get("Double"))
+            .is_some_and(serde_json::Value::is_null)
+        {
+            return Ok(serde_json::Value::Null);
+        }
+        if let Some(serde_json::Value::Array(values)) = tagged.get("Array") {
+            return values
+                .iter()
+                .cloned()
+                .map(model_event_snapshot_json)
+                .collect::<Result<Vec<_>, _>>()
+                .map(serde_json::Value::Array);
+        }
+    }
+    serde_json::from_value::<Value>(raw)
+        .map(sqlmodel_core::value_to_json)
+        .map_err(|error| {
+            Error::Custom(format!(
+                "cannot decode model-event attribute value: {error}"
+            ))
+        })
+}
+
+#[allow(clippy::result_large_err)]
+fn model_event_attribute_changes<M: Model>(
+    model: &M,
+    original_state: Option<&[u8]>,
+) -> Result<Vec<sqlmodel_core::AttributeChange>, Error> {
+    let Some(original_state) = original_state else {
+        // An unknown baseline cannot provide trustworthy old values.
+        return Ok(Vec::new());
+    };
+    let original: Vec<serde_json::Value> =
+        serde_json::from_slice(original_state).map_err(|error| {
+            Error::Custom(format!(
+                "cannot decode model-event attribute snapshot: {error}"
+            ))
+        })?;
+    let parent = model.joined_parent_row().unwrap_or_default();
+    let inheritance = M::inheritance();
+    let parent_fields = inheritance
+        .parent_fields_fn
+        .map_or(&[][..], |fields| fields());
+    let rows = [(M::fields(), model.to_row()), (parent_fields, parent)];
+    if original.len() != rows.iter().map(|(_, row)| row.len()).sum::<usize>() {
+        return Err(Error::Custom(
+            "model-event attribute snapshot does not match the complete mapped row".into(),
+        ));
+    }
+    let mut original = original.into_iter();
+    let mut changes = Vec::new();
+    for (fields, row) in rows {
+        for (column, value) in row {
+            let previous = original.next().expect("snapshot length was checked");
+            let current = serde_json::to_value(&value).map_err(|error| {
+                Error::Custom(format!(
+                    "cannot encode model-event attribute value: {error}"
+                ))
+            })?;
+            // Compare the representation the snapshot actually retained before
+            // decoding it. Unchanged NaN/Inf tags must not reject other edits;
+            // an old null float tag cannot distinguish one non-finite value
+            // from another, and we do not invent a distinction it did not save.
+            if previous == current {
+                continue;
+            }
+            let field = fields
+                .iter()
+                .find(|field| field.column_name == column)
+                .ok_or_else(|| {
+                    Error::Custom(format!("model-event column {column} has no field metadata"))
+                })?;
+            if !field.computed {
+                changes.push(sqlmodel_core::AttributeChange {
+                    field_name: field.name,
+                    old_value: model_event_snapshot_json(previous)?,
+                    new_value: sqlmodel_core::value_to_json(value),
+                });
+            }
+        }
+    }
+    Ok(changes)
+}
+
+#[allow(clippy::result_large_err)]
+fn prepare_model_event<M>(
+    object: &(dyn Any + Send + Sync),
+    original_state: Option<&[u8]>,
+    event: ModelEvent,
+) -> Result<PreparedModelEvent, Error>
+where
+    M: sqlmodel_core::ModelEvents + Clone + Send + Sync + 'static,
+{
+    let original = object.downcast_ref::<M>().ok_or_else(|| {
+        Error::Custom("model-event adapter received an incompatible model type".into())
+    })?;
+    // Clone can retain shared interior state. Capture owned mapped values
+    // before cloning or invoking callbacks so shared mutations cannot evade
+    // identity and read-only checks. Shared side effects still cannot be undone.
+    let previous_pk = original.primary_key_value();
+    let inheritance = M::inheritance();
+    let parent_fields = inheritance
+        .parent_fields_fn
+        .map_or(&[][..], |fields| fields());
+    let fields = [M::fields(), parent_fields];
+    let before = [
+        original.to_row(),
+        original.joined_parent_row().unwrap_or_default(),
+    ];
+    let changes = if event == ModelEvent::BeforeUpdate {
+        model_event_attribute_changes(original, original_state)?
+    } else {
+        Vec::new()
+    };
+    let mut candidate = original.clone();
+    match event {
+        ModelEvent::BeforeInsert => candidate.before_insert()?,
+        ModelEvent::AfterInsert => candidate.after_insert()?,
+        ModelEvent::BeforeUpdate => {
+            if !changes.is_empty() {
+                candidate.on_attribute_change(&changes)?;
+            }
+            candidate.before_update()?;
+        }
+        ModelEvent::AfterUpdate => candidate.after_update()?,
+        ModelEvent::BeforeDelete => candidate.before_delete()?,
+        ModelEvent::AfterDelete => candidate.after_delete()?,
+        ModelEvent::Load => candidate.on_load()?,
+        ModelEvent::Refresh => candidate.on_refresh()?,
+    }
+
+    let pk_values = candidate.primary_key_value();
+    if previous_pk.len() != pk_values.len()
+        || !previous_pk
+            .iter()
+            .zip(&pk_values)
+            .all(|(old, new)| same_model_event_value(old, new))
+    {
+        return Err(Error::Custom(format!(
+            "{event:?} model event cannot change a primary key"
+        )));
+    }
+
+    let after = [
+        candidate.to_row(),
+        candidate.joined_parent_row().unwrap_or_default(),
+    ];
+    for ((before, after), fields) in before.iter().zip(&after).zip(fields) {
+        if before.len() != after.len()
+            || before
+                .iter()
+                .zip(after)
+                .any(|((left, _), (right, _))| left != right)
+        {
+            return Err(Error::Custom(format!(
+                "{event:?} model event cannot change the mapped column shape"
+            )));
+        }
+        for ((column, previous), (_, current)) in before.iter().zip(after) {
+            if same_model_event_value(previous, current) {
+                continue;
+            }
+            let field = fields.iter().find(|field| field.column_name == *column);
+            let protected = M::PRIMARY_KEY.contains(column)
+                || field.is_some_and(|field| field.primary_key)
+                || inheritance.discriminator_column == Some(*column);
+            let writable = match event {
+                ModelEvent::BeforeInsert => {
+                    field.is_some_and(|field| !field.computed && !field.skip_insert)
+                }
+                ModelEvent::BeforeUpdate => {
+                    field.is_some_and(|field| !field.computed && !field.skip_update)
+                }
+                _ => false,
+            };
+            if protected || !writable {
+                return Err(Error::Custom(format!(
+                    "{event:?} model event cannot change mapped column {column}; only before-write hooks may change writable non-key fields"
+                )));
+            }
+        }
+    }
+    let (column_names, values) = after
+        .into_iter()
+        .next()
+        .expect("child row exists")
+        .into_iter()
+        .unzip();
+    Ok(PreparedModelEvent {
+        object: Box::new(candidate),
+        column_names,
+        values,
+        pk_values,
+    })
+}
+
 // ============================================================================
 // Session Configuration
 // ============================================================================
@@ -2875,6 +3173,8 @@ pub struct Session<C: Connection> {
     n1_tracker: Option<N1QueryTracker>,
     /// Session-level event callbacks.
     event_callbacks: SessionEventCallbacks,
+    /// Opt-in model lifecycle adapters.
+    model_events: ModelEventRegistry,
 }
 
 /// Retain the need for recovery when a retry future is dropped or unwinds.
@@ -2922,6 +3222,7 @@ impl<C: Connection> Session<C> {
             config,
             n1_tracker: None,
             event_callbacks: SessionEventCallbacks::default(),
+            model_events: ModelEventRegistry::default(),
         }
     }
 
@@ -2944,6 +3245,118 @@ impl<C: Connection> Session<C> {
     // ========================================================================
     // Session Events
     // ========================================================================
+
+    /// Enable this model's [`sqlmodel_core::ModelEvents`] hooks in this Session.
+    ///
+    /// Registration applies to already tracked and subsequently added or loaded
+    /// instances. Registering the same type again does not duplicate callbacks.
+    /// Before-insert/update and attribute-change hooks may change writable
+    /// non-key fields. Every hook must preserve primary keys and subtype identity.
+    /// After-write, delete, load and refresh hooks may initialize nonstored fields,
+    /// but cannot change mapped values that the database has not acknowledged.
+    ///
+    /// Hooks run on cloned candidates. Their isolation requires independently
+    /// cloned mutable model state: shared interior state and external effects
+    /// cannot be undone. The complete pending batch is prepared before foreign-key
+    /// ordering and cascade planning; one rejected candidate publishes no prepared
+    /// candidate from that batch. After-write callbacks run
+    /// only after identity verification, with generated keys already assigned.
+    /// Their errors leave the transaction requiring rollback. External effects
+    /// of a callback are not transactional, and after-write does not mean commit.
+    ///
+    /// Attribute snapshots retain non-finite floats as JSON null. Their payloads
+    /// preserve that null and cannot distinguish historical NaN from infinity.
+    ///
+    /// These are instance events for tracked Session writes and single-object
+    /// get/refresh/merge materialization. Direct query builders, raw/bulk SQL,
+    /// unmaterialized cascades and relationship batch loaders bypass them.
+    /// A tracked child removed only by a cascade receives instance delete events
+    /// only when its deletion was explicitly queued.
+    pub fn enable_model_events<M>(&mut self)
+    where
+        M: sqlmodel_core::ModelEvents + Clone + Send + Sync + 'static,
+    {
+        self.model_events
+            .dispatch
+            .insert(TypeId::of::<M>(), prepare_model_event::<M>);
+    }
+
+    /// Prepare a newly chosen database model without enrolling its identity.
+    /// Batch loaders can prepare every candidate before publishing any of them.
+    #[allow(clippy::result_large_err)]
+    fn prepare_loaded_model<M>(&self, model: M, event: ModelEvent) -> Result<M, Error>
+    where
+        M: Model + Send + Sync + 'static,
+    {
+        let Some(prepared) = self
+            .model_events
+            .prepare(TypeId::of::<M>(), &model, None, event)?
+        else {
+            return Ok(model);
+        };
+        prepared
+            .object
+            .downcast::<M>()
+            .map(|model| *model)
+            .map_err(|_| Error::Custom("model-event adapter changed the loaded model type".into()))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn prepare_flush_model_events(&mut self) -> Result<(), Error> {
+        if self.model_events.dispatch.is_empty() {
+            return Ok(());
+        }
+        let mut prepared = Vec::new();
+        let mut seen = HashSet::new();
+        for (event, keys) in [
+            (ModelEvent::BeforeInsert, &self.pending_new),
+            (ModelEvent::BeforeUpdate, &self.pending_dirty),
+            (ModelEvent::BeforeDelete, &self.pending_delete),
+        ] {
+            for key in keys {
+                let Some(tracked) = self.identity_map.get(key) else {
+                    continue;
+                };
+                let applicable = match event {
+                    ModelEvent::BeforeInsert => tracked.state == ObjectState::New,
+                    ModelEvent::BeforeUpdate => matches!(
+                        tracked.state,
+                        ObjectState::Persistent | ObjectState::Expired
+                    ),
+                    ModelEvent::BeforeDelete => tracked.state == ObjectState::Deleted,
+                    _ => false,
+                };
+                if !applicable
+                    || !self.model_events.dispatch.contains_key(&key.type_id)
+                    || !seen.insert(*key)
+                {
+                    continue;
+                }
+                if event == ModelEvent::BeforeUpdate {
+                    let current = tracked.serialized_values().map_err(|error| {
+                        Error::Custom(format!("cannot snapshot a model-event candidate: {error}"))
+                    })?;
+                    if tracked.original_state.as_ref() == Some(&current) {
+                        continue;
+                    }
+                }
+                if let Some(candidate) = self.model_events.prepare(
+                    key.type_id,
+                    tracked.object.as_ref(),
+                    tracked.original_state.as_deref(),
+                    event,
+                )? {
+                    prepared.push((*key, candidate));
+                }
+            }
+        }
+        for (key, candidate) in prepared {
+            if let Some(tracked) = self.identity_map.get_mut(&key) {
+                candidate.publish(tracked);
+            }
+        }
+        Ok(())
+    }
 
     /// Register a callback to run before flush.
     ///
@@ -3455,6 +3868,18 @@ impl<C: Connection> Session<C> {
             }
         }
 
+        let obj = match self.prepare_loaded_model(
+            obj,
+            if refresh {
+                ModelEvent::Refresh
+            } else {
+                ModelEvent::Load
+            },
+        ) {
+            Ok(obj) => obj,
+            Err(error) => return Outcome::Err(error),
+        };
+
         // Extract column data from the model while we have the concrete type
         let row_data = obj.to_row();
         let column_names: Vec<&'static str> = row_data.iter().map(|(name, _)| *name).collect();
@@ -3921,6 +4346,45 @@ impl<C: Connection> Session<C> {
                 .entry(*key)
                 .or_insert_with(|| snapshot.clone());
         }
+    }
+
+    /// An earlier cascade may erase a separately queued DELETE before the
+    /// explicit delete loop reaches it. Acknowledge only those queued instances,
+    /// after their removal is verified and before their identities are retired.
+    /// Stage the complete callback group so an error keeps every identity queued
+    /// for the caller's already-required rollback.
+    #[allow(clippy::result_large_err)]
+    fn acknowledge_cascaded_model_events(
+        &mut self,
+        keys: impl IntoIterator<Item = ObjectKey>,
+    ) -> Result<(), Error> {
+        let mut prepared = Vec::new();
+        let mut seen = HashSet::new();
+        for key in keys {
+            if !self.pending_delete.contains(&key) || !seen.insert(key) {
+                continue;
+            }
+            let Some(tracked) = self.identity_map.get(&key) else {
+                continue;
+            };
+            if tracked.state != ObjectState::Deleted {
+                continue;
+            }
+            if let Some(candidate) = self.model_events.prepare(
+                key.type_id,
+                tracked.object.as_ref(),
+                tracked.original_state.as_deref(),
+                ModelEvent::AfterDelete,
+            )? {
+                prepared.push((key, candidate));
+            }
+        }
+        for (key, candidate) in prepared {
+            if let Some(tracked) = self.identity_map.get_mut(&key) {
+                candidate.publish(tracked);
+            }
+        }
+        Ok(())
     }
 
     /// Hide an acknowledged deletion without throwing away the row's identity
@@ -4527,13 +4991,20 @@ impl<C: Connection> Session<C> {
     /// Only acknowledged physical deletes publish the prevalidated cache
     /// changes. Pending replacement INSERTs stay queued and rollback retains
     /// the original tracked objects through the ordinary deletion journal.
-    fn detach_joined_cascade(&mut self, _cascade: &JoinedCascadeDelete, keys: &JoinedCascadeKeys) {
+    #[allow(clippy::result_large_err)]
+    fn detach_joined_cascade(
+        &mut self,
+        _cascade: &JoinedCascadeDelete,
+        keys: &JoinedCascadeKeys,
+    ) -> Result<(), Error> {
+        self.acknowledge_cascaded_model_events(keys.tracked.iter().copied())?;
         for key in &keys.tracked {
             self.forget_deleted_object(key);
         }
         self.pending_dirty.retain(|key| !keys.tracked.contains(key));
         self.pending_delete
             .retain(|key| !keys.tracked.contains(key));
+        Ok(())
     }
 
     /// Passive relationships may use SET NULL or triggers instead of deleting
@@ -4618,6 +5089,9 @@ impl<C: Connection> Session<C> {
                 Outcome::Panicked(payload) => return Outcome::Panicked(payload),
             }
         }
+        if let Err(error) = self.acknowledge_cascaded_model_events(absent.iter().copied()) {
+            return Outcome::Err(error);
+        }
         for key in &absent {
             self.forget_deleted_object(key);
         }
@@ -4695,9 +5169,6 @@ impl<C: Connection> Session<C> {
         // actual cascade removes it. A pending UPDATE/DELETE must follow that
         // acknowledged outcome, including when native FK aliases differ.
         removed.retain(|key| !queued.contains(key));
-        for key in &removed {
-            self.forget_deleted_object(key);
-        }
         // Native FK equality can remove differently spelled/coerced rows that
         // did not match the Rust tuples above. Keep pending baselines, but make
         // every possibly affected stored view recheck its actual identity on
@@ -4712,6 +5183,7 @@ impl<C: Connection> Session<C> {
         });
         for (key, child) in &mut self.identity_map {
             if child.table_name != table
+                || removed.contains(key)
                 || !matches!(
                     child.state,
                     ObjectState::Persistent | ObjectState::Expired | ObjectState::Deleted
@@ -4743,10 +5215,6 @@ impl<C: Connection> Session<C> {
                 child.expired_attributes = None;
             }
         }
-        self.pending_new.retain(|key| !removed.contains(key));
-        self.pending_dirty.retain(|key| !removed.contains(key));
-        self.pending_delete.retain(|key| !removed.contains(key));
-
         let mut seen = HashSet::new();
         let candidates: Vec<_> = self
             .pending_dirty
@@ -4816,13 +5284,19 @@ impl<C: Connection> Session<C> {
                 missing.push(key);
             }
         }
-        // Keep every pending identity until all readbacks succeed. The caller's
-        // flush recovery flag remains armed across these awaits and deletions.
-        for key in &missing {
+        // Keep clean siblings as well as pending identities until every
+        // readback and callback succeeds. A rejected acknowledgement must not
+        // retire an earlier cache prefix. The flush recovery flag stays armed.
+        if let Err(error) = self.acknowledge_cascaded_model_events(missing.iter().copied()) {
+            return Outcome::Err(error);
+        }
+        removed.extend(missing);
+        for key in &removed {
             self.forget_deleted_object(key);
         }
-        self.pending_dirty.retain(|key| !missing.contains(key));
-        self.pending_delete.retain(|key| !missing.contains(key));
+        self.pending_new.retain(|key| !removed.contains(key));
+        self.pending_dirty.retain(|key| !removed.contains(key));
+        self.pending_delete.retain(|key| !removed.contains(key));
         Outcome::Ok(())
     }
 
@@ -6004,6 +6478,12 @@ impl<C: Connection> Session<C> {
                         failure => return failure,
                     }
                 }
+                if let Err(error) =
+                    self.model_events
+                        .fire(key.type_id, tracked, ModelEvent::AfterInsert)
+                {
+                    return Outcome::Err(error);
+                }
                 tracked.state = ObjectState::Persistent;
                 tracked.original_state = tracked.serialized_values().ok();
             }
@@ -6182,6 +6662,12 @@ impl<C: Connection> Session<C> {
                 match verified {
                     Outcome::Ok(()) => {}
                     failure => return failure,
+                }
+                if let Err(error) =
+                    self.model_events
+                        .fire(key.type_id, tracked, ModelEvent::AfterUpdate)
+                {
+                    return Outcome::Err(error);
                 }
                 let previous = tracked.original_state.replace(current_state);
                 if self.in_transaction
@@ -6393,6 +6879,13 @@ impl<C: Connection> Session<C> {
         match self.refresh_rollback_dependency_snapshots(cx).await {
             Outcome::Ok(()) => {}
             failure => return failure,
+        }
+
+        // Instance hooks may change concrete foreign-key tuples. Prepare the
+        // entire batch before either dependency ordering or cascade planning,
+        // and publish no candidate if any callback rejects the batch.
+        if let Err(error) = self.prepare_flush_model_events() {
+            return Outcome::Err(error);
         }
 
         // Plan both write groups before a cascading DELETE can detach rows.
@@ -6983,14 +7476,18 @@ impl<C: Connection> Session<C> {
                     .push((cascade, keys));
             } else {
                 match self.execute_joined_cascade(cx, &cascade, &keys).await {
-                    Outcome::Ok(()) => self.detach_joined_cascade(&cascade, &keys),
+                    Outcome::Ok(()) => {
+                        if let Err(error) = self.detach_joined_cascade(&cascade, &keys) {
+                            return Outcome::Err(error);
+                        }
+                    }
                     failure => return failure,
                 }
             }
         }
 
         for key in &deletes {
-            if let Some(tracked) = self.identity_map.get(key) {
+            if let Some(tracked) = self.identity_map.get_mut(key) {
                 // Skip if object was un-deleted (state changed from Deleted)
                 if tracked.state != ObjectState::Deleted {
                     continue;
@@ -7046,9 +7543,27 @@ impl<C: Connection> Session<C> {
 
                 // For joined children, both rows must be gone before a tracked
                 // identity or its passive dependents can be detached.
+                if let Err(error) =
+                    self.model_events
+                        .fire(key.type_id, tracked, ModelEvent::AfterDelete)
+                {
+                    return Outcome::Err(error);
+                }
                 let mut removed = base_aliases.remove(key).unwrap_or_default();
                 removed.push(*key);
                 for deleted in removed {
+                    // A separately queued base alias had its before-delete
+                    // callback during preflight. Its physical row was removed
+                    // by this joined delete, so acknowledge that instance too.
+                    if deleted != *key
+                        && self.pending_delete.contains(&deleted)
+                        && let Some(alias) = self.identity_map.get_mut(&deleted)
+                        && let Err(error) =
+                            self.model_events
+                                .fire(deleted.type_id, alias, ModelEvent::AfterDelete)
+                    {
+                        return Outcome::Err(error);
+                    }
                     self.pending_delete.retain(|pending| pending != &deleted);
                     self.pending_dirty.retain(|pending| pending != &deleted);
                     self.forget_deleted_object(&deleted);
@@ -10164,6 +10679,514 @@ mod tests {
         match outcome {
             Outcome::Ok(v) => v,
             other => std::panic::panic_any(format!("unexpected outcome: {other:?}")),
+        }
+    }
+
+    /// Deliberately gives Rust fields, SQL columns and serde fields different
+    /// names. Lifecycle changes must follow the complete SQL row snapshot.
+    #[derive(Debug, Clone, Serialize)]
+    struct EventProbe {
+        id: i64,
+        #[serde(rename = "serialized_label")]
+        label: String,
+        #[serde(skip)]
+        parent_label: String,
+        immutable: String,
+        measurement: f64,
+        #[serde(skip)]
+        mode: u8,
+        #[serde(skip)]
+        calls: Vec<&'static str>,
+        #[serde(skip)]
+        observed: Vec<sqlmodel_core::AttributeChange>,
+    }
+
+    impl EventProbe {
+        fn new(id: i64, mode: u8) -> Self {
+            Self {
+                id,
+                label: "child".into(),
+                parent_label: "parent".into(),
+                immutable: "stable".into(),
+                measurement: f64::NAN,
+                mode,
+                calls: Vec::new(),
+                observed: Vec::new(),
+            }
+        }
+
+        fn parent_fields() -> &'static [sqlmodel_core::FieldInfo] {
+            static FIELDS: &[sqlmodel_core::FieldInfo] = &[
+                sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
+                    .primary_key(true),
+                sqlmodel_core::FieldInfo::new(
+                    "parent_label",
+                    "parent_name",
+                    sqlmodel_core::SqlType::Text,
+                ),
+            ];
+            FIELDS
+        }
+    }
+
+    impl Model for EventProbe {
+        const TABLE_NAME: &'static str = "event_probe_children";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        const INHERITANCE: sqlmodel_core::InheritanceInfo = sqlmodel_core::InheritanceInfo {
+            strategy: sqlmodel_core::InheritanceStrategy::Joined,
+            parent: Some("event_probe_parents"),
+            parent_fields_fn: Some(Self::parent_fields),
+            discriminator_column: None,
+            discriminator_value: None,
+        };
+
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            static FIELDS: &[sqlmodel_core::FieldInfo] = &[
+                sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
+                    .primary_key(true),
+                sqlmodel_core::FieldInfo::new(
+                    "label",
+                    "display_name",
+                    sqlmodel_core::SqlType::Text,
+                ),
+                sqlmodel_core::FieldInfo::new(
+                    "immutable",
+                    "immutable",
+                    sqlmodel_core::SqlType::Text,
+                )
+                .skip_update(true),
+                sqlmodel_core::FieldInfo::new(
+                    "measurement",
+                    "measurement",
+                    sqlmodel_core::SqlType::Double,
+                ),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> ModelRow {
+            vec![
+                ("id", self.id.into()),
+                ("display_name", self.label.clone().into()),
+                ("immutable", self.immutable.clone().into()),
+                ("measurement", self.measurement.into()),
+            ]
+        }
+
+        fn joined_parent_row(&self) -> Option<ModelRow> {
+            Some(vec![
+                ("id", self.id.into()),
+                ("parent_name", self.parent_label.clone().into()),
+            ])
+        }
+
+        fn from_row(_row: &Row) -> Result<Self, Error> {
+            Err(Error::Custom(
+                "EventProbe exercises only in-memory callback preparation".into(),
+            ))
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![self.id.into()]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    impl sqlmodel_core::ModelEvents for EventProbe {
+        fn before_insert(&mut self) -> Result<(), Error> {
+            self.calls.push("before_insert");
+            self.label.push_str(" inserted");
+            self.parent_label.push_str(" inserted");
+            match self.mode {
+                1 => Err(Error::Custom("rejected insert candidate".into())),
+                2 => {
+                    self.id += 1;
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn on_attribute_change(
+            &mut self,
+            changes: &[sqlmodel_core::AttributeChange],
+        ) -> Result<(), Error> {
+            self.calls.push("attribute_change");
+            self.observed = changes.to_vec();
+            Ok(())
+        }
+
+        fn before_update(&mut self) -> Result<(), Error> {
+            self.calls.push("before_update");
+            self.label.push_str(" updated");
+            self.parent_label.push_str(" updated");
+            if self.mode == 4 {
+                self.immutable.push_str(" forbidden");
+            }
+            Ok(())
+        }
+
+        fn after_insert(&mut self) -> Result<(), Error> {
+            self.calls.push("after_insert");
+            if self.mode == 3 {
+                self.label.push_str(" forbidden");
+            }
+            Ok(())
+        }
+
+        fn after_delete(&mut self) -> Result<(), Error> {
+            self.calls.push("after_delete");
+            if self.mode == 6 {
+                return Err(Error::Custom("rejected delete acknowledgement".into()));
+            }
+            Ok(())
+        }
+
+        fn on_load(&mut self) -> Result<(), Error> {
+            self.calls.push("load");
+            if self.mode == 5 {
+                self.parent_label.push_str(" forbidden");
+            }
+            Ok(())
+        }
+
+        fn on_refresh(&mut self) -> Result<(), Error> {
+            self.calls.push("refresh");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn model_event_preflight_is_opt_in_and_publishes_the_whole_batch_atomically() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(state));
+        let first = session.add(&EventProbe::new(1, 0));
+        let second = session.add(&EventProbe::new(2, 1));
+        session.prepare_flush_model_events().unwrap();
+        assert_eq!(
+            session.tracked::<EventProbe>(&first).unwrap().label,
+            "child"
+        );
+        session.enable_model_events::<EventProbe>();
+        session.enable_model_events::<EventProbe>();
+
+        assert!(session.prepare_flush_model_events().is_err());
+        for key in [first, second] {
+            let original = session.tracked::<EventProbe>(&key).unwrap();
+            assert_eq!(original.label, "child");
+            assert_eq!(original.parent_label, "parent");
+            assert!(original.calls.is_empty());
+            assert_eq!(session.identity_map[&key].values[1], "child".into());
+        }
+
+        session.add(&EventProbe::new(2, 0));
+        session.prepare_flush_model_events().unwrap();
+        for key in [first, second] {
+            let prepared = session.tracked::<EventProbe>(&key).unwrap();
+            assert_eq!(prepared.label, "child inserted");
+            assert_eq!(prepared.parent_label, "parent inserted");
+            assert_eq!(prepared.calls, ["before_insert"]);
+            assert_eq!(
+                session.identity_map[&key].values[1],
+                "child inserted".into()
+            );
+        }
+    }
+
+    #[test]
+    fn model_event_attributes_use_mapped_names_and_include_joined_parent_rows() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(state));
+        session.enable_model_events::<EventProbe>();
+        let mut model = EventProbe::new(1, 0);
+        let key = session.add(&model);
+        let tracked = session.identity_map.get_mut(&key).unwrap();
+        tracked.original_state = Some(tracked.serialized_values().unwrap());
+        tracked.state = ObjectState::Persistent;
+        session.pending_new.clear();
+        model.label = "edited child".into();
+        model.parent_label = "edited parent".into();
+        session.mark_dirty(&model);
+        session.prepare_flush_model_events().unwrap();
+
+        let prepared = session.tracked::<EventProbe>(&key).unwrap();
+        assert_eq!(prepared.calls, ["attribute_change", "before_update"]);
+        assert_eq!(prepared.label, "edited child updated");
+        assert_eq!(prepared.parent_label, "edited parent updated");
+        assert_eq!(prepared.observed.len(), 2);
+        for (change, name, old, new) in [
+            (&prepared.observed[0], "label", "child", "edited child"),
+            (
+                &prepared.observed[1],
+                "parent_label",
+                "parent",
+                "edited parent",
+            ),
+        ] {
+            assert_eq!(change.field_name, name);
+            assert_eq!(change.old_value, serde_json::json!(old));
+            assert_eq!(change.new_value, serde_json::json!(new));
+        }
+
+        // An absent baseline never fabricates old values; an unreadable one
+        // rejects preparation without changing even transient callback state.
+        let missing = prepare_model_event::<EventProbe>(&model, None, ModelEvent::BeforeUpdate)
+            .unwrap()
+            .object
+            .downcast::<EventProbe>()
+            .unwrap();
+        assert_eq!(missing.calls, ["before_update"]);
+        assert!(missing.observed.is_empty());
+        assert!(
+            prepare_model_event::<EventProbe>(&model, Some(b"invalid"), ModelEvent::BeforeUpdate)
+                .is_err()
+        );
+        assert!(model.calls.is_empty());
+    }
+
+    #[test]
+    fn model_events_reject_identity_and_nonpersistable_changes_atomically() {
+        for (mode, event, expected) in [
+            (2, ModelEvent::BeforeInsert, "primary key"),
+            (3, ModelEvent::AfterInsert, "display_name"),
+            (4, ModelEvent::BeforeUpdate, "immutable"),
+            (5, ModelEvent::Load, "parent_name"),
+        ] {
+            let original = EventProbe::new(7, mode);
+            let error = match prepare_model_event::<EventProbe>(&original, None, event) {
+                Ok(_) => panic!("{event:?} accepted a forbidden mutation"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(original.id, 7);
+            assert_eq!(original.label, "child");
+            assert_eq!(original.parent_label, "parent");
+            assert_eq!(original.immutable, "stable");
+            assert!(original.calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn load_and_refresh_model_events_prepare_without_publishing_identity() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(state));
+        let unregistered = session
+            .prepare_loaded_model(EventProbe::new(1, 0), ModelEvent::Load)
+            .unwrap();
+        assert!(unregistered.calls.is_empty());
+        session.enable_model_events::<EventProbe>();
+        let loaded = session
+            .prepare_loaded_model(unregistered, ModelEvent::Load)
+            .unwrap();
+        let refreshed = session
+            .prepare_loaded_model(loaded, ModelEvent::Refresh)
+            .unwrap();
+        assert_eq!(refreshed.calls, ["load", "refresh"]);
+        assert_eq!(refreshed.label, "child");
+        assert_eq!(refreshed.parent_label, "parent");
+        assert!(
+            session
+                .prepare_loaded_model(EventProbe::new(2, 5), ModelEvent::Load)
+                .is_err()
+        );
+        assert!(session.identity_map.is_empty());
+    }
+
+    #[test]
+    fn model_event_snapshots_preserve_nonfinite_unknowns_without_rejecting_edits() {
+        let model = EventProbe::new(1, 0);
+        let values: Vec<Value> = model
+            .to_row()
+            .into_iter()
+            .chain(model.joined_parent_row().unwrap())
+            .map(|(_, value)| value)
+            .collect();
+        let snapshot = serde_json::to_vec(&values).unwrap();
+        assert!(
+            model_event_attribute_changes(&model, Some(&snapshot))
+                .unwrap()
+                .is_empty()
+        );
+        let mut changed = model.clone();
+        changed.measurement = 12.5;
+        let changes = model_event_attribute_changes(&changed, Some(&snapshot)).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field_name, "measurement");
+        assert_eq!(changes[0].old_value, serde_json::Value::Null);
+        assert_eq!(changes[0].new_value, serde_json::json!(12.5));
+
+        // Arrays use the same lossy representation recursively. A malformed
+        // numeric tag remains an error instead of becoming an invented null.
+        let raw = serde_json::to_value(Value::Array(vec![
+            Value::Float(f32::INFINITY),
+            Value::Array(vec![Value::Double(f64::NAN), Value::Int(4)]),
+        ]))
+        .unwrap();
+        assert_eq!(
+            model_event_snapshot_json(raw).unwrap(),
+            serde_json::json!([null, [null, 4]])
+        );
+        assert!(model_event_snapshot_json(serde_json::json!({"Double": "invalid"})).is_err());
+    }
+
+    #[test]
+    fn model_events_capture_identity_and_mapped_values_before_shared_callbacks() {
+        #[derive(Debug, Clone)]
+        struct SharedProbe(Arc<Mutex<(i64, String)>>);
+
+        impl Model for SharedProbe {
+            const TABLE_NAME: &'static str = "shared_event_probes";
+            const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+            fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+                static FIELDS: &[sqlmodel_core::FieldInfo] = &[
+                    sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
+                        .primary_key(true),
+                    sqlmodel_core::FieldInfo::new("name", "name", sqlmodel_core::SqlType::Text),
+                ];
+                FIELDS
+            }
+
+            fn to_row(&self) -> ModelRow {
+                let row = self.0.lock().unwrap();
+                vec![("id", row.0.into()), ("name", row.1.clone().into())]
+            }
+
+            fn from_row(row: &Row) -> Result<Self, Error> {
+                Ok(Self(Arc::new(Mutex::new((
+                    row.get_named("id")?,
+                    row.get_named("name")?,
+                )))))
+            }
+
+            fn primary_key_value(&self) -> Vec<Value> {
+                vec![self.0.lock().unwrap().0.into()]
+            }
+
+            fn is_new(&self) -> bool {
+                false
+            }
+        }
+
+        impl sqlmodel_core::ModelEvents for SharedProbe {
+            fn before_insert(&mut self) -> Result<(), Error> {
+                self.0.lock().unwrap().0 += 1;
+                Ok(())
+            }
+
+            fn after_insert(&mut self) -> Result<(), Error> {
+                self.0.lock().unwrap().1.push_str(" changed");
+                Ok(())
+            }
+        }
+
+        for (event, expected) in [
+            (ModelEvent::BeforeInsert, "primary key"),
+            (ModelEvent::AfterInsert, "mapped column name"),
+        ] {
+            let model = SharedProbe(Arc::new(Mutex::new((1, "original".into()))));
+            let error = match prepare_model_event::<SharedProbe>(&model, None, event) {
+                Ok(_) => panic!("{event:?} accepted a shared mapped mutation"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+            // We reject the candidate, but Clone shared this mutable state;
+            // its external side effect cannot be reversed by Session staging.
+            let row = model.0.lock().unwrap();
+            if event == ModelEvent::BeforeInsert {
+                assert_eq!(row.0, 2);
+            } else {
+                assert_eq!(row.1, "original changed");
+            }
+        }
+    }
+
+    #[test]
+    fn cascaded_delete_events_acknowledge_only_queued_instances_before_retirement() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(state));
+        session.enable_model_events::<EventProbe>();
+        let first = session.add(&EventProbe::new(1, 0));
+        let second = session.add(&EventProbe::new(2, 6));
+        let unqueued = session.add(&EventProbe::new(3, 0));
+        for key in [first, second, unqueued] {
+            let tracked = session.identity_map.get_mut(&key).unwrap();
+            tracked.original_state = Some(tracked.serialized_values().unwrap());
+            tracked.state = ObjectState::Persistent;
+        }
+        session.pending_new.clear();
+        session.delete_tracked(&first);
+        session.delete_tracked(&second);
+        // Exercise only synchronous acknowledgement staging. Actual cascade
+        // writers enter this phase with their transaction recovery marker armed.
+        session.in_transaction = true;
+        session.rollback_required = true;
+        assert!(
+            session
+                .acknowledge_cascaded_model_events([first, unqueued, second, first])
+                .is_err()
+        );
+        assert!(session.rollback_required);
+        assert_eq!(session.pending_delete, [first, second]);
+        for key in [first, second, unqueued] {
+            assert!(
+                session.identity_map[&key]
+                    .object
+                    .downcast_ref::<EventProbe>()
+                    .unwrap()
+                    .calls
+                    .is_empty()
+            );
+        }
+        session
+            .identity_map
+            .get_mut(&second)
+            .unwrap()
+            .object
+            .downcast_mut::<EventProbe>()
+            .unwrap()
+            .mode = 0;
+        session
+            .acknowledge_cascaded_model_events([first, unqueued, second, first])
+            .unwrap();
+        for key in [first, second] {
+            assert_eq!(
+                session.identity_map[&key]
+                    .object
+                    .downcast_ref::<EventProbe>()
+                    .unwrap()
+                    .calls,
+                ["after_delete"]
+            );
+            session.forget_deleted_object(&key);
+        }
+        // The later explicit loop finds no retired identity to acknowledge
+        // again. The deletion journal still owns the rollback state.
+        session
+            .acknowledge_cascaded_model_events([first, second])
+            .unwrap();
+        assert!(session.rollback_required);
+        assert_eq!(session.deleted_in_transaction.len(), 2);
+        assert!(
+            session.identity_map[&unqueued]
+                .object
+                .downcast_ref::<EventProbe>()
+                .unwrap()
+                .calls
+                .is_empty()
+        );
+        for key in [first, second] {
+            assert_eq!(
+                session.deleted_in_transaction[&key]
+                    .object
+                    .downcast_ref::<EventProbe>()
+                    .unwrap()
+                    .calls,
+                ["after_delete"]
+            );
         }
     }
 

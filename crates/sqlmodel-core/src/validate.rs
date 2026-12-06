@@ -1109,8 +1109,15 @@ impl<T: serde::Serialize> ModelDump for T {
     }
 }
 
-/// Convert a Value to serde_json::Value.
-fn value_to_json(value: Value) -> serde_json::Value {
+/// Convert a SQL value to the JSON representation used by model validation and
+/// instance attribute-change notifications.
+///
+/// Numbers, text, booleans, JSON, and arrays retain their natural JSON shape.
+/// Decimal values remain strings, bytes use hexadecimal, and UUIDs use their
+/// hyphenated spelling. Temporal values retain their numeric SQLModel units.
+/// `NULL`, `DEFAULT`, and non-finite floating-point values become JSON null.
+#[must_use]
+pub fn value_to_json(value: Value) -> serde_json::Value {
     match value {
         Value::Null => serde_json::Value::Null,
         Value::Bool(b) => serde_json::Value::Bool(b),

@@ -92,6 +92,77 @@ When models are added to a session or loaded via `session.get`, they are tracked
 | `session.refresh(cx, &mut model)` | Re-reads current column values from the database into the model. |
 | `session.merge(cx, model)` | Incorporates the state of a detached model into the session. |
 
+### Instance lifecycle hooks
+
+Implement `ModelEvents` and register the model type on each Session that should
+run its hooks. Registration applies to already tracked objects as well as future
+ones; repeated registration does not add duplicate listeners.
+
+```rust,ignore
+use serde::{Deserialize, Serialize};
+use sqlmodel::prelude::*;
+
+#[derive(Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "eventful_accounts")]
+struct EventfulAccount {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    email: String,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    local_notice: String,
+}
+
+impl ModelEvents for EventfulAccount {
+    fn before_insert(&mut self) -> sqlmodel::Result<()> {
+        self.email = self.email.trim().to_owned();
+        if self.email.is_empty() {
+            return Err(Error::Custom("email cannot be empty".into()));
+        }
+        Ok(())
+    }
+
+    fn after_insert(&mut self) -> sqlmodel::Result<()> {
+        self.local_notice = format!("inserted with id {:?}", self.id);
+        Ok(())
+    }
+}
+
+let mut session = Session::new(connection);
+session.enable_model_events::<EventfulAccount>();
+```
+
+Before-insert, attribute-change, and before-update hooks can change writable
+stored non-key fields. The Session stages the complete pending batch before
+planning foreign-key dependencies, so a hook's new values drive the actual SQL.
+`on_attribute_change` receives Rust field names and old/new SQL values as JSON;
+database column mappings and serde aliases do not hide changes. An unchanged
+object does not receive update hooks merely because it was marked dirty.
+
+Hooks preserve primary keys and subtype identity. Assign application-generated
+keys before adding an object. After-write, delete, load, and refresh hooks may
+initialize nonstored fields such as `local_notice`; changing a stored row there
+is rejected because those values would not be represented by the completed SQL.
+Before-write hooks also cannot change fields skipped for that write operation.
+
+After-insert receives the checked generated key. After-update and after-delete
+run after the required physical writes, once per logical tracked instance.
+Fresh `get` materialization calls `on_load`; explicit `refresh` calls
+`on_refresh`. Identity-map cache hits and preserved pending edits do not call
+load hooks.
+
+A failed before hook publishes no prepared candidates. Models must independently
+clone mutable state changed by hooks; shared interior state and external side
+effects cannot be rolled back. An error after SQL keeps the Session
+rollback-required; call `rollback` before retrying or committing. After-write
+hooks do not mean that the transaction committed. Use the existing Session
+`on_after_commit` callback when confirmed durability is required.
+
+Registration is opt-in. Direct query-builder statements, raw or bulk SQL, and
+cascade deletes without an explicitly queued instance delete bypass the hooks.
+This includes a tracked child removed only by its parent's cascade; queue that
+child's deletion explicitly when its instance delete callbacks must run.
+
 ### Transaction acknowledgements and lifecycle events
 
 PostgreSQL can respond to `COMMIT` with a `ROLLBACK` acknowledgement when a

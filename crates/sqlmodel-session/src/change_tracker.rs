@@ -273,6 +273,8 @@ impl ChangeTracker {
     /// Get detailed attribute changes between snapshot and current state.
     ///
     /// Returns `AttributeChange` structs with field name, old value, and new value.
+    /// Typed snapshots use mapped SQL values, including fields omitted or renamed
+    /// by serde. Raw snapshots retain their serialized-field comparison.
     pub fn attribute_changes<T: Model + Serialize + 'static>(
         &self,
         key: &ObjectKey,
@@ -284,6 +286,34 @@ impl ChangeTracker {
         let Some(snapshot) = self.snapshots.get(key) else {
             return Vec::new();
         };
+
+        if let Some(original_row) = &snapshot.row {
+            let current_row = obj.to_row();
+            let original: HashMap<_, _> = original_row
+                .iter()
+                .map(|(name, value)| (*name, value))
+                .collect();
+            let current: HashMap<_, _> = current_row
+                .iter()
+                .map(|(name, value)| (*name, value))
+                .collect();
+            return T::fields()
+                .iter()
+                .filter_map(|field| {
+                    let before = original.get(field.column_name).copied();
+                    let after = current.get(field.column_name).copied();
+                    (before != after).then(|| sqlmodel_core::AttributeChange {
+                        field_name: field.name,
+                        old_value: before
+                            .cloned()
+                            .map_or(serde_json::Value::Null, sqlmodel_core::value_to_json),
+                        new_value: after
+                            .cloned()
+                            .map_or(serde_json::Value::Null, sqlmodel_core::value_to_json),
+                    })
+                })
+                .collect();
+        }
 
         let original: serde_json::Value = match serde_json::from_slice(&snapshot.data) {
             Ok(v) => v,
@@ -721,6 +751,79 @@ mod tests {
         // No snapshot → empty changes (not all fields)
         let changes = tracker.attribute_changes(&key, &hero);
         assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn attribute_changes_use_mapped_rows_despite_serde_names_and_omissions() {
+        #[derive(Debug, Clone, Serialize)]
+        struct MappedRecord {
+            id: i64,
+            #[serde(rename = "wire_label")]
+            label: String,
+            #[serde(skip)]
+            hidden: i64,
+        }
+
+        impl Model for MappedRecord {
+            const TABLE_NAME: &'static str = "mapped_events";
+            const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+            fn fields() -> &'static [FieldInfo] {
+                static FIELDS: &[FieldInfo] = &[
+                    FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("label", "stored_label", sqlmodel_core::SqlType::Text),
+                    FieldInfo::new("hidden", "stored_hidden", sqlmodel_core::SqlType::BigInt),
+                ];
+                FIELDS
+            }
+
+            fn primary_key_value(&self) -> Vec<Value> {
+                vec![Value::BigInt(self.id)]
+            }
+
+            fn from_row(row: &Row) -> Result<Self> {
+                Ok(Self {
+                    id: row.get_named("id")?,
+                    label: row.get_named("stored_label")?,
+                    hidden: row.get_named("stored_hidden")?,
+                })
+            }
+
+            fn to_row(&self) -> Vec<(&'static str, Value)> {
+                vec![
+                    ("id", Value::BigInt(self.id)),
+                    ("stored_label", Value::Text(self.label.clone())),
+                    ("stored_hidden", Value::BigInt(self.hidden)),
+                ]
+            }
+
+            fn is_new(&self) -> bool {
+                false
+            }
+        }
+
+        let before = MappedRecord {
+            id: 7,
+            label: "before".into(),
+            hidden: 11,
+        };
+        let key = ObjectKey::from_model(&before);
+        let mut tracker = ChangeTracker::new();
+        tracker.snapshot(key, &before).unwrap();
+        assert!(tracker.attribute_changes(&key, &before).is_empty());
+        let after = MappedRecord {
+            label: "after".into(),
+            hidden: 12,
+            ..before
+        };
+        let changes = tracker.attribute_changes(&key, &after);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].field_name, "label");
+        assert_eq!(changes[0].old_value, serde_json::json!("before"));
+        assert_eq!(changes[0].new_value, serde_json::json!("after"));
+        assert_eq!(changes[1].field_name, "hidden");
+        assert_eq!(changes[1].old_value, serde_json::json!(11));
+        assert_eq!(changes[1].new_value, serde_json::json!(12));
     }
 
     #[test]

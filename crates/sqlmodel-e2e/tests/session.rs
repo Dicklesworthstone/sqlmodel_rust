@@ -191,6 +191,609 @@ impl GeneratedRecord {
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_model_events")]
+struct LifecycleRecord {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(column = "stored_label")]
+    #[serde(rename = "wire_label")]
+    label: String,
+    revision: i64,
+    behavior: i64,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    events: Vec<String>,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    changes: Vec<(String, serde_json::Value, serde_json::Value)>,
+}
+
+impl LifecycleRecord {
+    fn new(label: &str, behavior: i64) -> Self {
+        Self {
+            id: None,
+            label: label.into(),
+            revision: 0,
+            behavior,
+            events: Vec::new(),
+            changes: Vec::new(),
+        }
+    }
+
+    fn veto(phase: &str) -> sqlmodel_core::Result<()> {
+        Err(sqlmodel_core::Error::Custom(format!(
+            "lifecycle veto: {phase}"
+        )))
+    }
+}
+
+impl sqlmodel::ModelEvents for LifecycleRecord {
+    fn before_insert(&mut self) -> sqlmodel_core::Result<()> {
+        self.events.push("before_insert".into());
+        self.label = self.label.trim().to_ascii_uppercase();
+        self.revision = 1;
+        match self.behavior {
+            1 => Self::veto("before_insert"),
+            2 => {
+                self.id = Some(987_654);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn after_insert(&mut self) -> sqlmodel_core::Result<()> {
+        let id = self.id.ok_or_else(|| {
+            sqlmodel_core::Error::Custom("after_insert ran without a generated key".into())
+        })?;
+        self.events.push(format!("after_insert:{id}"));
+        match self.behavior {
+            3 => Self::veto("after_insert"),
+            4 => {
+                self.label = "illegal post-insert edit".into();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn on_attribute_change(
+        &mut self,
+        changes: &[sqlmodel::AttributeChange],
+    ) -> sqlmodel_core::Result<()> {
+        self.events.push("attributes".into());
+        self.changes = changes
+            .iter()
+            .map(|change| {
+                (
+                    change.field_name.to_owned(),
+                    change.old_value.clone(),
+                    change.new_value.clone(),
+                )
+            })
+            .collect();
+        if self.behavior == 11 {
+            return Self::veto("attributes");
+        }
+        Ok(())
+    }
+
+    fn before_update(&mut self) -> sqlmodel_core::Result<()> {
+        self.events.push("before_update".into());
+        self.label.push_str("|updated");
+        self.revision += 1;
+        if self.behavior == 7 {
+            self.id = self.id.map(|id| id + 987_654);
+        }
+        Ok(())
+    }
+
+    fn after_update(&mut self) -> sqlmodel_core::Result<()> {
+        self.events.push("after_update".into());
+        match self.behavior {
+            12 => Self::veto("after_update"),
+            13 => {
+                self.label = "illegal post-update edit".into();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn before_delete(&mut self) -> sqlmodel_core::Result<()> {
+        self.events.push("before_delete".into());
+        if self.behavior == 5 {
+            return Self::veto("before_delete");
+        }
+        Ok(())
+    }
+
+    fn after_delete(&mut self) -> sqlmodel_core::Result<()> {
+        self.events.push("after_delete".into());
+        if self.behavior == 6 {
+            return Self::veto("after_delete");
+        }
+        Ok(())
+    }
+
+    fn on_load(&mut self) -> sqlmodel_core::Result<()> {
+        self.events.push("load".into());
+        if self.behavior == 8 {
+            self.label = "illegal load edit".into();
+        }
+        Ok(())
+    }
+
+    fn on_refresh(&mut self) -> sqlmodel_core::Result<()> {
+        self.events.push("refresh".into());
+        match self.behavior {
+            9 => Self::veto("refresh"),
+            10 => {
+                self.label = "illegal refresh edit".into();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_event_parents")]
+struct LifecycleParent {
+    #[sqlmodel(primary_key)]
+    id: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_event_children")]
+struct LifecycleChild {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "e2e_session_event_parents.id")]
+    parent_id: i64,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    target_parent: i64,
+}
+
+impl sqlmodel::ModelEvents for LifecycleChild {
+    fn before_insert(&mut self) -> sqlmodel_core::Result<()> {
+        self.parent_id = self.target_parent;
+        Ok(())
+    }
+}
+
+async fn lifecycle_rows<C: Connection>(cx: &Cx, conn: &C) -> Vec<(i64, String, i64, i64)> {
+    let dialect = conn.dialect();
+    let columns = ["id", "stored_label", "revision", "behavior"]
+        .map(|name| dialect.quote_identifier(name))
+        .join(", ");
+    let rows = expect_outcome(
+        conn.query(
+            cx,
+            &format!(
+                "SELECT {columns} FROM {} ORDER BY {}",
+                dialect.quote_table(LifecycleRecord::TABLE_NAME),
+                dialect.quote_identifier("id")
+            ),
+            &[],
+        )
+        .await,
+        "read lifecycle rows",
+    );
+    rows.iter()
+        .map(|row| {
+            (
+                row.get_as::<i64>(0).unwrap(),
+                row.get_as::<String>(1).unwrap(),
+                row.get_as::<i64>(2).unwrap(),
+                row.get_as::<i64>(3).unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn lifecycle_stored_behavior<C: Connection>(cx: &Cx, conn: &C, id: i64, behavior: i64) {
+    let dialect = conn.dialect();
+    expect_outcome(
+        conn.execute(
+            cx,
+            &format!(
+                "UPDATE {} SET {} = {} WHERE {} = {}",
+                dialect.quote_table(LifecycleRecord::TABLE_NAME),
+                dialect.quote_identifier("behavior"),
+                dialect.placeholder(1),
+                dialect.quote_identifier("id"),
+                dialect.placeholder(2)
+            ),
+            &[Value::BigInt(behavior), Value::BigInt(id)],
+        )
+        .await,
+        "set lifecycle behavior",
+    );
+}
+
+struct ModelLifecycle;
+
+impl OwnedScenario for ModelLifecycle {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let tables = [
+            LifecycleChild::TABLE_NAME,
+            LifecycleParent::TABLE_NAME,
+            LifecycleRecord::TABLE_NAME,
+        ];
+        for table in tables {
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("DROP TABLE IF EXISTS {}", dialect.quote_table(table)),
+                    &[],
+                )
+                .await,
+                d,
+            );
+        }
+        if dialect == Dialect::Sqlite {
+            expect_outcome(conn.execute(cx, "PRAGMA foreign_keys = ON", &[]).await, d);
+        }
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<LifecycleRecord>()
+            .create_table::<LifecycleParent>()
+            .create_table::<LifecycleChild>()
+            .build()
+        {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let config = sqlmodel::SessionConfig {
+            auto_flush: false,
+            expire_on_commit: false,
+            ..Default::default()
+        };
+        let mut s = Session::with_config(CapturingConnection::new(conn), config.clone());
+        let disabled = s.add(&LifecycleRecord::new("  untouched  ", 0));
+        expect_outcome(s.commit(cx).await, d);
+        let disabled = s
+            .tracked::<LifecycleRecord>(&disabled)
+            .expect("disabled model stored");
+        assert_eq!(
+            disabled.label, "  untouched  ",
+            "{d}: hooks require registration"
+        );
+        assert!(disabled.events.is_empty(), "{d}");
+        assert_eq!(disabled.revision, 0, "{d}");
+        let mut s = Session::with_config(s.into_connection(), config);
+        s.enable_model_events::<LifecycleRecord>();
+        s.enable_model_events::<LifecycleChild>();
+
+        let token = s.add(&LifecycleRecord::new(" alpha ", 0));
+        expect_outcome(s.flush(cx).await, d);
+        let inserted = s
+            .tracked::<LifecycleRecord>(&token)
+            .expect("inserted event model");
+        let id = inserted.id.expect("generated identity");
+        assert_eq!(inserted.label, "ALPHA", "{d}: before_insert affects SQL");
+        assert_eq!(inserted.revision, 1, "{d}");
+        assert_eq!(
+            inserted.events,
+            ["before_insert".to_owned(), format!("after_insert:{id}")],
+            "{d}"
+        );
+        assert!(
+            lifecycle_rows(cx, s.connection())
+                .await
+                .contains(&(id, "ALPHA".into(), 1, 0)),
+            "{d}"
+        );
+        expect_outcome(s.commit(cx).await, d);
+
+        let mut edited = inserted.clone();
+        edited.label = "beta".into();
+        edited.events.clear();
+        s.mark_dirty(&edited);
+        expect_outcome(s.flush(cx).await, d);
+        let updated = s.tracked::<LifecycleRecord>(&token).unwrap();
+        assert_eq!(updated.label, "beta|updated", "{d}");
+        assert_eq!(updated.revision, 2, "{d}");
+        assert_eq!(
+            updated.events,
+            ["attributes", "before_update", "after_update"],
+            "{d}: attribute callbacks precede update callbacks"
+        );
+        assert_eq!(
+            updated.changes,
+            vec![(
+                "label".into(),
+                serde_json::json!("ALPHA"),
+                serde_json::json!("beta")
+            )],
+            "{d}: changes use Rust field names and primitive JSON values"
+        );
+        assert!(
+            lifecycle_rows(cx, s.connection())
+                .await
+                .contains(&(id, "beta|updated".into(), 2, 0)),
+            "{d}"
+        );
+        expect_outcome(s.commit(cx).await, d);
+
+        let mut skipped_only = updated.clone();
+        skipped_only.events.push("local note".into());
+        s.mark_dirty(&skipped_only);
+        s.connection().clear();
+        expect_outcome(s.flush(cx).await, d);
+        assert!(
+            s.connection()
+                .statements()
+                .iter()
+                .all(|(sql, _)| !sql.starts_with("UPDATE")),
+            "{d}: skipped fields do not cause updates"
+        );
+        assert_eq!(
+            s.tracked::<LifecycleRecord>(&token).unwrap().events,
+            skipped_only.events,
+            "{d}: no update callbacks for unchanged mapped fields"
+        );
+        expect_outcome(s.commit(cx).await, d);
+        let baseline = lifecycle_rows(cx, s.connection()).await;
+
+        // A late veto must not publish an earlier callback's mutations.
+        let first = s.add(&LifecycleRecord::new(" first ", 0));
+        let second = s.add(&LifecycleRecord::new(" second ", 1));
+        s.connection().clear();
+        assert!(matches!(s.flush(cx).await, Outcome::Err(_)), "{d}");
+        assert!(s.connection().statements().is_empty(), "{d}");
+        for (key, label) in [(first, " first "), (second, " second ")] {
+            let pending = s.tracked::<LifecycleRecord>(&key).unwrap();
+            assert_eq!(pending.id, None, "{d}");
+            assert_eq!(pending.label, label, "{d}");
+            assert_eq!(pending.revision, 0, "{d}");
+            assert!(pending.events.is_empty(), "{d}");
+        }
+        assert_eq!(lifecycle_rows(cx, s.connection()).await, baseline, "{d}");
+        expect_outcome(s.rollback(cx).await, d);
+
+        let invalid_key = s.add(&LifecycleRecord::new(" forbidden key ", 2));
+        s.connection().clear();
+        assert!(matches!(s.flush(cx).await, Outcome::Err(_)), "{d}");
+        assert!(s.connection().statements().is_empty(), "{d}");
+        assert_eq!(
+            s.tracked::<LifecycleRecord>(&invalid_key).unwrap().id,
+            None,
+            "{d}"
+        );
+        expect_outcome(s.rollback(cx).await, d);
+
+        // SQL has already executed when an after callback fails. A rollback
+        // must be required before any more work or a commit can proceed.
+        for behavior in [3, 4] {
+            let failed = s.add(&LifecycleRecord::new(" after failure ", behavior));
+            assert!(matches!(s.flush(cx).await, Outcome::Err(_)), "{d}");
+            let rows = lifecycle_rows(cx, s.connection()).await;
+            assert_eq!(rows.len(), baseline.len() + 1, "{d}");
+            assert!(
+                rows.iter().any(|row| row.1 == "AFTER FAILURE"),
+                "{d}: callback runs after the actual INSERT"
+            );
+            let before = s.connection().statements().len();
+            assert!(matches!(s.commit(cx).await, Outcome::Err(_)), "{d}");
+            assert!(matches!(s.flush(cx).await, Outcome::Err(_)), "{d}");
+            assert_eq!(s.connection().statements().len(), before, "{d}");
+            expect_outcome(s.rollback(cx).await, d);
+            assert!(s.tracked::<LifecycleRecord>(&failed).is_none(), "{d}");
+            assert_eq!(lifecycle_rows(cx, s.connection()).await, baseline, "{d}");
+        }
+
+        for behavior in [7, 11] {
+            let mut pending = expect_outcome(s.get::<LifecycleRecord>(cx, id).await, d)
+                .expect("stored update target");
+            pending.label = "rejected update".into();
+            pending.behavior = behavior;
+            pending.events.clear();
+            pending.changes.clear();
+            s.mark_dirty(&pending);
+            s.connection().clear();
+            assert!(matches!(s.flush(cx).await, Outcome::Err(_)), "{d}");
+            assert!(s.connection().statements().is_empty(), "{d}");
+            let retained = s
+                .tracked::<LifecycleRecord>(&ObjectKey::from_model(&pending))
+                .unwrap();
+            assert_eq!(retained.id, Some(id), "{d}");
+            assert_eq!(retained.label, pending.label, "{d}");
+            assert!(retained.events.is_empty(), "{d}");
+            assert!(retained.changes.is_empty(), "{d}");
+            assert_eq!(lifecycle_rows(cx, s.connection()).await, baseline, "{d}");
+            expect_outcome(s.rollback(cx).await, d);
+        }
+
+        for behavior in [12, 13] {
+            let mut pending = expect_outcome(s.get::<LifecycleRecord>(cx, id).await, d)
+                .expect("stored update target");
+            pending.label = "after update failure".into();
+            pending.behavior = behavior;
+            pending.events.clear();
+            s.mark_dirty(&pending);
+            assert!(matches!(s.flush(cx).await, Outcome::Err(_)), "{d}");
+            assert!(
+                lifecycle_rows(cx, s.connection()).await.contains(&(
+                    id,
+                    "after update failure|updated".into(),
+                    3,
+                    behavior,
+                )),
+                "{d}: after_update follows the acknowledged native write"
+            );
+            let before = s.connection().statements().len();
+            assert!(matches!(s.commit(cx).await, Outcome::Err(_)), "{d}");
+            assert!(matches!(s.flush(cx).await, Outcome::Err(_)), "{d}");
+            assert_eq!(s.connection().statements().len(), before, "{d}");
+            expect_outcome(s.rollback(cx).await, d);
+            assert_eq!(lifecycle_rows(cx, s.connection()).await, baseline, "{d}");
+            let restored = expect_outcome(s.get::<LifecycleRecord>(cx, id).await, d).unwrap();
+            assert_eq!(restored.label, "beta|updated", "{d}");
+            assert_eq!((restored.revision, restored.behavior), (2, 0), "{d}");
+        }
+
+        let detached = expect_outcome(s.get::<LifecycleRecord>(cx, id).await, d).unwrap();
+        s.expunge(&detached);
+        let loaded = expect_outcome(s.get::<LifecycleRecord>(cx, id).await, d).unwrap();
+        assert_eq!(loaded.events, ["load"], "{d}");
+        let before = s.connection().statements().len();
+        let cached = expect_outcome(s.get::<LifecycleRecord>(cx, id).await, d).unwrap();
+        assert_eq!(cached.events, ["load"], "{d}: cache hits do not fire hooks");
+        assert_eq!(s.connection().statements().len(), before, "{d}");
+
+        let mut pending = loaded.clone();
+        pending.label = "pending local edit".into();
+        pending.events.push("local".into());
+        s.mark_dirty(&pending);
+        let cached = expect_outcome(s.get::<LifecycleRecord>(cx, id).await, d).unwrap();
+        assert_eq!(cached.label, pending.label, "{d}");
+        assert_eq!(cached.events, pending.events, "{d}");
+        let refreshed = expect_outcome(s.refresh(cx, &pending).await, d).unwrap();
+        assert_eq!(refreshed.label, "beta|updated", "{d}");
+        assert_eq!(refreshed.events, ["refresh"], "{d}");
+        assert_eq!(s.pending_dirty_count(), 0, "{d}");
+
+        for behavior in [9, 10] {
+            let mut pending = refreshed.clone();
+            pending.label = "keep pending refresh edit".into();
+            pending.events = vec!["pending".into()];
+            s.mark_dirty(&pending);
+            lifecycle_stored_behavior(cx, s.connection(), id, behavior).await;
+            assert!(
+                matches!(s.refresh(cx, &pending).await, Outcome::Err(_)),
+                "{d}"
+            );
+            let retained = s
+                .tracked::<LifecycleRecord>(&ObjectKey::from_model(&pending))
+                .unwrap();
+            assert_eq!(retained.label, pending.label, "{d}");
+            assert_eq!(retained.events, pending.events, "{d}");
+            assert_eq!(s.pending_dirty_count(), 1, "{d}");
+            lifecycle_stored_behavior(cx, s.connection(), id, 0).await;
+            let retry = expect_outcome(s.refresh(cx, &pending).await, d).unwrap();
+            assert_eq!(retry.label, "beta|updated", "{d}");
+            assert_eq!(retry.events, ["refresh"], "{d}");
+            assert_eq!(s.pending_dirty_count(), 0, "{d}");
+        }
+        s.expunge(&refreshed);
+        lifecycle_stored_behavior(cx, s.connection(), id, 8).await;
+        let count = s.tracked_count();
+        assert!(
+            matches!(s.get::<LifecycleRecord>(cx, id).await, Outcome::Err(_)),
+            "{d}"
+        );
+        assert_eq!(s.tracked_count(), count, "{d}: failed load has no identity");
+        assert!(!s.contains(&refreshed), "{d}");
+        lifecycle_stored_behavior(cx, s.connection(), id, 0).await;
+        assert_eq!(lifecycle_rows(cx, s.connection()).await, baseline, "{d}");
+
+        for behavior in [5, 6] {
+            let mut victim = expect_outcome(s.get::<LifecycleRecord>(cx, id).await, d).unwrap();
+            victim.behavior = behavior;
+            victim.events.clear();
+            s.mark_dirty(&victim);
+            s.delete(&victim);
+            s.connection().clear();
+            assert!(matches!(s.flush(cx).await, Outcome::Err(_)), "{d}");
+            if behavior == 5 {
+                assert!(s.connection().statements().is_empty(), "{d}");
+                assert_eq!(lifecycle_rows(cx, s.connection()).await, baseline, "{d}");
+            } else {
+                assert_eq!(
+                    lifecycle_rows(cx, s.connection()).await.len(),
+                    baseline.len() - 1,
+                    "{d}: after_delete follows the actual DELETE"
+                );
+                let before = s.connection().statements().len();
+                assert!(matches!(s.commit(cx).await, Outcome::Err(_)), "{d}");
+                assert!(matches!(s.flush(cx).await, Outcome::Err(_)), "{d}");
+                assert_eq!(s.connection().statements().len(), before, "{d}");
+            }
+            expect_outcome(s.rollback(cx).await, d);
+            assert_eq!(lifecycle_rows(cx, s.connection()).await, baseline, "{d}");
+        }
+
+        // The callback changes a foreign key to another queued INSERT, so
+        // dependency planning must use the staged callback result.
+        s.add(&LifecycleParent { id: 1 });
+        expect_outcome(s.commit(cx).await, d);
+        s.add(&LifecycleChild {
+            id: 1,
+            parent_id: 1,
+            target_parent: 2,
+        });
+        s.add(&LifecycleParent { id: 2 });
+        s.connection().clear();
+        expect_outcome(s.flush(cx).await, d);
+        let statements = s.connection().statements();
+        let parent_write = statements
+            .iter()
+            .position(|(sql, _)| {
+                sql.starts_with("INSERT ") && sql.contains(LifecycleParent::TABLE_NAME)
+            })
+            .expect("parent INSERT");
+        let child_write = statements
+            .iter()
+            .position(|(sql, _)| {
+                sql.starts_with("INSERT ") && sql.contains(LifecycleChild::TABLE_NAME)
+            })
+            .expect("child INSERT");
+        assert!(
+            parent_write < child_write,
+            "{d}: staged callback values control foreign-key insert ordering"
+        );
+        expect_outcome(s.commit(cx).await, d);
+        let child = expect_outcome(
+            s.connection()
+                .query(
+                    cx,
+                    &format!(
+                        "SELECT {} FROM {}",
+                        dialect.quote_identifier("parent_id"),
+                        dialect.quote_table(LifecycleChild::TABLE_NAME)
+                    ),
+                    &[],
+                )
+                .await,
+            d,
+        );
+        assert_eq!(child[0].get_as::<i64>(0).unwrap(), 2, "{d}");
+
+        let victim = expect_outcome(s.get::<LifecycleRecord>(cx, id).await, d).unwrap();
+        s.delete(&victim);
+        expect_outcome(s.commit(cx).await, d);
+        assert_eq!(
+            lifecycle_rows(cx, s.connection()).await.len(),
+            baseline.len() - 1,
+            "{d}: successful deletion"
+        );
+        for table in tables {
+            expect_outcome(
+                s.connection()
+                    .execute(
+                        cx,
+                        &format!("DROP TABLE {}", dialect.quote_table(table)),
+                        &[],
+                    )
+                    .await,
+                d,
+            );
+        }
+    }
+}
+
+#[test]
+fn model_events_control_native_session_writes_and_preserve_rollback_state() {
+    let ran = run_owned_on_every_driver(&Cx::for_testing(), &ModelLifecycle);
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "e2e_session_generated_only")]
 struct GeneratedOnly {
     #[sqlmodel(primary_key, auto_increment, skip_insert)]
@@ -716,11 +1319,192 @@ impl OwnedScenario for MappedCascades {
     }
 }
 
+static MAPPED_CASCADE_LIFECYCLE_EVENTS: Mutex<Vec<(i64, &'static str)>> = Mutex::new(Vec::new());
+
+impl sqlmodel::ModelEvents for CascadeByCode {
+    fn before_delete(&mut self) -> sqlmodel_core::Result<()> {
+        MAPPED_CASCADE_LIFECYCLE_EVENTS
+            .lock()
+            .unwrap()
+            .push((self.id, "before"));
+        Ok(())
+    }
+
+    fn after_delete(&mut self) -> sqlmodel_core::Result<()> {
+        MAPPED_CASCADE_LIFECYCLE_EVENTS
+            .lock()
+            .unwrap()
+            .push((self.id, "after"));
+        if self.id == 21 {
+            return Err(sqlmodel_core::Error::Custom(
+                "queued cascade child after_delete veto".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct MappedCascadeLifecycle;
+
+impl OwnedScenario for MappedCascadeLifecycle {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        if driver.dialect() == Dialect::Sqlite {
+            expect_outcome(conn.execute(cx, "PRAGMA foreign_keys = ON", &[]).await, d);
+        }
+        for sql in [
+            "DROP TABLE IF EXISTS e2e_cascade_links",
+            "DROP TABLE IF EXISTS e2e_cascade_by_tuple",
+            "DROP TABLE IF EXISTS e2e_cascade_by_code",
+            "DROP TABLE IF EXISTS e2e_cascade_parents",
+            "CREATE TABLE e2e_cascade_parents (tenant BIGINT NOT NULL, parent_no BIGINT NOT NULL, code BIGINT NOT NULL UNIQUE, PRIMARY KEY(tenant, parent_no))",
+            "CREATE TABLE e2e_cascade_by_tuple (id BIGINT PRIMARY KEY, ref_no BIGINT NOT NULL, ref_tenant BIGINT NOT NULL, FOREIGN KEY(ref_tenant, ref_no) REFERENCES e2e_cascade_parents(tenant, parent_no) ON DELETE CASCADE)",
+            "CREATE TABLE e2e_cascade_by_code (id BIGINT PRIMARY KEY, owner_code BIGINT NOT NULL)",
+            "CREATE TABLE e2e_cascade_links (ref_no BIGINT NOT NULL, ref_tenant BIGINT NOT NULL, child_id BIGINT NOT NULL)",
+        ] {
+            expect_outcome(conn.execute(cx, sql, &[]).await, d);
+        }
+        let mut session = Session::with_config(
+            CapturingConnection::new(conn),
+            sqlmodel::SessionConfig {
+                auto_flush: false,
+                expire_on_commit: false,
+                ..Default::default()
+            },
+        );
+        session.enable_model_events::<CascadeByCode>();
+        for (queued_id, sibling_id, veto) in [(11_i64, 12_i64, false), (21_i64, 22_i64, true)] {
+            expect_outcome(
+                session
+                    .connection()
+                    .execute(cx, "INSERT INTO e2e_cascade_parents VALUES (1,1,101)", &[])
+                    .await,
+                d,
+            );
+            expect_outcome(
+                session
+                    .connection()
+                    .execute(
+                        cx,
+                        &format!(
+                            "INSERT INTO e2e_cascade_by_code VALUES ({queued_id},101),({sibling_id},101)"
+                        ),
+                        &[],
+                    )
+                    .await,
+                d,
+            );
+            let parent = expect_outcome(
+                session
+                    .get_by_pk::<MappedCascadeParent>(cx, &[1_i64.into(), 1_i64.into()])
+                    .await,
+                d,
+            )
+            .unwrap();
+            let child =
+                expect_outcome(session.get::<CascadeByCode>(cx, queued_id).await, d).unwrap();
+            let sibling =
+                expect_outcome(session.get::<CascadeByCode>(cx, sibling_id).await, d).unwrap();
+            assert!(session.contains(&sibling), "{d}: sibling is materialized");
+            MAPPED_CASCADE_LIFECYCLE_EVENTS.lock().unwrap().clear();
+
+            // The parent's ORM cascade erases both child rows before the
+            // explicitly queued child reaches the ordinary DELETE loop.
+            session.delete(&parent);
+            session.delete(&child);
+            let outcome = session.flush(cx).await;
+            if veto {
+                assert!(matches!(outcome, Outcome::Err(_)), "{d}");
+            } else {
+                expect_outcome(outcome, d);
+            }
+            let events = MAPPED_CASCADE_LIFECYCLE_EVENTS.lock().unwrap().clone();
+            assert_eq!(
+                events,
+                [(queued_id, "before"), (queued_id, "after")],
+                "{d}: explicit child gets one pair; unqueued sibling gets no callbacks"
+            );
+            assert_eq!(
+                count(cx, session.connection(), "e2e_cascade_by_code", d).await,
+                0,
+                "{d}: after_delete follows actual cascade SQL"
+            );
+            if veto {
+                assert!(
+                    session.contains(&child),
+                    "{d}: failed acknowledgement is retained"
+                );
+                assert!(session.contains(&sibling), "{d}: failure retires no prefix");
+                let before = session.connection().statements().len();
+                assert!(matches!(session.commit(cx).await, Outcome::Err(_)), "{d}");
+                assert!(matches!(session.flush(cx).await, Outcome::Err(_)), "{d}");
+                assert_eq!(session.connection().statements().len(), before, "{d}");
+                expect_outcome(session.rollback(cx).await, d);
+                let rows = expect_outcome(
+                    session
+                        .connection()
+                        .query(
+                            cx,
+                            "SELECT id,owner_code FROM e2e_cascade_by_code ORDER BY id",
+                            &[],
+                        )
+                        .await,
+                    d,
+                );
+                let restored: Vec<_> = rows
+                    .iter()
+                    .map(|row| (row.get_as::<i64>(0).unwrap(), row.get_as::<i64>(1).unwrap()))
+                    .collect();
+                assert_eq!(restored, [(queued_id, 101), (sibling_id, 101)], "{d}");
+                assert_eq!(
+                    count(cx, session.connection(), "e2e_cascade_parents", d).await,
+                    1,
+                    "{d}: rollback restores the parent too"
+                );
+            } else {
+                assert!(!session.contains(&child), "{d}");
+                assert!(!session.contains(&sibling), "{d}");
+                assert_eq!(
+                    count(cx, session.connection(), "e2e_cascade_parents", d).await,
+                    0,
+                    "{d}"
+                );
+                expect_outcome(session.flush(cx).await, d);
+                expect_outcome(session.commit(cx).await, d);
+            }
+            assert_eq!(
+                *MAPPED_CASCADE_LIFECYCLE_EVENTS.lock().unwrap(),
+                events,
+                "{d}: retry/commit/rollback do not repeat acknowledged callbacks"
+            );
+        }
+        for table in [
+            "e2e_cascade_links",
+            "e2e_cascade_by_tuple",
+            "e2e_cascade_by_code",
+            "e2e_cascade_parents",
+        ] {
+            expect_outcome(
+                session
+                    .connection()
+                    .execute(cx, &format!("DROP TABLE {table}"), &[])
+                    .await,
+                d,
+            );
+        }
+    }
+}
+
 #[test]
 fn mapped_cascade_deletes_respect_the_database_relationship_on_every_available_driver() {
     let ran = run_owned_on_every_driver(&Cx::for_testing(), &MappedCascades);
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    // These scenarios intentionally reuse the mapped-cascade tables, so
+    // invoke them sequentially inside the same native test.
+    let events = run_owned_on_every_driver(&Cx::for_testing(), &MappedCascadeLifecycle);
+    assert!(events.contains(&"c-sqlite(memory)"), "{events:?}");
+    assert!(events.contains(&"frankensqlite"), "{events:?}");
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]

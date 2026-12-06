@@ -489,6 +489,21 @@ pub trait SoftDelete: Model {
 /// Models can implement this trait to receive callbacks at various points
 /// in the persistence lifecycle: before/after insert, update, and delete.
 ///
+/// Enable dispatch explicitly with `session.enable_model_events::<MyModel>()`.
+/// Registration is per Session and applies to already tracked instances too.
+/// Before-insert/update and attribute-change hooks may change writable stored
+/// non-key fields. All hooks preserve primary keys and subtype identity;
+/// assign application-generated keys before adding the model to the Session.
+/// After-write, delete, load, and refresh hooks may initialize nonstored fields,
+/// but cannot alter mapped values that have not been persisted by their SQL.
+///
+/// Hooks run on cloned candidates. Model clones must independently own mutable
+/// state changed by hooks; shared interior state and external effects cannot be
+/// undone. A rejected before-hook batch publishes no prepared candidates.
+/// A failure after SQL requires rollback before further Session writes.
+/// After-write is not after-commit. Direct query-builder or raw/bulk SQL and
+/// cascade deletes without an explicitly queued instance delete bypass the hooks.
+///
 /// All methods have default no-op implementations, so you only need to
 /// override the ones you care about.
 ///
@@ -626,11 +641,12 @@ pub trait ModelEvents: Model {
 /// Describes a single attribute change detected by the change tracker.
 #[derive(Debug, Clone)]
 pub struct AttributeChange {
-    /// The field name that changed.
+    /// The Rust field name resolved through the model's mapped field metadata.
     pub field_name: &'static str,
-    /// The old value (as JSON).
+    /// For Session callbacks and typed snapshots, the prior SQL value as JSON,
+    /// independent of serde aliases. Non-finite numeric values become null.
     pub old_value: serde_json::Value,
-    /// The new value (as JSON).
+    /// The current value in the same representation as `old_value`.
     pub new_value: serde_json::Value,
 }
 
