@@ -121,6 +121,9 @@ pub(crate) fn resolve_query_crate(explicit: Option<&syn::Path>) -> proc_macro2::
 /// - `#[sqlmodel(column = "name")]` - Override column name
 /// - `#[sqlmodel(nullable)]` - Mark field as nullable
 /// - `#[sqlmodel(unique)]` - Add unique constraint
+/// - `#[sqlmodel(unique_group = "uq_name")]` - Group stored columns into one named
+///   unique constraint, ordered by field declaration. Scalar `unique` remains
+///   independent, including when supplied through `sa_column`.
 /// - `#[sqlmodel(default = "expr")]` - Set default SQL expression
 /// - `#[sqlmodel(foreign_key = "table.column")]` - Add foreign key reference
 /// - `#[sqlmodel(foreign_key_group = "fk_name")]` - Group annotated column pairs
@@ -573,6 +576,11 @@ fn generate_field_infos(
 
         // Unique: sa_column.unique takes precedence over field.unique
         let unique = sa_col.and_then(|sc| sc.unique).unwrap_or(field.unique);
+        let unique_group_ts = if let Some(group) = &field.unique_group {
+            quote::quote! { Some(#group) }
+        } else {
+            quote::quote! { None }
+        };
 
         // Determine SQL type: sa_column.sql_type > field.sql_type > inferred
         let effective_sql_type = sa_col
@@ -773,6 +781,7 @@ fn generate_field_infos(
                 .primary_key(#primary_key)
                 .auto_increment(#auto_increment)
                 .unique(#unique)
+                .unique_group_opt(#unique_group_ts)
                 .default_opt(#default_ts)
                 .foreign_key_opt(#fk_ts)
                 .foreign_key_group_opt(#fk_group_ts)
@@ -2353,6 +2362,56 @@ fn is_cx_path(ty: &syn::Type) -> bool {
 mod crate_path_tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn unique_group_codegen_preserves_ordered_columns_and_scalar_overrides() {
+        let input = parse_quote! {
+            #[sqlmodel(crate = "custom_facade")]
+            struct Account {
+                id: i64,
+                #[sqlmodel(column = "tenant_id", unique_group = "uq_tenant_email")]
+                tenant: i64,
+                #[sqlmodel(unique)] external_id: String,
+                #[sqlmodel(column = "email_address", unique_group = "uq_tenant_email",
+                    sa_column(sql_type = "VARCHAR(120)", unique = false))]
+                email: String,
+                #[sqlmodel(unique_group = "uq_contact", sa_column(unique = true))]
+                contact: String,
+            }
+        };
+        let model = parse_model(&input).unwrap();
+        validate::validate_model(&model).unwrap();
+        let core = quote::quote!(custom_facade::__private::core);
+        let fields = generate_field_infos(&model, &core).to_string();
+        assert_eq!(
+            fields
+                .matches(&quote::quote!(.unique_group_opt(Some("uq_tenant_email"))).to_string())
+                .count(),
+            2
+        );
+        assert_eq!(
+            fields
+                .matches(&quote::quote!(.unique(true)).to_string())
+                .count(),
+            2
+        );
+        assert_eq!(
+            fields
+                .matches(&quote::quote!(.unique(false)).to_string())
+                .count(),
+            3
+        );
+        let tenant = fields.find("\"tenant_id\"").unwrap();
+        let email = fields.find("\"email_address\"").unwrap();
+        assert!(tenant < email, "group members retain declaration order");
+        assert!(fields.contains(&quote::quote!(.unique_group_opt(Some("uq_contact"))).to_string()));
+        assert!(
+            fields
+                .contains(&quote::quote!(.sql_type_override_opt(Some("VARCHAR(120)"))).to_string())
+        );
+        syn::parse2::<syn::File>(generate_model_impl(&model))
+            .expect("named UNIQUE derive is valid Rust syntax");
+    }
 
     #[test]
     fn composite_foreign_key_codegen_retains_names_pairs_and_policy() {

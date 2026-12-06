@@ -225,6 +225,245 @@ fn rollback_on_a_fresh_database_is_a_no_op() {
 }
 
 #[test]
+fn named_composite_unique_constraints_survive_sqlite_rebuild_and_rollback() {
+    use sqlmodel_schema::diff::schema_diff;
+    use sqlmodel_schema::{
+        DatabaseSchema, Introspector, generator_for_dialect, table_schema_from_model,
+    };
+
+    #[derive(Model)]
+    #[sqlmodel(table = "tenant_contacts")]
+    struct ContactBefore {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(column = "tenant_id", unique_group = "uq_contact_email")]
+        tenant: i64,
+        #[sqlmodel(column = "email_address", unique_group = "uq_contact_email")]
+        email: Option<String>,
+        #[sqlmodel(unique)]
+        handle: String,
+        #[sqlmodel(default = "'before'")]
+        note: String,
+    }
+
+    #[derive(Model)]
+    #[sqlmodel(table = "tenant_contacts")]
+    struct ContactAfter {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(column = "tenant_id", unique_group = "uq_contact_email")]
+        tenant: i64,
+        #[sqlmodel(column = "email_address", unique_group = "uq_contact_email")]
+        email: Option<String>,
+        #[sqlmodel(unique)]
+        handle: String,
+        #[sqlmodel(default = "'after'")]
+        note: String,
+    }
+
+    #[derive(Model)]
+    #[sqlmodel(table = "contact_references")]
+    struct ContactReference {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(
+            column = "contact_tenant",
+            foreign_key = "tenant_contacts.tenant_id",
+            foreign_key_group = "fk_contact_reference"
+        )]
+        tenant: i64,
+        #[sqlmodel(
+            column = "contact_email",
+            foreign_key = "tenant_contacts.email_address",
+            foreign_key_group = "fk_contact_reference"
+        )]
+        email: String,
+    }
+
+    fn expected<M: Model>() -> DatabaseSchema {
+        let mut schema = DatabaseSchema::new(Dialect::Sqlite);
+        for table in [
+            table_schema_from_model::<M>(Dialect::Sqlite),
+            table_schema_from_model::<ContactReference>(Dialect::Sqlite),
+        ] {
+            schema.tables.insert(table.name.clone(), table);
+        }
+        schema
+    }
+
+    async fn snapshot(cx: &Cx, conn: &SqliteConnection) -> DatabaseSchema {
+        let inspector = Introspector::new(Dialect::Sqlite);
+        let mut schema = DatabaseSchema::new(Dialect::Sqlite);
+        for name in ["tenant_contacts", "contact_references"] {
+            let table = unwrap_outcome(inspector.table_info(cx, conn, name).await);
+            schema.tables.insert(name.to_owned(), table);
+        }
+        schema
+    }
+
+    async fn stored_rows(cx: &Cx, conn: &SqliteConnection) -> Vec<Vec<Vec<Value>>> {
+        let mut tables = Vec::new();
+        for sql in [
+            "SELECT id, tenant_id, email_address, handle, note FROM tenant_contacts ORDER BY id",
+            "SELECT id, contact_tenant, contact_email FROM contact_references ORDER BY id",
+        ] {
+            let rows = unwrap_outcome(conn.query(cx, sql, &[]).await);
+            tables.push(
+                rows.iter()
+                    .map(|row| row.values().cloned().collect())
+                    .collect(),
+            );
+        }
+        tables
+    }
+
+    async fn exercise_constraints(cx: &Cx, conn: &SqliteConnection, expected_default: &str) {
+        let tx = unwrap_outcome(conn.begin(cx).await);
+
+        // A complete key conflicts, while neither individual member is unique.
+        let duplicate = tx.execute(cx,
+            "INSERT INTO tenant_contacts (id, tenant_id, email_address, handle) VALUES (900, 1, 'shared', 'unused')",
+            &[]).await;
+        assert!(
+            matches!(&duplicate, Outcome::Err(Error::Query(error)) if error.is_unique_violation()),
+            "complete unique tuple must be enforced: {duplicate:?}"
+        );
+        let scalar_duplicate = tx.execute(cx,
+            "INSERT INTO tenant_contacts (id, tenant_id, email_address, handle) VALUES (901, 3, 'new', 't1-shared')",
+            &[]).await;
+        assert!(
+            matches!(&scalar_duplicate, Outcome::Err(Error::Query(error)) if error.is_unique_violation()),
+            "independent scalar unique must be enforced: {scalar_duplicate:?}"
+        );
+
+        for (id, tenant, email, handle) in [
+            (1000, 3, Some("shared"), "probe-other-tenant"),
+            (1001, 1, Some("fresh"), "probe-same-tenant"),
+            (1002, 1, None, "probe-null-a"),
+            (1003, 1, None, "probe-null-b"),
+        ] {
+            unwrap_outcome(tx.execute(cx,
+                "INSERT INTO tenant_contacts (id, tenant_id, email_address, handle) VALUES (?1, ?2, ?3, ?4)",
+                &[
+                    Value::BigInt(id),
+                    Value::BigInt(tenant),
+                    email.map_or(Value::Null, |email| Value::Text(email.to_owned())),
+                    Value::Text(handle.to_owned()),
+                ]).await);
+        }
+        let defaults = unwrap_outcome(
+            tx.query(
+                cx,
+                "SELECT note FROM tenant_contacts WHERE id >= 1000 ORDER BY id",
+                &[],
+            )
+            .await,
+        );
+        assert_eq!(defaults.len(), 4);
+        assert!(
+            defaults
+                .iter()
+                .all(|row| row.get_as::<String>(0).unwrap() == expected_default)
+        );
+
+        // Tenant 2 exists, and 'other' exists, but never together. A pair of
+        // scalar foreign keys would accept this crossed identity incorrectly.
+        let crossed = tx.execute(cx,
+            "INSERT INTO contact_references (id, contact_tenant, contact_email) VALUES (900, 2, 'other')",
+            &[]).await;
+        assert!(
+            matches!(&crossed, Outcome::Err(Error::Query(error)) if error.is_foreign_key_violation()),
+            "foreign key must reference the complete unique tuple: {crossed:?}"
+        );
+        unwrap_outcome(tx.execute(cx,
+            "INSERT INTO contact_references (id, contact_tenant, contact_email) VALUES (1000, 3, 'shared')",
+            &[]).await);
+        assert!(unwrap_outcome(tx.query(cx, "PRAGMA foreign_key_check", &[]).await).is_empty());
+        let foreign_keys = unwrap_outcome(tx.query(cx, "PRAGMA foreign_keys", &[]).await);
+        assert_eq!(foreign_keys[0].get_as::<i64>(0).unwrap(), 1);
+        unwrap_outcome(tx.rollback(cx).await);
+    }
+
+    let runtime = RuntimeBuilder::current_thread()
+        .build()
+        .expect("create runtime");
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().expect("open sqlite");
+        conn.execute_raw("PRAGMA foreign_keys = ON").unwrap();
+        for sql in SchemaBuilder::new()
+            .dialect(Dialect::Sqlite)
+            .create_table::<ContactBefore>()
+            .create_table::<ContactReference>()
+            .build()
+        {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        conn.execute_raw(
+            "INSERT INTO tenant_contacts (id, tenant_id, email_address, handle, note) VALUES
+                (1, 1, 'shared', 't1-shared', 'seed-one'),
+                (2, 2, 'shared', 't2-shared', 'seed-two'),
+                (3, 1, 'other', 't1-other', 'seed-three'),
+                (4, 1, NULL, 't1-null-a', 'seed-null-a'),
+                (5, 1, NULL, 't1-null-b', 'seed-null-b');
+             INSERT INTO contact_references (id, contact_tenant, contact_email) VALUES
+                (1, 1, 'shared'), (2, 2, 'shared');",
+        )
+        .unwrap();
+
+        let before = expected::<ContactBefore>();
+        let actual = snapshot(&cx, &conn).await;
+        let initial_diff = schema_diff(&actual, &before);
+        assert!(initial_diff.is_empty(), "{:#?}", initial_diff.operations);
+        let original_rows = stored_rows(&cx, &conn).await;
+        exercise_constraints(&cx, &conn, "before").await;
+        assert_eq!(stored_rows(&cx, &conn).await, original_rows);
+
+        let after = expected::<ContactAfter>();
+        let changes = schema_diff(&before, &after);
+        assert_eq!(changes.operations.len(), 1, "{:#?}", changes.operations);
+        let ddl = generator_for_dialect(Dialect::Sqlite);
+        let up = ddl.generate_all(&changes.operations).join(";\n");
+        assert!(
+            up.contains("CREATE TABLE"),
+            "default change must rebuild SQLite table: {up}"
+        );
+        let runner = MigrationRunner::new(vec![Migration::new(
+            "composite_unique_default",
+            "change note default while retaining composite identity constraints",
+            up,
+            ddl.generate_rollback(&changes.operations).join(";\n"),
+        )]);
+        assert_eq!(
+            unwrap_outcome(runner.migrate(&cx, &conn).await),
+            ["composite_unique_default"]
+        );
+        let actual = snapshot(&cx, &conn).await;
+        let applied_diff = schema_diff(&actual, &after);
+        assert!(applied_diff.is_empty(), "{:#?}", applied_diff.operations);
+        assert_eq!(stored_rows(&cx, &conn).await, original_rows);
+        exercise_constraints(&cx, &conn, "after").await;
+        assert_eq!(stored_rows(&cx, &conn).await, original_rows);
+
+        assert_eq!(
+            unwrap_outcome(runner.rollback(&cx, &conn).await).as_deref(),
+            Some("composite_unique_default")
+        );
+        let restored = snapshot(&cx, &conn).await;
+        let restored_diff = schema_diff(&restored, &before);
+        assert!(restored_diff.is_empty(), "{:#?}", restored_diff.operations);
+        assert_eq!(stored_rows(&cx, &conn).await, original_rows);
+        exercise_constraints(&cx, &conn, "before").await;
+        assert_eq!(stored_rows(&cx, &conn).await, original_rows);
+        assert!(
+            recorded_ids(&cx, &conn, "_sqlmodel_migrations")
+                .await
+                .is_empty()
+        );
+    });
+}
+
+#[test]
 fn sqlite_rebuild_and_policy_changes_preserve_deferred_foreign_keys_on_rollback() {
     use sqlmodel_schema::diff::schema_diff;
     use sqlmodel_schema::{

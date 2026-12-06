@@ -142,6 +142,46 @@ foreign keys before executing schema changes.
 
 ---
 
+## Composite Unique Keys
+
+Give stored fields the same `unique_group` to require uniqueness of their
+complete tuple. For example, an email can occur in different tenants while
+remaining unique within each tenant:
+
+```rust
+use sqlmodel::prelude::*;
+
+#[derive(Model, Debug, Clone)]
+#[sqlmodel(table = "tenant_users")]
+struct TenantUser {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(unique_group = "uq_tenant_email")]
+    tenant_id: i64,
+    #[sqlmodel(column = "email_address", unique_group = "uq_tenant_email")]
+    email: Option<String>,
+}
+```
+
+This emits `CONSTRAINT "uq_tenant_email" UNIQUE ("tenant_id", "email_address")`.
+Column order follows the field declarations and uses mapped database names.
+Ordinary SQL UNIQUE semantics apply: rows with a NULL group member do not
+conflict. Adding `unique` to a member declares an additional independent
+single-column constraint.
+
+Named groups flow through direct table creation, expected schemas, and generated
+migrations. Group names must be plain identifiers and cannot collide with other
+constraints or indexes on the table. A field can belong to one named group;
+use explicit `TableInfo` metadata for overlapping composite constraints.
+
+For single-table inheritance, PostgreSQL and MySQL can add a new group together
+with new subtype columns in one `ALTER TABLE`. SQLite requires a table-rebuild
+migration. Migration planning must use the complete physical table schema:
+subtype metadata that omits a base named UNIQUE group is rejected so it cannot
+silently remove the base constraint.
+
+---
+
 ## Field Attributes Cheat Sheet
 
 SQLModel provides fine-grained control over column DDL and ORM behavior via field attributes:
@@ -151,6 +191,7 @@ SQLModel provides fine-grained control over column DDL and ORM behavior via fiel
 | `primary_key` | Marks the column as primary key | `#[sqlmodel(primary_key)]` |
 | `auto_increment` | Generates engine-specific identity column DDL | `#[sqlmodel(auto_increment)]` |
 | `unique` | Generates a `UNIQUE` constraint | `#[sqlmodel(unique)]` |
+| `unique_group = "..."` | Makes the complete named column tuple unique | `#[sqlmodel(unique_group = "uq_tenant_email")]` |
 | `nullable` | Explicitly permits `NULL` values (default for `Option<T>`) | `#[sqlmodel(nullable)]` |
 | `column = "..."` | Renames the SQL column name | `#[sqlmodel(column = "email_address")]` |
 | `column_comment = "..."` | Adds a comment to the column definition | `#[sqlmodel(column_comment = "User contact email")]` |

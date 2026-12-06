@@ -108,7 +108,7 @@ pub fn foreign_key_groups(fields: &[FieldInfo]) -> crate::Result<Vec<ForeignKeyG
     let mut named = std::collections::HashMap::new();
     for field in fields {
         if let Some(name) = field.foreign_key_group {
-            if !valid_foreign_key_group_name(name) {
+            if !valid_constraint_group_name(name) {
                 return Err(crate::Error::Custom(format!(
                     "invalid foreign-key group name `{name}`: use a letter or underscore followed by letters, digits or underscores"
                 )));
@@ -180,12 +180,76 @@ pub fn foreign_key_groups(fields: &[FieldInfo]) -> crate::Result<Vec<ForeignKeyG
     Ok(groups)
 }
 
-fn valid_foreign_key_group_name(name: &str) -> bool {
+fn valid_constraint_group_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
         .is_some_and(|first| first == '_' || first.is_alphabetic())
         && chars.all(|character| character == '_' || character.is_alphanumeric())
+}
+
+/// One named table-level UNIQUE constraint, in model declaration order.
+///
+/// A column's independent [`FieldInfo::unique`] constraint is not included in
+/// this collection. A field can participate in both constraints explicitly.
+#[derive(Debug)]
+pub struct UniqueGroup<'a> {
+    /// The declared constraint name.
+    pub name: &'static str,
+    /// The complete ordered set of stored columns that must be unique together.
+    pub fields: Vec<&'a FieldInfo>,
+}
+
+/// Collect explicitly named UNIQUE groups without making each member unique.
+///
+/// Groups retain their first member's position and their members' declaration
+/// order. A named single-column group is valid. Computed members, duplicate
+/// column mappings and invalid constraint names are rejected before schema or
+/// conflict-target planning can silently use an incomplete key.
+#[allow(clippy::result_large_err)]
+pub fn unique_groups(fields: &[FieldInfo]) -> crate::Result<Vec<UniqueGroup<'_>>> {
+    if !fields.iter().any(|field| field.unique_group.is_some()) {
+        return Ok(Vec::new());
+    }
+    let mut columns = std::collections::HashMap::new();
+    for field in fields.iter().filter(|field| !field.computed) {
+        *columns.entry(field.column_name).or_insert(0_usize) += 1;
+    }
+    let mut groups: Vec<UniqueGroup<'_>> = Vec::new();
+    let mut named = std::collections::HashMap::new();
+    for field in fields {
+        let Some(name) = field.unique_group else {
+            continue;
+        };
+        if !valid_constraint_group_name(name) {
+            return Err(crate::Error::Custom(format!(
+                "invalid unique group name `{name}`: use a letter or underscore followed by letters, digits or underscores"
+            )));
+        }
+        if field.computed {
+            return Err(crate::Error::Custom(format!(
+                "unique group `{name}` requires a stored column, but `{}` is computed",
+                field.column_name
+            )));
+        }
+        if columns.get(field.column_name) != Some(&1) {
+            return Err(crate::Error::Custom(format!(
+                "unique group `{name}` has an ambiguous repeated column `{}`",
+                field.column_name
+            )));
+        }
+        if let Some(&index) = named.get(name) {
+            let group: &mut UniqueGroup<'_> = &mut groups[index];
+            group.fields.push(field);
+        } else {
+            named.insert(name, groups.len());
+            groups.push(UniqueGroup {
+                name,
+                fields: vec![field],
+            });
+        }
+    }
+    Ok(groups)
 }
 
 /// Keep dots inside quoted identifiers out of the table/column separator.
@@ -277,6 +341,12 @@ pub struct FieldInfo {
     pub auto_increment: bool,
     /// Whether this field has a unique constraint
     pub unique: bool,
+    /// Name of a table-level UNIQUE constraint containing this field.
+    ///
+    /// Fields sharing a name are unique as a complete tuple, in declaration
+    /// order. This does not make any individual member unique; `unique` remains
+    /// an independent scalar constraint when both are set.
+    pub unique_group: Option<&'static str>,
     /// Default value expression (SQL)
     pub default: Option<&'static str>,
     /// Foreign key reference (table.column)
@@ -394,6 +464,7 @@ impl FieldInfo {
             primary_key: false,
             auto_increment: false,
             unique: false,
+            unique_group: None,
             default: None,
             foreign_key: None,
             foreign_key_group: None,
@@ -544,6 +615,7 @@ impl FieldInfo {
             && matches!(self.sql_type, SqlType::Text)
             && (self.primary_key
                 || self.unique
+                || self.unique_group.is_some()
                 || self.index.is_some()
                 || self.foreign_key.is_some())
         {
@@ -592,6 +664,18 @@ impl FieldInfo {
     /// Set unique flag.
     pub const fn unique(mut self, value: bool) -> Self {
         self.unique = value;
+        self
+    }
+
+    /// Join a named table-level UNIQUE constraint.
+    pub const fn unique_group(mut self, name: &'static str) -> Self {
+        self.unique_group = Some(name);
+        self
+    }
+
+    /// Set an optional table-level UNIQUE constraint group.
+    pub const fn unique_group_opt(mut self, name: Option<&'static str>) -> Self {
+        self.unique_group = name;
         self
     }
 
@@ -1258,6 +1342,81 @@ impl InheritanceInfo {
 mod tests {
     use super::*;
     use crate::SqlType;
+
+    #[test]
+    fn unique_groups_preserve_order_aliases_and_independent_scalar_constraints() {
+        let fields = [
+            FieldInfo::new("tenant", "tenant_id", SqlType::BigInt).unique_group("uq_tenant_email"),
+            FieldInfo::new("slug", "slug", SqlType::Text)
+                .unique(true)
+                .unique_group("uq_slug"),
+            FieldInfo::new("email", "email_address", SqlType::Text).unique_group("uq_tenant_email"),
+            FieldInfo::new("unrelated", "unrelated", SqlType::Text).unique(true),
+        ];
+        let groups = unique_groups(&fields).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name, "uq_tenant_email");
+        assert_eq!(
+            groups[0]
+                .fields
+                .iter()
+                .map(|field| field.column_name)
+                .collect::<Vec<_>>(),
+            ["tenant_id", "email_address"]
+        );
+        assert!(groups[0].fields.iter().all(|field| !field.unique));
+        assert_eq!(groups[1].name, "uq_slug");
+        assert_eq!(groups[1].fields.len(), 1);
+        assert!(groups[1].fields[0].unique);
+        assert!(unique_groups(&[]).unwrap().is_empty());
+        assert!(unique_groups(&fields[3..]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unique_groups_reject_nonstored_ambiguous_and_invalid_members() {
+        let tenant =
+            FieldInfo::new("tenant", "tenant_id", SqlType::BigInt).unique_group("uq_tenant_email");
+        let email = FieldInfo::new("email", "email", SqlType::Text).unique_group("uq_tenant_email");
+        for invalid in [
+            email.clone().computed(true),
+            email.clone().column("tenant_id"),
+            email.clone().unique_group(""),
+            email.clone().unique_group("1bad"),
+            email.clone().unique_group("two groups"),
+        ] {
+            let error = unique_groups(&[tenant.clone(), invalid]).unwrap_err();
+            assert!(error.to_string().contains("unique group"), "{error}");
+        }
+        assert!(
+            unique_groups(&[
+                tenant,
+                email,
+                FieldInfo::new("alias", "email", SqlType::Text),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mysql_grouped_strings_get_indexable_types_without_scalar_uniqueness() {
+        let field = FieldInfo::new("email", "email", SqlType::Text).unique_group("uq_tenant_email");
+        assert!(!field.unique);
+        assert_eq!(
+            field.effective_sql_type_for(crate::Dialect::Mysql),
+            "VARCHAR(255)"
+        );
+        assert_eq!(
+            field.effective_sql_type_for(crate::Dialect::Postgres),
+            "TEXT"
+        );
+        assert_eq!(field.effective_sql_type_for(crate::Dialect::Sqlite), "TEXT");
+        assert_eq!(
+            field
+                .sql_type_override("VARCHAR(80)")
+                .effective_sql_type_for(crate::Dialect::Mysql),
+            "VARCHAR(80)"
+        );
+    }
 
     #[test]
     fn foreign_key_groups_keep_complete_ordered_tuples_and_independent_scalars() {

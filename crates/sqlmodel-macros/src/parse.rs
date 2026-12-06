@@ -108,6 +108,8 @@ pub struct FieldDef {
     pub auto_increment: bool,
     /// Whether the field has a UNIQUE constraint.
     pub unique: bool,
+    /// Named table-level unique constraint shared by ordered tuple members.
+    pub unique_group: Option<String>,
     /// Foreign key reference (e.g., `"teams.id"`).
     pub foreign_key: Option<String>,
     /// Explicit table-level foreign-key constraint shared by tuple members.
@@ -1002,6 +1004,7 @@ fn parse_field(field: &Field) -> Result<FieldDef> {
         primary_key: attrs.primary_key,
         auto_increment: attrs.auto_increment,
         unique: attrs.unique,
+        unique_group: attrs.unique_group,
         foreign_key: attrs.foreign_key,
         foreign_key_group: attrs.foreign_key_group,
         foreign_key_deferrability: attrs.foreign_key_deferrability,
@@ -1046,6 +1049,7 @@ struct FieldAttrs {
     primary_key: bool,
     auto_increment: bool,
     unique: bool,
+    unique_group: Option<String>,
     foreign_key: Option<String>,
     foreign_key_group: Option<String>,
     foreign_key_deferrability: Option<ForeignKeyDeferrabilityAttr>,
@@ -1146,6 +1150,24 @@ fn parse_field_attrs(
                 result.nullable = Some(true);
             } else if path.is_ident("unique") {
                 result.unique = true;
+            } else if path.is_ident("unique_group") {
+                if result.unique_group.is_some() {
+                    return Err(meta.error("duplicate unique_group"));
+                }
+                let value: syn::LitStr = meta.value()?.parse()?;
+                let group = value.value();
+                let mut chars = group.chars();
+                if !chars
+                    .next()
+                    .is_some_and(|first| first == '_' || first.is_alphabetic())
+                    || !chars.all(|character| character == '_' || character.is_alphanumeric())
+                {
+                    return Err(Error::new_spanned(
+                        value,
+                        "unique_group must be a nonempty constraint name starting with a letter or underscore and containing only letters, digits or underscores",
+                    ));
+                }
+                result.unique_group = Some(group);
             } else if path.is_ident("skip") {
                 result.skip = true;
             } else if path.is_ident("skip_insert") {
@@ -1480,7 +1502,7 @@ fn parse_field_attrs(
                     format!(
                         "unknown sqlmodel attribute `{attr_name}`. \
                          Valid attributes are: primary_key, auto_increment, column, nullable, \
-                         unique, foreign_key, foreign_key_group, foreign_key_deferrability, on_delete, on_update, default, sql_type, index, \
+                         unique, unique_group, foreign_key, foreign_key_group, foreign_key_deferrability, on_delete, on_update, default, sql_type, index, \
                          skip, skip_insert, skip_update, relationship, alias, validation_alias, \
                          serialization_alias, computed, max_digits, decimal_places, default_json, repr, \
                          const_field, column_constraints, column_comment, column_info, sa_column, \
@@ -1997,6 +2019,19 @@ fn parse_sa_column_content(meta: &syn::meta::ParseNestedMeta<'_>) -> Result<SaCo
 
 /// Validate that attribute combinations make sense.
 fn validate_field_attrs(attrs: &FieldAttrs, field_name: &Ident, field_type: &Type) -> Result<()> {
+    if attrs.unique_group.is_some()
+        && (attrs.skip
+            || attrs.computed
+            || attrs.hybrid
+            || attrs.parent
+            || attrs.relationship.is_some()
+            || detect_relationship_kind(field_type).is_some())
+    {
+        return Err(Error::new_spanned(
+            field_name,
+            "`unique_group` requires a stored database column",
+        ));
+    }
     if attrs.foreign_key_group.is_some()
         && (attrs.foreign_key.is_none()
             || attrs.skip
@@ -2067,6 +2102,7 @@ fn validate_field_attrs(attrs: &FieldAttrs, field_name: &Ident, field_type: &Typ
             || attrs.primary_key
             || attrs.auto_increment
             || attrs.unique
+            || attrs.unique_group.is_some()
             || attrs.foreign_key.is_some()
             || attrs.foreign_key_group.is_some()
             || attrs.foreign_key_deferrability.is_some()
@@ -2108,7 +2144,9 @@ fn validate_field_attrs(attrs: &FieldAttrs, field_name: &Ident, field_type: &Typ
     // (We just validate syntax here; type checking is done elsewhere if needed)
 
     // Validate sa_column mutual exclusivity
-    // When sa_column is used, certain other column-related attributes are forbidden
+    // When sa_column is used, certain other column-related attributes are forbidden.
+    // `unique_group` defines a table constraint, independently of the overridden
+    // column's scalar `unique` setting, so it remains valid alongside sa_column.
     if attrs.sa_column.is_some() {
         let mut conflicts = Vec::new();
 
@@ -2192,6 +2230,134 @@ pub fn is_option_type(ty: &Type) -> bool {
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn unique_groups_preserve_order_names_and_independent_scalar_uniqueness() {
+        let input = parse_quote! {
+            struct Account {
+                id: i64,
+                #[sqlmodel(column = "tenant_id", unique_group = "uq_tenant_email")]
+                tenant: i64,
+                #[sqlmodel(unique, unique_group = "uq_external_id")]
+                external_id: String,
+                #[sqlmodel(column = "email_address", unique_group = "uq_tenant_email")]
+                email: Option<String>,
+            }
+        };
+        let model = parse_model(&input).unwrap();
+        let members: Vec<_> = model
+            .fields
+            .iter()
+            .filter_map(|field| {
+                field
+                    .unique_group
+                    .as_deref()
+                    .map(|group| (group, field.column_name.as_str(), field.unique))
+            })
+            .collect();
+        assert_eq!(
+            members,
+            [
+                ("uq_tenant_email", "tenant_id", false),
+                ("uq_external_id", "external_id", true),
+                ("uq_tenant_email", "email_address", false),
+            ]
+        );
+        assert!(model.fields[0].unique_group.is_none());
+        assert!(model.fields[3].nullable);
+    }
+
+    #[test]
+    fn unique_groups_reject_invalid_names_and_duplicate_attributes() {
+        for name in ["", "1bad", "two words", "uq-name", "uq.name", "uq;drop"] {
+            let input = parse_quote! {
+                struct Account {
+                    id: i64,
+                    #[sqlmodel(unique_group = #name)] email: String,
+                }
+            };
+            let error = parse_model(&input).unwrap_err().to_string();
+            assert!(
+                error.contains("unique_group must be a nonempty constraint name"),
+                "{error}"
+            );
+        }
+        for attributes in [
+            quote::quote!(#[sqlmodel(unique_group = true)]),
+            quote::quote!(#[sqlmodel(unique_group)]),
+            quote::quote!(#[sqlmodel(unique_group = "uq_email", unique_group = "uq_email")]),
+            quote::quote!(#[sqlmodel(unique_group = "uq_email")] #[sqlmodel(unique_group = "uq_other")]),
+        ] {
+            let input = parse_quote! {
+                struct Account { id: i64, #attributes email: String }
+            };
+            assert!(parse_model(&input).is_err(), "{attributes}");
+        }
+    }
+
+    #[test]
+    fn unique_groups_require_stored_columns() {
+        for extra in [
+            quote::quote!(skip),
+            quote::quote!(computed),
+            quote::quote!(hybrid, sql = "1"),
+            quote::quote!(parent),
+        ] {
+            let input = parse_quote! {
+                struct Account {
+                    id: i64,
+                    #[sqlmodel(unique_group = "uq_email", #extra)] email: String,
+                }
+            };
+            let error = parse_model(&input).unwrap_err().to_string();
+            assert!(
+                error.contains("`unique_group` requires a stored database column"),
+                "{error}"
+            );
+        }
+        for ty in [
+            quote::quote!(Related<Account>),
+            quote::quote!(RelatedMany<Account>),
+            quote::quote!(Lazy<Account>),
+        ] {
+            let input = parse_quote! {
+                struct Profile {
+                    id: i64,
+                    #[sqlmodel(unique_group = "uq_owner")] owner: #ty,
+                }
+            };
+            let error = parse_model(&input).unwrap_err().to_string();
+            assert!(
+                error.contains("`unique_group` requires a stored database column"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn unique_groups_coexist_with_full_column_overrides_and_generated_values() {
+        for scalar_unique in [false, true] {
+            let input = parse_quote! {
+                struct Account {
+                    id: i64,
+                    #[sqlmodel(unique_group = "uq_tenant_email")]
+                    tenant: i64,
+                    #[sqlmodel(unique_group = "uq_tenant_email", skip_insert,
+                        sa_column(sql_type = "VARCHAR(120)", unique = #scalar_unique))]
+                    email: String,
+                }
+            };
+            let model = parse_model(&input).unwrap();
+            let field = &model.fields[2];
+            assert_eq!(field.unique_group.as_deref(), Some("uq_tenant_email"));
+            assert_eq!(
+                field.sa_column.as_ref().unwrap().unique,
+                Some(scalar_unique)
+            );
+            assert!(!field.unique);
+            assert!(field.skip_insert);
+        }
+    }
 
     #[test]
     fn foreign_key_groups_preserve_field_order_and_renamed_columns() {

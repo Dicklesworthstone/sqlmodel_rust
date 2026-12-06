@@ -33,6 +33,7 @@ pub fn validate_model(model: &ModelDef) -> Result<(), Error> {
     validate_joined_inheritance_parent_field(model, &mut errors);
     validate_joined_identity_checking_policy(model, &mut errors);
     validate_foreign_key_groups(model, &mut errors);
+    validate_unique_groups(model, &mut errors);
 
     // Combine all errors
     if errors.is_empty() {
@@ -43,6 +44,54 @@ pub fn validate_model(model: &ModelDef) -> Result<(), Error> {
             combined.combine(err);
         }
         Err(combined)
+    }
+}
+
+/// Named table constraints share a namespace even when their column tuples do not.
+fn validate_unique_groups(model: &ModelDef, errors: &mut Vec<Error>) {
+    let fields = model.select_fields();
+    let groups: BTreeMap<_, _> = fields
+        .iter()
+        .filter_map(|field| field.unique_group.as_deref().map(|group| (group, *field)))
+        .collect();
+    for (group, member) in groups {
+        let collides_with_unique = fields.iter().any(|field| {
+            !field.primary_key
+                && field
+                    .sa_column
+                    .as_ref()
+                    .and_then(|column| column.unique)
+                    .unwrap_or(field.unique)
+                && group == format!("uk_{}_{}", model.table_name, field.column_name)
+        });
+        let collides_with_foreign_key = fields.iter().any(|field| {
+            field.foreign_key_group.as_deref() == Some(group)
+                || (field.foreign_key.is_some()
+                    && field.foreign_key_group.is_none()
+                    && group == format!("fk_{}_{}", model.table_name, field.column_name))
+        });
+        let collides_with_index = fields.iter().any(|field| {
+            field
+                .sa_column
+                .as_ref()
+                .and_then(|column| column.index.as_deref())
+                .or(field.index.as_deref())
+                == Some(group)
+        });
+        let collides_with_parent = model.config.inheritance
+            == crate::parse::InheritanceStrategy::Joined
+            && model.config.inherits.is_some()
+            && group == format!("fk_{}_parent", model.table_name);
+        if collides_with_unique
+            || collides_with_foreign_key
+            || collides_with_index
+            || collides_with_parent
+        {
+            errors.push(Error::new(
+                member.name.span(),
+                format!("unique group `{group}` collides with another constraint name; choose a distinct group name"),
+            ));
+        }
     }
 }
 
@@ -369,6 +418,116 @@ fn type_to_string(ty: &Type) -> String {
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn unique_groups_validate_independent_scalar_and_foreign_constraints() {
+        let input = parse_quote! {
+            #[sqlmodel(table = "accounts")]
+            struct Account {
+                id: i64,
+                #[sqlmodel(foreign_key = "tenants.id", unique_group = "uq_tenant_email")]
+                tenant: i64,
+                #[sqlmodel(unique, unique_group = "uq_tenant_email")]
+                email: String,
+                #[sqlmodel(unique_group = "uq_external_id", sa_column(unique = false))]
+                external_id: String,
+            }
+        };
+        let model = crate::parse::parse_model(&input).unwrap();
+        validate_model(&model).unwrap();
+    }
+
+    #[test]
+    fn unique_groups_cannot_reuse_other_constraint_names() {
+        for name in [
+            "uk_accounts_email",
+            "fk_accounts_tenant",
+            "fk_owner",
+            "idx_email",
+            "idx_external",
+        ] {
+            let input = parse_quote! {
+                #[sqlmodel(table = "accounts")]
+                struct Account {
+                    id: i64,
+                    #[sqlmodel(unique, index = "idx_email")] email: String,
+                    #[sqlmodel(sa_column(index = "idx_external"))] external_id: String,
+                    #[sqlmodel(foreign_key = "tenants.id")] tenant: i64,
+                    #[sqlmodel(foreign_key = "owners.id", foreign_key_group = "fk_owner")]
+                    owner: i64,
+                    #[sqlmodel(unique_group = #name)] code: String,
+                }
+            };
+            let model = crate::parse::parse_model(&input).unwrap();
+            let error = validate_model(&model).unwrap_err().to_string();
+            assert!(
+                error.contains("collides with another constraint name"),
+                "{name}: {error}"
+            );
+        }
+
+        let input = parse_quote! {
+            #[sqlmodel(table = "children", inherits = "Parent")]
+            struct Child {
+                #[sqlmodel(parent)] parent: Parent,
+                id: i64,
+                #[sqlmodel(unique_group = "fk_children_parent")] code: String,
+            }
+        };
+        let model = crate::parse::parse_model(&input).unwrap();
+        let error = validate_model(&model).unwrap_err().to_string();
+        assert!(
+            error.contains("collides with another constraint name"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unique_group_names_use_effective_scalar_column_metadata() {
+        for scalar_unique in [false, true] {
+            let input = parse_quote! {
+                #[sqlmodel(table = "accounts")]
+                struct Account {
+                    id: i64,
+                    #[sqlmodel(column = "email_address", sa_column(unique = #scalar_unique))]
+                    email: String,
+                    #[sqlmodel(unique_group = "uk_accounts_email_address")]
+                    tenant: i64,
+                }
+            };
+            let model = crate::parse::parse_model(&input).unwrap();
+            let result = validate_model(&model);
+            if scalar_unique {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("collides with another constraint name")
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn unique_group_members_cannot_alias_the_same_physical_column() {
+        let input = parse_quote! {
+            struct Account {
+                id: i64,
+                #[sqlmodel(column = "account_key", unique_group = "uq_key")]
+                tenant: i64,
+                #[sqlmodel(column = "account_key", unique_group = "uq_key")]
+                external_id: i64,
+            }
+        };
+        let model = crate::parse::parse_model(&input).unwrap();
+        let error = validate_model(&model).unwrap_err().to_string();
+        assert!(
+            error.contains("duplicate column name 'account_key'"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn composite_foreign_keys_validate_the_complete_constraint() {

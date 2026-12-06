@@ -76,9 +76,37 @@ pub fn table_schema_from_model<M: Model>(dialect: Dialect) -> TableInfo {
 /// including the implicit parent constraint of a joined child.
 #[allow(clippy::result_large_err)]
 pub fn try_table_schema_from_model<M: Model>(dialect: Dialect) -> Result<TableInfo> {
+    validate_inherited_unique_groups::<M>(dialect)?;
     let mut table =
         try_table_schema_from_fields(dialect, M::TABLE_NAME, M::fields(), M::PRIMARY_KEY)?;
     let inheritance = M::inheritance();
+    if inheritance.strategy == InheritanceStrategy::None
+        && inheritance.discriminator_value.is_some()
+        && let Some(parent) = inheritance.parent
+    {
+        // A subtype's fields are not a complete physical-table declaration.
+        // In particular, omitting a base UNIQUE group must not plan its removal.
+        let parent_fields = inheritance
+            .parent_fields_fn
+            .map_or(&[][..], |fields| fields());
+        let parent_constraints = model_unique_constraints(dialect, parent, parent_fields)?;
+        for group in sqlmodel_core::unique_groups(parent_fields)? {
+            let inherited = parent_constraints
+                .iter()
+                .find(|constraint| constraint.name.as_deref() == Some(group.name));
+            if inherited.is_none_or(|inherited| {
+                !table.unique_constraints.iter().any(|constraint| {
+                    constraint.name == inherited.name && constraint.columns == inherited.columns
+                })
+            }) {
+                return Err(Error::Custom(format!(
+                    "STI model {} omits inherited UNIQUE group {:?}; provide a complete physical model or explicit TableInfo before planning a migration",
+                    M::TABLE_NAME,
+                    group.name
+                )));
+            }
+        }
+    }
     if inheritance.strategy == InheritanceStrategy::Joined
         && let Some(parent) = inheritance.parent
         && !M::PRIMARY_KEY.is_empty()
@@ -94,6 +122,11 @@ pub fn try_table_schema_from_model<M: Model>(dialect: Dialect) -> Result<TableIn
                 Dialect::Postgres => existing == name,
                 Dialect::Sqlite | Dialect::Mysql => existing.eq_ignore_ascii_case(&name),
             })
+        }) || table.unique_constraints.iter().any(|constraint| {
+            constraint
+                .name
+                .as_deref()
+                .is_some_and(|existing| constraint_names_equal(dialect, existing, &name))
         }) {
             return Err(Error::Custom(format!(
                 "duplicate constraint name {name:?} on joined model table {}",
@@ -153,7 +186,7 @@ pub fn try_table_schema_from_fields(
 ) -> Result<TableInfo> {
     let mut columns = Vec::with_capacity(fields.len());
     let foreign_keys = model_foreign_keys(dialect, table_name, fields)?;
-    let mut unique_constraints = Vec::new();
+    let unique_constraints = model_unique_constraints(dialect, table_name, fields)?;
     let mut indexes = Vec::new();
     let mut check_constraints = Vec::new();
 
@@ -196,16 +229,6 @@ pub fn try_table_schema_from_fields(
             });
         }
 
-        // Extract unique constraint if present (and not part of PK)
-        if field.unique && !field.primary_key {
-            unique_constraints.push(UniqueConstraintInfo {
-                postgres: None,
-                sqlite_key_collations: Vec::new(),
-                name: Some(format!("uk_{}_{}", table_name, field.column_name)),
-                columns: vec![field.column_name.to_string()],
-            });
-        }
-
         // Extract index if present
         if let Some(idx_name) = field.index {
             indexes.push(IndexInfo {
@@ -239,6 +262,153 @@ pub fn try_table_schema_from_fields(
     })
 }
 
+fn constraint_names_equal(dialect: Dialect, left: &str, right: &str) -> bool {
+    match dialect {
+        Dialect::Postgres => left == right,
+        Dialect::Sqlite | Dialect::Mysql => left.eq_ignore_ascii_case(right),
+    }
+}
+
+/// Extract explicit ordered UNIQUE groups together with independent scalar
+/// constraints. Share this representation between CREATE and migration plans.
+#[allow(clippy::result_large_err)]
+pub(crate) fn model_unique_constraints(
+    dialect: Dialect,
+    table_name: &str,
+    fields: &[FieldInfo],
+) -> Result<Vec<UniqueConstraintInfo>> {
+    let groups = sqlmodel_core::unique_groups(fields)?;
+    let mut constraints: Vec<_> = fields
+        .iter()
+        .filter(|field| !field.computed && field.unique && !field.primary_key)
+        .map(|field| UniqueConstraintInfo {
+            postgres: None,
+            sqlite_key_collations: Vec::new(),
+            name: Some(format!("uk_{table_name}_{}", field.column_name)),
+            columns: vec![field.column_name.to_owned()],
+        })
+        .collect();
+    for group in groups {
+        let mut columns = Vec::with_capacity(group.fields.len());
+        for field in group.fields {
+            if fields
+                .iter()
+                .filter(|candidate| {
+                    !candidate.computed
+                        && constraint_names_equal(dialect, candidate.column_name, field.column_name)
+                })
+                .count()
+                != 1
+            {
+                return Err(Error::Custom(format!(
+                    "UNIQUE group {:?} has an ambiguous physical column {:?} for {dialect:?}",
+                    group.name, field.column_name
+                )));
+            }
+            if columns
+                .iter()
+                .any(|column: &String| constraint_names_equal(dialect, column, field.column_name))
+            {
+                return Err(Error::Custom(format!(
+                    "UNIQUE group {:?} has duplicate columns for {dialect:?}",
+                    group.name
+                )));
+            }
+            columns.push(field.column_name.to_owned());
+        }
+        constraints.push(UniqueConstraintInfo {
+            postgres: None,
+            sqlite_key_collations: Vec::new(),
+            name: Some(group.name.to_owned()),
+            columns,
+        });
+    }
+    for (index, constraint) in constraints.iter().enumerate() {
+        let name = constraint.name.as_deref().unwrap_or_default();
+        if constraints[..index].iter().any(|previous| {
+            previous
+                .name
+                .as_deref()
+                .is_some_and(|previous| constraint_names_equal(dialect, previous, name))
+        }) || fields.iter().any(|field| {
+            !field.computed
+                && field
+                    .index
+                    .is_some_and(|index| constraint_names_equal(dialect, index, name))
+        }) {
+            return Err(Error::Custom(format!(
+                "duplicate constraint or index name {name:?} on model table {table_name}"
+            )));
+        }
+    }
+    Ok(constraints)
+}
+
+/// A reused group name must describe the same complete physical constraint.
+/// In particular, an embedded joined parent cannot contribute half of a
+/// child's UNIQUE key, and an STI child cannot silently shorten a base key.
+#[allow(clippy::result_large_err)]
+pub(crate) fn validate_inherited_unique_groups<M: Model>(dialect: Dialect) -> Result<()> {
+    let inheritance = M::inheritance();
+    let Some(parent_table) = inheritance.parent else {
+        return Ok(());
+    };
+    let shared_table = inheritance.strategy == InheritanceStrategy::None
+        && inheritance.discriminator_value.is_some();
+    if !shared_table && inheritance.strategy != InheritanceStrategy::Joined {
+        return Ok(());
+    }
+    let fields = M::fields();
+    let physical_table = if shared_table {
+        parent_table
+    } else {
+        M::TABLE_NAME
+    };
+    let child = model_unique_constraints(dialect, physical_table, fields)?;
+    let parent_fields = inheritance
+        .parent_fields_fn
+        .map_or(&[][..], |fields| fields());
+    let parent = model_unique_constraints(dialect, parent_table, parent_fields)?;
+    for group in sqlmodel_core::unique_groups(fields)? {
+        let current = child
+            .iter()
+            .find(|constraint| constraint.name.as_deref() == Some(group.name))
+            .expect("validated unique group is present");
+        if let Some(previous) = parent.iter().find(|constraint| {
+            constraint
+                .name
+                .as_deref()
+                .is_some_and(|name| constraint_names_equal(dialect, name, group.name))
+        }) && (current.name != previous.name || current.columns != previous.columns)
+        {
+            return Err(Error::Custom(format!(
+                "UNIQUE group {:?} on {} does not match its inherited complete constraint",
+                group.name,
+                M::TABLE_NAME
+            )));
+        }
+        if shared_table {
+            let parent_foreign_keys = model_foreign_keys(dialect, parent_table, parent_fields)?;
+            if parent_foreign_keys.iter().any(|key| {
+                key.name
+                    .as_deref()
+                    .is_some_and(|name| constraint_names_equal(dialect, name, group.name))
+            }) || parent_fields.iter().any(|field| {
+                !field.computed
+                    && field
+                        .index
+                        .is_some_and(|name| constraint_names_equal(dialect, name, group.name))
+            }) {
+                return Err(Error::Custom(format!(
+                    "UNIQUE group {:?} collides with an inherited constraint or index on {parent_table}",
+                    group.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolve validated model groups in the dialect's identifier domain. Keep this
 /// shared by direct CREATE and expected schemas so they cannot disagree about
 /// whether annotated columns form one constraint or several independent ones.
@@ -253,10 +423,9 @@ pub(crate) fn model_foreign_keys(
         Dialect::Postgres => left == right,
         Dialect::Sqlite | Dialect::Mysql => left.eq_ignore_ascii_case(right),
     };
-    let mut names: Vec<String> = fields
-        .iter()
-        .filter(|field| !field.computed && field.unique && !field.primary_key)
-        .map(|field| format!("uk_{table_name}_{}", field.column_name))
+    let mut names: Vec<String> = model_unique_constraints(dialect, table_name, fields)?
+        .into_iter()
+        .filter_map(|constraint| constraint.name)
         .collect();
     let mut result = Vec::new();
     for group in groups {
@@ -679,6 +848,127 @@ mod tests {
         assert_eq!(fk.foreign_table, "teams");
         assert_eq!(fk.foreign_column, "id");
         assert_eq!(fk.on_delete, Some("CASCADE".to_string()));
+    }
+
+    #[test]
+    fn unique_group_migrations_retain_named_tuples_and_independent_scalar_rules() {
+        let fields = [
+            FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+            FieldInfo::new("tenant", "tenant_ref", SqlType::BigInt).unique_group("uq_tenant_code"),
+            FieldInfo::new("external", "external_id", SqlType::BigInt).unique(true),
+            FieldInfo::new("code", "member_code", SqlType::BigInt).unique_group("uq_tenant_code"),
+        ];
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let table = try_table_schema_from_fields(dialect, "members", &fields, &["id"])
+                .expect("valid complete unique tuple");
+            assert_eq!(table.unique_constraints.len(), 2);
+            assert_eq!(
+                table.unique_constraints[0].name.as_deref(),
+                Some("uk_members_external_id")
+            );
+            assert_eq!(table.unique_constraints[0].columns, ["external_id"]);
+            assert_eq!(
+                table.unique_constraints[1].name.as_deref(),
+                Some("uq_tenant_code")
+            );
+            assert_eq!(
+                table.unique_constraints[1].columns,
+                ["tenant_ref", "member_code"]
+            );
+            let mut desired = DatabaseSchema::new(dialect);
+            desired.tables.insert("members".into(), table);
+            let mut current = desired.clone();
+            current
+                .tables
+                .get_mut("members")
+                .unwrap()
+                .unique_constraints
+                .pop();
+            let changes = crate::diff::schema_diff(&current, &desired);
+            assert!(matches!(changes.operations.as_slice(), [
+                crate::diff::SchemaOperation::AddUnique { constraint, .. }
+            ] if constraint.columns == ["tenant_ref", "member_code"]));
+            let ddl = crate::generator_for_dialect(dialect);
+            let q = |name| dialect.quote_identifier(name);
+            let clause = format!(
+                "CONSTRAINT {} UNIQUE ({}, {})",
+                q("uq_tenant_code"),
+                q("tenant_ref"),
+                q("member_code")
+            );
+            let up = ddl.generate_all(&changes.operations).join("\n");
+            assert!(up.contains(&clause), "{up}");
+            let removals = crate::diff::schema_diff(&desired, &current);
+            let down = ddl.generate_rollback(&removals.operations).join("\n");
+            assert!(down.contains(&clause), "{down}");
+            let original = &desired.tables["members"];
+            assert!(removals.operations.iter().all(|operation| match operation {
+                crate::diff::SchemaOperation::DropUnique {
+                    name, table_info, ..
+                } =>
+                    name == "uq_tenant_code"
+                        && table_info.as_ref().is_some_and(|before| {
+                            before
+                                .unique_constraints
+                                .iter()
+                                .map(|key| (&key.name, &key.columns))
+                                .eq(original
+                                    .unique_constraints
+                                    .iter()
+                                    .map(|key| (&key.name, &key.columns)))
+                        }),
+                _ => false,
+            }));
+        }
+    }
+
+    #[test]
+    fn grouped_uniques_reject_colliding_names_and_dialect_duplicate_columns() {
+        let cases = [
+            vec![
+                FieldInfo::new("a", "a", SqlType::BigInt)
+                    .unique(true)
+                    .unique_group("uk_members_a"),
+            ],
+            vec![
+                FieldInfo::new("a", "a", SqlType::BigInt).unique_group("fk_members_b"),
+                FieldInfo::new("b", "b", SqlType::BigInt).foreign_key("parents.id"),
+            ],
+            vec![
+                FieldInfo::new("a", "a", SqlType::BigInt).unique_group("named"),
+                FieldInfo::new("b", "b", SqlType::BigInt).index("named"),
+            ],
+            vec![
+                FieldInfo::new("a", "a", SqlType::BigInt).unique_group("named"),
+                FieldInfo::new("b", "b", SqlType::BigInt)
+                    .computed(true)
+                    .unique_group("named"),
+            ],
+        ];
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            for fields in &cases {
+                assert!(
+                    try_table_schema_from_fields(dialect, "members", fields, &[]).is_err(),
+                    "{dialect:?}: {fields:?}"
+                );
+            }
+        }
+        let case_names = [
+            FieldInfo::new("a", "a", SqlType::BigInt).unique_group("named"),
+            FieldInfo::new("b", "b", SqlType::BigInt).unique_group("NAMED"),
+        ];
+        let case_columns = [
+            FieldInfo::new("a", "code", SqlType::BigInt).unique_group("named"),
+            FieldInfo::new("b", "CODE", SqlType::BigInt).unique_group("named"),
+        ];
+        for fields in [&case_names, &case_columns] {
+            for dialect in [Dialect::Sqlite, Dialect::Mysql] {
+                assert!(try_table_schema_from_fields(dialect, "members", fields, &[]).is_err());
+            }
+            assert!(
+                try_table_schema_from_fields(Dialect::Postgres, "members", fields, &[]).is_ok()
+            );
+        }
     }
 
     #[derive(sqlmodel_macros::Model)]

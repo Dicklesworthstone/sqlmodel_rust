@@ -65,7 +65,7 @@ pub use error::{
 };
 pub use field::{
     Column, Field, FieldInfo, ForeignKeyDeferrability, ForeignKeyGroup, InheritanceInfo,
-    InheritanceStrategy, ReferentialAction, foreign_key_groups,
+    InheritanceStrategy, ReferentialAction, UniqueGroup, foreign_key_groups, unique_groups,
 };
 pub use fields_set::FieldsSet;
 pub use hybrid::Hybrid;

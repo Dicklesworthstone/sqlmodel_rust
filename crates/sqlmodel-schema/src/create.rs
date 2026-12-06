@@ -5,7 +5,7 @@ use sqlmodel_core::quote_ident;
 use sqlmodel_core::{Dialect, FieldInfo, ForeignKeyDeferrability, InheritanceStrategy, Model};
 use std::marker::PhantomData;
 
-use crate::introspect::ForeignKeyInfo;
+use crate::introspect::{ForeignKeyInfo, UniqueConstraintInfo};
 
 /// Builder for CREATE TABLE statements.
 ///
@@ -55,6 +55,9 @@ impl<M: Model> CreateTable<M> {
     /// checks these statements before executing any DDL in its batch.
     pub fn build(&self) -> String {
         let fields = M::fields();
+        if let Some(refusal) = unsupported_model_unique_policy::<M>(self.dialect) {
+            return refusal.into();
+        }
         if let Some(refusal) = unsupported_model_fk_policy::<M>(self.dialect) {
             return refusal.into();
         }
@@ -82,6 +85,18 @@ impl<M: Model> CreateTable<M> {
             match crate::expected::model_foreign_keys(self.dialect, M::TABLE_NAME, fields) {
                 Ok(keys) => keys,
                 Err(_) => return crate::ddl::UNSUPPORTED_COMPOSITE_FK.into(),
+            };
+        let unique_groups =
+            match crate::expected::model_unique_constraints(self.dialect, M::TABLE_NAME, fields) {
+                Ok(constraints) => constraints
+                    .into_iter()
+                    .filter(|constraint| {
+                        constraint.name.as_deref().is_some_and(|name| {
+                            fields.iter().any(|field| field.unique_group == Some(name))
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                Err(_) => return crate::ddl::UNSUPPORTED_UNIQUE.into(),
             };
 
         let mut sql = String::from("CREATE TABLE ");
@@ -144,6 +159,8 @@ impl<M: Model> CreateTable<M> {
                 constraints.push(clause);
             }
         }
+
+        constraints.extend(unique_constraint_clauses(self.dialect, &unique_groups));
 
         // For joined table inheritance child models, add FK to parent table
         if inheritance.strategy == InheritanceStrategy::Joined
@@ -293,6 +310,27 @@ fn constraint_names_equal(dialect: Dialect, left: &str, right: &str) -> bool {
     }
 }
 
+fn unique_constraint_clauses(
+    dialect: Dialect,
+    constraints: &[UniqueConstraintInfo],
+) -> Vec<String> {
+    constraints
+        .iter()
+        .map(|constraint| {
+            let columns = constraint
+                .columns
+                .iter()
+                .map(|column| dialect.quote_identifier(column))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "CONSTRAINT {} UNIQUE ({columns})",
+                dialect.quote_identifier(constraint.name.as_deref().unwrap_or_default()),
+            )
+        })
+        .collect()
+}
+
 /// The expected-schema extractor returns each validated group contiguously,
 /// retaining declaration order. Render complete groups, never scalar fragments.
 fn foreign_key_clauses(dialect: Dialect, keys: &[ForeignKeyInfo]) -> Vec<String> {
@@ -342,6 +380,74 @@ impl<M: Model> Default for CreateTable<M> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn unsupported_model_unique_policy<M: Model>(dialect: Dialect) -> Option<&'static str> {
+    let inheritance = M::inheritance();
+    let physical_table = if CreateTable::<M>::should_skip_table_creation() {
+        inheritance.parent.unwrap_or(M::TABLE_NAME)
+    } else {
+        M::TABLE_NAME
+    };
+    let constraints =
+        match crate::expected::model_unique_constraints(dialect, physical_table, M::fields()) {
+            Ok(constraints) => constraints,
+            Err(_) => return Some(crate::ddl::UNSUPPORTED_UNIQUE),
+        };
+    if crate::expected::validate_inherited_unique_groups::<M>(dialect).is_err() {
+        return Some(crate::ddl::UNSUPPORTED_UNIQUE);
+    }
+    if inheritance.strategy == InheritanceStrategy::Joined
+        && inheritance.parent.is_some()
+        && constraints.iter().any(|constraint| {
+            constraint.name.as_deref().is_some_and(|name| {
+                constraint_names_equal(dialect, name, &format!("fk_{}_parent", M::TABLE_NAME))
+            })
+        })
+    {
+        return Some(crate::ddl::UNSUPPORTED_UNIQUE);
+    }
+    if CreateTable::<M>::should_skip_table_creation() && sti_unique_additions::<M>(dialect).is_err()
+    {
+        return Some(crate::ddl::UNSUPPORTED_UNIQUE);
+    }
+    None
+}
+
+/// Adding a UNIQUE group to an existing SQLite table needs the rebuild path.
+/// Native engines can add it atomically with any new subtype columns.
+fn sti_unique_additions<M: Model>(dialect: Dialect) -> Result<Vec<UniqueConstraintInfo>, ()> {
+    let inheritance = M::inheritance();
+    let Some(parent_table) = inheritance.parent else {
+        return Ok(Vec::new());
+    };
+    let parent_fields = inheritance
+        .parent_fields_fn
+        .map_or(&[][..], |fields| fields());
+    let parent = crate::expected::model_unique_constraints(dialect, parent_table, parent_fields)
+        .map_err(|_| ())?;
+    let child = crate::expected::model_unique_constraints(dialect, parent_table, M::fields())
+        .map_err(|_| ())?;
+    let additions: Vec<_> = child
+        .into_iter()
+        .filter(|constraint| {
+            constraint.name.as_deref().is_some_and(|name| {
+                M::fields()
+                    .iter()
+                    .any(|field| field.unique_group == Some(name))
+                    && !parent.iter().any(|previous| {
+                        previous
+                            .name
+                            .as_deref()
+                            .is_some_and(|previous| constraint_names_equal(dialect, previous, name))
+                    })
+            })
+        })
+        .collect();
+    if dialect == Dialect::Sqlite && !additions.is_empty() {
+        return Err(());
+    }
+    Ok(additions)
 }
 
 /// Inheritance owns existing physical constraints. Refuse annotations that
@@ -493,16 +599,16 @@ fn sti_group_additions<M: Model>(dialect: Dialect) -> Result<Vec<ForeignKeyInfo>
             }
             continue;
         }
-        if parent_fields.iter().any(|field| {
-            !field.computed
-                && field.unique
-                && !field.primary_key
-                && constraint_names_equal(
-                    dialect,
-                    name,
-                    &format!("uk_{parent_table}_{}", field.column_name),
-                )
-        }) {
+        if crate::expected::model_unique_constraints(dialect, parent_table, parent_fields)
+            .map_err(|_| ())?
+            .iter()
+            .any(|constraint| {
+                constraint
+                    .name
+                    .as_deref()
+                    .is_some_and(|previous| constraint_names_equal(dialect, name, previous))
+            })
+        {
             return Err(());
         }
         for member in &members {
@@ -1010,6 +1116,206 @@ mod tests {
                 .join("\n");
             assert!(generated.contains(&expected), "{generated}");
             assert_eq!(generated.matches("FOREIGN KEY").count(), 2);
+        }
+    }
+
+    #[derive(sqlmodel_macros::Model)]
+    #[sqlmodel(table = "unique_members")]
+    struct GroupedUniqueMember {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(column = "tenant_ref", unique_group = "uq_tenant_code")]
+        tenant: String,
+        #[sqlmodel(column = "member_code", unique_group = "uq_tenant_code", unique)]
+        code: String,
+    }
+
+    #[test]
+    fn named_unique_groups_reach_direct_and_generated_ddl_without_scalarizing() {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let q = |name| dialect.quote_identifier(name);
+            let group = format!(
+                "CONSTRAINT {} UNIQUE ({}, {})",
+                q("uq_tenant_code"),
+                q("tenant_ref"),
+                q("member_code"),
+            );
+            let scalar = format!(
+                "CONSTRAINT {} UNIQUE ({})",
+                q("uk_unique_members_member_code"),
+                q("member_code"),
+            );
+            let table = crate::try_table_schema_from_model::<GroupedUniqueMember>(dialect)
+                .expect("complete unique groups");
+            let generated = crate::generator_for_dialect(dialect)
+                .generate(&crate::diff::SchemaOperation::CreateTable(table))
+                .join("\n");
+            let direct = CreateTable::<GroupedUniqueMember>::new()
+                .dialect(dialect)
+                .build();
+            let batch = SchemaBuilder::new()
+                .dialect(dialect)
+                .create_table::<GroupedUniqueMember>()
+                .build();
+            assert_eq!(batch.len(), 1);
+            for sql in [&direct, &generated, &batch[0]] {
+                assert_eq!(sql.matches(&group).count(), 1, "{sql}");
+                assert_eq!(sql.matches(&scalar).count(), 1, "{sql}");
+                assert_eq!(sql.matches(" UNIQUE (").count(), 2, "{sql}");
+                if dialect == Dialect::Mysql {
+                    assert!(sql.contains("`tenant_ref` VARCHAR(255)"), "{sql}");
+                }
+            }
+        }
+    }
+
+    struct UniqueInheritance<const MODE: u8>;
+
+    impl<const MODE: u8> Model for UniqueInheritance<MODE> {
+        const TABLE_NAME: &'static str = "unique_child";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        fn fields() -> &'static [FieldInfo] {
+            static EXISTING: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("tenant", "tenant_ref", SqlType::Text).unique_group("uq_existing"),
+                FieldInfo::new("code", "code", SqlType::Text).unique_group("uq_existing"),
+            ];
+            static NEW: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("tenant", "tenant_ref", SqlType::Text).unique_group("uq_new"),
+                FieldInfo::new("extra", "extra_code", SqlType::Text).unique_group("uq_new"),
+            ];
+            static PARTIAL: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("tenant", "tenant_ref", SqlType::Text).unique_group("uq_existing"),
+            ];
+            static COMPUTED: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("tenant", "tenant_ref", SqlType::Text).unique_group("uq_bad"),
+                FieldInfo::new("computed", "computed", SqlType::Text)
+                    .computed(true)
+                    .unique_group("uq_bad"),
+            ];
+            static IMPLICIT: &[FieldInfo] = &[FieldInfo::new("id", "id", SqlType::BigInt)
+                .primary_key(true)
+                .unique_group("fk_unique_child_parent")];
+            match MODE {
+                0 => EXISTING,
+                1 => NEW,
+                2 | 3 => PARTIAL,
+                5 => IMPLICIT,
+                _ => COMPUTED,
+            }
+        }
+        fn inheritance() -> sqlmodel_core::InheritanceInfo {
+            sqlmodel_core::InheritanceInfo {
+                strategy: if MODE == 3 || MODE == 5 {
+                    InheritanceStrategy::Joined
+                } else {
+                    InheritanceStrategy::None
+                },
+                parent: Some("unique_base"),
+                parent_fields_fn: Some(UniqueInheritance::<0>::fields),
+                discriminator_column: Some("type_"),
+                discriminator_value: if MODE == 3 || MODE == 5 {
+                    None
+                } else {
+                    Some("unique")
+                },
+            }
+        }
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            Vec::new()
+        }
+        fn from_row(_: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self)
+        }
+        fn primary_key_value(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn is_new(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn inherited_unique_groups_preserve_full_keys_and_refuse_partial_batches() {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            assert!(
+                SchemaBuilder::new()
+                    .dialect(dialect)
+                    .create_table::<UniqueInheritance<0>>()
+                    .build()
+                    .is_empty()
+            );
+            for refusal in [
+                CreateTable::<UniqueInheritance<2>>::new()
+                    .dialect(dialect)
+                    .build(),
+                CreateTable::<UniqueInheritance<3>>::new()
+                    .dialect(dialect)
+                    .build(),
+                CreateTable::<UniqueInheritance<4>>::new()
+                    .dialect(dialect)
+                    .build(),
+                CreateTable::<UniqueInheritance<5>>::new()
+                    .dialect(dialect)
+                    .build(),
+            ] {
+                assert_eq!(refusal, crate::ddl::UNSUPPORTED_UNIQUE);
+            }
+            assert!(crate::try_table_schema_from_model::<UniqueInheritance<2>>(dialect).is_err());
+            assert!(crate::try_table_schema_from_model::<UniqueInheritance<3>>(dialect).is_err());
+            assert!(crate::try_table_schema_from_model::<UniqueInheritance<5>>(dialect).is_err());
+            assert_eq!(
+                SchemaBuilder::new()
+                    .dialect(dialect)
+                    .raw("CREATE TABLE earlier (id INTEGER)")
+                    .create_table::<UniqueInheritance<2>>()
+                    .build(),
+                [crate::ddl::UNSUPPORTED_UNIQUE]
+            );
+        }
+        assert_eq!(
+            SchemaBuilder::new()
+                .raw("CREATE TABLE earlier (id INTEGER)")
+                .create_table::<UniqueInheritance<1>>()
+                .build(),
+            [crate::ddl::UNSUPPORTED_UNIQUE]
+        );
+        // A subtype-only expected schema must not silently remove the base's
+        // original UNIQUE group when adding a differently named group.
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let error = crate::try_table_schema_from_model::<UniqueInheritance<1>>(dialect)
+                .expect_err("incomplete physical-table schema must refuse migration planning");
+            assert!(error.to_string().contains("omits inherited UNIQUE group"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("complete physical model or explicit TableInfo")
+            );
+            assert!(crate::try_table_schema_from_model::<UniqueInheritance<0>>(dialect).is_ok());
+        }
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let statements = SchemaBuilder::new()
+                .dialect(dialect)
+                .create_table::<UniqueInheritance<1>>()
+                .build();
+            assert_eq!(statements.len(), 1, "{statements:?}");
+            let q = |name| dialect.quote_identifier(name);
+            let sql = &statements[0];
+            assert!(sql.starts_with(&format!("ALTER TABLE {} ", q("unique_base"))));
+            assert_eq!(sql.matches("ADD COLUMN").count(), 1, "{sql}");
+            assert!(sql.contains(&format!("ADD COLUMN {}", q("extra_code"))));
+            assert!(
+                sql.contains(&format!(
+                    "ADD CONSTRAINT {} UNIQUE ({}, {})",
+                    q("uq_new"),
+                    q("tenant_ref"),
+                    q("extra_code")
+                )),
+                "{sql}"
+            );
         }
     }
 
@@ -2047,6 +2353,10 @@ impl SchemaBuilder {
     /// one ALTER. SQLite cannot add a composite constraint this way and refuses the
     /// complete batch; use a generated table-rebuild migration for that change.
     pub fn create_table<M: Model>(mut self) -> Self {
+        if let Some(refusal) = unsupported_model_unique_policy::<M>(self.dialect) {
+            self.statements.push(refusal.into());
+            return self;
+        }
         if let Some(refusal) = unsupported_model_fk_policy::<M>(self.dialect) {
             self.statements.push(refusal.into());
             return self;
@@ -2075,7 +2385,15 @@ impl SchemaBuilder {
                     return self;
                 }
             };
-            let combine = self.dialect != Dialect::Sqlite && !additions.is_empty();
+            let unique_additions = match sti_unique_additions::<M>(self.dialect) {
+                Ok(additions) => additions,
+                Err(()) => {
+                    self.statements.push(crate::ddl::UNSUPPORTED_UNIQUE.into());
+                    return self;
+                }
+            };
+            let combine = self.dialect != Dialect::Sqlite
+                && (!additions.is_empty() || !unique_additions.is_empty());
             let prefix = format!(
                 "ALTER TABLE {} ",
                 crate::introspect::quote_table_reference(parent_table, self.dialect)
@@ -2108,6 +2426,11 @@ impl SchemaBuilder {
             if combine {
                 alterations.extend(
                     foreign_key_clauses(self.dialect, &additions)
+                        .into_iter()
+                        .map(|constraint| format!("ADD {constraint}")),
+                );
+                alterations.extend(
+                    unique_constraint_clauses(self.dialect, &unique_additions)
                         .into_iter()
                         .map(|constraint| format!("ADD {constraint}")),
                 );
@@ -2190,6 +2513,7 @@ impl SchemaBuilder {
                 crate::ddl::UNSUPPORTED_FK_DEFERRABILITY
                     | crate::ddl::UNSUPPORTED_INHERITED_FK_DEFERRABILITY
                     | crate::ddl::UNSUPPORTED_COMPOSITE_FK
+                    | crate::ddl::UNSUPPORTED_UNIQUE
             )
         }) {
             return vec![refusal.clone()];
