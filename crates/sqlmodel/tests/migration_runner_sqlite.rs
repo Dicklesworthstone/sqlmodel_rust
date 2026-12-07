@@ -70,6 +70,63 @@ async fn recorded_ids(cx: &Cx, conn: &SqliteConnection, table: &str) -> Vec<Stri
 }
 
 #[test]
+fn schema_diff_backfills_clock_and_expression_defaults_on_existing_rows() {
+    use sqlmodel_schema::{Dialect, Introspector, SqliteDdlGenerator, diff::schema_diff};
+
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        let desired = SqliteConnection::open_memory().unwrap();
+        let inspector = Introspector::new(Dialect::Sqlite);
+        for (db, columns) in [
+            (&conn, ""),
+            (&desired, ", created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, token BLOB NOT NULL DEFAULT (randomblob(16))"),
+        ] {
+            let sql = format!("CREATE TABLE events (name TEXT DEFAULT (lower('READY')){columns})");
+            unwrap_outcome(db.execute(&cx, &sql, &[]).await);
+            unwrap_outcome(db.execute(&cx, "CREATE INDEX by_name ON events(name)", &[]).await);
+        }
+        unwrap_outcome(conn.execute(&cx, "INSERT INTO events(rowid) VALUES (-7), (80)", &[]).await);
+        let before = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        let expected = unwrap_outcome(inspector.introspect_all(&cx, &desired).await);
+        let changes = schema_diff(&before, &expected);
+        let migration = Migration::from_operations(&changes.operations, &SqliteDdlGenerator, "backfill event defaults");
+        let runner = MigrationRunner::new(vec![migration]);
+        unwrap_outcome(runner.migrate(&cx, &conn).await);
+        unwrap_outcome(conn.execute(&cx, "INSERT INTO events(rowid) VALUES (81)", &[]).await);
+        let rows = unwrap_outcome(conn.query(&cx,
+            "SELECT rowid FROM events WHERE name='ready' AND datetime(created_at) IS NOT NULL AND typeof(token)='blob' AND length(token)=16 ORDER BY rowid", &[]).await);
+        assert_eq!(rows.iter().map(|row| row.get_as::<i64>(0).unwrap()).collect::<Vec<_>>(), [-7, 80, 81]);
+        let row = unwrap_outcome(conn.query_one(&cx, "SELECT count(DISTINCT token) FROM events", &[]).await).unwrap();
+        assert_eq!(row.get_as::<i64>(0).unwrap(), 3);
+        let mut actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        actual.tables.remove("_sqlmodel_migrations");
+        assert!(schema_diff(&actual, &expected).is_empty());
+        unwrap_outcome(runner.rollback(&cx, &conn).await);
+        actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        actual.tables.remove("_sqlmodel_migrations");
+        assert!(schema_diff(&actual, &before).is_empty());
+        let row = unwrap_outcome(conn.query_one(&cx, "SELECT count(*) FROM events INDEXED BY by_name WHERE name='ready'", &[]).await).unwrap();
+        assert_eq!(row.get_as::<i64>(0).unwrap(), 3);
+
+        // Reject an invalid backfill after an earlier successful addition
+        // in the same migration, including its history record.
+        let mut invalid = expected.clone();
+        let token = invalid.tables.get_mut("events").unwrap().columns.last_mut().unwrap();
+        token.default = Some("nullif(1, 1)".into());
+        let changes = schema_diff(&before, &invalid);
+        let failed = Migration::from_operations(&changes.operations, &SqliteDdlGenerator, "invalid backfill");
+        let failed_runner = MigrationRunner::new(vec![failed]);
+        assert!(matches!(failed_runner.migrate(&cx, &conn).await, Outcome::Err(_)));
+        assert!(recorded_ids(&cx, &conn, "_sqlmodel_migrations").await.is_empty());
+        let mut after = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        after.tables.remove("_sqlmodel_migrations");
+        assert!(schema_diff(&after, &before).is_empty());
+    });
+}
+
+#[test]
 fn temp_history_cannot_redirect_status_apply_or_rollback() {
     let rt = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();

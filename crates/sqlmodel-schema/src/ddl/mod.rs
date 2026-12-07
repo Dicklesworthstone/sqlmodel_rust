@@ -10,6 +10,7 @@ mod sqlite;
 pub use mysql::MysqlDdlGenerator;
 pub use postgres::PostgresDdlGenerator;
 pub use sqlite::SqliteDdlGenerator;
+pub(crate) use sqlite::sqlite_default_needs_rebuild;
 
 /// Marks transaction envelopes owned by the SQLite DDL generator. The runner
 /// may combine these into one guarded transaction without changing arbitrary
@@ -37,6 +38,8 @@ pub(crate) const UNSUPPORTED_INHERITED_FK_DEFERRABILITY: &str =
 
 pub(crate) const UNSUPPORTED_SQLITE_GENERATED_KEY: &str =
     "SELECT __sqlmodel_unsupported_sqlite_generated_key__()";
+pub(crate) const SQLITE_COLUMN_REBUILD_ONLY: &str =
+    "SELECT __sqlmodel_sqlite_column_rebuild_requires_sqlite__()";
 
 pub(crate) const UNSUPPORTED_PK_REORDER: &str =
     "SELECT __sqlmodel_unsupported_primary_key_reorder__()";
@@ -112,6 +115,7 @@ pub trait DdlGenerator {
                         | UNSUPPORTED_FK_DEFERRABILITY
                         | UNSUPPORTED_PK_REORDER
                         | UNSUPPORTED_SQLITE_GENERATED_KEY
+                        | SQLITE_COLUMN_REBUILD_ONLY
                         | UNSUPPORTED_MYSQL_COLUMN
                         | UNSUPPORTED_POSTGRES_COLUMN
                 )
@@ -435,7 +439,7 @@ pub(crate) fn postgres_is_serial(sql_type: &str) -> bool {
     )
 }
 
-/// Format a column definition for CREATE TABLE or ADD COLUMN.
+/// Render a model- or catalog-supplied default in column-definition syntax.
 pub(crate) fn format_default(default: &str, dialect: Dialect) -> String {
     if dialect != Dialect::Sqlite {
         return default.to_owned();
@@ -453,6 +457,7 @@ pub(crate) fn format_default(default: &str, dialect: Dialect) -> String {
     }
 }
 
+/// Format a column definition for CREATE TABLE or ADD COLUMN.
 fn format_column_def(col: &ColumnInfo, dialect: Dialect) -> String {
     let mut parts = vec![quote_identifier(&col.name, dialect), col.sql_type.clone()];
     if dialect == Dialect::Sqlite
@@ -1980,7 +1985,7 @@ mod tests {
         );
         assert_eq!(
             SqliteDdlGenerator.generate(&relative.inverse_with_dialect(Dialect::Sqlite).unwrap()),
-            vec!["ALTER TABLE \"new\" RENAME TO \"tenant.old\""]
+            vec!["ALTER TABLE main.\"new\" RENAME TO \"tenant.old\""]
         );
         assert_eq!(
             generator.generate_rollback(&[relative]),

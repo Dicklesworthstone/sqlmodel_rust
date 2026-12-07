@@ -29,8 +29,7 @@ fn unique_effective_name(table: &str, constraint: &UniqueConstraintInfo) -> Stri
 
 /// A single schema modification operation.
 #[derive(Debug, Clone)]
-pub enum SchemaOperation {
-    // Tables
+pub enum SchemaOperation {    // Tables
     /// Namespace metadata is missing, duplicated or malformed; automatic
     /// migration must stop before exposing potentially destructive SQL.
     UnsupportedTableIdentity { name: String },
@@ -49,6 +48,12 @@ pub enum SchemaOperation {
     // Columns
     /// Add a column to a table.
     AddColumn { table: String, column: ColumnInfo },
+    /// Add a database-defaulted column to a populated SQLite table. SQLite
+    /// cannot apply clock or expression defaults with ALTER TABLE ADD COLUMN.
+    AddSqliteDefaultColumn {
+        table_info: TableInfo,
+        column: ColumnInfo,
+    },
     /// Drop a column from a table.
     ///
     /// For SQLite, safely dropping a column on versions < 3.35 requires table
@@ -190,7 +195,8 @@ impl SchemaOperation {
     /// before the operation runs (SQLite recreation needs it).
     pub(crate) fn table_info_before(&self) -> Option<&TableInfo> {
         match self {
-            SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
+            SchemaOperation::AddSqliteDefaultColumn { table_info, .. }
+            | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
             | SchemaOperation::ReorderPrimaryKey { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. }
             | SchemaOperation::AlterCheckConstraints { table_info, .. } => Some(table_info),
@@ -255,6 +261,11 @@ impl SchemaOperation {
                 table: table.clone(),
                 column: column.name.clone(),
                 table_info: None,
+            }),
+            SchemaOperation::AddSqliteDefaultColumn { table_info, column } => Some(SchemaOperation::DropColumn {
+                table: table_info.name.clone(),
+                column: column.name.clone(),
+                table_info: self.table_info_after(),
             }),
             SchemaOperation::DropColumn { .. } => None,
             SchemaOperation::AlterColumnType {
@@ -446,6 +457,9 @@ impl SchemaOperation {
     /// A move out of an implicit source namespace has no automatic inverse:
     /// its original namespace cannot be recovered from the operation alone.
     pub fn inverse_with_dialect(&self, dialect: Dialect) -> Option<Self> {
+        if matches!(self, Self::AddSqliteDefaultColumn { .. }) && dialect != Dialect::Sqlite {
+            return None;
+        }
         if let Self::RenameTable { from, to } = self {
             if dialect == Dialect::Sqlite {
                 return Some(Self::RenameTable {
@@ -469,7 +483,8 @@ impl SchemaOperation {
     /// Get the table this operation affects.
     pub fn table(&self) -> Option<&str> {
         match self {
-            SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
+            SchemaOperation::AddSqliteDefaultColumn { table_info, .. }
+            | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
             | SchemaOperation::ReorderPrimaryKey { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. }
             | SchemaOperation::AlterCheckConstraints { table_info, .. } => Some(&table_info.name),
@@ -528,7 +543,7 @@ impl SchemaOperation {
             SchemaOperation::AlterColumnType { .. } => 6,
             SchemaOperation::AlterColumnNullable { .. } => 7,
             SchemaOperation::AlterColumnDefault { .. } => 8,
-            SchemaOperation::AddColumn { .. } => 9,
+            SchemaOperation::AddColumn { .. } | SchemaOperation::AddSqliteDefaultColumn { .. } => 9,
             SchemaOperation::CreateTable(_) => 10,
             SchemaOperation::RenameTable { .. } => 11,
             SchemaOperation::RenameColumn { .. } => 12,
@@ -680,7 +695,8 @@ impl SchemaDiff {
             let before = state.get(&table).cloned();
 
             match op {
-                SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
+                SchemaOperation::AddSqliteDefaultColumn { table_info, .. }
+                | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
                 | SchemaOperation::ReorderPrimaryKey { table_info, .. }
                 | SchemaOperation::SetCompositeForeignKey { table_info, .. }
                 | SchemaOperation::AlterCheckConstraints { table_info, .. } => {
@@ -1339,7 +1355,7 @@ fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
                 col.nullable = to.nullable;
             }
         }
-        SchemaOperation::AddColumn { column, .. } => {
+        SchemaOperation::AddColumn { column, .. } | SchemaOperation::AddSqliteDefaultColumn { column, .. } => {
             table.columns.push(column.clone());
         }
         SchemaOperation::DropColumn { column, .. } => {
@@ -2285,14 +2301,24 @@ fn diff_columns(
     }
 
     // New columns
-    for (name, col) in &expected_map {
-        if renamed_to.contains(*name) {
+    for col in added {
+        if renamed_to.contains(col.name.as_str()) {
             continue;
         }
-        if !current_map.contains_key(name) {
+        if dialect == Dialect::Sqlite
+            && col
+                .default
+                .as_deref()
+                .is_some_and(crate::ddl::sqlite_default_needs_rebuild)
+        {
+            diff.add_op(SchemaOperation::AddSqliteDefaultColumn {
+                table_info: current_table.clone(),
+                column: col.clone(),
+            });
+        } else {
             diff.add_op(SchemaOperation::AddColumn {
                 table: table.to_string(),
-                column: (*col).clone(),
+                column: col.clone(),
             });
         }
     }

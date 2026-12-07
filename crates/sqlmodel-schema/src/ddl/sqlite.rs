@@ -13,6 +13,14 @@ use crate::introspect::{Dialect, ForeignKeyInfo, TableInfo, UniqueConstraintInfo
 /// DDL generator for SQLite.
 pub struct SqliteDdlGenerator;
 
+pub(crate) fn sqlite_default_needs_rebuild(default: &str) -> bool {
+    let body = crate::diff::default_body(default, Dialect::Sqlite);
+    body.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+        || body.eq_ignore_ascii_case("CURRENT_DATE")
+        || body.eq_ignore_ascii_case("CURRENT_TIME")
+        || !is_default_atom(body)
+}
+
 /// Forms SQLite accepts after DEFAULT without expression parentheses:
 /// a single token (including a quoted string or CURRENT_TIMESTAMP), a
 /// signed number, or the two adjacent tokens of a blob literal.
@@ -193,6 +201,22 @@ impl DdlGenerator for SqliteDdlGenerator {
             }
 
             // Columns
+            SchemaOperation::AddSqliteDefaultColumn { table_info, column } => {
+                let updated = op
+                    .table_info_after()
+                    .expect("SQLite column addition carries a snapshot");
+                let replacement = format!(
+                    "__sqlmodel_new_{}_add_{}",
+                    sanitize_temp_ident(&table_info.name),
+                    sanitize_temp_ident(&column.name)
+                );
+                // Omit the new column from the copy. SQLite evaluates its
+                // DEFAULT for every surviving row, including volatile defaults.
+                let columns: Vec<_> = writable_columns(table_info)
+                    .map(|col| quote_identifier(&col.name, Dialect::Sqlite))
+                    .collect();
+                sqlite_recreate_table(table_info, &updated, &replacement, &columns, &columns)
+            }
             SchemaOperation::AddColumn { table, column } => {
                 vec![generate_add_column(table, column, Dialect::Sqlite)]
             }
