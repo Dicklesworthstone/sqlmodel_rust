@@ -3,9 +3,9 @@
 //! This module provides snapshot-based change tracking to detect when objects
 //! have been modified since they were loaded from the database.
 
-use crate::ObjectKey;
+use crate::{ObjectKey, same_bound_value};
 use serde::Serialize;
-use sqlmodel_core::{Error, Model, Result};
+use sqlmodel_core::{Error, Model, Result, Value};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -47,6 +47,14 @@ impl ObjectSnapshot {
 pub struct ChangeTracker {
     /// Original snapshots by object key.
     snapshots: HashMap<ObjectKey, ObjectSnapshot>,
+}
+
+fn same_column_value(before: Option<&Value>, after: Option<&Value>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => same_bound_value(before, after),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[allow(clippy::result_large_err)] // Snapshot validation uses the public unboxed Error type.
@@ -111,12 +119,18 @@ impl ChangeTracker {
 
         // Persisted values can be excluded from serde output. Their canonical
         // database row still participates in dirty detection.
-        if snapshot
-            .row
-            .as_ref()
-            .is_some_and(|row| row != &obj.to_row())
-        {
-            return true;
+        if let Some(original) = &snapshot.row {
+            let current = obj.to_row();
+            if original.len() != current.len()
+                || original
+                    .iter()
+                    .zip(&current)
+                    .any(|((old_name, old), (name, value))| {
+                        old_name != name || !same_bound_value(old, value)
+                    })
+            {
+                return true;
+            }
         }
 
         let current = match serde_json::to_vec(obj) {
@@ -180,7 +194,12 @@ impl ChangeTracker {
                 .collect();
             return T::fields()
                 .iter()
-                .filter(|field| original.get(field.column_name) != current.get(field.column_name))
+                .filter(|field| {
+                    !same_column_value(
+                        original.get(field.column_name).copied(),
+                        current.get(field.column_name).copied(),
+                    )
+                })
                 .map(|field| field.name)
                 .collect();
         }
@@ -302,7 +321,7 @@ impl ChangeTracker {
                 .filter_map(|field| {
                     let before = original.get(field.column_name).copied();
                     let after = current.get(field.column_name).copied();
-                    (before != after).then(|| sqlmodel_core::AttributeChange {
+                    (!same_column_value(before, after)).then(|| sqlmodel_core::AttributeChange {
                         field_name: field.name,
                         old_value: before
                             .cloned()

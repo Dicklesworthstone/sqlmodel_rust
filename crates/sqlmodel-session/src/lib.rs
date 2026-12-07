@@ -11196,6 +11196,39 @@ mod tests {
     }
 
     #[test]
+    fn typed_change_tracker_reports_exact_floating_point_edits() {
+        let mut model = EventProbe::new(1, 0);
+        let key = ObjectKey::from_model(&model);
+        let mut tracker = ChangeTracker::new();
+        for (before, after) in [
+            (f64::NAN, f64::from_bits(f64::NAN.to_bits() ^ 1)),
+            (f64::INFINITY, f64::NEG_INFINITY),
+            (0.0, -0.0),
+        ] {
+            model.measurement = before;
+            tracker.snapshot(key, &model).unwrap();
+            assert!(!tracker.is_dirty(&key, &model));
+            assert!(tracker.changed_fields(&key, &model).is_empty());
+            assert!(tracker.attribute_changes(&key, &model).is_empty());
+
+            model.measurement = after;
+            assert!(tracker.is_dirty(&key, &model));
+            assert_eq!(tracker.changed_fields(&key, &model), ["measurement"]);
+            let changes = tracker.attribute_changes(&key, &model);
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].field_name, "measurement");
+            assert_eq!(
+                changes[0].old_value,
+                sqlmodel_core::value_to_json(before.into())
+            );
+            assert_eq!(
+                changes[0].new_value,
+                sqlmodel_core::value_to_json(after.into())
+            );
+        }
+    }
+
+    #[test]
     fn nested_snapshot_arrays_preserve_nan_payloads_and_signed_zero() {
         let nested = |bits, zero| {
             snapshot_values(
