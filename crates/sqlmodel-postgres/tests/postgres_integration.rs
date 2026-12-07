@@ -1305,6 +1305,86 @@ fn postgres_introspection_preserves_composite_index_column_order() {
     });
 }
 
+#[test]
+#[ignore = "requires SQLMODEL_TEST_POSTGRES_URL (run with -- --ignored)"]
+fn postgres_cached_statements_recover_after_result_shape_change_and_deallocate() {
+    let cfg = common::require_postgres_integration_config();
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = unwrap_outcome(SharedPgConnection::connect(&cx, cfg).await);
+        unwrap_outcome(
+            conn.execute(&cx, "CREATE TEMP TABLE stale_result (id int PRIMARY KEY)", &[])
+                .await,
+        );
+        let insert = "INSERT INTO stale_result (id) VALUES ($1) RETURNING *";
+        let rows = unwrap_outcome(conn.query(&cx, insert, &[Value::Int(1)]).await);
+        assert_eq!(rows[0].len(), 1);
+        // Keep an unrelated cached plan to check that eviction is per statement.
+        unwrap_outcome(conn.query(&cx, "SELECT $1::int", &[Value::Int(7)]).await);
+        unwrap_outcome(
+            conn.execute(&cx, "ALTER TABLE stale_result ADD COLUMN n int DEFAULT 42", &[])
+                .await,
+        );
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        unwrap_outcome(tx.savepoint(&cx, "before_insert").await);
+        assert!(matches!(
+            tx.query(&cx, insert, &[Value::Int(2)]).await,
+            Outcome::Err(Error::Query(e)) if e.sqlstate.as_deref() == Some("0A000")
+        ));
+        // The pending protocol Close must work even in the failed transaction.
+        unwrap_outcome(tx.rollback_to(&cx, "before_insert").await);
+        let pre_retry =
+            unwrap_outcome(tx.query(&cx, "SELECT count(*) FROM stale_result", &[]).await);
+        assert_eq!(pre_retry[0].get_as::<i64>(0).unwrap(), 1);
+        let rows = unwrap_outcome(tx.query(&cx, insert, &[Value::Int(2)]).await);
+        assert_eq!(rows[0].get_as::<i32>(1).unwrap(), 42);
+        unwrap_outcome(tx.commit(&cx).await);
+
+        let names = unwrap_outcome(
+            conn.query(
+                &cx,
+                "SELECT name FROM pg_prepared_statements WHERE statement LIKE 'INSERT INTO stale_result%'",
+                &[],
+            )
+            .await,
+        );
+        assert_eq!(names.len(), 1, "the obsolete server plan must be closed");
+        let name = names[0].get_as::<String>(0).unwrap();
+        unwrap_outcome(conn.execute(&cx, &format!("DEALLOCATE {name}"), &[]).await);
+        assert!(matches!(
+            conn.query(&cx, insert, &[Value::Int(3)]).await,
+            Outcome::Err(Error::Query(e)) if e.sqlstate.as_deref() == Some("26000")
+        ));
+        assert_eq!(conn.statement_cache_len(&cx).await, 1);
+        let rows = unwrap_outcome(conn.query(&cx, insert, &[Value::Int(3)]).await);
+        assert_eq!(rows[0].get_as::<i32>(0).unwrap(), 3);
+        assert_eq!(conn.statement_cache_len(&cx).await, 2);
+
+        // A user function can raise the same SQLSTATE during Execute while
+        // the successfully bound plan remains valid.
+        unwrap_outcome(
+            conn.execute(
+                &cx,
+                "CREATE FUNCTION pg_temp.checked_id(i int) RETURNS int
+                 LANGUAGE plpgsql VOLATILE AS $$ BEGIN IF i = 0 THEN
+                 RAISE EXCEPTION USING ERRCODE = '26000', MESSAGE = 'bad id';
+                 END IF; RETURN i; END $$",
+                &[],
+            )
+            .await,
+        );
+        let checked = "SELECT pg_temp.checked_id($1)";
+        unwrap_outcome(conn.query(&cx, checked, &[Value::Int(1)]).await);
+        assert!(matches!(
+            conn.query(&cx, checked, &[Value::Int(0)]).await,
+            Outcome::Err(Error::Query(e)) if e.sqlstate.as_deref() == Some("26000")
+        ));
+        assert_eq!(conn.statement_cache_len(&cx).await, 3);
+        conn.close(&cx).await.unwrap();
+    });
+}
+
 /// Parameterized `query`/`execute` calls go through named prepared statements
 /// with a per-connection cache: `pg_prepared_statements` shows one statement
 /// per distinct (SQL, param types), no duplicate prepares on cache hits,

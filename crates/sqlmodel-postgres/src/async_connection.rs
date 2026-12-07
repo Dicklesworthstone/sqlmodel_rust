@@ -749,6 +749,12 @@ impl PgAsyncConnection {
         self.statement_order.clear();
     }
 
+    fn forget_cached_statement(&mut self, name: &str) {
+        self.statement_cache.retain(|_, cached| cached != name);
+        self.statement_order
+            .retain(|key| self.statement_cache.contains_key(key));
+    }
+
     /// Release forgotten statements before the next query or preparation. Keeping
     /// each name until CloseComplete preserves ownership if cleanup is interrupted.
     async fn close_pending_statements(&mut self, cx: &Cx) -> Outcome<(), Error> {
@@ -834,9 +840,7 @@ impl PgAsyncConnection {
                     };
                     acknowledged += 1;
                     self.prepared.retain(|_, meta| meta.name != *name);
-                    self.statement_cache.retain(|_, cached| cached != name);
-                    self.statement_order
-                        .retain(|key| self.statement_cache.contains_key(key));
+                    self.forget_cached_statement(name);
                     self.pending_statement_closes
                         .retain(|pending| pending != name);
                 }
@@ -1125,11 +1129,12 @@ impl PgAsyncConnection {
     async fn read_extended_result(
         &mut self,
         cx: &Cx,
-        created_statement: Option<&str>,
+        statement: CacheUse<'_>,
         result_rows: ResultRows,
     ) -> Outcome<PgQueryResult, Error> {
         // Read responses until ReadyForQuery
         let mut parsed = false;
+        let mut bound = false;
         let mut field_descs: Option<Vec<crate::protocol::FieldDescription>> = None;
         let mut columns: Option<Arc<ColumnInfo>> = None;
         let mut rows: Vec<Row> = Vec::new();
@@ -1152,13 +1157,24 @@ impl PgAsyncConnection {
 
             match msg {
                 BackendMessage::ParseComplete => parsed = true,
-                BackendMessage::BindComplete
-                | BackendMessage::CloseComplete
+                BackendMessage::BindComplete => bound = true,
+                BackendMessage::CloseComplete
                 | BackendMessage::ParameterDescription(_)
                 | BackendMessage::NoData
                 | BackendMessage::PortalSuspended
                 | BackendMessage::EmptyQueryResponse => {}
                 BackendMessage::ErrorResponse(e) => {
+                    if failure.is_none()
+                        && !bound
+                        && let CacheUse::Hit(name) = statement
+                        && matches!(e.code.as_str(), "26000" | "0A000")
+                    {
+                        // Bind can fail after DEALLOCATE or when a replan changes
+                        // the result type. Retire just this name. Protocol Close
+                        // is idempotent even if the named statement is already gone.
+                        self.forget_cached_statement(name);
+                        self.pending_statement_closes.push_back(name.to_owned());
+                    }
                     failure.get_or_insert_with(|| error_from_fields(&e));
                 }
                 BackendMessage::ReadyForQuery(status) => {
@@ -1229,7 +1245,7 @@ impl PgAsyncConnection {
         if let Some(e) = failure.or(conversion_error) {
             if parsed
                 && !deallocated_all_statements
-                && let Some(name) = created_statement
+                && let CacheUse::Miss(name) = statement
             {
                 // Parse succeeded even when Bind or Execute failed. The server
                 // retains that named statement until it is explicitly closed.
@@ -1364,7 +1380,9 @@ impl PgAsyncConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             }
-            return self.read_extended_result(cx, None, result_rows).await;
+            return self
+                .read_extended_result(cx, CacheUse::None, result_rows)
+                .await;
         }
 
         // Encode parameters
@@ -1406,7 +1424,7 @@ impl PgAsyncConnection {
                     cx,
                     &FrontendMessage::Bind {
                         portal: String::new(),
-                        statement: stmt_name,
+                        statement: stmt_name.clone(),
                         param_formats,
                         params: param_values,
                         result_formats: Vec::new(),
@@ -1458,7 +1476,9 @@ impl PgAsyncConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             }
-            return self.read_extended_result(cx, None, result_rows).await;
+            return self
+                .read_extended_result(cx, CacheUse::Hit(&stmt_name), result_rows)
+                .await;
         }
 
         // Cache miss: evict oldest entry if at or above capacity
@@ -1560,7 +1580,7 @@ impl PgAsyncConnection {
         }
 
         let outcome = self
-            .read_extended_result(cx, Some(&stmt_name), result_rows)
+            .read_extended_result(cx, CacheUse::Miss(&stmt_name), result_rows)
             .await;
         // A command can discard the named statement that was just parsed for it.
         if matches!(&outcome, Outcome::Ok(result) if !result.deallocated_all_statements) {
@@ -1689,7 +1709,8 @@ impl PgAsyncConnection {
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         }
 
-        self.read_extended_result(cx, None, result_rows).await
+        self.read_extended_result(cx, CacheUse::None, result_rows)
+            .await
     }
 
     // ==================== Startup + auth ====================
@@ -2898,6 +2919,13 @@ impl<'conn> TransactionOps for SharedPgTransaction<'conn> {
 }
 
 // ==================== Helpers ====================
+
+#[derive(Clone, Copy)]
+enum CacheUse<'a> {
+    None,
+    Hit(&'a str),
+    Miss(&'a str),
+}
 
 #[derive(Clone, Copy)]
 enum ResultRows {
