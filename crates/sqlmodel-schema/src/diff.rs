@@ -3147,19 +3147,27 @@ fn detect_table_renames(
 // Type Normalization
 // ============================================================================
 
-fn mysql_default_body(mut value: &str) -> &str {
+pub(crate) fn default_body(mut value: &str, dialect: Dialect) -> &str {
     value = value.trim();
     // Comment and backslash rules depend on SQL mode. Only peel unambiguous
     // complete parentheses; keep all bytes inside an expression significant.
-    if value.contains(['\\', '#']) || value.contains("--") || value.contains("/*") {
+    if dialect == Dialect::Mysql
+        && (value.contains(['\\', '#']) || value.contains("--") || value.contains("/*"))
+    {
         return value;
     }
     loop {
-        let tokens: Vec<_> = crate::introspect::expression_tokens(value, Dialect::Mysql).collect();
+        let tokens: Vec<_> = crate::introspect::expression_tokens(value, dialect).collect();
+        let (Some(&(first, _)), Some(&(last, token))) = (tokens.first(), tokens.last()) else {
+            return value;
+        };
+        // PRAGMA table_info can return a final -- comment with its newline
+        // removed. Do not let trailing trivia consume the next DDL clause.
+        let significant = &value[first..last + token.len()];
         if tokens.first().is_none_or(|(_, token)| *token != "(")
             || tokens.last().is_none_or(|(_, token)| *token != ")")
         {
-            return value;
+            return significant;
         }
         let mut depth = 0_i64;
         if !tokens.iter().enumerate().all(|(index, (_, token))| {
@@ -3170,9 +3178,9 @@ fn mysql_default_body(mut value: &str) -> &str {
             }
             depth > 0 || (depth == 0 && index + 1 == tokens.len())
         }) {
-            return value;
+            return significant;
         }
-        value = value[1..tokens.last().unwrap().0].trim();
+        value = value[first + 1..last].trim();
     }
 }
 
@@ -3180,11 +3188,15 @@ fn column_defaults_equal(current: Option<&str>, expected: Option<&str>, dialect:
     if current == expected {
         return true;
     }
+    if dialect == Dialect::Sqlite {
+        return current.map(|value| default_body(value, dialect))
+            == expected.map(|value| default_body(value, dialect));
+    }
     if dialect != Dialect::Mysql {
         return false;
     }
-    let current = mysql_default_body(current.unwrap_or("NULL"));
-    let expected = mysql_default_body(expected.unwrap_or("NULL"));
+    let current = default_body(current.unwrap_or("NULL"), dialect);
+    let expected = default_body(expected.unwrap_or("NULL"), dialect);
     current == expected
         || (current.eq_ignore_ascii_case("NULL") && expected.eq_ignore_ascii_case("NULL"))
         || crate::introspect::mysql_current_timestamp(current).is_some_and(|value| {

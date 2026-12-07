@@ -13,6 +13,34 @@ use crate::introspect::{Dialect, ForeignKeyInfo, TableInfo, UniqueConstraintInfo
 /// DDL generator for SQLite.
 pub struct SqliteDdlGenerator;
 
+/// Forms SQLite accepts after DEFAULT without expression parentheses:
+/// a single token (including a quoted string or CURRENT_TIMESTAMP), a
+/// signed number, or the two adjacent tokens of a blob literal.
+pub(super) fn is_default_atom(body: &str) -> bool {
+    let mut tokens = crate::introspect::sqlite_tokens(body);
+    let Some((_, first)) = tokens.next() else {
+        return false;
+    };
+    let Some((offset, second)) = tokens.next() else {
+        return true;
+    };
+    if first.eq_ignore_ascii_case("X")
+        && offset == 1
+        && second.starts_with('\'')
+        && tokens.next().is_none()
+    {
+        return true;
+    }
+    let number = body.strip_prefix(['-', '+']).unwrap_or(body).trim_start();
+    number.parse::<f64>().is_ok()
+        || number
+            .strip_prefix("0x")
+            .or_else(|| number.strip_prefix("0X"))
+            .is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+}
+
 impl DdlGenerator for SqliteDdlGenerator {
     fn dialect(&self) -> &'static str {
         "sqlite"
@@ -874,6 +902,25 @@ mod tests {
             sqlite_strict: false,
             sqlite_without_rowid: false,
             sqlite_inline_desc_pk: None,
+        }
+    }
+
+    #[test]
+    fn defaults_round_trip_catalog_expressions_and_literal_spelling() {
+        for (catalog, ddl) in [
+            ("lower('READY')", "(lower('READY'))"),
+            ("(1) + (2)", "((1) + (2))"),
+            ("'a)  b'", "'a)  b'"),
+            ("CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP"),
+            ("x'00FF'", "x'00FF'"),
+            ("-3.5e-2", "-3.5e-2"),
+            ("lower('X') -- last comment", "(lower('X'))"),
+        ] {
+            assert_eq!(super::super::format_default(catalog, Dialect::Sqlite), ddl);
+            assert_eq!(
+                crate::diff::default_body(ddl, Dialect::Sqlite),
+                crate::diff::default_body(catalog, Dialect::Sqlite),
+            );
         }
     }
 

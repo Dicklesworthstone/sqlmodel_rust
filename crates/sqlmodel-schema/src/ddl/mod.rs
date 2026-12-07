@@ -436,6 +436,23 @@ pub(crate) fn postgres_is_serial(sql_type: &str) -> bool {
 }
 
 /// Format a column definition for CREATE TABLE or ADD COLUMN.
+pub(crate) fn format_default(default: &str, dialect: Dialect) -> String {
+    if dialect != Dialect::Sqlite {
+        return default.to_owned();
+    }
+    let body = crate::diff::default_body(default, dialect);
+    // SQLite's catalog removes the outer parentheses, but its DDL grammar
+    // requires them around compound expressions.
+    let explicitly_grouped = crate::introspect::sqlite_tokens(default)
+        .next()
+        .is_some_and(|(_, token)| token == "(");
+    if sqlite::is_default_atom(body) && !explicitly_grouped {
+        body.to_owned()
+    } else {
+        format!("({body})")
+    }
+}
+
 fn format_column_def(col: &ColumnInfo, dialect: Dialect) -> String {
     let mut parts = vec![quote_identifier(&col.name, dialect), col.sql_type.clone()];
     if dialect == Dialect::Sqlite
@@ -497,7 +514,7 @@ fn format_column_def(col: &ColumnInfo, dialect: Dialect) -> String {
     }
 
     if let Some(ref default) = col.default {
-        parts.push(format!("DEFAULT {}", default));
+        parts.push(format!("DEFAULT {}", format_default(default, dialect)));
     }
 
     if dialect == Dialect::Sqlite

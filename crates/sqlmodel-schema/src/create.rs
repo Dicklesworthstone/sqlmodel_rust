@@ -276,7 +276,7 @@ impl<M: Model> CreateTable<M> {
 
         if let Some(default) = field.default {
             def.push_str(" DEFAULT ");
-            def.push_str(default);
+            def.push_str(&crate::ddl::format_default(default, self.dialect));
         }
 
         // Declared CHECK constraints (`#[sqlmodel(check = "...")]` /
@@ -2630,7 +2630,7 @@ fn alter_table_add_column(dialect: Dialect, table: &str, field: &FieldInfo) -> S
 
     if let Some(default) = field.default {
         stmt.push_str(" DEFAULT ");
-        stmt.push_str(default);
+        stmt.push_str(&crate::ddl::format_default(default, dialect));
     }
 
     for constraint in field.column_constraints {
