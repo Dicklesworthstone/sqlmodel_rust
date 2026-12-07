@@ -4327,6 +4327,78 @@ impl Scenario for MysqlCompleteColumnMigrations {
             "{d}: preflight must precede every mutation"
         );
         assert_eq!(count(cx, conn, &quoted_history, d).await, 0);
+
+        // Explicit native policies must never look converged merely because
+        // their portable type/default/nullability fields are unchanged.
+        for (case, column_name) in [
+            ("collation", "code"),
+            ("automatic_update", "stamp"),
+            ("generated_expression", "doubled"),
+            ("visibility", "hidden"),
+            ("allocator", "id"),
+            ("comment", "code"),
+        ] {
+            let mut requested = restored.clone();
+            let column = requested
+                .tables
+                .get_mut(&table)
+                .unwrap()
+                .columns
+                .iter_mut()
+                .find(|column| column.name == column_name)
+                .unwrap();
+            match case {
+                "collation" => {
+                    column.mysql.as_mut().unwrap().collation = Some("utf8mb4_general_ci".into())
+                }
+                "automatic_update" => column.mysql.as_mut().unwrap().on_update = None,
+                "generated_expression" => {
+                    column.mysql.as_mut().unwrap().generated =
+                        Some("GENERATED ALWAYS AS (qty * 3) STORED".into())
+                }
+                "visibility" => column.mysql.as_mut().unwrap().invisible = false,
+                "allocator" => column.auto_increment = false,
+                "comment" => column.comment = None,
+                _ => unreachable!(),
+            }
+            let diff = schema_diff(&restored, &requested);
+            assert!(
+                matches!(diff.operations.as_slice(), [SchemaOperation::UnsupportedMysqlColumn { column, .. }] if column == column_name),
+                "{d}: {case}: {:?}",
+                diff.operations
+            );
+            let guarded = Migration::from_operations(&diff.operations, &*ddl, case);
+            let migration = Migration::new(
+                format!("0003_refuse_{case}"),
+                case,
+                format!("DELETE FROM {quoted};\n{}", guarded.up),
+                guarded.down,
+            );
+            let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+            match runner.migrate(cx, conn).await {
+                Outcome::Err(error) => assert!(
+                    error.to_string().contains("native column-policy change"),
+                    "{d}: {case}: {error}"
+                ),
+                outcome => panic!("{d}: {case}: expected policy refusal, got {outcome:?}"),
+            }
+            assert_eq!(
+                count(cx, conn, &quoted, d).await,
+                3,
+                "{d}: {case}: rows must survive preflight"
+            );
+            assert_eq!(
+                count(cx, conn, &quoted_history, d).await,
+                0,
+                "{d}: {case}: refused changes must not enter migration history"
+            );
+        }
+        let unchanged = introspect_ours(cx, conn, dialect, &[&table], d).await;
+        assert!(
+            schema_diff(&unchanged, &restored).is_empty(),
+            "{d}: native definitions must survive every refusal"
+        );
+
         for name in [quoted, quoted_history] {
             expect_outcome(
                 conn.execute(cx, &format!("DROP TABLE {name}"), &[]).await,

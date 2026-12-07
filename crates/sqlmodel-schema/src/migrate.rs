@@ -1650,7 +1650,7 @@ impl MigrationRunner {
             without_leading_comments(statement, dialect).trim() == UNSUPPORTED_MYSQL_COLUMN
         }) {
             return Outcome::Err(Error::Custom(format!(
-                "migration `{id}` {direction} cannot safely reconstruct a MySQL column; supply its complete source snapshot and supported native attributes"
+                "migration `{id}` {direction} cannot safely reconstruct a MySQL column; supply its complete source snapshot and supported native attributes, or use a hand-written migration for an explicit native column-policy change"
             )));
         }
         if statements

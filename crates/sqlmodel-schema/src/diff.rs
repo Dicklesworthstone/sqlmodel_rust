@@ -38,6 +38,9 @@ pub enum SchemaOperation {    // Tables
     /// An explicit native PostgreSQL column-policy change needs a hand-written
     /// migration; silently ignoring it would falsely report schema convergence.
     UnsupportedPostgresColumn { table: String, column: String },
+    /// An explicit native MySQL column-policy change needs a hand-written
+    /// migration; portable snapshots omit the policy to preserve it instead.
+    UnsupportedMysqlColumn { table: String, column: String },
     /// Create a new table.
     CreateTable(TableInfo),
     /// Drop an existing table.
@@ -255,6 +258,7 @@ impl SchemaOperation {
             SchemaOperation::DropTable(_)
             | SchemaOperation::UnsupportedSqliteGeneratedKey { .. }
             | SchemaOperation::UnsupportedPostgresColumn { .. }
+            | SchemaOperation::UnsupportedMysqlColumn { .. }
             | SchemaOperation::UnsupportedTableIdentity { .. }
             | SchemaOperation::UnsupportedCompositeForeignKey { .. } => None,
             SchemaOperation::RenameTable { from, to } => {
@@ -519,6 +523,7 @@ impl SchemaOperation {
             SchemaOperation::UnsupportedTableIdentity { name } => Some(name),
             SchemaOperation::UnsupportedSqliteGeneratedKey { table, .. } => Some(table),
             SchemaOperation::UnsupportedPostgresColumn { table, .. } => Some(table),
+            SchemaOperation::UnsupportedMysqlColumn { table, .. } => Some(table),
             SchemaOperation::DropTable(name) => Some(name),
             SchemaOperation::RenameTable { from, .. } => Some(from),
             SchemaOperation::UnsupportedCompositeForeignKey { table, .. }
@@ -559,7 +564,8 @@ impl SchemaOperation {
             SchemaOperation::UnsupportedCompositeForeignKey { .. }
             | SchemaOperation::UnsupportedTableIdentity { .. }
             | SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => 0,
-            SchemaOperation::UnsupportedPostgresColumn { .. } => 0,
+            SchemaOperation::UnsupportedPostgresColumn { .. }
+            | SchemaOperation::UnsupportedMysqlColumn { .. } => 0,
             SchemaOperation::AlterCheckConstraints { add, .. } if add.is_empty() => 1,
             SchemaOperation::AlterCheckConstraints { .. } => 14,
             SchemaOperation::DropForeignKey { .. } => 1,
@@ -1037,6 +1043,18 @@ impl SchemaDiffer {
                 let mut renamed = before.clone();
                 renamed.name.clone_from(to);
                 diff_primary_key(&renamed, wanted, &mut diff);
+            }
+            if matches!(expected.dialect, Dialect::Postgres | Dialect::Mysql) {
+                // The rename signature deliberately ignores native attributes
+                // omitted by portable models. An explicit target policy still
+                // needs validation even when the table itself was renamed.
+                let mut renamed = before.clone();
+                renamed.name.clone_from(to);
+                for column in &renamed.columns {
+                    if let Some(target) = expected.tables[to].column(&column.name) {
+                        diff_column_details(&renamed, column, target, expected.dialect, &mut diff);
+                    }
+                }
             }
         }
 
@@ -1521,6 +1539,7 @@ fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
         | SchemaOperation::RenameTable { .. }
         | SchemaOperation::UnsupportedSqliteGeneratedKey { .. }
         | SchemaOperation::UnsupportedPostgresColumn { .. }
+        | SchemaOperation::UnsupportedMysqlColumn { .. }
         | SchemaOperation::UnsupportedTableIdentity { .. }
         | SchemaOperation::UnsupportedCompositeForeignKey { .. } => {}
     }
@@ -2353,7 +2372,7 @@ fn diff_columns(
             from: from.clone(),
             to: to.clone(),
         });
-        if dialect == Dialect::Postgres {
+        if matches!(dialect, Dialect::Postgres | Dialect::Mysql) {
             // Portable models omit native catalog attributes. A rename keeps
             // those attributes; an explicit policy change must still reach
             // the refusal path instead of disappearing in rename detection.
@@ -2432,6 +2451,29 @@ fn diff_column_details(
 ) {
     let table = current_table.name.as_str();
     let col = &current.name;
+
+    let comments_differ = current.comment.as_deref().unwrap_or_default()
+        != expected.comment.as_deref().unwrap_or_default();
+    let mysql_policy_changed = dialect == Dialect::Mysql
+        && ((expected.auto_increment && !current.auto_increment)
+            || (expected.comment.is_some() && comments_differ)
+            || expected.mysql.as_ref().is_some_and(|native| {
+                current.mysql.as_ref().unwrap_or(&Default::default()) != native
+                    || current.auto_increment != expected.auto_increment
+                    || comments_differ
+            }));
+    if mysql_policy_changed {
+        let index = diff.add_op(SchemaOperation::UnsupportedMysqlColumn {
+            table: table.to_owned(),
+            column: col.clone(),
+        });
+        diff.warn(
+            WarningSeverity::Warning,
+            format!("Changing native MySQL generation, collation, automatic updates, visibility, allocator or comments on '{table}.{col}' requires an explicit migration"),
+            Some(index),
+        );
+        return;
+    }
 
     if dialect == Dialect::Postgres
         && let Some(native) = &expected.postgres
@@ -3474,6 +3516,248 @@ mod tests {
             ddl.generate_all(&diff.operations),
             [crate::ddl::UNSUPPORTED_POSTGRES_COLUMN]
         );
+    }
+
+    #[test]
+    fn mysql_explicit_native_policy_changes_refuse_the_complete_migration() {
+        let mut changes = Vec::new();
+        for (sql_type, native) in [
+            (
+                "VARCHAR(20)",
+                crate::MysqlColumnInfo {
+                    character_set: Some("utf8mb4".into()),
+                    collation: Some("utf8mb4_bin".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "DATETIME(6)",
+                crate::MysqlColumnInfo {
+                    on_update: Some("CURRENT_TIMESTAMP(6)".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "INTEGER",
+                crate::MysqlColumnInfo {
+                    generated: Some("GENERATED ALWAYS AS (quantity * 2) STORED".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "INTEGER",
+                crate::MysqlColumnInfo {
+                    invisible: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let base = make_column("amount", sql_type, true);
+            let mut changed = base.clone();
+            changed.mysql = Some(native);
+            changes.push((base, changed));
+        }
+        let mut base = make_column("amount", "INTEGER", false);
+        base.primary_key = true;
+        let mut allocator = base.clone();
+        allocator.mysql = Some(Default::default());
+        allocator.auto_increment = true;
+        changes.push((base.clone(), allocator));
+        let mut comment = base.clone();
+        comment.mysql = Some(Default::default());
+        comment.comment = Some("native contract".into());
+        changes.push((base, comment));
+
+        let ddl = crate::generator_for_dialect(Dialect::Mysql);
+        for (base, changed) in changes {
+            for (before, after) in [(base.clone(), changed.clone()), (changed, base.clone())] {
+                let mut current = DatabaseSchema::new(Dialect::Mysql);
+                let keyed = before.primary_key;
+                let mut table = make_table(
+                    "items",
+                    vec![before, make_column("quantity", "INTEGER", true)],
+                );
+                if keyed {
+                    table.primary_key.push("amount".into());
+                }
+                current.tables.insert("items".into(), table);
+                let mut expected = current.clone();
+                // Some(default) explicitly clears native attributes. None
+                // would instead request preservation of the current policy.
+                let mut target = after;
+                target.mysql.get_or_insert_with(Default::default);
+                expected.tables.get_mut("items").unwrap().columns[0] = target;
+                let diff = schema_diff(&current, &expected);
+                assert!(matches!(
+                    diff.operations.as_slice(),
+                    [SchemaOperation::UnsupportedMysqlColumn { table, column }]
+                        if table == "items" && column == "amount"
+                ));
+                assert!(!diff.is_empty());
+                assert_eq!(
+                    ddl.generate_all(&diff.operations),
+                    [crate::ddl::UNSUPPORTED_MYSQL_COLUMN]
+                );
+                assert_eq!(
+                    ddl.generate_rollback(&diff.operations),
+                    [crate::ddl::IRREVERSIBLE_DOWN]
+                );
+
+                // A preceding otherwise-valid edit must not survive preflight.
+                let mut ops = vec![SchemaOperation::AddColumn {
+                    table: "items".into(),
+                    column: make_column("independent", "INTEGER", true),
+                }];
+                ops.extend(diff.operations);
+                assert_eq!(
+                    ddl.generate_all(&ops),
+                    [crate::ddl::UNSUPPORTED_MYSQL_COLUMN]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mysql_portable_column_changes_preserve_native_policy_and_inverse_definitions() {
+        let mut column = make_column("label", "VARCHAR(12)", false);
+        column.mysql = Some(crate::MysqlColumnInfo {
+            character_set: Some("utf8mb4".into()),
+            collation: Some("utf8mb4_bin".into()),
+            invisible: true,
+            ..Default::default()
+        });
+        column.comment = Some("stored label".into());
+        let mut current = DatabaseSchema::new(Dialect::Mysql);
+        current
+            .tables
+            .insert("items".into(), make_table("items", vec![column]));
+        let mut expected = current.clone();
+        let target = &mut expected.tables.get_mut("items").unwrap().columns[0];
+        target.mysql = None;
+        target.comment = None;
+        assert!(schema_diff(&current, &expected).is_empty());
+
+        expected.tables.get_mut("items").unwrap().columns[0].sql_type = "VARCHAR(40)".into();
+        let diff = schema_diff(&current, &expected);
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [SchemaOperation::AlterColumnType { .. }]
+        ));
+        let ddl = crate::generator_for_dialect(Dialect::Mysql);
+        for sql in [
+            ddl.generate_all(&diff.operations),
+            ddl.generate_rollback(&diff.operations),
+        ] {
+            assert_eq!(sql.len(), 1);
+            assert!(sql[0].contains("COLLATE `utf8mb4_bin`"), "{}", sql[0]);
+            assert!(sql[0].contains("INVISIBLE"), "{}", sql[0]);
+            assert!(sql[0].contains("COMMENT"), "{}", sql[0]);
+        }
+    }
+
+    #[test]
+    fn mysql_models_requesting_new_generated_keys_cannot_report_convergence() {
+        let mut key = make_column("id", "BIGINT", false);
+        key.primary_key = true;
+        let mut table = make_table("items", vec![key]);
+        table.primary_key.push("id".into());
+        let mut current = DatabaseSchema::new(Dialect::Mysql);
+        current.tables.insert("items".into(), table);
+        let mut expected = current.clone();
+        expected.tables.get_mut("items").unwrap().columns[0].auto_increment = true;
+        for policy in [
+            DestructivePolicy::Skip,
+            DestructivePolicy::Warn,
+            DestructivePolicy::Allow,
+        ] {
+            let diff = schema_diff_with_policy(&current, &expected, policy);
+            assert!(matches!(
+                diff.operations.as_slice(),
+                [SchemaOperation::UnsupportedMysqlColumn { .. }]
+            ));
+            assert_eq!(
+                crate::generator_for_dialect(Dialect::Mysql).generate_all(&diff.operations),
+                [crate::ddl::UNSUPPORTED_MYSQL_COLUMN]
+            );
+        }
+        // Omission in portable metadata keeps an existing native allocator.
+        assert!(schema_diff(&expected, &current).is_empty());
+    }
+
+    #[test]
+    fn mysql_model_comments_are_explicit_even_without_native_metadata() {
+        let mut current = DatabaseSchema::new(Dialect::Mysql);
+        current.tables.insert(
+            "items".into(),
+            make_table("items", vec![make_column("label", "VARCHAR(20)", true)]),
+        );
+        let mut expected = current.clone();
+        expected.tables.get_mut("items").unwrap().columns[0].comment =
+            Some("declared by the model".into());
+        let diff = schema_diff(&current, &expected);
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [SchemaOperation::UnsupportedMysqlColumn { .. }]
+        ));
+        assert_eq!(
+            crate::generator_for_dialect(Dialect::Mysql).generate_all(&diff.operations),
+            [crate::ddl::UNSUPPORTED_MYSQL_COLUMN]
+        );
+        assert!(schema_diff(&expected, &current).is_empty());
+
+        // An empty comment and an absent comment have the same native value.
+        expected.tables.get_mut("items").unwrap().columns[0].comment = Some(String::new());
+        assert!(schema_diff(&current, &expected).is_empty());
+        expected.tables.get_mut("items").unwrap().columns[0].mysql = Some(Default::default());
+        assert!(schema_diff(&current, &expected).is_empty());
+    }
+
+    #[test]
+    fn native_policy_changes_cannot_hide_behind_column_or_table_rename_detection() {
+        for dialect in [Dialect::Mysql, Dialect::Postgres] {
+            let mut column = make_column("old_name", "TEXT", true);
+            match dialect {
+                Dialect::Mysql => column.mysql = Some(Default::default()),
+                Dialect::Postgres => column.postgres = Some(Default::default()),
+                Dialect::Sqlite => unreachable!(),
+            }
+            let mut current = DatabaseSchema::new(dialect);
+            current
+                .tables
+                .insert("items".into(), make_table("items", vec![column]));
+            for rename_table in [false, true] {
+                let mut expected = current.clone();
+                if rename_table {
+                    let mut table = expected.tables.remove("items").unwrap();
+                    table.name = "renamed_items".into();
+                    expected.tables.insert(table.name.clone(), table);
+                } else {
+                    expected.tables.get_mut("items").unwrap().columns[0].name = "new_name".into();
+                }
+                let target = &mut expected.tables.values_mut().next().unwrap().columns[0];
+                match dialect {
+                    Dialect::Mysql => target.mysql.as_mut().unwrap().invisible = true,
+                    Dialect::Postgres => {
+                        target.postgres.as_mut().unwrap().collation = Some("pg_catalog.C".into())
+                    }
+                    Dialect::Sqlite => unreachable!(),
+                }
+                let diff = schema_diff(&current, &expected);
+                let refusal = match dialect {
+                    Dialect::Mysql => crate::ddl::UNSUPPORTED_MYSQL_COLUMN,
+                    Dialect::Postgres => crate::ddl::UNSUPPORTED_POSTGRES_COLUMN,
+                    Dialect::Sqlite => unreachable!(),
+                };
+                assert_eq!(
+                    crate::generator_for_dialect(dialect).generate_all(&diff.operations),
+                    [refusal]
+                );
+                assert!(diff.operations.iter().any(|op| matches!(
+                    op,
+                    SchemaOperation::RenameTable { .. } | SchemaOperation::RenameColumn { .. }
+                )));
+            }
+        }
     }
 
     #[test]
