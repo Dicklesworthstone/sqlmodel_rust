@@ -3044,53 +3044,8 @@ pub(crate) fn adjust_placeholder_indices(sql: &str, offset: usize, dialect: Dial
 
     while i < bytes.len() {
         let byte = bytes[i];
-        if matches!(byte, b'\'' | b'"') || (!postgres && matches!(byte, b'`' | b'[')) {
-            let close = if byte == b'[' { b']' } else { byte };
-            let escape_string = postgres
-                && byte == b'\''
-                && i > 0
-                && matches!(bytes[i - 1], b'e' | b'E')
-                && (i < 2 || !sql_identifier_byte(bytes[i - 2]));
-            i += 1;
-            while i < bytes.len() {
-                if escape_string && bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == close {
-                    i += 1;
-                    if byte != b'[' && bytes.get(i) == Some(&close) {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-
-        if bytes[i..].starts_with(b"--") {
-            i += 2;
-            while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
-                i += 1;
-            }
-            continue;
-        }
-
-        if bytes[i..].starts_with(b"/*") {
-            i += 2;
-            let mut depth = 1;
-            while i < bytes.len() && depth > 0 {
-                if postgres && bytes[i..].starts_with(b"/*") {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i..].starts_with(b"*/") {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
+        if let Some(end) = opaque_sql_token_end(sql, i, dialect) {
+            i = end;
             continue;
         }
 
@@ -3102,31 +3057,6 @@ pub(crate) fn adjust_placeholder_indices(sql: &str, offset: usize, dialect: Dial
                 i += 1;
             }
             continue;
-        }
-
-        if postgres && byte == b'$' {
-            let mut tag_end = i + 1;
-            if bytes
-                .get(tag_end)
-                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b >= 0x80)
-            {
-                tag_end += 1;
-                while tag_end < bytes.len()
-                    && (bytes[tag_end].is_ascii_alphanumeric()
-                        || bytes[tag_end] == b'_'
-                        || bytes[tag_end] >= 0x80)
-                {
-                    tag_end += 1;
-                }
-            }
-            if bytes.get(tag_end) == Some(&b'$') {
-                let delimiter = &sql[i..=tag_end];
-                let body_start = tag_end + 1;
-                i = sql[body_start..]
-                    .find(delimiter)
-                    .map_or(bytes.len(), |end| body_start + end + delimiter.len());
-                continue;
-            }
         }
 
         if byte == marker {
@@ -3152,6 +3082,93 @@ pub(crate) fn adjust_placeholder_indices(sql: &str, offset: usize, dialect: Dial
     }
     result.push_str(&sql[copied_until..]);
     result
+}
+
+/// End of a quoted literal, quoted identifier or SQL comment beginning at `i`.
+pub(crate) fn opaque_sql_token_end(sql: &str, mut i: usize, dialect: Dialect) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let byte = bytes[i];
+    let postgres = dialect == Dialect::Postgres;
+    if matches!(byte, b'\'' | b'"') || (!postgres && matches!(byte, b'`' | b'[')) {
+        let close = if byte == b'[' { b']' } else { byte };
+        let escape_string = (dialect == Dialect::Mysql && matches!(byte, b'\'' | b'"'))
+            || (postgres
+                && byte == b'\''
+                && i > 0
+                && matches!(bytes[i - 1], b'e' | b'E')
+                && (i < 2 || !sql_identifier_byte(bytes[i - 2])));
+        i += 1;
+        while i < bytes.len() {
+            if escape_string && bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+            } else if bytes[i] == close {
+                i += 1;
+                if byte != b'[' && bytes.get(i) == Some(&close) {
+                    i += 1;
+                } else {
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        return Some(i);
+    }
+
+    let hash_comment = dialect == Dialect::Mysql && byte == b'#';
+    if hash_comment
+        || (bytes[i..].starts_with(b"--")
+            && (dialect != Dialect::Mysql || bytes.get(i + 2).is_none_or(u8::is_ascii_whitespace)))
+    {
+        i += if hash_comment { 1 } else { 2 };
+        while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+            i += 1;
+        }
+        return Some(i);
+    }
+
+    if bytes[i..].starts_with(b"/*") {
+        i += 2;
+        let mut depth = 1;
+        while i < bytes.len() && depth > 0 {
+            if postgres && bytes[i..].starts_with(b"/*") {
+                depth += 1;
+                i += 2;
+            } else if bytes[i..].starts_with(b"*/") {
+                depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        return Some(i);
+    }
+
+    if postgres && byte == b'$' && (i == 0 || !sql_identifier_byte(bytes[i - 1])) {
+        let mut tag_end = i + 1;
+        if bytes
+            .get(tag_end)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b >= 0x80)
+        {
+            tag_end += 1;
+            while tag_end < bytes.len()
+                && (bytes[tag_end].is_ascii_alphanumeric()
+                    || bytes[tag_end] == b'_'
+                    || bytes[tag_end] >= 0x80)
+            {
+                tag_end += 1;
+            }
+        }
+        if bytes.get(tag_end) == Some(&b'$') {
+            let delimiter = &sql[i..=tag_end];
+            let body_start = tag_end + 1;
+            i = sql[body_start..]
+                .find(delimiter)
+                .map_or(bytes.len(), |end| body_start + end + delimiter.len());
+            return Some(i);
+        }
+    }
+    None
 }
 
 fn sql_identifier_byte(byte: u8) -> bool {

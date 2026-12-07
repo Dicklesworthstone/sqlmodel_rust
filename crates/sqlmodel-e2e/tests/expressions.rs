@@ -1003,6 +1003,25 @@ impl Scenario for Expressions {
             "{d}: one() must preserve a narrower LIMIT"
         );
 
+        // A numeric function argument is not an output ordinal. On PostgreSQL
+        // projecting every ungrouped model column would invalidate this query.
+        let prefixes = select!(Item).group_by(&["substr(name, 1, 2)"]).offset(1);
+        assert!(expect_outcome(
+            prefixes.clone().exists(cx, conn).await,
+            "grouped prefixes"
+        ));
+        assert_eq!(
+            ids(
+                cx,
+                conn,
+                select!(Item).filter(prefixes.into_exists()),
+                "nested grouped prefixes"
+            )
+            .await,
+            [1, 2, 3, 4, 5, 6],
+            "{d}"
+        );
+
         // EXISTS must preserve row cardinality, not only the WHERE predicate.
         for (label, query, expected_len) in [
             ("LIMIT 0", select!(Item).limit(0), 0),

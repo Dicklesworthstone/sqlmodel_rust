@@ -190,8 +190,14 @@ impl SelectQuery {
         // make ORDER BY 2 out of range. Keep the original SELECT in its own
         // scope so an engine optimizing EXISTS cannot discard its projection.
         let positional = self.columns.is_empty()
-            && (self.group_by.iter().any(|term| could_use_ordinal(term))
-                || self.order_by.iter().any(|order| ordinal_order(&order.expr)));
+            && (self
+                .group_by
+                .iter()
+                .any(|term| could_use_ordinal(term, dialect))
+                || self
+                    .order_by
+                    .iter()
+                    .any(|order| ordinal_order(&order.expr, dialect)));
         let (sql, params) = self.build_query(dialect, !positional);
         // Some engines discard DISTINCT directly inside EXISTS. With OFFSET
         // that can turn one distinct row into multiple rows before skipping.
@@ -203,23 +209,133 @@ impl SelectQuery {
     }
 }
 
-// A position must contain a numeric token. Named columns, including quoted
-// names, and SQL fragments without digits do not depend on the result width.
-// Preserve opaque fragments conservatively (including lists and comments).
-fn could_use_ordinal(term: &str) -> bool {
-    let term = term.trim();
-    term.bytes().any(|b| b.is_ascii_digit())
-        && !term.split('.').all(|part| {
-            let mut bytes = part.bytes();
-            bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
+// A position is a standalone integer term, possibly parenthesized. Numeric
+// arguments inside functions and operators are ordinary expressions. Promoting
+// those to SELECT * can invalidate GROUP BY on PostgreSQL and strict MySQL.
+fn could_use_ordinal(sql: &str, dialect: Dialect) -> bool {
+    if !sql.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let bytes = sql.as_bytes();
+    let mut term = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = crate::expr::opaque_sql_token_end(sql, i, dialect) {
+            // A comment separates tokens. Quoted strings/identifiers are one
+            // nonnumeric token regardless of the punctuation in their body.
+            let comment = matches!(bytes[i], b'/' | b'-' | b'#');
+            term.push(if comment { ' ' } else { 'x' });
+            i = end;
+            continue;
+        }
+        term.push(char::from(bytes[i]));
+        i += 1;
+    }
+    ordinal_list(&term)
 }
 
-fn ordinal_order(expr: &Expr) -> bool {
+// Quotes and comments have already been replaced, so only grouping
+// parentheses can carry commas across terms at this point.
+fn ordinal_list(sql: &str) -> bool {
+    let mut depth = 0_u32;
+    sql.split(|c| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' => return depth == 0,
+            _ => {}
+        }
+        false
+    })
+    .any(is_ordinal)
+}
+
+fn is_ordinal(sql: &str) -> bool {
+    // SQLite permits COLLATE on a positional reference. Quoted collation
+    // names have already been reduced to a single token.
+    let mut sql = sql.trim();
+    loop {
+        if let Some(inner) = sql.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            sql = inner.trim();
+            if sql.contains(',') {
+                return ordinal_list(sql);
+            }
+        } else if let Some(rest) = sql.strip_prefix('+') {
+            sql = rest.trim_start();
+        } else if let Some((prefix, direction)) = sql.rsplit_once(char::is_whitespace)
+            && (direction.eq_ignore_ascii_case("asc") || direction.eq_ignore_ascii_case("desc"))
+        {
+            sql = prefix.trim_end();
+        } else if let Some((prefix, argument)) = sql.rsplit_once(char::is_whitespace)
+            && let Some((expr, keyword)) = prefix.trim_end().rsplit_once(char::is_whitespace)
+            && (keyword.eq_ignore_ascii_case("collate")
+                || (keyword.eq_ignore_ascii_case("nulls")
+                    && (argument.eq_ignore_ascii_case("first") || argument.eq_ignore_ascii_case("last"))))
+        {
+            sql = expr.trim_end();
+        } else {
+            break;
+        }
+    }
+    // Unlike a function argument, an element of ROLLUP, CUBE or GROUPING
+    // SETS can itself be a positional grouping term.
+    if let Some((name, args)) = sql.split_once('(')
+        && let Some(arguments) = args.strip_suffix(')')
+    {
+        let mut words = name.split_ascii_whitespace();
+        let grouping = match (words.next(), words.next(), words.next()) {
+            (Some(op), None, None) => {
+                op.eq_ignore_ascii_case("rollup") || op.eq_ignore_ascii_case("cube")
+            }
+            (Some(op), Some(sets), None) => {
+                op.eq_ignore_ascii_case("grouping") && sets.eq_ignore_ascii_case("sets")
+            }
+            _ => false,
+        };
+        return grouping && ordinal_list(arguments);
+    }
+    if let Some(hex) = sql.strip_prefix("0x").or_else(|| sql.strip_prefix("0X")) {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_')
+    } else {
+        sql.starts_with(|c: char| c.is_ascii_digit())
+            && sql.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+    }
+}
+
+fn ordinal_order(expr: &Expr, dialect: Dialect) -> bool {
     match expr {
-        Expr::Raw(term) => could_use_ordinal(term),
-        Expr::Paren(inner) => ordinal_order(inner),
+        Expr::Raw(term) => could_use_ordinal(term, dialect),
+        Expr::Paren(inner) => ordinal_order(inner, dialect),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_result_positions_from_numeric_sql_expressions() {
+        for dialect in [Dialect::Sqlite, Dialect::Mysql, Dialect::Postgres] {
+            for term in ["1", "(+2)", "category, /* position */ 2", "2 DESC NULLS LAST, name"] {
+                assert!(could_use_ordinal(term, dialect), "{term}");
+            }
+            for term in [
+                "substr(name, 1, 2)",
+                "2 * price",
+                "coalesce(name, '1,2')",
+                "col2",
+            ] {
+                assert!(!could_use_ordinal(term, dialect), "{term}");
+            }
+        }
+        for term in ["ROLLUP(1)", "CUBE((2))", "GROUPING SETS ((1, 2), ())"] {
+            assert!(could_use_ordinal(term, Dialect::Postgres), "{term}");
+        }
+        assert!(!could_use_ordinal(
+            "ROLLUP(substr(name,1,2))",
+            Dialect::Postgres
+        ));
+        assert!(could_use_ordinal("2 COLLATE nocase", Dialect::Sqlite));
     }
 }
