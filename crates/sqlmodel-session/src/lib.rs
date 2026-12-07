@@ -866,6 +866,74 @@ struct PendingRelationshipBinding {
     prepare: Arc<RelationshipBindingSetter>,
 }
 
+impl PendingRelationshipBinding {
+    /// Resolve the *stored* child FK to its typed parent. The two-row limit
+    /// distinguishes an ambiguous alternate key from a unique relationship.
+    fn verification_query(
+        &self,
+        dialect: sqlmodel_core::Dialect,
+        child: &TrackedObject,
+        parent: &TrackedObject,
+    ) -> (String, Vec<Value>) {
+        let sqlite = dialect == sqlmodel_core::Dialect::Sqlite;
+        let mut params = Vec::new();
+        let mut key_filter = |alias: &str, object: &TrackedObject| {
+            object
+                .pk_columns
+                .iter()
+                .zip(&object.pk_values)
+                .map(|(name, value)| {
+                    params.push(value.clone());
+                    // Persisted identities can differ by case even when the column
+                    // uses NOCASE collation and a PK index specifies BINARY.
+                    let collation = if sqlite { " COLLATE BINARY" } else { "" };
+                    format!(
+                        "{alias}.{}{collation} = {}",
+                        dialect.quote_identifier(name),
+                        dialect.placeholder(params.len())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
+        let expected_parent = key_filter("p", parent);
+        let mut filter = key_filter("c", child);
+        for (alias, object) in [("c", child), ("p", parent)] {
+            if let Some((column, value)) = object.discriminator() {
+                params.push(Value::from(value));
+                filter.push_str(&format!(
+                    " AND {alias}.{} = {}",
+                    dialect.quote_identifier(column),
+                    dialect.placeholder(params.len())
+                ));
+            }
+        }
+        // In SQLite the referenced column supplies both affinity and collation
+        // for an FK comparison. Strip the child's affinity, including for self joins.
+        let rhs = if sqlite { "+" } else { "" };
+        let join = self
+            .remote_columns
+            .iter()
+            .zip(&self.local_columns)
+            .map(|(remote, local)| {
+                format!(
+                    "p.{} = {rhs}c.{}",
+                    dialect.quote_identifier(remote),
+                    dialect.quote_identifier(local)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let lock = if sqlite { "" } else { " FOR UPDATE" };
+        let sql = format!(
+            "SELECT CASE WHEN {expected_parent} THEN 1 ELSE 0 END FROM {} AS c JOIN {} AS p ON {join} WHERE {filter} LIMIT 2{lock}",
+            dialect.quote_table(child.table_name),
+            dialect.quote_table(parent.table_name)
+        );
+        (sql, params)
+    }
+}
+
 type RelationshipBindingSetter = dyn Fn(&TrackedObject, &TrackedObject, &sqlmodel_core::Row) -> Result<PreparedModelEvent, Error>
     + Send
     + Sync;
@@ -4012,7 +4080,9 @@ impl<C: Connection> Session<C> {
     /// so it sees generated foreign keys. It may change other writable fields,
     /// but cannot rewire columns already used in the pending dependency plan.
     /// A setter, hook, readback or write failure after a prerequisite write
-    /// requires rollback. Savepoints restore both models and binding intents.
+    /// requires rollback. At the end of the flush, each stored child FK must
+    /// resolve to its one bound parent, including after triggers and cascades.
+    /// Savepoints restore both models and binding intents.
     /// Deleting or expunging a child withdraws its bindings; removing a still
     /// required parent makes the next flush fail before writing anything.
     ///
@@ -6961,6 +7031,43 @@ impl<C: Connection> Session<C> {
         Outcome::Ok(())
     }
 
+    async fn verify_insert_bindings(&mut self, cx: &Cx) -> Outcome<(), Error> {
+        for binding in &self.pending_relationships {
+            if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                return outcome;
+            }
+            let endpoint = |token| {
+                self.resolve_tracked_key(token)
+                    .and_then(|key| self.identity_map.get(&key))
+                    .filter(|tracked| {
+                        matches!(
+                            tracked.state,
+                            ObjectState::Persistent | ObjectState::Expired
+                        )
+                    })
+            };
+            let (Some(child), Some(parent)) = (endpoint(&binding.child), endpoint(&binding.parent))
+            else {
+                return Outcome::Err(Error::Custom(
+                    "flush did not acknowledge both explicitly bound relationship endpoints".into(),
+                ));
+            };
+            let (sql, params) =
+                binding.verification_query(self.connection.dialect(), child, parent);
+            let rows = match self.connection.query(cx, &sql, &params).await {
+                Outcome::Ok(rows) => rows,
+                failure => return failure.map(|_| ()),
+            };
+            if rows.len() != 1 || !matches!(rows[0].get_as::<i64>(0), Ok(1)) {
+                return Outcome::Err(Error::Custom(format!(
+                    "stored relationship {}.{} does not uniquely identify its bound parent in {}",
+                    child.table_name, binding.relationship, parent.table_name
+                )));
+            }
+        }
+        Outcome::Ok(())
+    }
+
     /// Order actual pending rows, rather than rejecting every schema-level
     /// cycle. NULL references and references to existing rows need no edge;
     /// self-referential trees still require parents before their children.
@@ -7788,11 +7895,6 @@ impl<C: Connection> Session<C> {
                 }
             }
             let mut persisted_key = *key;
-            let insertion_token = self
-                .identity_map
-                .get(key)
-                .and_then(|tracked| tracked.insert_tracking)
-                .map_or(*key, |insert| insert.key);
             if let Some(tracked) = self.identity_map.get_mut(key) {
                 // A prerequisite save may already have inserted this queued row.
                 if tracked.state != ObjectState::New {
@@ -7964,8 +8066,6 @@ impl<C: Connection> Session<C> {
                 self.inserted_in_transaction.insert(persisted_key);
             }
             self.pending_new.retain(|pending| pending != key);
-            self.pending_relationships
-                .retain(|binding| binding.child != insertion_token);
         }
 
         Outcome::Ok(())
@@ -9285,10 +9385,11 @@ impl<C: Connection> Session<C> {
             Outcome::Ok(()) => {}
             failure => return failure,
         }
-        if !self.pending_relationships.is_empty() {
-            return Outcome::Err(Error::Custom(
-                "flush did not acknowledge every explicitly bound child INSERT".into(),
-            ));
+        // A later sibling INSERT, UPDATE or cascade can undo an earlier
+        // binding even when each individual INSERT acknowledged its identity.
+        match self.verify_insert_bindings(cx).await {
+            Outcome::Ok(()) => self.pending_relationships.clear(),
+            failure => return failure,
         }
 
         // Fire after_flush event
@@ -16988,22 +17089,29 @@ mod tests {
     fn dropped_relationship_resolution_and_dependent_insert_restore_the_complete_savepoint() {
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
-        for drop_during_child in [false, true] {
-            let mut replies = std::collections::VecDeque::from([
-                Outcome::Ok(vec![Row::new(vec!["id".into()], vec![7_i64.into()])]),
+        let replies = |parent_id: i64, child_id: i64| {
+            [
+                Outcome::Ok(vec![Row::new(vec!["id".into()], vec![parent_id.into()])]),
                 Outcome::Ok(vec![Row::new(
                     vec!["__sqlmodel_inserted".into()],
                     vec![1_i64.into()],
                 )]),
-            ]);
-            if drop_during_child {
-                replies.push_back(Outcome::Ok(vec![Row::new(
+                Outcome::Ok(vec![Row::new(
                     vec!["id".into(), "name".into()],
-                    vec![7_i64.into(), "parent".into()],
-                )]));
-            }
+                    vec![parent_id.into(), "parent".into()],
+                )]),
+                Outcome::Ok(vec![Row::new(vec!["id".into()], vec![child_id.into()])]),
+                Outcome::Ok(vec![Row::new(
+                    vec!["__sqlmodel_inserted".into()],
+                    vec![1_i64.into()],
+                )]),
+                Outcome::Ok(vec![Row::new(vec!["matched".into()], vec![1_i64.into()])]),
+            ]
+        };
+        // Stop at parent readback, the child's INSERT, or final edge verification.
+        for completed in [2, 3, 5] {
             let state = Arc::new(Mutex::new(MockState {
-                query_outcomes: replies,
+                query_outcomes: replies(7, 9).into_iter().take(completed).collect(),
                 stall_query: true,
                 ..MockState::default()
             }));
@@ -17031,15 +17139,15 @@ mod tests {
             });
             drop_pending_flush(&mut session, &cx);
             assert!(session.rollback_required);
-            assert_eq!(session.pending_new_count(), 1);
+            assert_eq!(session.pending_new_count(), usize::from(completed < 5));
             assert_eq!(session.pending_relationships.len(), 1);
             assert_eq!(
                 session.tracked::<GeneratedTeam>(&parent).unwrap().id,
                 Some(7)
             );
             let pending = session.tracked::<BoundGeneratedChild>(&child).unwrap();
-            assert_eq!(pending.id, None);
-            assert_eq!(pending.team_id, drop_during_child.then_some(7));
+            assert_eq!(pending.id, (completed == 5).then_some(9));
+            assert_eq!(pending.team_id, (completed >= 3).then_some(7));
             assert_eq!(pending.cached, child_value.cached);
             let calls = state.lock().unwrap().query_calls;
             rt.block_on(async {
@@ -17058,23 +17166,7 @@ mod tests {
             assert_eq!(session.tracked::<GeneratedTeam>(&parent).unwrap().id, None);
             assert_eq!(session.pending_new_count(), 2);
             assert_eq!(session.pending_relationships.len(), 1);
-            state.lock().unwrap().query_outcomes = [
-                Outcome::Ok(vec![Row::new(vec!["id".into()], vec![8_i64.into()])]),
-                Outcome::Ok(vec![Row::new(
-                    vec!["__sqlmodel_inserted".into()],
-                    vec![1_i64.into()],
-                )]),
-                Outcome::Ok(vec![Row::new(
-                    vec!["id".into(), "name".into()],
-                    vec![8_i64.into(), "parent".into()],
-                )]),
-                Outcome::Ok(vec![Row::new(vec!["id".into()], vec![9_i64.into()])]),
-                Outcome::Ok(vec![Row::new(
-                    vec!["__sqlmodel_inserted".into()],
-                    vec![1_i64.into()],
-                )]),
-            ]
-            .into();
+            state.lock().unwrap().query_outcomes = replies(8, 9).into();
             rt.block_on(async {
                 unwrap_outcome(session.flush(&cx).await);
                 let stored = session.tracked::<BoundGeneratedChild>(&child).unwrap();

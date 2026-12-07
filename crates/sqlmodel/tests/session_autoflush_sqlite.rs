@@ -1150,6 +1150,42 @@ fn explicit_bindings_insert_reverse_ordered_generated_graphs_and_reuse_tokens() 
 }
 
 #[test]
+fn bound_children_must_still_reference_their_requested_parents_after_all_writes() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for trigger_on in ["middle", "leaf"] {
+            let conn = bound_connection(&cx).await;
+            ok(conn.execute(&cx, "INSERT INTO bound_nodes (id,label,payload) VALUES (100,'other','stored')", &[]).await);
+            let trigger = format!(
+                "CREATE TRIGGER redirect AFTER INSERT ON bound_nodes WHEN NEW.label='{trigger_on}' BEGIN UPDATE bound_nodes SET parent_id=100 WHERE label='middle'; END"
+            );
+            ok(conn.execute(&cx, &trigger, &[]).await);
+            let mut session = Session::new(conn);
+            let leaf = session.add(&BoundNode::new("leaf"));
+            let middle = session.add(&BoundNode::new("middle"));
+            let root = session.add(&BoundNode::new("root"));
+            session.bind_relationship::<BoundNode, BoundNode>(&leaf, "parent", &middle, assign_bound_parent).unwrap();
+            session.bind_relationship::<BoundNode, BoundNode>(&middle, "parent", &root, assign_bound_parent).unwrap();
+            ok(session.savepoint(&cx, "graph").await);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message))
+                if message.contains("stored relationship bound_nodes.parent")));
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            ok(session.rollback_to(&cx, "graph").await);
+            assert_eq!(session.pending_new_count(), 3);
+            assert!(session.tracked::<BoundNode>(&middle).unwrap().id.is_none());
+            ok(session.connection().execute(&cx, "DROP TRIGGER redirect", &[]).await);
+            ok(session.commit(&cx).await);
+            let row = ok(session.connection().query_one(&cx,
+                "SELECT p.label FROM bound_nodes c JOIN bound_nodes p ON p.id=c.parent_id WHERE c.label='middle'", &[],
+            ).await).unwrap();
+            assert_eq!(row.get_named::<String>("label").unwrap(), "root");
+        }
+    });
+}
+
+#[test]
 fn bound_graph_savepoints_restore_pending_assignments_after_a_failed_child() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();
