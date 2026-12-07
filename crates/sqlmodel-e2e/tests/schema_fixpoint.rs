@@ -1109,6 +1109,49 @@ impl Scenario for SqliteStorageOptions {
             );
             assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 3, "{d}");
         }
+
+        // STRICT ANY preserves storage classes, including numeric-looking
+        // text. A later BLOB must prevent rollback to TEXT without altering
+        // either the stored bytes or the migration history.
+        expect_outcome(
+            conn.execute(cx, &format!("UPDATE {table} SET note='00042'"), &[])
+                .await,
+            d,
+        );
+        let snapshot = expect_outcome(introspector.table_info(cx, conn, &table).await, d);
+        let change = SchemaOperation::AlterColumnType {
+            table: table.clone(),
+            column: "note".into(),
+            from_type: "TEXT".into(),
+            to_type: "ANY".into(),
+            table_info: Some(snapshot),
+        };
+        let migration =
+            Migration::from_operations(&[change], &*ddl, "accept arbitrary storage classes");
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        let value = format!("SELECT typeof(note) || ':' || quote(note) FROM {table} ORDER BY id");
+        let rows = expect_outcome(conn.query(cx, &value, &[]).await, d);
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), "text:'00042'", "{d}");
+        expect_outcome(
+            conn.execute(cx, &format!("INSERT INTO {table} VALUES (10, 1, X'FF00')"), &[])
+                .await,
+            d,
+        );
+        assert!(matches!(runner.rollback(cx, conn).await, Outcome::Err(_)), "{d}");
+        assert_eq!(count(cx, conn, &history, d).await, 1, "{d}");
+        let rows = expect_outcome(conn.query(cx, &value, &[]).await, d);
+        assert_eq!(rows.len(), 2, "{d}");
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), "text:'00042'", "{d}");
+        assert_eq!(rows[1].get_as::<String>(0).unwrap(), "blob:X'FF00'", "{d}");
+        expect_outcome(
+            conn.execute(cx, &format!("DELETE FROM {table} WHERE id=10"), &[]).await,
+            d,
+        );
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored = expect_outcome(introspector.table_info(cx, conn, &table).await, d);
+        assert_eq!(restored.column("note").unwrap().sql_type, "TEXT", "{d}");
+        assert_eq!(count(cx, conn, &history, d).await, 0, "{d}");
     }
 }
 

@@ -765,7 +765,12 @@ fn sqlite_recreate_with_cast(
     for column in writable_columns(updated) {
         let name = quote_identifier(&column.name, Dialect::Sqlite);
         let source = match cast {
-            Some((target, ty)) if target == column.name => format!("CAST({name} AS {ty})"),
+            // A STRICT destination already applies SQLite's lossless write
+            // conversion. CAST would truncate invalid values before that check,
+            // and CAST AS ANY applies numeric affinity to otherwise opaque data.
+            Some((target, ty)) if target == column.name && !updated.sqlite_strict => {
+                format!("CAST({name} AS {ty})")
+            }
             _ => name.clone(),
         };
         targets.push(name);
