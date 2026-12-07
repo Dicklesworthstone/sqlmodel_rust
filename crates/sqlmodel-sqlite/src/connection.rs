@@ -297,6 +297,64 @@ impl SqliteInner {
 // We use a Mutex to ensure synchronization.
 unsafe impl Send for SqliteInner {}
 
+/// SQLite calls this on the thread that holds the connection mutex. Removing
+/// the callback before releasing that mutex also bounds its borrow of the Cx.
+struct StatementProgress<'a> {
+    inner: &'a SqliteInner,
+    _cx: &'a Cx,
+}
+
+impl<'a> StatementProgress<'a> {
+    fn install(inner: &'a SqliteInner, cx: Option<&'a Cx>) -> Result<Option<Self>, Error> {
+        let Some(cx) = cx else { return Ok(None) };
+        // Cancellation may have arrived while waiting for the connection lock.
+        if cx.is_cancel_requested() {
+            return Err(Error::Cancelled);
+        }
+        unsafe extern "C" fn check(context: *mut std::ffi::c_void) -> c_int {
+            // SAFETY: install borrows this Cx until Drop unregisters the handler.
+            let cx = unsafe { &*context.cast::<Cx>() };
+            c_int::from(cx.published_cancel_requested())
+        }
+        // SAFETY: the guard keeps the context live during synchronous SQLite
+        // execution. No other operation can install or remove this callback.
+        unsafe {
+            ffi::sqlite3_progress_handler(
+                inner.db,
+                1000,
+                Some(check),
+                ptr::from_ref(cx).cast_mut().cast(),
+            );
+        }
+        Ok(Some(Self { inner, _cx: cx }))
+    }
+}
+
+impl Drop for StatementProgress<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this guard drops before the live connection's mutex guard.
+        unsafe { ffi::sqlite3_progress_handler(self.inner.db, 0, None, ptr::null_mut()) };
+    }
+}
+
+fn statement_outcome<T>(cx: &Cx, run: impl FnOnce() -> Result<T, Error>) -> Outcome<T, Error> {
+    if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+        return Outcome::Cancelled(reason);
+    }
+    match run() {
+        Ok(value) => Outcome::Ok(value),
+        Err(error) => {
+            let interrupted = matches!(error, Error::Cancelled)
+                || sqlite_error_code(&error)
+                    .is_some_and(|code| code.primary() == ffi::SQLITE_INTERRUPT);
+            if interrupted && let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+                return Outcome::Cancelled(reason);
+            }
+            Outcome::Err(error)
+        }
+    }
+}
+
 /// A connection to a SQLite database.
 ///
 /// This is a thread-safe wrapper around a SQLite database handle.
@@ -607,7 +665,7 @@ impl SqliteConnection {
     /// This is a blocking operation suitable for simple use cases.
     /// For async usage, use the `Connection` trait methods instead.
     pub fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, Error> {
-        self.query_with_owner(sql, params, None)
+        self.query_with_owner(sql, params, None, None)
     }
 
     fn query_with_owner(
@@ -615,12 +673,14 @@ impl SqliteConnection {
         sql: &str,
         params: &[Value],
         owner: Option<&Arc<()>>,
+        cx: Option<&Cx>,
     ) -> Result<Vec<Row>, Error> {
         #[cfg(feature = "console")]
         let start = std::time::Instant::now();
 
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_access(owner)?;
+        let _progress = StatementProgress::install(&inner, cx)?;
         let stmt = prepare_bound_stmt(inner.db, sql, params)?;
 
         // Fetch column names
@@ -690,7 +750,7 @@ impl SqliteConnection {
     /// This is a blocking operation suitable for simple use cases.
     /// For async usage, use the `Connection` trait methods instead.
     pub fn execute_sync(&self, sql: &str, params: &[Value]) -> Result<u64, Error> {
-        self.execute_with_rowid_sync(sql, params, None)
+        self.execute_with_rowid_sync(sql, params, None, None)
             .map(|(changes, _)| changes)
     }
 
@@ -701,12 +761,14 @@ impl SqliteConnection {
         sql: &str,
         params: &[Value],
         owner: Option<&Arc<()>>,
+        cx: Option<&Cx>,
     ) -> Result<(u64, i64), Error> {
         #[cfg(feature = "console")]
         let start = std::time::Instant::now();
 
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_access(owner)?;
+        let _progress = StatementProgress::install(&inner, cx)?;
         let stmt = prepare_bound_stmt(inner.db, sql, params)?;
 
         // Execute through SQLITE_DONE. DML with RETURNING can yield one or
@@ -744,8 +806,9 @@ impl SqliteConnection {
     }
 
     /// Execute an INSERT and return the last inserted rowid.
+    #[cfg(test)]
     fn insert_sync(&self, sql: &str, params: &[Value]) -> Result<i64, Error> {
-        self.execute_with_rowid_sync(sql, params, None)
+        self.execute_with_rowid_sync(sql, params, None, None)
             .map(|(_, rowid)| rowid)
     }
 
@@ -951,10 +1014,8 @@ impl Connection for SqliteConnection {
         sqlmodel_core::Dialect::Sqlite
     }
 
-    // The C SQLite FFI is synchronous, so every operation runs to completion
-    // before its future is returned. Cancellation is therefore honoured at one
-    // point: a `Cx` that is already cancelled never reaches SQLite (the
-    // statement is not executed and `Outcome::Cancelled` is returned).
+    // Native calls are synchronous. A scoped progress handler lets a context
+    // cancelled on another thread interrupt a running SQLite statement.
 
     fn query(
         &self,
@@ -962,12 +1023,7 @@ impl Connection for SqliteConnection {
         sql: &str,
         params: &[Value],
     ) -> impl Future<Output = Outcome<Vec<Row>, Error>> + Send {
-        let outcome = match sqlmodel_core::cancel_requested(cx) {
-            Some(reason) => Outcome::Cancelled(reason),
-            None => self
-                .query_sync(sql, params)
-                .map_or_else(Outcome::Err, Outcome::Ok),
-        };
+        let outcome = statement_outcome(cx, || self.query_with_owner(sql, params, None, Some(cx)));
         async move { outcome }
     }
 
@@ -977,13 +1033,8 @@ impl Connection for SqliteConnection {
         sql: &str,
         params: &[Value],
     ) -> impl Future<Output = Outcome<Option<Row>, Error>> + Send {
-        let outcome = match sqlmodel_core::cancel_requested(cx) {
-            Some(reason) => Outcome::Cancelled(reason),
-            None => self
-                .query_sync(sql, params)
-                .map(|rows| rows.into_iter().next())
-                .map_or_else(Outcome::Err, Outcome::Ok),
-        };
+        let outcome = statement_outcome(cx, || self.query_with_owner(sql, params, None, Some(cx)))
+            .map(|rows| rows.into_iter().next());
         async move { outcome }
     }
 
@@ -993,12 +1044,10 @@ impl Connection for SqliteConnection {
         sql: &str,
         params: &[Value],
     ) -> impl Future<Output = Outcome<u64, Error>> + Send {
-        let outcome = match sqlmodel_core::cancel_requested(cx) {
-            Some(reason) => Outcome::Cancelled(reason),
-            None => self
-                .execute_sync(sql, params)
-                .map_or_else(Outcome::Err, Outcome::Ok),
-        };
+        let outcome = statement_outcome(cx, || {
+            self.execute_with_rowid_sync(sql, params, None, Some(cx))
+        })
+        .map(|(changes, _)| changes);
         async move { outcome }
     }
 
@@ -1008,12 +1057,10 @@ impl Connection for SqliteConnection {
         sql: &str,
         params: &[Value],
     ) -> impl Future<Output = Outcome<i64, Error>> + Send {
-        let outcome = match sqlmodel_core::cancel_requested(cx) {
-            Some(reason) => Outcome::Cancelled(reason),
-            None => self
-                .insert_sync(sql, params)
-                .map_or_else(Outcome::Err, Outcome::Ok),
-        };
+        let outcome = statement_outcome(cx, || {
+            self.execute_with_rowid_sync(sql, params, None, Some(cx))
+        })
+        .map(|(_, rowid)| rowid);
         async move { outcome }
     }
 
@@ -1022,25 +1069,15 @@ impl Connection for SqliteConnection {
         cx: &Cx,
         statements: &[(String, Vec<Value>)],
     ) -> impl Future<Output = Outcome<Vec<u64>, Error>> + Send {
-        let outcome = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            let mut results = Vec::with_capacity(statements.len());
-            let mut error = None;
-            for (sql, params) in statements {
-                match self.execute_sync(sql, params) {
-                    Ok(n) => results.push(n),
-                    Err(e) => {
-                        error = Some(e);
-                        break;
-                    }
-                }
-            }
-            match error {
-                Some(e) => Outcome::Err(e),
-                None => Outcome::Ok(results),
-            }
-        };
+        let outcome = statement_outcome(cx, || {
+            statements
+                .iter()
+                .map(|(sql, params)| {
+                    self.execute_with_rowid_sync(sql, params, None, Some(cx))
+                        .map(|(changes, _)| changes)
+                })
+                .collect()
+        });
         async move { outcome }
     }
 
@@ -1207,16 +1244,10 @@ impl TransactionOps for SqliteTransaction<'_> {
         sql: &str,
         params: &[Value],
     ) -> impl Future<Output = Outcome<Vec<Row>, Error>> + Send {
-        // Every operation, including transaction-scoped ones, returns
-        // Cancelled for an already-cancelled context before touching the
-        // database (mirrors the postgres driver and `Connection` methods).
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
+        let result = statement_outcome(cx, || {
             self.conn
-                .query_with_owner(sql, params, Some(&self.owner))
-                .map_or_else(Outcome::Err, Outcome::Ok)
-        };
+                .query_with_owner(sql, params, Some(&self.owner), Some(cx))
+        });
         async move { result }
     }
 
@@ -1226,14 +1257,11 @@ impl TransactionOps for SqliteTransaction<'_> {
         sql: &str,
         params: &[Value],
     ) -> impl Future<Output = Outcome<Option<Row>, Error>> + Send {
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
+        let result = statement_outcome(cx, || {
             self.conn
-                .query_with_owner(sql, params, Some(&self.owner))
-                .map(|rows| rows.into_iter().next())
-                .map_or_else(Outcome::Err, Outcome::Ok)
-        };
+                .query_with_owner(sql, params, Some(&self.owner), Some(cx))
+        })
+        .map(|rows| rows.into_iter().next());
         async move { result }
     }
 
@@ -1243,14 +1271,11 @@ impl TransactionOps for SqliteTransaction<'_> {
         sql: &str,
         params: &[Value],
     ) -> impl Future<Output = Outcome<u64, Error>> + Send {
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
+        let result = statement_outcome(cx, || {
             self.conn
-                .execute_with_rowid_sync(sql, params, Some(&self.owner))
+                .execute_with_rowid_sync(sql, params, Some(&self.owner), Some(cx))
                 .map(|(changes, _)| changes)
-                .map_or_else(Outcome::Err, Outcome::Ok)
-        };
+        });
         async move { result }
     }
 
@@ -2207,6 +2232,90 @@ mod tests {
             ),
             _ => panic!("unrelated connection access must fail before SQL dispatch"),
         }
+    }
+
+    #[test]
+    fn running_statements_observe_cancellation_and_release_the_progress_handler() {
+        use libsqlite3_sys as native;
+        unsafe extern "C" fn cancel(
+            context: *mut native::sqlite3_context,
+            _argc: c_int,
+            _argv: *mut *mut native::sqlite3_value,
+        ) {
+            // SAFETY: the registered context is the test Cx, which lives
+            // longer than the connection and every invocation.
+            unsafe {
+                let cx = &*native::sqlite3_user_data(context).cast::<Cx>();
+                cx.set_cancel_requested(true);
+                native::sqlite3_result_int(context, 1);
+            }
+        }
+
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE numbers(n INTEGER)").unwrap();
+        {
+            let inner = conn.inner.lock().unwrap();
+            // SAFETY: registration is under the connection lock, and SQLite
+            // drops the function on close, before cx goes out of scope.
+            let rc = unsafe {
+                native::sqlite3_create_function_v2(
+                    inner.db.cast(),
+                    c"cancel_now".as_ptr(),
+                    0,
+                    native::SQLITE_UTF8,
+                    ptr::from_ref(&cx).cast_mut().cast(),
+                    Some(cancel),
+                    None,
+                    None,
+                    None,
+                )
+            };
+            assert_eq!(rc, ffi::SQLITE_OK);
+        }
+        // Signal only after SQLite has entered the recursive query.
+        let series = "WITH RECURSIVE s(n) AS (
+            SELECT cancel_now() UNION ALL SELECT n + 1 FROM s WHERE n < 10000
+        )";
+        rt.block_on(async {
+            assert!(matches!(
+                conn.query_one(&cx, &format!("{series} SELECT sum(n) FROM s"), &[])
+                    .await,
+                Outcome::Cancelled(_)
+            ));
+            cx.set_cancel_requested(false);
+            let tx = conn.begin(&cx).await.into_result().unwrap();
+            assert!(matches!(
+                tx.execute(
+                    &cx,
+                    &format!("{series} INSERT INTO numbers SELECT n FROM s"),
+                    &[]
+                )
+                .await,
+                Outcome::Cancelled(_)
+            ));
+            drop(tx);
+        });
+        assert_eq!(
+            conn.query_sync("SELECT count(*) FROM numbers", &[])
+                .unwrap()[0]
+                .get_as::<i64>(0)
+                .unwrap(),
+            0
+        );
+        // A long synchronous query on the same connection must no longer see
+        // the cancelled context's progress handler.
+        let sql = "WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM s WHERE n < 10000)
+                   SELECT max(n) FROM s";
+        assert_eq!(
+            conn.query_sync(sql, &[]).unwrap()[0]
+                .get_as::<i64>(0)
+                .unwrap(),
+            10000
+        );
     }
 
     #[test]

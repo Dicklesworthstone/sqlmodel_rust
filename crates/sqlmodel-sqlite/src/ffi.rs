@@ -121,6 +121,12 @@ unsafe extern "C" {
     pub fn sqlite3_close(db: *mut sqlite3) -> c_int;
     pub fn sqlite3_close_v2(db: *mut sqlite3) -> c_int;
     pub fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int;
+    pub fn sqlite3_progress_handler(
+        db: *mut sqlite3,
+        instructions: c_int,
+        callback: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+        context: *mut c_void,
+    );
     // Backup API
     pub fn sqlite3_backup_init(
         pDest: *mut sqlite3,
