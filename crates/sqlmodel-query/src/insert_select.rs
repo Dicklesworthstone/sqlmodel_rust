@@ -1,6 +1,6 @@
 //! Server-side INSERT from a typed projection, compound SELECT or CTE.
 
-use crate::builder::DmlExecutor;
+use crate::builder::{DmlExecutor, quoted_list, writable_upsert_column};
 use crate::expr::{Dialect, adjust_placeholder_indices};
 use crate::set_ops::SetQuery;
 use asupersync::{Cx, Outcome};
@@ -14,7 +14,15 @@ use std::marker::PhantomData;
 pub struct InsertSelect<M, Q> {
     columns: Vec<String>,
     source: Q,
+    conflict: Option<SelectConflict>,
     target: PhantomData<fn() -> M>,
+}
+
+struct SelectConflict {
+    target: Vec<String>,
+    /// None skips the conflicting row. An empty column list updates the
+    /// writable input columns outside the conflict target.
+    update: Option<Vec<String>>,
 }
 
 impl<M: Model, Q: SetQuery<Output = Row>> InsertSelect<M, Q> {
@@ -23,8 +31,125 @@ impl<M: Model, Q: SetQuery<Output = Row>> InsertSelect<M, Q> {
         Self {
             columns: columns.iter().map(|s| (*s).to_owned()).collect(),
             source,
+            conflict: None,
             target: PhantomData,
         }
+    }
+
+    /// Skip rows that violate a unique constraint on SQLite or PostgreSQL.
+    /// Other constraint failures abort the statement. RETURNING omits skipped rows.
+    pub fn on_conflict_do_nothing(self) -> Self {
+        self.on_conflict_target_do_nothing(&[])
+    }
+
+    /// Skip conflicts on the specified physical key columns. The database
+    /// must have a matching unique constraint or index. Other unique conflicts
+    /// abort the statement. An empty target skips conflicts on any unique key.
+    pub fn on_conflict_target_do_nothing(mut self, target: &[&str]) -> Self {
+        self.conflict = Some(SelectConflict {
+            target: target.iter().map(|name| (*name).to_owned()).collect(),
+            update: None,
+        });
+        self
+    }
+
+    /// Update an existing row when its model primary key conflicts.
+    /// See [`Self::on_conflict_target_do_update`] for column selection.
+    pub fn on_conflict_do_update(self, columns: &[&str]) -> Self {
+        self.on_conflict_target_do_update(M::PRIMARY_KEY, columns)
+    }
+
+    /// Update an existing row on a specific unique key using values from the
+    /// incoming projection. An empty update list copies all supplied writable
+    /// columns outside the key. If none qualify, the conflicting row is skipped.
+    /// Database defaults and insert-only fields of existing rows are preserved.
+    ///
+    /// Available for ordinary destinations on SQLite and PostgreSQL. A mapped
+    /// subtype needs per-row ownership checks when updating an existing row.
+    pub fn on_conflict_target_do_update(mut self, target: &[&str], columns: &[&str]) -> Self {
+        self.conflict = Some(SelectConflict {
+            target: target.iter().map(|name| (*name).to_owned()).collect(),
+            update: Some(columns.iter().map(|name| (*name).to_owned()).collect()),
+        });
+        self
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn conflict_clause(
+        &self,
+        dialect: Dialect,
+        conflict: &SelectConflict,
+    ) -> sqlmodel_core::Result<String> {
+        if dialect == Dialect::Mysql {
+            return Err(Error::Custom(
+                "INSERT from SELECT conflict policies require SQLite or PostgreSQL".into(),
+            ));
+        }
+        let mut target = Vec::new();
+        for name in &conflict.target {
+            if target.contains(&name.as_str())
+                || !M::fields()
+                    .iter()
+                    .any(|f| f.column_name == name && !f.computed)
+            {
+                return Err(Error::Custom(format!(
+                    "duplicate or unmapped conflict target column '{name}'"
+                )));
+            }
+            target.push(name.as_str());
+        }
+        let mut sql = " ON CONFLICT".to_owned();
+        if !target.is_empty() {
+            sql.push_str(&format!(" ({})", quoted_list(dialect, &target)));
+        }
+        if let Some(requested) = &conflict.update {
+            if target.is_empty() {
+                return Err(Error::Custom("INSERT from SELECT conflict updates require a primary key or explicit unique target".into()));
+            }
+            let inheritance = M::inheritance();
+            if inheritance
+                .discriminator_column
+                .zip(inheritance.discriminator_value)
+                .is_some()
+            {
+                return Err(Error::Custom("INSERT from SELECT conflict updates require an ordinary destination without subtype ownership checks".into()));
+            }
+            let mut columns = Vec::new();
+            if requested.is_empty() {
+                columns.extend(
+                    self.columns
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|name| !target.contains(name) && writable_upsert_column::<M>(name)),
+                );
+            } else {
+                for name in requested {
+                    if !self.columns.contains(name)
+                        || !writable_upsert_column::<M>(name)
+                        || columns.contains(&name.as_str())
+                    {
+                        return Err(Error::Custom(format!(
+                            "conflict update column '{name}' must be a distinct, writable column supplied by the projection"
+                        )));
+                    }
+                    columns.push(name.as_str());
+                }
+            }
+            if !columns.is_empty() {
+                let assignments: Vec<_> = columns
+                    .into_iter()
+                    .map(|name| {
+                        let column = dialect.quote_identifier(name);
+                        format!("{column} = EXCLUDED.{column}")
+                    })
+                    .collect();
+                sql.push_str(" DO UPDATE SET ");
+                sql.push_str(&assignments.join(", "));
+                return Ok(sql);
+            }
+        }
+        sql.push_str(" DO NOTHING");
+        Ok(sql)
     }
 
     /// Build the single INSERT statement in the destination connection's dialect.
@@ -99,17 +224,29 @@ impl<M: Model, Q: SetQuery<Output = Row>> InsertSelect<M, Q> {
         } else {
             (source, source_params)
         };
+        let mut destination = dialect.quote_table(M::TABLE_NAME);
+        let select = if let Some(conflict) = &self.conflict {
+            let clause = self.conflict_clause(dialect, conflict)?;
+            // SQLite can parse ON as a SELECT join constraint. An outer WHERE
+            // disambiguates it without rewriting the source's CTE, compound,
+            // ORDER BY, or LIMIT.
+            // PostgreSQL reserves EXCLUDED for the incoming row. Alias the
+            // destination so a physical table named "excluded" also works.
+            destination.push_str(" AS insert_target");
+            format!("SELECT * FROM ({select}) AS insert_source WHERE 1 = 1{clause}")
+        } else {
+            select
+        };
         Ok((
             format!(
-                "INSERT INTO {} ({}) {select}",
-                dialect.quote_table(M::TABLE_NAME),
+                "INSERT INTO {destination} ({}) {select}",
                 columns.join(", ")
             ),
             params,
         ))
     }
 
-    /// Execute the INSERT and return the number of inserted rows.
+    /// Execute the INSERT and return the number of inserted or updated rows.
     pub async fn execute(&self, cx: &Cx, conn: &impl Connection) -> Outcome<u64, Error> {
         match self.build_with_dialect(conn.dialect()) {
             Ok((sql, params)) => conn.execute(cx, &sql, &params).await,

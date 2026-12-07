@@ -132,3 +132,83 @@ fn insert_select_supplies_single_table_subtype_ownership_before_source_bindings(
             );
         });
 }
+
+#[test]
+fn refresh_from_select_preserves_existing_fields_and_rolls_back_unrelated_conflicts() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "main.excluded")]
+    struct Summary {
+        #[sqlmodel(primary_key, auto_increment)]
+        id: Option<i64>,
+        tenant: i64,
+        #[sqlmodel(column = "external key")]
+        key: String,
+        revision: i64,
+        #[sqlmodel(skip_update)]
+        creator: String,
+        note: String,
+    }
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let db = SqliteConnection::open_memory().unwrap();
+        db.execute_raw(r#"
+            CREATE TABLE source_entries(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+            CREATE TABLE excluded(
+                id INTEGER PRIMARY KEY, tenant INTEGER, "external key" TEXT COLLATE NOCASE,
+                revision INTEGER UNIQUE, creator TEXT, note TEXT DEFAULT 'fresh',
+                UNIQUE(tenant, "external key")
+            );
+            INSERT INTO source_entries VALUES (1,'Ada'),(2,'Bea');
+            INSERT INTO excluded VALUES (100,0,'ADA',5,'original','retained');
+        "#).unwrap();
+        let transfer = |minimum| {
+            select!(Entry).filter(Expr::col("id").ge(Expr::lit(Value::BigInt(minimum))))
+                .project("true", Expr::lit(0_i64))
+                .project("incoming_key", Expr::col("name"))
+                .project("revision", Expr::col("id").add(10_i64))
+                .project("creator", Expr::lit("import"))
+                .cte("incoming").select()
+                .into_compound().order_by(Expr::col("revision").desc()).limit(20)
+                .insert_into::<Summary>(&["tenant", "external key", "revision", "creator"])
+        };
+        let refresh = || transfer(1).on_conflict_target_do_update(&["tenant","external key"], &[]);
+        let (pg, params) = refresh().build_returning_with_dialect(Dialect::Postgres).unwrap();
+        assert!(pg.contains(r#"ON CONFLICT ("tenant", "external key") DO UPDATE SET "revision" = EXCLUDED."revision" RETURNING *"#));
+        assert_eq!(params, [Value::BigInt(0), Value::BigInt(10), Value::from("import"), Value::BigInt(1)]);
+        assert!(refresh().build_with_dialect(Dialect::Mysql).is_err());
+
+        let tx = ok(db.begin(&cx).await);
+        let rows = ok(refresh().execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await);
+        assert_eq!(rows.len(), 2);
+        let preserved = rows.iter().find(|row|row.get_named::<String>("external key").unwrap() == "ADA").unwrap();
+        assert_eq!(preserved.get_named::<i64>("id").unwrap(),100);
+        assert_eq!(preserved.get_named::<i64>("revision").unwrap(),11);
+        assert_eq!(preserved.get_named::<String>("creator").unwrap(),"original");
+        assert_eq!(preserved.get_named::<String>("note").unwrap(),"retained");
+        let fresh = rows.iter().find(|row|row.get_named::<String>("external key").unwrap() == "Bea").unwrap();
+        assert_eq!(fresh.get_named::<String>("creator").unwrap(),"import");
+        assert_eq!(fresh.get_named::<String>("note").unwrap(),"fresh");
+        ok(tx.rollback(&cx).await);
+        let only = ok(select!(Summary).one(&cx, &db).await);
+        assert_eq!((only.key.as_str(), only.revision), ("ADA", 5));
+
+        // Cy is visited before Bea. Bea's revision collides with an unrelated
+        // key, so a targeted ignore must roll back Cy as well.
+        db.execute_raw(r#"INSERT INTO source_entries VALUES (3,'Cy');
+            INSERT INTO excluded (tenant, "external key", revision) VALUES (0,'other',12);"#).unwrap();
+        let targeted = transfer(2).on_conflict_target_do_nothing(&["tenant", "external key"]);
+        assert!(matches!(targeted.execute(&cx,&db).await, Outcome::Err(_)));
+        assert_eq!(ok(select!(Summary).count(&cx,&db).await),2);
+        let inserted = ok(transfer(1).on_conflict_do_nothing().execute_returning(&cx,&db).await);
+        assert_eq!(inserted.len(),1);
+        assert_eq!(inserted[0].get_named::<String>("external key").unwrap(),"Cy");
+
+        for update in ["id","creator","note","missing"] {
+            assert!(transfer(1).on_conflict_do_update(&[update]).build_with_dialect(Dialect::Sqlite).is_err());
+        }
+        for target in [vec!["missing"], vec!["tenant","tenant"]] {
+            assert!(transfer(1).on_conflict_target_do_nothing(&target).build_with_dialect(Dialect::Sqlite).is_err());
+        }
+    });
+}

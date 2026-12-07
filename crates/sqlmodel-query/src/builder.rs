@@ -1600,7 +1600,7 @@ fn rewrite_insert_as_ignore(sql: &mut String) {
 }
 
 /// Render a column list with every name quoted for `dialect`.
-fn quoted_list(dialect: Dialect, columns: &[&str]) -> String {
+pub(crate) fn quoted_list(dialect: Dialect, columns: &[&str]) -> String {
     columns
         .iter()
         .map(|c| dialect.quote_identifier(c))
@@ -1609,7 +1609,7 @@ fn quoted_list(dialect: Dialect, columns: &[&str]) -> String {
 }
 
 // Conflict updates copy only fields the model allows both inserting and updating.
-fn writable_upsert_column<M: Model>(column: &str) -> bool {
+pub(crate) fn writable_upsert_column<M: Model>(column: &str) -> bool {
     !M::PRIMARY_KEY.contains(&column)
         && M::fields()
             .iter()
