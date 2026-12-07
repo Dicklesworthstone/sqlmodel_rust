@@ -787,6 +787,174 @@ struct AcknowledgedInsert {
 }
 
 #[test]
+fn session_savepoints_restore_pending_edits_deletes_and_generated_key_tokens() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE acknowledged_inserts (id INTEGER PRIMARY KEY, label TEXT NOT NULL UNIQUE)",
+            "INSERT INTO acknowledged_inserts VALUES (10, 'original'), (20, 'delete later')",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        let mut edited = ok(session.get::<AcknowledgedInsert>(&cx, 10_i64).await).unwrap();
+        let deleted = ok(session.get::<AcknowledgedInsert>(&cx, 20_i64).await).unwrap();
+        edited.label = "before savepoint".into();
+        session.mark_dirty(&edited);
+        session.delete(&deleted);
+        let pending = AcknowledgedInsert { id: None, label: "pending".into() };
+        let pending_token = session.add(&pending);
+        ok(session.savepoint(&cx, "batch").await);
+        assert_eq!(session.pending_new_count(), 1);
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(session.pending_delete_count(), 1);
+        let original = ok(session.connection().query_one(
+            &cx, "SELECT label FROM acknowledged_inserts WHERE id = 10", &[],
+        ).await).unwrap();
+        assert_eq!(original.get_named::<String>("label").unwrap(), "original");
+
+        edited.label = "inside savepoint".into();
+        session.mark_dirty(&edited);
+        let inner_token = session.add(&AcknowledgedInsert { id: None, label: "inner".into() });
+        ok(session.flush(&cx).await);
+        assert!(session.tracked::<AcknowledgedInsert>(&pending_token).unwrap().id.is_some());
+        assert!(session.tracked::<AcknowledgedInsert>(&inner_token).unwrap().id.is_some());
+        assert!(ok(session.get::<AcknowledgedInsert>(&cx, 20_i64).await).is_none());
+
+        ok(session.rollback_to(&cx, "BATCH").await);
+        assert_eq!(session.tracked::<AcknowledgedInsert>(&pending_token), Some(pending));
+        assert!(session.tracked::<AcknowledgedInsert>(&inner_token).is_none());
+        assert_eq!(session.pending_new_count(), 1);
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(session.pending_delete_count(), 1);
+        let restored = ok(session.get::<AcknowledgedInsert>(&cx, 10_i64).await).unwrap();
+        assert_eq!(restored.label, "before savepoint");
+        let rows = ok(session.connection().query(
+            &cx, "SELECT id, label FROM acknowledged_inserts ORDER BY id", &[],
+        ).await);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get_named::<String>("label").unwrap(), "original");
+        assert_eq!(rows[1].get_named::<i64>("id").unwrap(), 20);
+
+        // The target boundary remains reusable, including its saved pending queue.
+        let second_inner = session.add(&AcknowledgedInsert { id: None, label: "second inner".into() });
+        ok(session.flush(&cx).await);
+        ok(session.rollback_to(&cx, "batch").await);
+        assert!(session.tracked::<AcknowledgedInsert>(&second_inner).is_none());
+        assert_eq!(session.tracked::<AcknowledgedInsert>(&pending_token).unwrap().id, None);
+        ok(session.release(&cx, "batch").await);
+        ok(session.commit(&cx).await);
+        let generated = session.tracked::<AcknowledgedInsert>(&pending_token).unwrap();
+        assert!(generated.id.is_some());
+        assert_eq!(generated.label, "pending");
+        let rows = ok(session.connection().query(
+            &cx, "SELECT label FROM acknowledged_inserts ORDER BY label", &[],
+        ).await);
+        assert_eq!(rows.iter().map(|row| row.get_named::<String>("label").unwrap()).collect::<Vec<_>>(),
+            ["before savepoint", "pending"]);
+    });
+}
+
+#[test]
+fn nested_session_savepoints_preserve_outer_transaction_rollback_history() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE acknowledged_inserts (id INTEGER PRIMARY KEY, label TEXT NOT NULL UNIQUE)",
+            "INSERT INTO acknowledged_inserts VALUES (1, 'durable'), (2, 'restore deleted')",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        let mut first = ok(session.get::<AcknowledgedInsert>(&cx, 1_i64).await).unwrap();
+        let second = ok(session.get::<AcknowledgedInsert>(&cx, 2_i64).await).unwrap();
+        first.label = "outer write".into();
+        session.mark_dirty(&first);
+        session.delete(&second);
+        let outer_insert = session.add(&AcknowledgedInsert { id: Some(3), label: "outer insert".into() });
+        ok(session.flush(&cx).await);
+        ok(session.savepoint(&cx, "outer").await);
+        first.label = "middle write".into();
+        session.mark_dirty(&first);
+        let middle_insert = session.add(&AcknowledgedInsert { id: Some(4), label: "middle insert".into() });
+        ok(session.flush(&cx).await);
+        ok(session.savepoint(&cx, "inner").await);
+        assert!(matches!(session.release(&cx, "outer").await, Outcome::Err(_)));
+        session.delete(&first);
+        ok(session.flush(&cx).await);
+        ok(session.rollback_to(&cx, "inner").await);
+        assert_eq!(ok(session.get::<AcknowledgedInsert>(&cx, 1_i64).await).unwrap().label, "middle write");
+        assert!(session.tracked::<AcknowledgedInsert>(&middle_insert).is_some());
+        ok(session.release(&cx, "inner").await);
+        ok(session.rollback_to(&cx, "outer").await);
+        assert_eq!(ok(session.get::<AcknowledgedInsert>(&cx, 1_i64).await).unwrap().label, "outer write");
+        assert!(session.tracked::<AcknowledgedInsert>(&middle_insert).is_none());
+        assert!(session.tracked::<AcknowledgedInsert>(&outer_insert).is_some());
+        ok(session.release(&cx, "outer").await);
+        ok(session.rollback(&cx).await);
+        assert!(session.tracked::<AcknowledgedInsert>(&outer_insert).is_none());
+        assert_eq!(ok(session.get::<AcknowledgedInsert>(&cx, 1_i64).await).unwrap().label, "durable");
+        assert_eq!(ok(session.get::<AcknowledgedInsert>(&cx, 2_i64).await).unwrap().label, "restore deleted");
+        let rows = ok(session.connection().query(&cx, "SELECT id FROM acknowledged_inserts", &[]).await);
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(session.rollback_to(&cx, "outer").await,
+            Outcome::Err(Error::Transaction(error)) if error.kind == sqlmodel_core::TransactionErrorKind::SavepointNotFound));
+    });
+}
+
+#[test]
+fn session_savepoint_recovers_a_partially_flushed_batch_and_keeps_outer_writes() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        ok(connection.execute(&cx,
+            "CREATE TABLE acknowledged_inserts (id INTEGER PRIMARY KEY, label TEXT NOT NULL UNIQUE)", &[],
+        ).await);
+        let mut session = Session::new(connection);
+        let outer = session.add(&AcknowledgedInsert { id: Some(1), label: "outer".into() });
+        ok(session.flush(&cx).await);
+        ok(session.savepoint(&cx, "batch").await);
+        let prefix = session.add(&AcknowledgedInsert { id: Some(2), label: "prefix".into() });
+        let rejected = session.add(&AcknowledgedInsert { id: Some(3), label: "outer".into() });
+        assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+        let rows = ok(session.connection().query(&cx,
+            "SELECT id FROM acknowledged_inserts ORDER BY id", &[],
+        ).await);
+        assert_eq!(rows.len(), 2, "first INSERT reached the database before the constraint failure");
+        assert!(matches!(session.commit(&cx).await,
+            Outcome::Err(Error::Transaction(error)) if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+        assert!(matches!(session.release(&cx, "batch").await, Outcome::Err(_)));
+        ok(session.rollback_to(&cx, "batch").await);
+        assert!(session.in_transaction());
+        assert!(session.tracked::<AcknowledgedInsert>(&outer).is_some());
+        assert!(session.tracked::<AcknowledgedInsert>(&prefix).is_none());
+        assert!(session.tracked::<AcknowledgedInsert>(&rejected).is_none());
+        assert_eq!(session.pending_new_count(), 0);
+        ok(session.savepoint(&cx, "later").await);
+        session.add(&AcknowledgedInsert { id: Some(4), label: "discarded".into() });
+        ok(session.flush(&cx).await);
+        ok(session.rollback_to(&cx, "batch").await);
+        assert!(matches!(session.release(&cx, "later").await,
+            Outcome::Err(Error::Transaction(error)) if error.kind == sqlmodel_core::TransactionErrorKind::SavepointNotFound));
+        session.add(&AcknowledgedInsert { id: Some(5), label: "valid".into() });
+        ok(session.commit(&cx).await); // Committing also releases active boundaries.
+        let rows = ok(session.connection().query(&cx,
+            "SELECT label FROM acknowledged_inserts ORDER BY id", &[],
+        ).await);
+        assert_eq!(rows.iter().map(|row| row.get_named::<String>("label").unwrap()).collect::<Vec<_>>(),
+            ["outer", "valid"]);
+        assert!(matches!(session.rollback_to(&cx, "batch").await, Outcome::Err(_)));
+        ok(session.savepoint(&cx, "batch").await); // Names are reusable in a later transaction.
+        ok(session.rollback(&cx).await);
+    });
+}
+
+#[test]
 fn plain_session_insert_requires_a_row_before_publishing_explicit_or_generated_identity() {
     let rt = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();

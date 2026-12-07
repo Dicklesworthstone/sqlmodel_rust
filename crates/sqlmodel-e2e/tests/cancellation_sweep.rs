@@ -1508,6 +1508,42 @@ fn cancellation_sweep_session_ops_on_c_sqlite_memory() {
         let link = LinkTableInfo::new("e2e_cancel_parent_tags", "parent_id", "tag_id");
 
         let items = items_fixture();
+        for operation in ["create", "rollback", "release"] {
+            sweep_session(
+                &format!("session savepoint {operation}"),
+                &items,
+                items_state,
+                async |session, cx| {
+                    session.add(&Item { id: None, name: "saved pending row".into(), owner: None });
+                    match session.savepoint(cx, "outer").await {
+                        Outcome::Ok(()) => {}
+                        failure => return failure,
+                    }
+                    if operation == "create" {
+                        return Outcome::Ok(());
+                    }
+                    match session.savepoint(cx, "inner").await {
+                        Outcome::Ok(()) => {}
+                        failure => return failure,
+                    }
+                    session.add(&item_of(99, "inside savepoint"));
+                    match session.flush(cx).await {
+                        Outcome::Ok(()) => {}
+                        failure => return failure,
+                    }
+                    if operation == "rollback" {
+                        session.rollback_to(cx, "outer").await
+                    } else {
+                        match session.release(cx, "inner").await {
+                            Outcome::Ok(()) => {}
+                            failure => return failure,
+                        }
+                        session.release(cx, "outer").await
+                    }
+                },
+            )
+            .await;
+        }
         sweep_session("session chunked bulk insert", &items, items_state, async |s, cx| {
             let rows = [item_of(99, "first chunk"), item_of(100, "second chunk")];
             s.bulk_insert_with_batch_size(cx, &rows, 1).await.map(|_| ())

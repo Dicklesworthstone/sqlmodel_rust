@@ -801,6 +801,9 @@ pub enum ObjectState {
 struct TrackedObject {
     /// The actual object (type-erased).
     object: Box<dyn Any + Send + Sync>,
+    /// Preserve the concrete model, including skipped fields and relationships,
+    /// when a Session savepoint captures its unit of work.
+    clone_object: CloneTrackedModel,
     /// Retains the caller's insertion token after a generated key is assigned.
     insert_tracking: Option<InsertTracking>,
     /// Extract the embedded parent of a joined-table model after type erasure.
@@ -858,6 +861,53 @@ type NormalizeTrackedKey = fn(
     &[Value],
     bool,
 ) -> Result<Vec<Value>, Error>;
+type CloneTrackedModel = fn(&(dyn Any + Send + Sync)) -> Result<Box<dyn Any + Send + Sync>, Error>;
+
+#[allow(clippy::result_large_err)]
+fn clone_tracked_model<M>(
+    object: &(dyn Any + Send + Sync),
+) -> Result<Box<dyn Any + Send + Sync>, Error>
+where
+    M: Model + Clone + 'static,
+{
+    let original = object.downcast_ref::<M>().ok_or_else(|| {
+        Error::Custom("savepoint clone adapter received an incompatible model type".into())
+    })?;
+    // Capture mapped state before user-defined Clone can touch shared state.
+    // External effects and shared interior mutations cannot be rolled back.
+    let key = original.primary_key_value();
+    let before = [
+        original.to_row(),
+        original.joined_parent_row().unwrap_or_default(),
+    ];
+    let candidate = original.clone();
+    let cloned_key = candidate.primary_key_value();
+    let after = [
+        candidate.to_row(),
+        candidate.joined_parent_row().unwrap_or_default(),
+    ];
+    if key.len() != cloned_key.len()
+        || !key
+            .iter()
+            .zip(&cloned_key)
+            .all(|(a, b)| same_bound_value(a, b))
+        || before.iter().zip(&after).any(|(before, after)| {
+            before.len() != after.len()
+                || before
+                    .iter()
+                    .zip(after)
+                    .any(|((name, value), (other, cloned))| {
+                        name != other || !same_bound_value(value, cloned)
+                    })
+        })
+    {
+        return Err(Error::Custom(
+            "a model's Clone implementation changed its mapped state while capturing a savepoint"
+                .into(),
+        ));
+    }
+    Ok(Box::new(candidate))
+}
 
 /// A physical row affected by one pending write. Both rows of a joined model
 /// contribute foreign-key dependencies to the same operation.
@@ -2373,6 +2423,31 @@ struct SessionInsert {
 }
 
 impl TrackedObject {
+    #[allow(clippy::result_large_err)]
+    fn snapshot_clone(&self) -> Result<Self, Error> {
+        Ok(Self {
+            object: (self.clone_object)(self.object.as_ref())?,
+            clone_object: self.clone_object,
+            insert_tracking: self.insert_tracking,
+            parent_row: self.parent_row,
+            original_state: self.original_state.clone(),
+            snapshot_row: self.snapshot_row,
+            snapshot_query: self.snapshot_query,
+            normalize_key: self.normalize_key,
+            inheritance: self.inheritance,
+            shared_row_stale: self.shared_row_stale,
+            state: self.state,
+            table_name: self.table_name,
+            column_names: self.column_names.clone(),
+            values: self.values.clone(),
+            pk_columns: self.pk_columns.clone(),
+            pk_values: self.pk_values.clone(),
+            relationships: self.relationships,
+            fields: self.fields,
+            expired_attributes: self.expired_attributes.clone(),
+        })
+    }
+
     /// Different model types can declare the same composite key in different
     /// orders and decode its components at different integer widths.
     fn physical_key_hash(&self) -> u64 {
@@ -3216,6 +3291,8 @@ pub struct Session<C: Connection> {
     /// their identities out of normal reads until commit or rollback decides
     /// whether the rows are gone. A replacement INSERT may reuse the same key.
     deleted_in_transaction: HashMap<ObjectKey, TrackedObject>,
+    /// Acknowledged database savepoints and the matching unit-of-work state.
+    savepoints: Vec<SessionSavepoint>,
     /// Configuration.
     config: SessionConfig,
     /// N+1 query detection tracker (optional).
@@ -3224,6 +3301,75 @@ pub struct Session<C: Connection> {
     event_callbacks: SessionEventCallbacks,
     /// Opt-in model lifecycle adapters.
     model_events: ModelEventRegistry,
+}
+
+struct SessionSavepoint {
+    name: String,
+    state: SessionSnapshot,
+}
+
+/// A savepoint must restore tracking as well as SQL rows. Keep the outer
+/// transaction's rollback history, generated-key tokens and pending queues so
+/// partial recovery cannot acknowledge, forget or replay unrelated work.
+struct SessionSnapshot {
+    identity_map: HashMap<ObjectKey, TrackedObject>,
+    pending_new: Vec<ObjectKey>,
+    pending_delete: Vec<ObjectKey>,
+    pending_dirty: Vec<ObjectKey>,
+    inserted_in_transaction: HashSet<ObjectKey>,
+    rollback_snapshots: HashMap<ObjectKey, RowSnapshot>,
+    rollback_expired_snapshots: HashSet<ObjectKey>,
+    deleted_in_transaction: HashMap<ObjectKey, TrackedObject>,
+}
+
+#[allow(clippy::result_large_err)]
+fn clone_tracked_objects(
+    objects: &HashMap<ObjectKey, TrackedObject>,
+) -> Result<HashMap<ObjectKey, TrackedObject>, Error> {
+    objects
+        .iter()
+        .map(|(key, object)| object.snapshot_clone().map(|object| (*key, object)))
+        .collect()
+}
+
+#[allow(clippy::result_large_err)]
+impl SessionSnapshot {
+    fn capture<C: Connection>(session: &Session<C>) -> Result<Self, Error> {
+        Ok(Self {
+            identity_map: clone_tracked_objects(&session.identity_map)?,
+            pending_new: session.pending_new.clone(),
+            pending_delete: session.pending_delete.clone(),
+            pending_dirty: session.pending_dirty.clone(),
+            inserted_in_transaction: session.inserted_in_transaction.clone(),
+            rollback_snapshots: session.rollback_snapshots.clone(),
+            rollback_expired_snapshots: session.rollback_expired_snapshots.clone(),
+            deleted_in_transaction: clone_tracked_objects(&session.deleted_in_transaction)?,
+        })
+    }
+
+    fn snapshot_clone(&self) -> Result<Self, Error> {
+        Ok(Self {
+            identity_map: clone_tracked_objects(&self.identity_map)?,
+            pending_new: self.pending_new.clone(),
+            pending_delete: self.pending_delete.clone(),
+            pending_dirty: self.pending_dirty.clone(),
+            inserted_in_transaction: self.inserted_in_transaction.clone(),
+            rollback_snapshots: self.rollback_snapshots.clone(),
+            rollback_expired_snapshots: self.rollback_expired_snapshots.clone(),
+            deleted_in_transaction: clone_tracked_objects(&self.deleted_in_transaction)?,
+        })
+    }
+
+    fn restore<C: Connection>(self, session: &mut Session<C>) {
+        session.identity_map = self.identity_map;
+        session.pending_new = self.pending_new;
+        session.pending_delete = self.pending_delete;
+        session.pending_dirty = self.pending_dirty;
+        session.inserted_in_transaction = self.inserted_in_transaction;
+        session.rollback_snapshots = self.rollback_snapshots;
+        session.rollback_expired_snapshots = self.rollback_expired_snapshots;
+        session.deleted_in_transaction = self.deleted_in_transaction;
+    }
 }
 
 /// Retain the need for recovery when a retry future is dropped or unwinds.
@@ -3268,6 +3414,7 @@ impl<C: Connection> Session<C> {
             rollback_snapshots: HashMap::new(),
             rollback_expired_snapshots: std::collections::HashSet::new(),
             deleted_in_transaction: HashMap::new(),
+            savepoints: Vec::new(),
             config,
             n1_tracker: None,
             event_callbacks: SessionEventCallbacks::default(),
@@ -3552,6 +3699,7 @@ impl<C: Connection> Session<C> {
         let pk_columns: Vec<&'static str> = M::PRIMARY_KEY.to_vec();
         let tracked = TrackedObject {
             object: Box::new(obj.clone()),
+            clone_object: clone_tracked_model::<M>,
             insert_tracking: Some(InsertTracking {
                 key,
                 assign_key: assign_generated_key::<M>,
@@ -4255,6 +4403,7 @@ impl<C: Connection> Session<C> {
 
         let tracked = TrackedObject {
             object: Box::new(obj.clone()),
+            clone_object: clone_tracked_model::<M>,
             insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
             original_state: Some(snapshot),
             parent_row: tracked_parent_row::<M>,
@@ -7192,6 +7341,197 @@ impl<C: Connection> Session<C> {
         }
     }
 
+    /// Create a database savepoint and capture this Session's unit of work.
+    ///
+    /// This begins the Session transaction when `auto_begin` is enabled, but
+    /// does **not** flush. New objects, edits and deletions already queued at
+    /// this boundary remain pending. If they are flushed later and the
+    /// savepoint is rolled back, they become pending again with their original
+    /// insertion tokens and pre-savepoint generated keys. Call [`Self::flush`]
+    /// first when those writes should precede the database savepoint as well.
+    ///
+    /// Names must be unique among active savepoints (ignoring ASCII case),
+    /// at most 63 ASCII bytes, and contain only letters, digits, `_` or `$`,
+    /// with a letter or `_` first. These rules avoid dialect truncation and
+    /// name-resolution differences. SQL identifiers are still quoted.
+    ///
+    /// The snapshot clones tracked models, including their relationship caches
+    /// and skipped fields. Model clones must own their mutable state: shared
+    /// interior mutations, external effects and already-fired event callbacks
+    /// cannot be undone. Callback registration and query statistics are not
+    /// transactional. Savepoint commands do not fire commit/rollback events.
+    ///
+    /// Failed or dropped commands block further writes until an acknowledged
+    /// earlier savepoint or the whole transaction is rolled back. A savepoint
+    /// whose creation was not acknowledged cannot be used for recovery.
+    pub async fn savepoint(&mut self, cx: &Cx, name: &str) -> Outcome<(), Error> {
+        if let Some(error) = self.rollback_required_error() {
+            return Outcome::Err(error);
+        }
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome;
+        }
+        if name.len() > 63
+            || !name
+                .bytes()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+        {
+            return Outcome::Err(Error::Custom(
+                "savepoint names must be 1-63 ASCII identifier bytes, starting with a letter or underscore"
+                    .into(),
+            ));
+        }
+        if self
+            .savepoints
+            .iter()
+            .any(|savepoint| savepoint.name.eq_ignore_ascii_case(name))
+        {
+            return Outcome::Err(Error::Custom(format!(
+                "Session savepoint {name:?} already exists"
+            )));
+        }
+        // Clone before opening or touching a transaction. A broken model
+        // Clone must not dispatch a savepoint with unusable recovery state.
+        let state = match SessionSnapshot::capture(self) {
+            Ok(state) => state,
+            Err(error) => return Outcome::Err(error),
+        };
+        match self.ensure_transaction(cx).await {
+            Outcome::Ok(()) => {}
+            failure => return failure,
+        }
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome;
+        }
+        let sql = format!(
+            "SAVEPOINT {}",
+            self.connection.dialect().quote_identifier(name)
+        );
+        self.rollback_required = true;
+        match self.connection.execute(cx, &sql, &[]).await {
+            Outcome::Ok(_) => {
+                self.savepoints.push(SessionSavepoint {
+                    name: name.to_string(),
+                    state,
+                });
+                self.rollback_required = false;
+                Outcome::Ok(())
+            }
+            failure => failure.map(|_| ()),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn savepoint_index(&self, name: &str) -> Result<usize, Error> {
+        self.savepoints
+            .iter()
+            .position(|savepoint| savepoint.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                Error::Transaction(sqlmodel_core::error::TransactionError {
+                    kind: TransactionErrorKind::SavepointNotFound,
+                    message: format!("Session has no acknowledged savepoint {name:?}"),
+                })
+            })
+    }
+
+    /// Roll back SQL changes and tracking to an acknowledged savepoint.
+    ///
+    /// This can recover a failed flush without abandoning earlier transaction
+    /// work. Models first tracked after the boundary are detached; earlier
+    /// models, pending queues, generated-key tokens and outer rollback history
+    /// are restored. Caller-owned clones are not changed. Later savepoints are
+    /// discarded; the named savepoint remains active and can be reused.
+    ///
+    /// Recovery is published only after the database acknowledges `ROLLBACK
+    /// TO SAVEPOINT`. An error, cancellation or dropped future keeps the
+    /// current tracking and recovery requirement; retry with a live context or
+    /// roll back the entire transaction. A server that already aborted the
+    /// whole transaction cannot acknowledge the old savepoint, so that error
+    /// cannot incorrectly make the Session writable. An uncertain COMMIT is
+    /// never recoverable through a savepoint.
+    pub async fn rollback_to(&mut self, cx: &Cx, name: &str) -> Outcome<(), Error> {
+        if self.commit_outcome_unknown {
+            return Outcome::Err(Self::unknown_commit_error(None));
+        }
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome;
+        }
+        let index = match self.savepoint_index(name) {
+            Ok(index) => index,
+            Err(error) => return Outcome::Err(error),
+        };
+        // Prepare a reusable copy before dispatch, so no fallible model clone
+        // separates the database acknowledgement from state restoration.
+        let state = match self.savepoints[index].state.snapshot_clone() {
+            Ok(state) => state,
+            Err(error) => return Outcome::Err(error),
+        };
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome;
+        }
+        let sql = format!(
+            "ROLLBACK TO SAVEPOINT {}",
+            self.connection
+                .dialect()
+                .quote_identifier(&self.savepoints[index].name)
+        );
+        self.rollback_required = true;
+        match self.connection.execute(cx, &sql, &[]).await {
+            Outcome::Ok(_) => {
+                state.restore(self);
+                self.savepoints.truncate(index + 1);
+                self.rollback_required = false;
+                Outcome::Ok(())
+            }
+            failure => failure.map(|_| ()),
+        }
+    }
+
+    /// Release the innermost savepoint without committing or flushing.
+    ///
+    /// The Session retains all current tracking and pending writes, and an
+    /// enclosing savepoint or whole-transaction rollback still undoes them.
+    /// Releasing only the innermost boundary gives identical semantics on
+    /// PostgreSQL, MySQL and SQLite. To discard multiple nested boundaries,
+    /// release them in reverse creation order or roll back to an earlier one.
+    /// A failed flush must be recovered before its savepoint can be released.
+    pub async fn release(&mut self, cx: &Cx, name: &str) -> Outcome<(), Error> {
+        if let Some(error) = self.rollback_required_error() {
+            return Outcome::Err(error);
+        }
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome;
+        }
+        let index = match self.savepoint_index(name) {
+            Ok(index) => index,
+            Err(error) => return Outcome::Err(error),
+        };
+        if index + 1 != self.savepoints.len() {
+            return Outcome::Err(Error::Custom(
+                "only the innermost Session savepoint can be released".into(),
+            ));
+        }
+        let sql = format!(
+            "RELEASE SAVEPOINT {}",
+            self.connection
+                .dialect()
+                .quote_identifier(&self.savepoints[index].name)
+        );
+        self.rollback_required = true;
+        match self.connection.execute(cx, &sql, &[]).await {
+            Outcome::Ok(_) => {
+                self.savepoints.pop();
+                self.rollback_required = false;
+                Outcome::Ok(())
+            }
+            failure => failure.map(|_| ()),
+        }
+    }
+
     /// Flush pending changes to the database.
     ///
     /// This executes INSERT, UPDATE, and DELETE statements but does NOT commit.
@@ -8125,6 +8465,7 @@ impl<C: Connection> Session<C> {
         }
 
         // The database has acknowledged these writes.
+        self.savepoints.clear();
         self.inserted_in_transaction.clear();
         self.rollback_snapshots.clear();
         self.deleted_in_transaction.clear();
@@ -8373,6 +8714,7 @@ impl<C: Connection> Session<C> {
                 Outcome::Ok(()) => {
                     self.in_transaction = false;
                     self.rollback_required = false;
+                    self.savepoints.clear();
                 }
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -8410,6 +8752,7 @@ impl<C: Connection> Session<C> {
     /// Reconcile tracked objects after the database has acknowledged rollback.
     /// Kept synchronous so the entire transition finishes before callbacks run.
     fn reconcile_after_rollback(&mut self) {
+        self.savepoints.clear();
         // Clear pending operations
         self.pending_new.clear();
         self.pending_delete.clear();
@@ -9291,6 +9634,7 @@ impl<C: Connection> Session<C> {
         let values: Vec<Value> = row.into_iter().map(|(_, value)| value).collect();
         let tracked = TrackedObject {
             object: Box::new(child.clone()),
+            clone_object: clone_tracked_model::<Child>,
             insert_tracking: self
                 .identity_map
                 .get(&key)
@@ -13608,6 +13952,192 @@ mod tests {
         fn rollback(self, _cx: &Cx) -> impl Future<Output = Outcome<(), Error>> + Send {
             async { Outcome::Ok(()) }
         }
+    }
+
+    #[test]
+    fn session_savepoints_validate_names_and_use_portable_nested_sql() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for dialect in [
+            sqlmodel_core::Dialect::Postgres,
+            sqlmodel_core::Dialect::Mysql,
+            sqlmodel_core::Dialect::Sqlite,
+        ] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection {
+                state: Arc::clone(&state),
+                dialect,
+            });
+            rt.block_on(async {
+                for name in [
+                    "",
+                    "1bad",
+                    "bad-name",
+                    "bad; COMMIT",
+                    "nonascii_é",
+                    &"x".repeat(64),
+                ] {
+                    assert!(matches!(
+                        session.savepoint(&cx, name).await,
+                        Outcome::Err(_)
+                    ));
+                }
+                assert!(state.lock().unwrap().executed.is_empty());
+                session.config.auto_begin = false;
+                assert!(matches!(
+                    session.savepoint(&cx, "outer").await,
+                    Outcome::Err(_)
+                ));
+                assert!(state.lock().unwrap().executed.is_empty());
+                unwrap_outcome(session.begin(&cx).await);
+                unwrap_outcome(session.savepoint(&cx, "outer").await);
+                let before = state.lock().unwrap().execute_calls;
+                assert!(matches!(
+                    session.savepoint(&cx, "OUTER").await,
+                    Outcome::Err(_)
+                ));
+                assert_eq!(state.lock().unwrap().execute_calls, before);
+                unwrap_outcome(session.savepoint(&cx, "inner").await);
+                let before = state.lock().unwrap().execute_calls;
+                assert!(matches!(
+                    session.release(&cx, "outer").await,
+                    Outcome::Err(_)
+                ));
+                assert_eq!(state.lock().unwrap().execute_calls, before);
+                unwrap_outcome(session.rollback_to(&cx, "OUTER").await);
+                assert_eq!(session.savepoints.len(), 1);
+                unwrap_outcome(session.release(&cx, "outer").await);
+                assert!(session.savepoints.is_empty());
+                assert!(session.in_transaction());
+                unwrap_outcome(session.rollback(&cx).await);
+            });
+            let quoted = dialect.quote_identifier("outer");
+            assert_eq!(
+                state
+                    .lock()
+                    .unwrap()
+                    .executed
+                    .iter()
+                    .map(|(sql, _)| sql.clone())
+                    .collect::<Vec<_>>(),
+                [
+                    "BEGIN".to_string(),
+                    format!("SAVEPOINT {quoted}"),
+                    format!("SAVEPOINT {}", dialect.quote_identifier("inner")),
+                    format!("ROLLBACK TO SAVEPOINT {quoted}"),
+                    format!("RELEASE SAVEPOINT {quoted}"),
+                    "ROLLBACK".to_string(),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_or_dropped_savepoint_commands_keep_tracking_until_acknowledged_recovery() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for command in ["savepoint", "rollback", "release"] {
+            for checkpoint in 0..5 {
+                let state = Arc::new(Mutex::new(MockState::default()));
+                let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+                let earlier = session.add(&retry_team(3));
+                unwrap_outcome(rt.block_on(session.savepoint(&cx, "outer")));
+                let later = session.add(&retry_team(4));
+                {
+                    let mut mock = state.lock().unwrap();
+                    match checkpoint {
+                        0..=2 => mock.execute_outcomes.push_back(retry_terminal(
+                            [
+                                RetryTerminal::Error,
+                                RetryTerminal::Cancelled,
+                                RetryTerminal::Panicked,
+                            ][checkpoint],
+                            "interrupted savepoint command",
+                        )),
+                        3 => mock.stall_execute_at = Some(mock.execute_calls + 1),
+                        4 => mock.stall_after_execute_at = Some(mock.execute_calls + 1),
+                        _ => unreachable!(),
+                    }
+                }
+                {
+                    let mut operation: std::pin::Pin<
+                        Box<dyn Future<Output = Outcome<(), Error>> + '_>,
+                    > = match command {
+                        "savepoint" => Box::pin(session.savepoint(&cx, "inner")),
+                        "rollback" => Box::pin(session.rollback_to(&cx, "outer")),
+                        _ => Box::pin(session.release(&cx, "outer")),
+                    };
+                    if checkpoint >= 3 {
+                        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                        assert!(operation.as_mut().poll(&mut context).is_pending());
+                    } else {
+                        assert_retry_terminal(
+                            rt.block_on(operation),
+                            [
+                                RetryTerminal::Error,
+                                RetryTerminal::Cancelled,
+                                RetryTerminal::Panicked,
+                            ][checkpoint],
+                            "interrupted savepoint command",
+                        );
+                    }
+                }
+                assert!(
+                    session.rollback_required,
+                    "{command}, checkpoint {checkpoint}"
+                );
+                assert_eq!(session.savepoints.len(), 1);
+                assert_eq!(session.pending_new_count(), 2);
+                assert!(session.tracked::<Team>(&earlier).is_some());
+                assert!(session.tracked::<Team>(&later).is_some());
+                let calls = state.lock().unwrap().execute_calls;
+                rt.block_on(async {
+                    assert_retry_recovery_error(&session.commit(&cx).await);
+                    assert_retry_recovery_error(&session.savepoint(&cx, "blocked").await);
+                    assert_retry_recovery_error(&session.release(&cx, "outer").await);
+                });
+                assert_eq!(state.lock().unwrap().execute_calls, calls);
+                {
+                    let mut mock = state.lock().unwrap();
+                    mock.stall_execute_at = None;
+                    mock.stall_after_execute_at = None;
+                }
+                rt.block_on(async {
+                    unwrap_outcome(session.rollback_to(&cx, "outer").await);
+                    assert!(!session.rollback_required);
+                    assert!(session.in_transaction());
+                    assert_eq!(session.pending_new_count(), 1);
+                    assert!(session.tracked::<Team>(&earlier).is_some());
+                    assert!(session.tracked::<Team>(&later).is_none());
+                    unwrap_outcome(session.release(&cx, "outer").await);
+                    unwrap_outcome(session.rollback(&cx).await);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn savepoint_recovery_never_relabels_an_unknown_commit_as_rolled_back() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        rt.block_on(async {
+            unwrap_outcome(session.savepoint(&cx, "outer").await);
+            state.lock().unwrap().commit_outcome = Some(Outcome::Cancelled(CancelReason::user(
+                "lost commit acknowledgement",
+            )));
+            assert!(matches!(session.commit(&cx).await, Outcome::Cancelled(_)));
+            let calls = state.lock().unwrap().execute_calls;
+            assert_commit_outcome_unknown(session.rollback_to(&cx, "outer").await);
+            assert_commit_outcome_unknown(session.release(&cx, "outer").await);
+            assert_commit_outcome_unknown(session.savepoint(&cx, "later").await);
+            assert_eq!(state.lock().unwrap().execute_calls, calls);
+            assert_eq!(session.savepoints.len(), 1);
+            assert_commit_outcome_unknown(session.rollback(&cx).await);
+            assert!(session.savepoints.is_empty());
+            assert_commit_outcome_unknown(session.savepoint(&cx, "later").await);
+        });
     }
 
     #[test]
@@ -19503,6 +20033,7 @@ mod tests {
             team_key,
             TrackedObject {
                 object: Box::new(team.clone()),
+                clone_object: clone_tracked_model::<TeamComposite>,
                 insert_tracking: None,
                 original_state: None,
                 state: ObjectState::Persistent,
@@ -19541,6 +20072,7 @@ mod tests {
                 key,
                 TrackedObject {
                     object: Box::new(child),
+                    clone_object: clone_tracked_model::<HeroCompositeChild>,
                     insert_tracking: None,
                     original_state: None,
                     state: ObjectState::Persistent,
@@ -19618,6 +20150,7 @@ mod tests {
             team_key,
             TrackedObject {
                 object: Box::new(team.clone()),
+                clone_object: clone_tracked_model::<TeamCompositePassive>,
                 insert_tracking: None,
                 original_state: None,
                 state: ObjectState::Persistent,
@@ -19647,6 +20180,7 @@ mod tests {
             ObjectKey::from_model(&child),
             TrackedObject {
                 object: Box::new(child),
+                clone_object: clone_tracked_model::<HeroCompositeChild>,
                 insert_tracking: None,
                 original_state: None,
                 state: ObjectState::Persistent,
@@ -19826,6 +20360,7 @@ mod tests {
             key,
             TrackedObject {
                 object: Box::new(parent.clone()),
+                clone_object: clone_tracked_model::<MmParentComposite>,
                 insert_tracking: None,
                 original_state: None,
                 state: ObjectState::Persistent,

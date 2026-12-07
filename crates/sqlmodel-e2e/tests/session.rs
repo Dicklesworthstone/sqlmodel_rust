@@ -3554,6 +3554,165 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     let ran = run_owned_on_every_driver(&cx, &RollbackSnapshots);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
+    let ran = run_owned_on_every_driver(&cx, &SessionSavepoints);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+}
+
+/// Partial rollback owns both database rows and the heterogeneous unit of work,
+/// including generated identities, skipped fields and the outer rollback log.
+struct SessionSavepoints;
+
+impl OwnedScenario for SessionSavepoints {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let table = dialect.quote_table(GeneratedRecord::TABLE_NAME);
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await,
+            d,
+        );
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<GeneratedRecord>()
+            .build()
+        {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let mut session = Session::new(conn);
+        let durable_token = session.add(&GeneratedRecord::new("durable"));
+        expect_outcome(session.commit(cx).await, d);
+        let mut durable = session.tracked::<GeneratedRecord>(&durable_token).unwrap();
+        durable.name = "outer update".into();
+        session.mark_dirty(&durable);
+        expect_outcome(session.flush(cx).await, d);
+        let pending = GeneratedRecord::new("saved pending");
+        let pending_token = session.add(&pending);
+        expect_outcome(session.savepoint(cx, "batch").await, d);
+        assert_eq!(
+            session
+                .tracked::<GeneratedRecord>(&pending_token)
+                .unwrap()
+                .id,
+            None,
+            "{d}: no implicit flush"
+        );
+        expect_outcome(session.flush(cx).await, d);
+        assert!(
+            session
+                .tracked::<GeneratedRecord>(&pending_token)
+                .unwrap()
+                .id
+                .is_some(),
+            "{d}"
+        );
+        let prefix = session.add(&GeneratedRecord::new("successful prefix"));
+        let duplicate = session.add(&GeneratedRecord::new("saved pending"));
+        assert!(
+            matches!(session.flush(cx).await, Outcome::Err(_)),
+            "{d}: duplicate must abort this flush"
+        );
+        assert!(
+            matches!(session.commit(cx).await,
+            Outcome::Err(Error::Transaction(error)) if error.kind == TransactionErrorKind::RollbackRequired),
+            "{d}"
+        );
+        // PostgreSQL reaches this with an aborted transaction; only ROLLBACK TO
+        // restores it. MySQL and SQLite must keep the earlier outer UPDATE too.
+        expect_outcome(session.rollback_to(cx, "batch").await, d);
+        assert!(session.in_transaction(), "{d}");
+        assert_eq!(
+            count(cx, session.connection(), &table, "after savepoint rollback").await,
+            1,
+            "{d}"
+        );
+        let restored = session.tracked::<GeneratedRecord>(&pending_token).unwrap();
+        assert_eq!(restored.id, None, "{d}");
+        assert_eq!(
+            restored.local_notes, pending.local_notes,
+            "{d}: skipped fields survive checkpoint cloning"
+        );
+        assert_eq!(session.pending_new_count(), 1, "{d}");
+        assert!(session.tracked::<GeneratedRecord>(&prefix).is_none(), "{d}");
+        assert!(
+            session.tracked::<GeneratedRecord>(&duplicate).is_none(),
+            "{d}"
+        );
+        assert_eq!(
+            session
+                .tracked::<GeneratedRecord>(&durable_token)
+                .unwrap()
+                .name,
+            "outer update",
+            "{d}"
+        );
+
+        expect_outcome(session.savepoint(cx, "inner").await, d);
+        expect_outcome(session.flush(cx).await, d);
+        expect_outcome(session.release(cx, "inner").await, d);
+        expect_outcome(session.rollback_to(cx, "batch").await, d);
+        assert_eq!(
+            session
+                .tracked::<GeneratedRecord>(&pending_token)
+                .unwrap()
+                .id,
+            None,
+            "{d}"
+        );
+        expect_outcome(session.release(cx, "batch").await, d);
+        expect_outcome(session.commit(cx).await, d);
+        assert_eq!(
+            count(cx, session.connection(), &table, "committed outer work").await,
+            2,
+            "{d}"
+        );
+
+        // Releasing an inner scope never loses the history needed by a later
+        // full rollback of the enclosing transaction.
+        let mut changed = session.tracked::<GeneratedRecord>(&durable_token).unwrap();
+        changed.name = "must roll back".into();
+        session.mark_dirty(&changed);
+        expect_outcome(session.flush(cx).await, d);
+        expect_outcome(session.savepoint(cx, "remove").await, d);
+        session.delete_tracked(&pending_token);
+        expect_outcome(session.flush(cx).await, d);
+        expect_outcome(session.release(cx, "remove").await, d);
+        expect_outcome(session.rollback(cx).await, d);
+        assert_eq!(
+            count(
+                cx,
+                session.connection(),
+                &table,
+                "outer rollback after release"
+            )
+            .await,
+            2,
+            "{d}"
+        );
+        let rows = expect_outcome(
+            session
+                .connection()
+                .query(cx, &format!("SELECT name FROM {table} ORDER BY name"), &[])
+                .await,
+            d,
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.get_named::<String>("name").unwrap())
+                .collect::<Vec<_>>(),
+            ["outer update", "saved pending"],
+            "{d}"
+        );
+        expect_outcome(
+            session
+                .connection()
+                .execute(cx, &format!("DROP TABLE {table}"), &[])
+                .await,
+            d,
+        );
+    }
 }
 
 /// Refreshes may observe transactional writes issued outside normal dirty
