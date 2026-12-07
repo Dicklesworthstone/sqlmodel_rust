@@ -24,6 +24,124 @@ struct Account {
     label: String,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "write_policy")]
+struct WritePolicy {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(column = "stored_label")]
+    label: String,
+    #[sqlmodel(skip_update, column = "created_by")]
+    creator: String,
+    #[sqlmodel(skip_insert, default = "41")]
+    server_value: i64,
+    #[sqlmodel(computed)]
+    display: String,
+}
+
+fn write_policy(id: i64, label: &str, creator: &str) -> WritePolicy {
+    WritePolicy {
+        id,
+        label: label.into(),
+        creator: creator.into(),
+        server_value: 999,
+        display: "local only".into(),
+    }
+}
+
+#[test]
+fn native_upserts_preserve_write_policy_in_single_bulk_and_returning_paths() {
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        for path in 0..4 {
+            let conn = SqliteConnection::open_memory().unwrap();
+            ok(conn.execute(&cx, "CREATE TABLE write_policy(id INTEGER PRIMARY KEY, stored_label TEXT NOT NULL, created_by TEXT NOT NULL, server_value INTEGER NOT NULL DEFAULT 41)", &[]).await);
+            ok(insert!(&write_policy(1, "before", "seed")).execute(&cx, &conn).await);
+            let models = [write_policy(1, "after", "overwrite"), write_policy(2, "new", "new owner")];
+            match path {
+                0 => assert_eq!(ok(insert!(&models[0]).on_conflict_do_update(&[]).execute(&cx, &conn).await), 1),
+                1 => {
+                    let row = ok(insert!(&models[0]).on_conflict_do_update(&[]).execute_returning(&cx, &conn).await).unwrap();
+                    assert_eq!(WritePolicy::from_row(&row).unwrap().creator, "seed");
+                }
+                2 => assert_eq!(ok(insert_many!(&models).on_conflict_do_update(&[]).execute(&cx, &conn).await), 2),
+                _ => {
+                    let rows = ok(insert_many!(&models).on_conflict_do_update(&[]).execute_returning(&cx, &conn).await);
+                    assert_eq!(rows.len(), 2);
+                    let stored = rows.iter().find(|row| row.get_named::<i64>("id").unwrap() == 1).unwrap();
+                    assert_eq!(WritePolicy::from_row(stored).unwrap().creator, "seed");
+                }
+            }
+            let stored = ok(select!(WritePolicy).filter(Expr::col("id").eq(1_i64)).one(&cx, &conn).await);
+            assert_eq!((stored.label.as_str(), stored.creator.as_str(), stored.server_value), ("after", "seed", 41));
+            assert!(stored.display.is_empty());
+            if path >= 2 {
+                let added = ok(select!(WritePolicy).filter(Expr::col("id").eq(2_i64)).one(&cx, &conn).await);
+                assert_eq!((added.creator.as_str(), added.server_value), ("new owner", 41));
+            }
+            for column in ["id", "created_by", "server_value", "display", "creator", "missing"] {
+                // Refuse even a fresh row before it can be inserted. A bulk
+                // request must not leave its valid-looking prefix behind.
+                let invalid = [write_policy(3, "prefix", "prefix"), write_policy(4, "tail", "tail")];
+                let result = match path {
+                    0 => insert!(&invalid[0]).on_conflict_do_update(&[column]).execute(&cx, &conn).await.map(|_| ()),
+                    1 => insert!(&invalid[0]).on_conflict_do_update(&[column]).execute_returning(&cx, &conn).await.map(|_| ()),
+                    2 => insert_many!(&invalid).on_conflict_do_update(&[column]).execute(&cx, &conn).await.map(|_| ()),
+                    _ => insert_many!(&invalid).on_conflict_do_update(&[column]).execute_returning(&cx, &conn).await.map(|_| ()),
+                };
+                assert!(matches!(result, Outcome::Err(_)), "path {path}, {column}: {result:?}");
+                assert_eq!(ok(select!(WritePolicy).filter(Expr::col("id").ge(3_i64)).count(&cx, &conn).await), 0);
+            }
+        }
+    });
+}
+
+#[test]
+fn borrowed_upserts_preserve_write_policy_and_leave_finalization_to_the_owner() {
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        for path in 0..3 {
+            for commit in [false, true] {
+                let conn = SqliteConnection::open_memory().unwrap();
+                ok(conn.execute(&cx, "CREATE TABLE write_policy(id INTEGER PRIMARY KEY, stored_label TEXT NOT NULL, created_by TEXT NOT NULL, server_value INTEGER NOT NULL DEFAULT 41)", &[]).await);
+                ok(insert!(&write_policy(1, "before", "seed")).execute(&cx, &conn).await);
+                let tx = ok(conn.begin(&cx).await);
+                ok(tx.execute(&cx, "INSERT INTO write_policy(id, stored_label, created_by) VALUES (9, 'owner prefix', 'owner')", &[]).await);
+                let models = [write_policy(1, "after", "overwrite"), write_policy(2, "new", "new owner")];
+                match path {
+                    0 => {
+                        let row = ok(insert!(&models[0]).on_conflict_do_update(&[]).execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await).unwrap();
+                        assert_eq!(WritePolicy::from_row(&row).unwrap().creator, "seed");
+                    }
+                    1 => { ok(insert_many!(&models).on_conflict_do_update(&[]).execute_in_transaction(&cx, &tx, Dialect::Sqlite).await); }
+                    _ => {
+                        let rows = ok(insert_many!(&models).on_conflict_do_update(&[]).execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await);
+                        assert_eq!(rows.len(), 2);
+                    }
+                }
+                let stored = ok(tx.query_one(&cx, "SELECT * FROM write_policy WHERE id = 1", &[]).await).unwrap();
+                let stored = WritePolicy::from_row(&stored).unwrap();
+                assert_eq!((stored.label.as_str(), stored.creator.as_str(), stored.server_value), ("after", "seed", 41));
+                let invalid = [write_policy(3, "invalid", "never")];
+                let result = match path {
+                    0 => insert!(&invalid[0]).on_conflict_do_update(&["created_by"]).execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await.map(|_| ()),
+                    1 => insert_many!(&invalid).on_conflict_do_update(&["created_by"]).execute_in_transaction(&cx, &tx, Dialect::Sqlite).await.map(|_| ()),
+                    _ => insert_many!(&invalid).on_conflict_do_update(&["created_by"]).execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await.map(|_| ()),
+                };
+                assert!(matches!(result, Outcome::Err(_)), "{result:?}");
+                assert!(ok(tx.query_one(&cx, "SELECT id FROM write_policy WHERE id = 3", &[]).await).is_none());
+                // Preflight failure neither finalizes nor damages earlier work.
+                ok(tx.execute(&cx, "INSERT INTO write_policy(id, stored_label, created_by) VALUES (10, 'owner suffix', 'owner')", &[]).await);
+                if commit { ok(tx.commit(&cx).await); } else { ok(tx.rollback(&cx).await); }
+                let stored = ok(select!(WritePolicy).filter(Expr::col("id").eq(1_i64)).one(&cx, &conn).await);
+                assert_eq!(stored.label, if commit { "after" } else { "before" });
+                assert_eq!(stored.creator, "seed");
+                assert_eq!(ok(select!(WritePolicy).filter(Expr::col("id").ge(9_i64)).count(&cx, &conn).await), if commit { 2 } else { 0 });
+            }
+        }
+    });
+}
+
 #[test]
 fn update_returning_composes_with_caller_owned_commit_and_rollback() {
     let cx = Cx::for_testing();

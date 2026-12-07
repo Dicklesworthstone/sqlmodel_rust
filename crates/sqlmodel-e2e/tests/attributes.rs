@@ -419,6 +419,98 @@ impl OwnedScenario for Attributes {
             "{d}: skip_update column untouched"
         );
 
+        // Conflict updates obey the same field write policy as ordinary
+        // UPDATEs, whether emitted natively or resolved through MySQL locks.
+        for path in 0..4 {
+            let input = Player {
+                id: Some(first),
+                team_id: 1,
+                name: format!("upsert-{path}"),
+                score: 123,
+                created_by: "must-not-overwrite".into(),
+                mentor_team_id: Some(2),
+            };
+            match path {
+                0 => {
+                    expect_outcome(
+                        insert!(&input)
+                            .on_conflict_do_update(&[])
+                            .execute(cx, &conn)
+                            .await,
+                        "write-policy single upsert",
+                    );
+                }
+                1 => {
+                    let row = expect_outcome(
+                        insert!(&input)
+                            .on_conflict_do_update(&[])
+                            .execute_returning(cx, &conn)
+                            .await,
+                        "write-policy single RETURNING",
+                    )
+                    .expect("updated row");
+                    assert_eq!(Player::from_row(&row).unwrap().created_by, "seed", "{d}");
+                }
+                2 => {
+                    expect_outcome(
+                        insert_many!(std::slice::from_ref(&input))
+                            .on_conflict_do_update(&[])
+                            .execute(cx, &conn)
+                            .await,
+                        "write-policy bulk upsert",
+                    );
+                }
+                _ => {
+                    let rows = expect_outcome(
+                        insert_many!(std::slice::from_ref(&input))
+                            .on_conflict_do_update(&[])
+                            .execute_returning(cx, &conn)
+                            .await,
+                        "write-policy bulk RETURNING",
+                    );
+                    assert_eq!(rows.len(), 1, "{d}");
+                    assert_eq!(
+                        Player::from_row(&rows[0]).unwrap().created_by,
+                        "seed",
+                        "{d}"
+                    );
+                }
+            }
+            let stored = expect_outcome(
+                select!(Player)
+                    .filter(Expr::col("id").eq(first))
+                    .one(cx, &conn)
+                    .await,
+                "read write-policy survivor",
+            );
+            assert_eq!(stored.name, input.name, "{d}");
+            assert_eq!(stored.created_by, "seed", "{d}");
+            assert_eq!(stored.score, 0, "{d}");
+            let invalid = match path {
+                0 => insert!(&input)
+                    .on_conflict_do_update(&["created_by"])
+                    .execute(cx, &conn)
+                    .await
+                    .map(|_| ()),
+                1 => insert!(&input)
+                    .on_conflict_do_update(&["created_by"])
+                    .execute_returning(cx, &conn)
+                    .await
+                    .map(|_| ()),
+                2 => insert_many!(std::slice::from_ref(&input))
+                    .on_conflict_do_update(&["created_by"])
+                    .execute(cx, &conn)
+                    .await
+                    .map(|_| ()),
+                _ => insert_many!(std::slice::from_ref(&input))
+                    .on_conflict_do_update(&["created_by"])
+                    .execute_returning(cx, &conn)
+                    .await
+                    .map(|_| ()),
+            };
+            assert!(matches!(invalid, Outcome::Err(_)), "{d}: {invalid:?}");
+        }
+
         // composite primary key through the session.
         let mut s = Session::new(conn);
         s.add(&Membership {

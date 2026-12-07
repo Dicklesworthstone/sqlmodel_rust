@@ -6340,6 +6340,106 @@ mod tests {
         assert_eq!(params, vec![Value::Text("x".into()), Value::BigInt(7)]);
     }
 
+    struct TestWritePolicy;
+
+    impl Model for TestWritePolicy {
+        const TABLE_NAME: &'static str = "write_policy";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+        fn fields() -> &'static [FieldInfo] {
+            static FIELDS: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("label", "stored_label", SqlType::Text),
+                FieldInfo::new("creator", "created_by", SqlType::Text).skip_update(true),
+                FieldInfo::new("server", "server", SqlType::Integer).skip_insert(true),
+                FieldInfo::new("display", "display", SqlType::Text).computed(true),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("id", Value::BigInt(7)),
+                ("stored_label", Value::from("new label")),
+                ("created_by", Value::from("new creator")),
+                ("server", Value::Int(99)),
+            ]
+        }
+
+        fn from_row(_: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self)
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![Value::BigInt(7)]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn ordinary_upserts_preserve_write_once_columns_in_every_dialect() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let single = InsertBuilder::new(&TestWritePolicy)
+                .on_conflict_do_update(&[])
+                .build_with_dialect(dialect);
+            let batches = InsertManyBuilder::new(&[TestWritePolicy, TestWritePolicy])
+                .on_conflict_do_update(&[])
+                .build_batches_with_dialect(dialect);
+            for (sql, params) in std::iter::once(&single).chain(&batches) {
+                let update = sql.split_once(" UPDATE ").unwrap().1;
+                let column = dialect.quote_identifier("stored_label");
+                assert!(update.contains(&format!("{column} =")), "{sql}");
+                assert!(!update.contains("created_by"), "{sql}");
+                assert!(!update.contains("server"), "{sql}");
+                assert!(!update.contains("display"), "{sql}");
+                assert!(
+                    sql.contains(&dialect.quote_identifier("created_by")),
+                    "{sql}"
+                );
+                assert!(params.contains(&Value::from("new creator")));
+                assert!(!params.contains(&Value::Int(99)));
+            }
+        }
+    }
+
+    #[test]
+    fn native_upsert_write_policy_fails_before_caller_owned_statements() {
+        let cx = Cx::for_testing();
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            for column in ["id", "created_by", "server", "display", "label", "missing"] {
+                let executor = RecordingDml::new([]);
+                let result = ready_dml(
+                    InsertBuilder::new(&TestWritePolicy)
+                        .on_conflict_do_update(&[column])
+                        .execute_returning_in_transaction(&cx, &executor, dialect),
+                );
+                assert!(matches!(result, Outcome::Err(_)), "{result:?}");
+                let models = [TestWritePolicy, TestWritePolicy];
+                let result = ready_dml(
+                    InsertManyBuilder::new(&models)
+                        .on_conflict_do_update(&[column])
+                        .execute_in_transaction(&cx, &executor, dialect),
+                );
+                assert!(matches!(result, Outcome::Err(_)), "{result:?}");
+                let result = ready_dml(
+                    InsertManyBuilder::new(&models)
+                        .on_conflict_do_update(&[column])
+                        .execute_returning_in_transaction(&cx, &executor, dialect),
+                );
+                assert!(matches!(result, Outcome::Err(_)), "{result:?}");
+                assert!(executor.calls.lock().unwrap().is_empty());
+            }
+            let conflict = OnConflict::DoUpdate {
+                columns: vec!["stored_label".into()],
+                target: Vec::new(),
+            };
+            assert!(validate_upsert_columns::<TestWritePolicy>(Some(&conflict)).is_ok());
+        }
+    }
+
     #[test]
     fn test_insert_many_sqlite_omits_auto_increment() {
         let heroes = vec![
