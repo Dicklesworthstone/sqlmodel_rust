@@ -89,6 +89,28 @@ pub fn try_table_schema_from_model<M: Model>(dialect: Dialect) -> Result<TableIn
         let parent_fields = inheritance
             .parent_fields_fn
             .map_or(&[][..], |fields| fields());
+        for inherited in model_indexes(dialect, parent, parent_fields) {
+            if let Some(index) = table
+                .indexes
+                .iter_mut()
+                .find(|index| constraint_names_equal(dialect, &index.name, &inherited.name))
+            {
+                if index.columns != inherited.columns {
+                    return Err(Error::Custom(format!(
+                        "STI model {} redefines inherited index {:?} with different columns",
+                        M::TABLE_NAME, inherited.name
+                    )));
+                }
+                index.name = inherited.name;
+            } else if inherited.columns.iter().all(|column| table.column(column).is_some()) {
+                table.indexes.push(inherited);
+            } else {
+                return Err(Error::Custom(format!(
+                    "STI model {} omits columns of inherited index {:?}; provide the complete physical schema before planning a migration",
+                    M::TABLE_NAME, inherited.name
+                )));
+            }
+        }
         let parent_constraints = model_unique_constraints(dialect, parent, parent_fields)?;
         for group in sqlmodel_core::unique_groups(parent_fields)? {
             let inherited = parent_constraints
@@ -187,7 +209,7 @@ pub fn try_table_schema_from_fields(
     let mut columns = Vec::with_capacity(fields.len());
     let foreign_keys = model_foreign_keys(dialect, table_name, fields)?;
     let unique_constraints = model_unique_constraints(dialect, table_name, fields)?;
-    let mut indexes = Vec::new();
+    let indexes = model_indexes(dialect, table_name, fields);
     let mut check_constraints = Vec::new();
 
     // Keep schema planning consistent with model DML and CREATE TABLE:
@@ -228,20 +250,6 @@ pub fn try_table_schema_from_fields(
                 expression: crate::ddl::model_check_expression(constraint).to_string(),
             });
         }
-
-        // Extract index if present
-        if let Some(idx_name) = field.index {
-            indexes.push(IndexInfo {
-                native_terms: None,
-                sqlite_key_collations: Vec::new(),
-                name: idx_name.to_string(),
-                sqlite_terms: None,
-                columns: vec![field.column_name.to_string()],
-                unique: false,
-                index_type: None,
-                primary: false,
-            });
-        }
     }
 
     Ok(TableInfo {
@@ -260,6 +268,37 @@ pub fn try_table_schema_from_fields(
         sqlite_without_rowid: false,
         sqlite_inline_desc_pk: None,
     })
+}
+
+/// Collect the physical columns of each named index in declaration order.
+pub(crate) fn model_indexes(dialect: Dialect, table: &str, fields: &[FieldInfo]) -> Vec<IndexInfo> {
+    let mut indexes: Vec<IndexInfo> = Vec::new();
+    for field in fields.iter().filter(|field| !field.computed) {
+        let Some(name) = field.index else { continue };
+        let name = if name.is_empty() {
+            format!("ix_{table}_{}", field.column_name)
+        } else {
+            name.to_owned()
+        };
+        if let Some(index) = indexes
+            .iter_mut()
+            .find(|index| constraint_names_equal(dialect, &index.name, &name))
+        {
+            index.columns.push(field.column_name.to_owned());
+        } else {
+            indexes.push(IndexInfo {
+                name,
+                columns: vec![field.column_name.to_owned()],
+                unique: false,
+                primary: false,
+                native_terms: None,
+                sqlite_terms: None,
+                sqlite_key_collations: Vec::new(),
+                index_type: None,
+            });
+        }
+    }
+    indexes
 }
 
 fn constraint_names_equal(dialect: Dialect, left: &str, right: &str) -> bool {
@@ -323,6 +362,7 @@ pub(crate) fn model_unique_constraints(
             columns,
         });
     }
+    let indexes = model_indexes(dialect, table_name, fields);
     for (index, constraint) in constraints.iter().enumerate() {
         let name = constraint.name.as_deref().unwrap_or_default();
         if constraints[..index].iter().any(|previous| {
@@ -330,12 +370,7 @@ pub(crate) fn model_unique_constraints(
                 .name
                 .as_deref()
                 .is_some_and(|previous| constraint_names_equal(dialect, previous, name))
-        }) || fields.iter().any(|field| {
-            !field.computed
-                && field
-                    .index
-                    .is_some_and(|index| constraint_names_equal(dialect, index, name))
-        }) {
+        }) || indexes.iter().any(|index| constraint_names_equal(dialect, &index.name, name)) {
             return Err(Error::Custom(format!(
                 "duplicate constraint or index name {name:?} on model table {table_name}"
             )));

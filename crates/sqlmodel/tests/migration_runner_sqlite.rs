@@ -24,6 +24,85 @@ fn unwrap_outcome<T>(outcome: Outcome<T, Error>) -> T {
     }
 }
 
+#[derive(sqlmodel::Model)]
+#[sqlmodel(table = "tickets")]
+struct IndexedTicket {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(index = "by_queue_status", column = "queue_id")]
+    queue: i64,
+    #[sqlmodel(sa_column(index))]
+    assignee: String,
+    #[sqlmodel(sa_column(index = "by_queue_status"))]
+    status: String,
+}
+
+#[test]
+fn composite_model_index_round_trips_and_repairs_a_shortened_index() {
+    use sqlmodel_schema::{
+        Dialect, Introspector, SchemaBuilder, SqliteDdlGenerator, diff::schema_diff,
+        expected_schema,
+    };
+
+    for dialect in [Dialect::Postgres, Dialect::Mysql] {
+        let q = |name| dialect.quote_identifier(name);
+        let expected = format!(
+            "{} ON {} ({}, {})",
+            q("by_queue_status"),
+            q("tickets"),
+            q("queue_id"),
+            q("status")
+        );
+        let batch = SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<IndexedTicket>()
+            .build();
+        assert_eq!(batch.len(), 3);
+        assert!(batch[1].contains(&expected), "{}", batch[1]);
+    }
+
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        let inspector = Introspector::new(Dialect::Sqlite);
+        let expected = expected_schema::<IndexedTicket>(Dialect::Sqlite);
+        let indexes = &expected.tables["tickets"].indexes;
+        assert_eq!(indexes.len(), 2);
+        assert_eq!(indexes[0].columns, ["queue_id", "status"]);
+        assert_eq!(indexes[1].name, "ix_tickets_assignee");
+
+        for sql in SchemaBuilder::new().create_table::<IndexedTicket>().build() {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        let actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        assert!(schema_diff(&actual, &expected).is_empty());
+
+        for sql in [
+            "DROP INDEX by_queue_status",
+            "CREATE INDEX by_queue_status ON tickets(queue_id)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let before = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        let changes = schema_diff(&before, &expected);
+        let migration = Migration::from_operations(
+            &changes.operations,
+            &SqliteDdlGenerator,
+            "repair ticket index",
+        );
+        let runner = MigrationRunner::new(vec![migration]);
+        unwrap_outcome(runner.migrate(&cx, &conn).await);
+        let mut actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        actual.tables.remove("_sqlmodel_migrations");
+        assert!(schema_diff(&actual, &expected).is_empty());
+        unwrap_outcome(runner.rollback(&cx, &conn).await);
+        let mut actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        actual.tables.remove("_sqlmodel_migrations");
+        assert!(schema_diff(&actual, &before).is_empty());
+    });
+}
+
 fn migrations() -> Vec<Migration> {
     vec![
         Migration::new(

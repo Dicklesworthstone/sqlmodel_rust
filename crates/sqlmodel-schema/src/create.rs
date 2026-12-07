@@ -2191,7 +2191,7 @@ mod tests {
         fn fields() -> &'static [FieldInfo] {
             static FIELDS: &[FieldInfo] = &[
                 FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
-                FieldInfo::new("department", "department", SqlType::Text),
+                FieldInfo::new("department", "department", SqlType::Text).index("by_department"),
                 FieldInfo::new("display_label", "display_label", SqlType::Text).computed(true),
             ];
             FIELDS
@@ -2371,12 +2371,16 @@ mod tests {
         // Base creates the table, child adds the extra column(s).
         assert_eq!(
             statements.len(),
-            2,
-            "STI child should contribute ALTER TABLE statements"
+            3,
+            "STI child should add its column and index"
         );
         assert!(statements[0].contains("CREATE TABLE IF NOT EXISTS \"employees\""));
         assert!(statements[1].contains("ALTER TABLE \"employees\" ADD COLUMN \"department\""));
         assert!(!statements[0].contains("department"));
+        assert_eq!(
+            statements[2],
+            "CREATE INDEX IF NOT EXISTS \"by_department\" ON \"employees\" (\"department\")"
+        );
         assert!(
             !statements
                 .iter()
@@ -2530,7 +2534,7 @@ impl SchemaBuilder {
                 self.statements
                     .push(format!("{prefix}{}", alterations.join(", ")));
             }
-            return self;
+            return self.add_model_indexes(parent_table, M::fields(), parent_columns);
         }
 
         self.statements.push(
@@ -2553,13 +2557,30 @@ impl SchemaBuilder {
                 }
             }
         }
-        // `#[sqlmodel(index = "name")]` declares a single-column index; it is
-        // part of the model's schema (the differ expects it), so create it here
-        // rather than leaving every caller to repeat `create_index`.
-        for field in M::fields().iter().filter(|field| !field.computed) {
-            if let Some(index_name) = field.index {
-                self = self.create_index(index_name, M::TABLE_NAME, &[field.column_name], false);
+        self.add_model_indexes(M::TABLE_NAME, M::fields(), &[])
+    }
+
+    fn add_model_indexes(
+        mut self,
+        table: &str,
+        fields: &[FieldInfo],
+        parent_fields: &[FieldInfo],
+    ) -> Self {
+        let inherited = crate::expected::model_indexes(self.dialect, table, parent_fields);
+        for index in crate::expected::model_indexes(self.dialect, table, fields) {
+            if let Some(parent) = inherited
+                .iter()
+                .find(|parent| constraint_names_equal(self.dialect, &parent.name, &index.name))
+            {
+                if index.columns != parent.columns {
+                    self.statements
+                        .push(crate::ddl::UNSUPPORTED_INDEX_DEFINITION.into());
+                    return self;
+                }
+                continue;
             }
+            let columns: Vec<_> = index.columns.iter().map(String::as_str).collect();
+            self = self.create_index(&index.name, table, &columns, false);
         }
         self
     }
@@ -2607,6 +2628,7 @@ impl SchemaBuilder {
                     | crate::ddl::UNSUPPORTED_INHERITED_FK_DEFERRABILITY
                     | crate::ddl::UNSUPPORTED_COMPOSITE_FK
                     | crate::ddl::UNSUPPORTED_UNIQUE
+                    | crate::ddl::UNSUPPORTED_INDEX_DEFINITION
             )
         }) {
             return vec![refusal.clone()];

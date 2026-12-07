@@ -131,7 +131,8 @@ pub(crate) fn resolve_query_crate(explicit: Option<&syn::Path>) -> proc_macro2::
 ///   members must use the same target table, actions, and checking policy.
 /// - `#[sqlmodel(foreign_key_deferrability = "initially_deferred")]` - Check that
 ///   foreign key at commit; also accepts `initially_immediate` or `not_deferrable`
-/// - `#[sqlmodel(index = "name")]` - Add to named index
+/// - `#[sqlmodel(index = "name")]` - Add this stored column to the named index.
+///   Fields sharing a name form a composite index in declaration order.
 /// - `#[sqlmodel(skip)]` - Skip this field in database operations
 ///
 /// # Example

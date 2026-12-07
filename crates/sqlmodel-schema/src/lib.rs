@@ -76,6 +76,14 @@ pub async fn create_all<C: Connection>(
 ) -> Outcome<(), sqlmodel_core::Error> {
     if schemas
         .iter()
+        .any(|sql| sql.trim().trim_end_matches(';').trim() == ddl::UNSUPPORTED_INDEX_DEFINITION)
+    {
+        return Outcome::Err(sqlmodel_core::Error::Custom(
+            "CREATE TABLE batch contains an incompatible model index definition".into(),
+        ));
+    }
+    if schemas
+        .iter()
         .any(|sql| sql.trim().trim_end_matches(';').trim() == ddl::UNSUPPORTED_UNIQUE)
     {
         return Outcome::Err(sqlmodel_core::Error::Custom(
