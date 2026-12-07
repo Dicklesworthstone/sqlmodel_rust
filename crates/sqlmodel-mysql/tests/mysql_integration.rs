@@ -322,6 +322,16 @@ fn mysql_introspection_reports_check_constraints_and_table_comment() {
         unwrap_outcome(conn.execute(&cx, &create_sql, &[]).await);
 
         let introspector = Introspector::new(Dialect::Mysql);
+        let view = format!("{table}_view");
+        let create_view = format!("CREATE VIEW `{view}` AS SELECT age FROM `{table}`");
+        unwrap_outcome(conn.execute(&cx, &create_view, &[]).await);
+        let names = unwrap_outcome(introspector.table_names(&cx, &conn).await);
+        assert!(names.contains(&table));
+        assert!(
+            !names.contains(&view),
+            "a view cannot be migrated as a base table"
+        );
+        unwrap_outcome(conn.execute(&cx, &format!("DROP VIEW `{view}`"), &[]).await);
         let table_info = unwrap_outcome(introspector.table_info(&cx, &conn, &table).await);
 
         assert_eq!(table_info.comment.as_deref(), Some("hero table comment"));

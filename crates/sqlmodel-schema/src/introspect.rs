@@ -526,7 +526,7 @@ impl Introspector {
     ) -> Outcome<Vec<String>, Error> {
         let sql = match self.dialect {
             Dialect::Sqlite => {
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                "SELECT name FROM main.sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
             }
             Dialect::Postgres => {
                 "SELECT table_name
@@ -534,7 +534,10 @@ impl Introspector {
                                    WHERE table_schema = current_schema()
                                      AND table_type = 'BASE TABLE'"
             }
-            Dialect::Mysql => "SHOW TABLES",
+            Dialect::Mysql => {
+                "SELECT TABLE_NAME FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'"
+            }
         };
 
         let rows = match conn.query(cx, sql, &[]).await {
@@ -566,24 +569,34 @@ impl Introspector {
         conn: &C,
         table_name: &str,
     ) -> Outcome<TableInfo, Error> {
+        self.table_info_in(cx, conn, table_name, None).await
+    }
+
+    async fn table_info_in<C: Connection>(
+        &self,
+        cx: &Cx,
+        conn: &C,
+        table_name: &str,
+        sqlite_schema: Option<&str>,
+    ) -> Outcome<TableInfo, Error> {
         if self.dialect != Dialect::Sqlite && native_table_parts(table_name, self.dialect).is_none()
         {
             return Outcome::Err(Error::Custom(format!(
                 "Invalid qualified table reference: {table_name:?}"
             )));
         }
-        let mut foreign_keys = match self.foreign_keys(cx, conn, table_name).await {
-            Outcome::Ok(fks) => fks,
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
-        };
-
         let sqlite_catalog = if self.dialect == Dialect::Sqlite {
-            for (index, alias) in sqlite_scalar_fk_aliases(table_name, &foreign_keys) {
-                foreign_keys[index].name = Some(alias);
-            }
-            match sqlite_table_catalog(cx, conn, table_name).await {
+            let catalog = if let Some(schema) = sqlite_schema {
+                sqlite_table_catalog_in(cx, conn, table_name, schema).await
+            } else {
+                sqlite_table_catalog(cx, conn, table_name).await
+            };
+            match catalog {
+                Outcome::Ok(None) if sqlite_schema.is_some() => {
+                    return Outcome::Err(Error::Custom(format!(
+                        "SQLite table {table_name:?} disappeared during schema introspection"
+                    )));
+                }
                 Outcome::Ok(catalog) => catalog,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -592,6 +605,25 @@ impl Introspector {
         } else {
             None
         };
+        let schema = sqlite_catalog
+            .as_ref()
+            .map_or("main", |catalog| catalog.schema.as_str());
+        let fks = match self.dialect {
+            Dialect::Sqlite => self.sqlite_foreign_keys(cx, conn, table_name, schema).await,
+            Dialect::Postgres => self.postgres_foreign_keys(cx, conn, table_name).await,
+            Dialect::Mysql => self.mysql_foreign_keys(cx, conn, table_name).await,
+        };
+        let mut foreign_keys = match fks {
+            Outcome::Ok(fks) => fks,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        if self.dialect == Dialect::Sqlite {
+            for (index, alias) in sqlite_scalar_fk_aliases(table_name, &foreign_keys) {
+                foreign_keys[index].name = Some(alias);
+            }
+        }
         let sqlite_sql = sqlite_catalog
             .as_ref()
             .map_or("", |catalog| catalog.table_sql.as_str());
@@ -601,7 +633,10 @@ impl Introspector {
             return Outcome::Err(error);
         }
         let columns = match self.dialect {
-            Dialect::Sqlite => self.sqlite_columns(cx, conn, table_name, sqlite_sql).await,
+            Dialect::Sqlite => {
+                self.sqlite_columns(cx, conn, table_name, sqlite_sql, schema)
+                    .await
+            }
             Dialect::Postgres => self.postgres_columns(cx, conn, table_name).await,
             Dialect::Mysql => self.mysql_columns(cx, conn, table_name).await,
         };
@@ -853,7 +888,9 @@ impl Introspector {
         };
 
         for name in table_names {
-            let info = match self.table_info(cx, conn, &name).await {
+            // Names came from main.sqlite_master. A TEMP table or view with
+            // the same name must not become the source for a migration diff.
+            let info = match self.table_info_in(cx, conn, &name, Some("main")).await {
                 Outcome::Ok(info) => info,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -871,6 +908,7 @@ impl Introspector {
         conn: &C,
         table_name: &str,
         table_sql: &str,
+        schema: &str,
     ) -> Outcome<Vec<ColumnInfo>, Error> {
         let mut expressions = sqlite_generated_expressions(table_sql);
         // Legacy engines implement table_info for ordinary tables. Generated
@@ -883,7 +921,10 @@ impl Introspector {
         } else {
             "table_info"
         };
-        let sql = format!("PRAGMA {pragma}({})", quote_sqlite_identifier(table_name));
+        let sql = format!(
+            "PRAGMA {schema}.{pragma}({})",
+            quote_sqlite_identifier(table_name)
+        );
         let rows = match conn.query(cx, &sql, &[]).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -1279,28 +1320,15 @@ impl Introspector {
         Outcome::Ok(comment)
     }
 
-    /// Get foreign key constraints for a table.
-    async fn foreign_keys<C: Connection>(
-        &self,
-        cx: &Cx,
-        conn: &C,
-        table_name: &str,
-    ) -> Outcome<Vec<ForeignKeyInfo>, Error> {
-        match self.dialect {
-            Dialect::Sqlite => self.sqlite_foreign_keys(cx, conn, table_name).await,
-            Dialect::Postgres => self.postgres_foreign_keys(cx, conn, table_name).await,
-            Dialect::Mysql => self.mysql_foreign_keys(cx, conn, table_name).await,
-        }
-    }
-
     async fn sqlite_foreign_keys<C: Connection>(
         &self,
         cx: &Cx,
         conn: &C,
         table_name: &str,
+        schema: &str,
     ) -> Outcome<Vec<ForeignKeyInfo>, Error> {
         let sql = format!(
-            "PRAGMA foreign_key_list({})",
+            "PRAGMA {schema}.foreign_key_list({})",
             quote_sqlite_identifier(table_name)
         );
         let rows = match conn.query(cx, &sql, &[]).await {
@@ -4123,49 +4151,62 @@ async fn sqlite_table_catalog<C: Connection>(
     // TEMP shadows main, followed by attached databases in attachment order.
     schemas.sort_by_key(|(seq, name)| (!name.eq_ignore_ascii_case("temp"), *seq));
     for (_, name) in schemas {
-        let schema = quote_sqlite_identifier(&name);
-        let catalog = if name.eq_ignore_ascii_case("temp") {
-            "sqlite_temp_master".to_owned()
-        } else {
-            format!("{schema}.sqlite_master")
-        };
-        let sql = format!(
-            "SELECT type, name, sql FROM {catalog} WHERE type IN ('index', 'table', 'view') \
-             AND tbl_name=?1 COLLATE NOCASE AND sql IS NOT NULL"
-        );
-        let rows = match conn
-            .query(cx, &sql, &[sqlmodel_core::Value::Text(table.to_owned())])
-            .await
-        {
-            Outcome::Ok(rows) => rows,
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
-        };
-        if !rows.is_empty() {
-            let mut entry = SqliteTableCatalog {
-                schema,
-                table_sql: String::new(),
-                index_sql: HashMap::new(),
-            };
-            for row in rows {
-                match (
-                    row.get_named::<String>("type"),
-                    row.get_named::<String>("name"),
-                    row.get_named::<String>("sql"),
-                ) {
-                    (Ok(kind), Ok(name), Ok(sql)) => match kind.as_str() {
-                        "table" => entry.table_sql = sql,
-                        "index" => {
-                            entry.index_sql.insert(name, sql);
-                        }
-                        _ => {} // A shadowing view has no table constraints or indexes.
-                    },
-                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Outcome::Err(e),
-                }
-            }
-            return Outcome::Ok(Some(entry));
+        match sqlite_table_catalog_in(cx, conn, table, &name).await {
+            Outcome::Ok(None) => {}
+            outcome => return outcome,
         }
+    }
+    Outcome::Ok(None)
+}
+
+async fn sqlite_table_catalog_in<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    table: &str,
+    name: &str,
+) -> Outcome<Option<SqliteTableCatalog>, Error> {
+    let schema = quote_sqlite_identifier(name);
+    let catalog = if name.eq_ignore_ascii_case("temp") {
+        "sqlite_temp_master".to_owned()
+    } else {
+        format!("{schema}.sqlite_master")
+    };
+    let sql = format!(
+        "SELECT type, name, sql FROM {catalog} WHERE type IN ('index', 'table', 'view') \
+             AND tbl_name=?1 COLLATE NOCASE AND sql IS NOT NULL"
+    );
+    let rows = match conn
+        .query(cx, &sql, &[sqlmodel_core::Value::Text(table.to_owned())])
+        .await
+    {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(e) => return Outcome::Err(e),
+        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+        Outcome::Panicked(p) => return Outcome::Panicked(p),
+    };
+    if !rows.is_empty() {
+        let mut entry = SqliteTableCatalog {
+            schema,
+            table_sql: String::new(),
+            index_sql: HashMap::new(),
+        };
+        for row in rows {
+            match (
+                row.get_named::<String>("type"),
+                row.get_named::<String>("name"),
+                row.get_named::<String>("sql"),
+            ) {
+                (Ok(kind), Ok(name), Ok(sql)) => match kind.as_str() {
+                    "table" => entry.table_sql = sql,
+                    "index" => {
+                        entry.index_sql.insert(name, sql);
+                    }
+                    _ => {} // A shadowing view has no table constraints or indexes.
+                },
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Outcome::Err(e),
+            }
+        }
+        return Outcome::Ok(Some(entry));
     }
     Outcome::Ok(None)
 }

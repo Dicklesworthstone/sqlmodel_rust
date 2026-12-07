@@ -25,6 +25,43 @@ fn compact_sql_fragment(input: &str) -> String {
 }
 
 #[test]
+fn full_schema_uses_main_even_when_temp_objects_shadow_its_tables() {
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().expect("open SQLite");
+        let inspector = Introspector::new(Dialect::Sqlite);
+        for sql in [
+            "CREATE TABLE parents (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE sqliteXitems (owner INTEGER REFERENCES parents(id), qty INTEGER CHECK(qty > 0))",
+            "CREATE INDEX items_idx ON sqliteXitems(qty) WHERE qty > 2",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await).expect(sql);
+        }
+        let expected = unwrap_outcome(inspector.introspect_all(&cx, &conn).await).unwrap();
+        assert!(expected.tables.contains_key("sqliteXitems"));
+        for sql in [
+            "CREATE TEMP VIEW parents AS SELECT 'shadow' AS marker",
+            "CREATE TEMP TABLE sqliteXitems (marker TEXT)",
+            "CREATE INDEX temp.items_idx ON sqliteXitems(marker)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await).expect(sql);
+        }
+        let actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await).unwrap();
+        assert!(sqlmodel_schema::diff::schema_diff(&actual, &expected).is_empty());
+        let table = &actual.tables["sqliteXitems"];
+        assert_eq!(table.foreign_keys[0].foreign_table, "parents");
+        assert_eq!(table.indexes[0].sqlite_terms.as_deref(), Some("(qty) WHERE qty > 2"));
+        assert_eq!(table.check_constraints[0].expression, "qty > 0");
+        assert_eq!(actual.tables["parents"].primary_key, ["id"]);
+
+        let visible = unwrap_outcome(inspector.table_info(&cx, &conn, "sqliteXitems").await).unwrap();
+        assert!(visible.column("marker").is_some());
+        assert!(visible.foreign_keys.is_empty());
+    });
+}
+
+#[test]
 fn sqlite_introspector_extracts_check_constraints_from_live_schema() {
     let rt = RuntimeBuilder::current_thread()
         .build()
