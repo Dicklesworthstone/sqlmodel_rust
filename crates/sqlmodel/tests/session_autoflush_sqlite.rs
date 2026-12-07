@@ -65,6 +65,118 @@ fn nonfinite_readings_preserve_sparse_updates_and_rollback() {
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "managed_records")]
+struct ManagedRecord {
+    #[sqlmodel(primary_key)]
+    id: String,
+    name: String,
+}
+
+impl sqlmodel_core::ModelEvents for ManagedRecord {
+    fn on_load(&mut self) -> sqlmodel_core::Result<()> {
+        if self.name == "veto" {
+            return Err(Error::Custom("rejected managed row".into()));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn managed_select_preserves_query_membership_and_local_writes() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE managed_records (id TEXT COLLATE NOCASE PRIMARY KEY, name TEXT NOT NULL)",
+            "INSERT INTO managed_records VALUES ('A', 'stored'), ('B', 'stored'), ('C', 'other')",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        let selected = || sqlmodel::select!(ManagedRecord)
+            .filter(Expr::col("name").eq("stored"))
+            .order_by(OrderBy::desc(Expr::col("id")));
+        let mut records = ok(session.exec(&cx, selected()).await);
+        assert_eq!(records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["B", "A"]);
+        assert_eq!(session.tracked_count(), 2);
+        session.delete(&records[0]);
+        records[1].name = "local".into();
+        session.mark_dirty(&records[1]);
+        let pending = ManagedRecord { id: "D".into(), name: "stored".into() };
+        session.add(&pending);
+        let visible = ok(session.exec(&cx, selected()).await);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name, "local");
+        assert_eq!(ok(session.get::<ManagedRecord>(&cx, "a").await).unwrap().name, "local");
+        ok(session.commit(&cx).await);
+        let remaining = ok(session.exec(&cx, selected()).await);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "D");
+        assert!(ok(session.get::<ManagedRecord>(&cx, "b").await).is_none());
+        assert_eq!(ok(session.get::<ManagedRecord>(&cx, "A").await).unwrap().name, "local");
+    });
+}
+
+#[test]
+fn managed_select_validates_before_autoflush_and_stages_load_hooks() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        ok(connection.execute(&cx, "CREATE TABLE managed_records (id TEXT PRIMARY KEY, name TEXT)", &[]).await);
+        let mut session = Session::with_config(connection, SessionConfig { auto_flush: true, ..SessionConfig::default() });
+        let pending = ManagedRecord { id: "1".into(), name: "pending".into() };
+        session.add(&pending);
+        for invalid in [
+            sqlmodel::select!(ManagedRecord).columns(&["id"]),
+            sqlmodel::select!(ManagedRecord).columns(&["'fake' AS id", "name"]),
+            sqlmodel::select!(ManagedRecord).for_update(),
+            sqlmodel::select!(ManagedRecord).eager(EagerLoader::new().include("missing")),
+        ] {
+            assert!(matches!(session.exec(&cx, invalid).await, Outcome::Err(_)));
+            assert_eq!(session.pending_new_count(), 1);
+            assert!(!session.in_transaction());
+        }
+        let rows = ok(session.exec(&cx, sqlmodel::select!(ManagedRecord).columns(&["name", "id"])).await);
+        assert_eq!(rows[0].id, "1");
+        assert_eq!(session.pending_new_count(), 0);
+        ok(session.rollback(&cx).await);
+        assert!(ok(session.exec(&cx, sqlmodel::select!(ManagedRecord)).await).is_empty());
+
+        ok(session.connection().execute(&cx, "INSERT INTO managed_records VALUES ('1', 'good'), ('2', 'veto')", &[]).await);
+        session.enable_model_events::<ManagedRecord>();
+        let result = session.exec(&cx, sqlmodel::select!(ManagedRecord).order_by(OrderBy::asc(Expr::col("id")))).await;
+        assert!(matches!(result, Outcome::Err(Error::Custom(message)) if message == "rejected managed row"));
+        assert_eq!(session.tracked_count(), 0);
+    });
+}
+
+#[test]
+fn managed_eager_select_hydrates_and_enrolls_joined_root_models() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let (mut session, _, _) = mapped_association_fixture(&cx).await;
+        let plain = ok(session.exec(&cx, sqlmodel::select!(MappedOwner)).await);
+        assert_eq!(plain.len(), 3);
+        assert!(plain.iter().all(|owner| !owner.tags.is_loaded()));
+        let eager = ok(session.exec(&cx, sqlmodel::select!(MappedOwner)
+            .eager(EagerLoader::new().include("tags"))
+            .order_by(OrderBy::asc(Expr::qualified(MappedOwner::TABLE_NAME, "id")))
+            .limit(2)).await);
+        assert_eq!(eager.len(), 2);
+        assert_eq!(eager[0].base.owner_code, "Alpha");
+        assert_eq!(eager[0].tags.get().unwrap()[0].id, Some(11));
+        assert_eq!(eager[1].tags.get().unwrap()[0].id, Some(12));
+        assert_eq!(session.tracked_count(), 3);
+        let cached = ok(session.exec(&cx, sqlmodel::select!(MappedOwner)
+            .filter(Expr::qualified(MappedOwner::TABLE_NAME, "id").eq(1))).await);
+        assert_eq!(cached[0].tags.get().unwrap()[0].id, Some(11));
+    });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "parents")]
 struct Parent {
     #[sqlmodel(primary_key)]

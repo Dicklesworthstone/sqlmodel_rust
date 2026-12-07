@@ -424,6 +424,45 @@ pub struct Select<M: Model> {
     _marker: PhantomData<M>,
 }
 
+/// A typed statement compiled for one dialect. Its hydration metadata stays
+/// with the SQL so callers can validate a query before acquiring a row lock
+/// or flushing pending writes.
+pub struct ModelSelectPlan<M: Model> {
+    sql: String,
+    params: Vec<Value>,
+    includes: Vec<EagerRelation>,
+    for_update: bool,
+    _marker: PhantomData<M>,
+}
+
+impl<M: Model> ModelSelectPlan<M> {
+    /// SQL and ordered bind values for the selected dialect.
+    pub fn statement(&self) -> (&str, &[Value]) {
+        (&self.sql, &self.params)
+    }
+
+    /// Whether the statement requests row locks.
+    pub fn locks_rows(&self) -> bool {
+        self.for_update
+    }
+
+    /// Whether relationship joins will be hydrated into the root models.
+    pub fn loads_relationships(&self) -> bool {
+        !self.includes.is_empty()
+    }
+
+    /// Decode the complete result, preserving the builder's eager grouping.
+    #[allow(clippy::result_large_err)]
+    pub fn decode(&self, rows: &[Row]) -> sqlmodel_core::Result<Vec<M>> {
+        if self.loads_relationships() {
+            let rows: Vec<_> = rows.iter().collect();
+            hydrate_eager_rows::<M>(&rows, M::TABLE_NAME, &self.includes)
+        } else {
+            rows.iter().map(M::from_row).collect()
+        }
+    }
+}
+
 /// Generate one `Select::<Base>::polymorphic_joinedN` entry method: project
 /// full base + child columns and `LEFT JOIN` every child table on its primary
 /// key, which is what deterministic prefixed hydration requires.
@@ -515,6 +554,55 @@ impl<M: Model> Select<M> {
     pub fn columns(mut self, cols: &[&str]) -> Self {
         self.columns = cols.iter().map(|&s| s.to_string()).collect();
         self
+    }
+
+    /// Compile a SELECT that can safely populate a Session identity map.
+    /// Managed rows require a primary key and the complete mapped projection.
+    /// A custom projection on a plain model must name every mapped column.
+    #[allow(clippy::result_large_err)]
+    pub fn prepare_for_tracking(&self, dialect: Dialect) -> sqlmodel_core::Result<ModelSelectPlan<M>> {
+        if M::PRIMARY_KEY.is_empty() {
+            return Err(sqlmodel_core::Error::Custom(
+                "a tracked SELECT requires a model primary key".into(),
+            ));
+        }
+        if self.for_update && dialect == Dialect::Sqlite {
+            return Err(sqlmodel_core::Error::Custom(
+                "SQLite does not support SELECT FOR UPDATE".into(),
+            ));
+        }
+        if !self.columns.is_empty()
+            && !self.has_eager_includes()
+            && joined_inheritance_parent::<M>().is_none()
+        {
+            let mut fields = M::fields().iter().filter(|field| !field.computed);
+            if self.columns.len() != fields.clone().count()
+                || !fields.all(|field| self.columns.iter().any(|name| name == field.column_name))
+            {
+                return Err(sqlmodel_core::Error::Custom(
+                    "a tracked SELECT requires the complete mapped projection".into(),
+                ));
+            }
+        }
+        self.prepare_model_select(dialect)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn prepare_model_select(&self, dialect: Dialect) -> sqlmodel_core::Result<ModelSelectPlan<M>> {
+        let (sql, params, includes) = if self.has_eager_includes() {
+            let (sql, params, joins) = self.build_eager_with_dialect(dialect)?;
+            (sql, params, EagerJoinInfo::hydration_tree(&joins, None))
+        } else {
+            let (sql, params) = self.build_with_dialect(dialect);
+            (sql, params, Vec::new())
+        };
+        Ok(ModelSelectPlan {
+            sql,
+            params,
+            includes,
+            for_update: self.for_update,
+            _marker: PhantomData,
+        })
     }
 
     /// Return named SQL expressions as result rows. Configure filters, joins,
@@ -1396,48 +1484,6 @@ impl<M: Model> Select<M> {
         self.all(cx, conn).await
     }
 
-    async fn fetch_eager<C: SelectExecutor>(
-        self,
-        cx: &Cx,
-        conn: &C,
-    ) -> Outcome<Vec<M>, sqlmodel_core::Error> {
-        let (sql, params, join_info) = match self.build_eager_with_dialect(conn.select_dialect()) {
-            Ok(query) => query,
-            Err(error) => return Outcome::Err(error),
-        };
-
-        tracing::debug!(
-            table = M::TABLE_NAME,
-            includes = join_info.len(),
-            "Executing eager loading query"
-        );
-        tracing::trace!(sql = %sql, "Eager SQL");
-
-        let rows = match conn.select_rows(cx, &sql, &params).await {
-            Outcome::Ok(rows) => rows,
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
-        };
-        tracing::debug!(row_count = rows.len(), "Processing eager query results");
-
-        // Keep every full joined row until each depth has grouped its own
-        // identities. Deduplicating a child first would discard grandchildren
-        // from subsequent rows of a collection join.
-        let includes = EagerJoinInfo::hydration_tree(&join_info, None);
-        let row_refs: Vec<_> = rows.iter().collect();
-        let models = match hydrate_eager_rows::<M>(&row_refs, M::TABLE_NAME, &includes) {
-            Ok(models) => models,
-            Err(error) => return Outcome::Err(error),
-        };
-
-        tracing::debug!(
-            unique_models = models.len(),
-            "Eager loading complete (deduplicated and hydrated)"
-        );
-        Outcome::Ok(models)
-    }
-
     /// Build the SQL query and parameters.
     pub fn build(&self) -> (String, Vec<Value>) {
         self.build_with_dialect(Dialect::default())
@@ -1742,21 +1788,17 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Vec<M>, sqlmodel_core::Error> {
-        if self.has_eager_includes() {
-            return self.fetch_eager(cx, conn).await;
-        }
-        let (sql, params) = self.build_with_dialect(conn.select_dialect());
-        let rows = conn.select_rows(cx, &sql, &params).await;
-
-        rows.and_then(|rows| {
-            let mut models = Vec::with_capacity(rows.len());
-            for row in &rows {
-                match M::from_row(row) {
-                    Ok(model) => models.push(model),
-                    Err(e) => return Outcome::Err(e),
-                }
+        let plan = match self.prepare_model_select(conn.select_dialect()) {
+            Ok(plan) => plan,
+            Err(error) => return Outcome::Err(error),
+        };
+        let (sql, params) = plan.statement();
+        tracing::trace!(sql, "Executing model SELECT");
+        conn.select_rows(cx, sql, params).await.and_then(|rows| {
+            match plan.decode(&rows) {
+                Ok(models) => Outcome::Ok(models),
+                Err(error) => Outcome::Err(error),
             }
-            Outcome::Ok(models)
         })
     }
 
@@ -1769,7 +1811,7 @@ impl<M: Model> Select<M> {
         let query = self.capped_limit(1);
         if query.has_eager_includes() {
             return query
-                .fetch_eager(cx, conn)
+                .all(cx, conn)
                 .await
                 .map(|models| models.into_iter().next());
         }
@@ -1813,7 +1855,7 @@ impl<M: Model> Select<M> {
         let query = self.capped_limit(2);
         if query.has_eager_includes() {
             return query
-                .fetch_eager(cx, conn)
+                .all(cx, conn)
                 .await
                 .and_then(|mut models| match models.len() {
                     0 | 1 => Outcome::Ok(models.pop()),

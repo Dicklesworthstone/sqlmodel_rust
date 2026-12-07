@@ -3296,7 +3296,7 @@ impl<C: Connection> Session<C> {
     /// values. JSON event payloads represent non-finite values as null.
     ///
     /// These are instance events for tracked Session writes, single-object
-    /// get/refresh/merge and relationship materialization. Batch loaders prepare
+    /// get/refresh/merge, SELECT roots and relationship materialization. Batch loaders prepare
     /// every selected fresh model before publishing any identity or caller cache.
     /// Direct query builders, raw/bulk SQL, and cascade deletes without an
     /// explicitly queued instance delete bypass these hooks.
@@ -3694,6 +3694,117 @@ impl<C: Connection> Session<C> {
                 self.pending_dirty.push(key);
             }
         }
+    }
+
+    /// Execute a typed SELECT and track its root models in this Session.
+    ///
+    /// SQL determines membership, order, duplicates and pagination. Autoflush
+    /// makes pending writes visible to that SQL when enabled. Otherwise a
+    /// selected identity with a pending edit returns its local clone and a
+    /// pending deletion is omitted. Unflushed inserts do not add result rows.
+    ///
+    /// Ordinary reads reuse clean tracked roots. Eager and locking reads
+    /// refresh clean roots. An eager graph contains the selected database
+    /// relationships; only the root models are enrolled. Pending roots retain
+    /// their local relationship state. Every row and load hook must succeed
+    /// before any new or refreshed identity is published.
+    ///
+    /// A locking SELECT participates in the Session transaction through commit
+    /// or rollback. With `auto_begin = false`, call [`Self::begin`] first.
+    ///
+    /// ```ignore
+    /// let heroes = session.exec(&cx, select!(Hero).filter(Expr::col("active").eq(true))).await?;
+    /// for mut hero in heroes {
+    ///     hero.name = hero.name.trim().to_string();
+    ///     session.mark_dirty(&hero);
+    /// }
+    /// session.commit(&cx).await?;
+    /// ```
+    pub async fn exec<M>(
+        &mut self,
+        cx: &Cx,
+        query: sqlmodel_query::Select<M>,
+    ) -> Outcome<Vec<M>, Error>
+    where
+        M: Model + Clone + Send + Sync + 'static,
+    {
+        if let Some(error) = self.rollback_required_error() {
+            return Outcome::Err(error);
+        }
+        let plan = match query.prepare_for_tracking(self.connection.dialect()) {
+            Ok(plan) => plan,
+            Err(error) => return Outcome::Err(error),
+        };
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome.map(|()| Vec::new());
+        }
+        if plan.locks_rows() {
+            match self.ensure_transaction(cx).await {
+                Outcome::Ok(()) => {}
+                failure => return failure.map(|()| Vec::new()),
+            }
+        }
+        match self.flush_before_query(cx).await {
+            Outcome::Ok(()) => {}
+            failure => return failure.map(|()| Vec::new()),
+        }
+        let (sql, params) = plan.statement();
+        // A dropped locking query can leave an open transaction holding locks.
+        if plan.locks_rows() {
+            self.rollback_required = true;
+        }
+        let rows = match self.connection.query(cx, sql, params).await {
+            Outcome::Ok(rows) => rows,
+            failure => return failure.map(|_| Vec::new()),
+        };
+        if plan.locks_rows() {
+            self.rollback_required = false;
+        }
+        let models = match plan.decode(&rows) {
+            Ok(models) => models,
+            Err(error) => return Outcome::Err(error),
+        };
+
+        let mut staged = HashMap::<ObjectKey, (M, Vec<Value>)>::new();
+        let mut results = Vec::with_capacity(models.len());
+        for model in models {
+            let pk = model.primary_key_value();
+            let key = match ObjectKey::try_from_pk::<M>(&pk) {
+                Ok(key) => key,
+                Err(error) => return Outcome::Err(error),
+            };
+            if let Some(tracked) = self.identity_map.get(&key) {
+                if tracked.state == ObjectState::Deleted {
+                    continue;
+                }
+                if (tracked.state == ObjectState::New
+                    || self.pending_dirty.contains(&key)
+                    || (tracked.state == ObjectState::Persistent
+                        && !tracked.shared_row_stale
+                        && !plan.loads_relationships()
+                        && !plan.locks_rows()))
+                    && let Some(local) = tracked.object.downcast_ref::<M>()
+                {
+                    results.push(local.clone());
+                    continue;
+                }
+            }
+            let entry = match staged.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let model = match self.prepare_loaded_model(model, ModelEvent::Load) {
+                        Ok(model) => model,
+                        Err(error) => return Outcome::Err(error),
+                    };
+                    entry.insert((model, pk))
+                }
+            };
+            results.push(entry.0.clone());
+        }
+        for (key, (model, pk)) in staged {
+            self.track_loaded_model(&model, key, pk);
+        }
+        Outcome::Ok(results)
     }
 
     /// Get an object by primary key.
@@ -8226,7 +8337,7 @@ impl<C: Connection> Session<C> {
     ///
     /// ```ignore
     /// // Load 100 heroes
-    /// let mut heroes = session.query::<Hero>().all().await?;
+    /// let mut heroes = session.exec(&cx, select!(Hero)).await?;
     ///
     /// // Without batch loading: 100 queries (N+1 problem)
     /// // With batch loading: 1 query
@@ -8877,7 +8988,7 @@ impl<C: Connection> Session<C> {
             .collect();
         for (key, (model, pk_values, refresh)) in staged {
             if refresh {
-                self.track_collection_child(&model, key, pk_values);
+                self.track_loaded_model(&model, key, pk_values);
             }
         }
         Outcome::Ok(results)
@@ -8971,9 +9082,9 @@ impl<C: Connection> Session<C> {
         Outcome::Ok(comparisons)
     }
 
-    /// Publish a fully validated database child without losing its insertion
+    /// Publish a fully validated database model without losing its insertion
     /// token or the snapshot needed to undo a transactional refresh.
-    fn track_collection_child<Child>(
+    fn track_loaded_model<Child>(
         &mut self,
         child: &Child,
         key: ObjectKey,
@@ -9024,7 +9135,7 @@ impl<C: Connection> Session<C> {
     ///
     /// ```ignore
     /// // Load 100 heroes
-    /// let mut heroes = session.query::<Hero>().all().await?;
+    /// let mut heroes = session.exec(&cx, select!(Hero)).await?;
     ///
     /// // Without batch loading: 100 queries (N+1 problem)
     /// // With batch loading: 1 query via JOIN
@@ -9317,7 +9428,7 @@ impl<C: Connection> Session<C> {
                     continue;
                 }
             }
-            self.track_collection_child(&child, key, pk_values);
+            self.track_loaded_model(&child, key, pk_values);
             by_parent[group].push(child);
         }
 
@@ -9733,7 +9844,7 @@ impl<C: Connection> Session<C> {
             if !seen[group].insert(key) {
                 continue;
             }
-            self.track_collection_child(&child, key, pk_values);
+            self.track_loaded_model(&child, key, pk_values);
             by_parent[group].push(child);
         }
         for (key, child, probe) in local_children {
@@ -19842,7 +19953,7 @@ mod tests {
             name: "second tenant".into(),
         };
         for model in [&first, &second] {
-            session.track_collection_child(
+            session.track_loaded_model(
                 model,
                 ObjectKey::from_model(model),
                 model.primary_key_value(),
