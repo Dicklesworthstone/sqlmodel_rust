@@ -2966,7 +2966,7 @@ fn diff_indexes(
 
 fn column_signature(col: &ColumnInfo, dialect: Dialect) -> String {
     let ty = normalize_type(&col.sql_type, dialect);
-    let default = col.default.as_deref().unwrap_or("");
+    let default = default_for_comparison(col.default.as_deref(), dialect).unwrap_or("");
     format!(
         "type={};nullable={};default={};pk={};ai={};generated={:?}",
         ty, col.nullable, default, col.primary_key, col.auto_increment, col.sqlite_generated
@@ -3020,7 +3020,7 @@ fn table_signature(table: &TableInfo, dialect: Dialect) -> String {
         .iter()
         .map(|c| {
             let ty = normalize_type(&c.sql_type, dialect);
-            let default = c.default.as_deref().unwrap_or("");
+            let default = default_for_comparison(c.default.as_deref(), dialect).unwrap_or("");
             format!(
                 "{}:{}:{}:{}:{}:{}",
                 c.name, ty, c.nullable, default, c.primary_key, c.auto_increment
@@ -3210,13 +3210,22 @@ pub(crate) fn default_body(mut value: &str, dialect: Dialect) -> &str {
     }
 }
 
+// A catalog/default wrapper must compare the same both for in-place edits
+// and for rename detection, where a missed match produces a destructive DROP.
+fn default_for_comparison(value: Option<&str>, dialect: Dialect) -> Option<&str> {
+    if dialect == Dialect::Sqlite {
+        value.map(|sql| default_body(sql, dialect))
+    } else {
+        value
+    }
+}
+
 fn column_defaults_equal(current: Option<&str>, expected: Option<&str>, dialect: Dialect) -> bool {
     if current == expected {
         return true;
     }
     if dialect == Dialect::Sqlite {
-        return current.map(|value| default_body(value, dialect))
-            == expected.map(|value| default_body(value, dialect));
+        return default_for_comparison(current, dialect) == default_for_comparison(expected, dialect);
     }
     if dialect != Dialect::Mysql {
         return false;
@@ -5948,6 +5957,43 @@ mod tests {
         assert!(
             matches!(&diff.operations[0], SchemaOperation::CreateTable(t) if t.name == "heroes")
         );
+    }
+
+    #[test]
+    fn sqlite_renames_preserve_columns_with_parenthesized_model_defaults() {
+        let mut column = make_column("name", "TEXT", false);
+        column.default = Some("lower('READY')".into());
+        let source = make_table("events", vec![column]);
+        let mut before = DatabaseSchema::new(Dialect::Sqlite);
+        before.tables.insert(source.name.clone(), source.clone());
+
+        for rename_table in [true, false] {
+            let mut target = source.clone();
+            target.columns[0].default = Some("((lower('READY')))".into());
+            if rename_table {
+                target.name = "activity".into();
+            } else {
+                target.columns[0].name = "label".into();
+            }
+            let mut after = DatabaseSchema::new(Dialect::Sqlite);
+            after.tables.insert(target.name.clone(), target.clone());
+            let changes = schema_diff(&before, &after);
+            assert!(matches!(
+                (rename_table, changes.operations.as_slice()),
+                (true, [SchemaOperation::RenameTable { .. }])
+                    | (false, [SchemaOperation::RenameColumn { .. }])
+            ));
+            // The bytes inside a quoted literal still distinguish different
+            // columns. A cosmetically similar default cannot authorize a rename.
+            target.columns[0].default = Some("((lower('OTHER')))".into());
+            after.tables.insert(target.name.clone(), target);
+            assert!(!schema_diff(&before, &after).operations.iter().any(|op| {
+                matches!(
+                    op,
+                    SchemaOperation::RenameTable { .. } | SchemaOperation::RenameColumn { .. }
+                )
+            }));
+        }
     }
 
     #[test]
