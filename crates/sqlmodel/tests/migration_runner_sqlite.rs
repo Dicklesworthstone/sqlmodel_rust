@@ -93,12 +93,10 @@ fn composite_model_index_round_trips_and_repairs_a_shortened_index() {
         );
         let runner = MigrationRunner::new(vec![migration]);
         unwrap_outcome(runner.migrate(&cx, &conn).await);
-        let mut actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
-        actual.tables.remove("_sqlmodel_migrations");
+        let actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
         assert!(schema_diff(&actual, &expected).is_empty());
         unwrap_outcome(runner.rollback(&cx, &conn).await);
-        let mut actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
-        actual.tables.remove("_sqlmodel_migrations");
+        let actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
         assert!(schema_diff(&actual, &before).is_empty());
     });
 }
@@ -149,6 +147,55 @@ async fn recorded_ids(cx: &Cx, conn: &SqliteConnection, table: &str) -> Vec<Stri
 }
 
 #[test]
+fn second_live_schema_diff_preserves_existing_migration_history() {
+    use sqlmodel_schema::{
+        Dialect, Introspector, SqliteDdlGenerator,
+        diff::{DestructivePolicy, schema_diff},
+    };
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for (tracking, reference) in [
+            ("_sqlmodel_migrations", "_sqlmodel_migrations"),
+            ("run.history", "main.\"Run.History\""),
+        ] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            let desired = SqliteConnection::open_memory().unwrap();
+            let first = Migration::new("001", "create widgets",
+                "CREATE TABLE widgets(id INTEGER PRIMARY KEY)", "DROP TABLE widgets");
+            let configured = |migrations| MigrationRunner::new(migrations).table_name(reference);
+            let previous = configured(vec![first.clone()]);
+            unwrap_outcome(previous.migrate(&cx, &conn).await);
+            unwrap_outcome(conn.execute(&cx, "INSERT INTO widgets VALUES (7)", &[]).await);
+            unwrap_outcome(desired.execute(&cx,
+                "CREATE TABLE widgets(id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1)", &[]).await);
+            let introspector = Introspector::new(Dialect::Sqlite);
+            let current = unwrap_outcome(introspector.introspect_all(&cx, &conn).await);
+            let expected = unwrap_outcome(introspector.introspect_all(&cx, &desired).await);
+            assert!(current.tables.keys().any(|name| name.eq_ignore_ascii_case(tracking)));
+            let diff = if reference == "_sqlmodel_migrations" {
+                schema_diff(&current, &expected)
+            } else {
+                previous.schema_diff(&current, &expected, DestructivePolicy::Warn).unwrap()
+            };
+            assert_eq!(diff.operations.len(), 1, "{:?}", diff.operations);
+            let second = Migration::from_operations(&diff.operations, &SqliteDdlGenerator, "enable widgets");
+            let second_id = second.id.clone();
+            let runner = configured(vec![first, second]);
+            assert_eq!(unwrap_outcome(runner.migrate(&cx, &conn).await), [second_id.clone()]);
+            let table = format!("main.\"{tracking}\"");
+            assert_eq!(recorded_ids(&cx, &conn, &table).await, ["001", second_id.as_str()]);
+            let after = unwrap_outcome(introspector.introspect_all(&cx, &conn).await);
+            assert!(runner.schema_diff(&after, &expected, DestructivePolicy::Warn).unwrap().is_empty());
+            assert_eq!(unwrap_outcome(runner.rollback(&cx, &conn).await), Some(second_id));
+            assert_eq!(recorded_ids(&cx, &conn, &table).await, ["001"]);
+            let row = unwrap_outcome(conn.query_one(&cx, "SELECT id FROM widgets", &[]).await).unwrap();
+            assert_eq!(row.get_as::<i64>(0).unwrap(), 7);
+        }
+    });
+}
+
+#[test]
 fn schema_diff_backfills_clock_and_expression_defaults_on_existing_rows() {
     use sqlmodel_schema::{Dialect, Introspector, SqliteDdlGenerator, diff::schema_diff};
 
@@ -180,11 +227,9 @@ fn schema_diff_backfills_clock_and_expression_defaults_on_existing_rows() {
         let row = unwrap_outcome(conn.query_one(&cx, "SELECT count(DISTINCT token) FROM events", &[]).await).unwrap();
         assert_eq!(row.get_as::<i64>(0).unwrap(), 3);
         let mut actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
-        actual.tables.remove("_sqlmodel_migrations");
         assert!(schema_diff(&actual, &expected).is_empty());
         unwrap_outcome(runner.rollback(&cx, &conn).await);
         actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
-        actual.tables.remove("_sqlmodel_migrations");
         assert!(schema_diff(&actual, &before).is_empty());
         let row = unwrap_outcome(conn.query_one(&cx, "SELECT count(*) FROM events INDEXED BY by_name WHERE name='ready'", &[]).await).unwrap();
         assert_eq!(row.get_as::<i64>(0).unwrap(), 3);
@@ -199,8 +244,7 @@ fn schema_diff_backfills_clock_and_expression_defaults_on_existing_rows() {
         let failed_runner = MigrationRunner::new(vec![failed]);
         assert!(matches!(failed_runner.migrate(&cx, &conn).await, Outcome::Err(_)));
         assert!(recorded_ids(&cx, &conn, "_sqlmodel_migrations").await.is_empty());
-        let mut after = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
-        after.tables.remove("_sqlmodel_migrations");
+        let after = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
         assert!(schema_diff(&after, &before).is_empty());
     });
 }
@@ -233,7 +277,6 @@ fn generated_column_additions_backfill_together_and_rollback_on_sqlite() {
         let runner = MigrationRunner::new(vec![migration]);
         unwrap_outcome(runner.migrate(&cx, &conn).await);
         let mut actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
-        actual.tables.remove("_sqlmodel_migrations");
         assert!(schema_diff(&actual, &expected).is_empty());
         let prices = "SELECT rowid, gross FROM lines INDEXED BY by_gross ORDER BY rowid";
         let row_prices = |rows: Vec<sqlmodel_core::Row>| {
@@ -247,7 +290,6 @@ fn generated_column_additions_backfill_together_and_rollback_on_sqlite() {
         assert_eq!(row_prices(unwrap_outcome(conn.query(&cx, prices, &[]).await)), [(-7, 53), (80, 63), (81, 21)]);
         unwrap_outcome(runner.rollback(&cx, &conn).await);
         actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
-        actual.tables.remove("_sqlmodel_migrations");
         assert!(schema_diff(&actual, &before).is_empty());
         let rows = unwrap_outcome(conn.query(&cx, "SELECT rowid, qty FROM lines INDEXED BY by_price ORDER BY rowid", &[]).await);
         assert_eq!(row_prices(rows), [(-7, 5), (80, 3), (81, 4)]);

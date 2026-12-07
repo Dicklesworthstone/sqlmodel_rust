@@ -1372,6 +1372,7 @@ pub struct MigrationRunner {
 
 /// Default wait for the migration lock held by another runner.
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const DEFAULT_HISTORY_TABLE: &str = "_sqlmodel_migrations";
 
 /// Keep every recorded migration, including definitions not supplied to this
 /// runner. Omitting a definition must never make an older migration look like
@@ -1601,7 +1602,7 @@ impl MigrationRunner {
     pub fn new(migrations: Vec<Migration>) -> Self {
         Self {
             migrations,
-            table_name: "_sqlmodel_migrations".to_string(),
+            table_name: DEFAULT_HISTORY_TABLE.to_string(),
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
         }
     }
@@ -1628,6 +1629,25 @@ impl MigrationRunner {
     pub fn table_name(mut self, name: impl Into<String>) -> Self {
         self.table_name = name.into();
         self
+    }
+
+    /// Plan a model migration while preserving this runner's tracking table.
+    /// Snapshot names follow the introspector's namespace and quoting rules.
+    /// Use this method when the runner has a custom tracking-table reference.
+    #[allow(clippy::result_large_err)]
+    pub fn schema_diff(
+        &self,
+        current: &crate::DatabaseSchema,
+        expected: &crate::DatabaseSchema,
+        policy: crate::diff::DestructivePolicy,
+    ) -> Result<crate::diff::SchemaDiff, Error> {
+        let (namespace, table) = self.history_table_parts(expected.dialect)?;
+        Ok(crate::diff::SchemaDiffer::new(policy).diff_with_history(
+            current,
+            expected,
+            namespace.as_deref(),
+            &table,
+        ))
     }
 
     fn history_table_parts(&self, dialect: Dialect) -> Result<(Option<String>, String), Error> {

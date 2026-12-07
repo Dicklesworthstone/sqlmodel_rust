@@ -1018,6 +1018,8 @@ fn table_positions(tables: &[&TableInfo], dialect: Dialect) -> HashMap<String, u
 }
 
 /// Compare two schemas and generate operations to transform current to expected.
+/// The default migration history is outside the model schema. Use
+/// [`crate::MigrationRunner::schema_diff`] for a custom tracking table.
 pub fn schema_diff_with_policy(
     current: &DatabaseSchema,
     expected: &DatabaseSchema,
@@ -1038,6 +1040,21 @@ impl SchemaDiffer {
     }
 
     pub fn diff(&self, current: &DatabaseSchema, expected: &DatabaseSchema) -> SchemaDiff {
+        self.diff_with_history(
+            current,
+            expected,
+            None,
+            crate::migrate::DEFAULT_HISTORY_TABLE,
+        )
+    }
+
+    pub(crate) fn diff_with_history(
+        &self,
+        current: &DatabaseSchema,
+        expected: &DatabaseSchema,
+        history_namespace: Option<&str>,
+        history_table: &str,
+    ) -> SchemaDiff {
         let mut diff = SchemaDiff::new(self.destructive_policy);
         let native = if expected.dialect == Dialect::Sqlite {
             None
@@ -1074,8 +1091,81 @@ impl SchemaDiffer {
         // scalar constraints on one column. Give the differ and its rebuild
         // simulation the same individually addressable constraint names.
         let mut snapshot = std::borrow::Cow::Borrowed(current);
+        let mut target = std::borrow::Cow::Borrowed(expected);
+        let matches_history = |table: &TableInfo| {
+            if expected.dialect == Dialect::Sqlite {
+                return table.name.eq_ignore_ascii_case(history_table);
+            }
+            let Some((owner, name)) =
+                crate::introspect::native_table_parts(&table.name, expected.dialect)
+            else {
+                return false;
+            };
+            let matches_name = |left: &str, right: &str| {
+                left == right
+                    || (expected.dialect == Dialect::Mysql
+                        && looks_like_migration_history(table)
+                        && left.eq_ignore_ascii_case(right))
+            };
+            matches_name(&name, history_table)
+                && match (
+                    history_namespace.or(current.default_namespace.as_deref()),
+                    owner.as_deref(),
+                ) {
+                    (Some(wanted), Some(owner)) => matches_name(owner, wanted),
+                    (None, Some(_)) => looks_like_migration_history(table),
+                    (Some(_), None) => looks_like_migration_history(table),
+                    (None, None) => true,
+                }
+        };
+        // Remove history before matching table renames as well as before
+        // scheduling drops. Legacy or damaged tracking rows need to survive.
+        let mut protected = Vec::new();
+        for table in current
+            .tables
+            .values()
+            .filter(|table| matches_history(table))
+        {
+            if expected.dialect == Dialect::Mysql
+                && protected
+                    .iter()
+                    .any(|name: &&str| name.eq_ignore_ascii_case(&table.name))
+            {
+                diff.add_op(SchemaOperation::UnsupportedTableIdentity {
+                    name: table.name.clone(),
+                });
+                return diff;
+            }
+            protected.push(table.name.as_str());
+            snapshot.to_mut().tables.remove(&table.name);
+        }
+        for table in expected.tables.values().filter(|table| {
+            matches_history(table)
+                || protected.iter().any(|name| {
+                    *name == table.name
+                        || (expected.dialect == Dialect::Mysql
+                            && name.eq_ignore_ascii_case(&table.name))
+                })
+        }) {
+            if !looks_like_migration_history(table) {
+                let index = diff.add_op(SchemaOperation::UnsupportedTableIdentity {
+                    name: table.name.clone(),
+                });
+                diff.warn(
+                    WarningSeverity::Warning,
+                    format!("Table '{}' is reserved for migration history", table.name),
+                    Some(index),
+                );
+                return diff;
+            }
+            target.to_mut().tables.remove(&table.name);
+        }
+        let expected = target.as_ref();
         if expected.dialect == Dialect::Sqlite {
             for (name, table) in &current.tables {
+                if !snapshot.tables.contains_key(name) {
+                    continue;
+                }
                 for (index, alias) in
                     crate::introspect::sqlite_scalar_fk_aliases(name, &table.foreign_keys)
                 {
@@ -1426,6 +1516,15 @@ fn prepare_native_foreign_key_type_changes(current: &DatabaseSchema, diff: &mut 
         }
     }
     diff.operations.extend(extra);
+}
+
+// A multi-namespace snapshot has no implicit owner. Recognize ledgers by
+// their key and fields without reserving unrelated same-named tables there.
+fn looks_like_migration_history(table: &TableInfo) -> bool {
+    table.primary_key == ["id"]
+        && ["id", "description", "applied_at", "checksum"]
+            .iter()
+            .all(|name| table.column(name).is_some())
 }
 
 /// Canonicalize component spelling before table matching. Otherwise a quoted
@@ -7268,6 +7367,53 @@ mod tests {
                 ddl.generate_all(&malformed.operations),
                 [crate::ddl::UNSUPPORTED_COMPOSITE_FK]
             );
+        }
+    }
+
+    #[test]
+    fn reserved_history_is_removed_before_rename_and_scoped_to_its_namespace() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let mut current = DatabaseSchema::new(dialect);
+            current.default_namespace = Some("tenant".into());
+            let mut ledger = make_table(
+                "_sqlmodel_migrations",
+                vec![
+                    make_column("id", "VARCHAR(255)", false),
+                    make_column("description", "TEXT", false),
+                    make_column("applied_at", "BIGINT", false),
+                    make_column("checksum", "VARCHAR(64)", false),
+                ],
+            );
+            ledger.primary_key = vec!["id".into()];
+            current.tables.insert(ledger.name.clone(), ledger.clone());
+            let expected = current.clone();
+            assert!(schema_diff(&current, &expected).is_empty());
+            let mut desired = DatabaseSchema::new(dialect);
+            let mut archive = ledger.clone();
+            archive.name = "archive".into();
+            desired.tables.insert(archive.name.clone(), archive);
+            assert!(matches!(
+                schema_diff(&current, &desired).operations.as_slice(),
+                [SchemaOperation::CreateTable(table)] if table.name == "tenant.archive"
+            ));
+            let other = make_table(
+                "logs._sqlmodel_migrations",
+                vec![make_column("note", "TEXT", false)],
+            );
+            current.tables.insert(other.name.clone(), other);
+            let empty = DatabaseSchema::new(dialect);
+            assert!(matches!(
+                schema_diff(&current, &empty).operations.as_slice(),
+                [SchemaOperation::DropTable(name)] if name == "logs._sqlmodel_migrations"
+            ));
+            desired.tables.insert(
+                ledger.name.clone(),
+                make_table(&ledger.name, vec![make_column("price", "INT", false)]),
+            );
+            assert!(matches!(
+                schema_diff(&current, &desired).operations.as_slice(),
+                [SchemaOperation::UnsupportedTableIdentity { .. }]
+            ));
         }
     }
 
