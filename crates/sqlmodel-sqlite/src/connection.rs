@@ -1650,6 +1650,18 @@ fn backup_step_error(db: *mut ffi::sqlite3, result: c_int) -> Error {
 }
 
 fn prepare_stmt(db: *mut ffi::sqlite3, sql: &str) -> Result<*mut ffi::sqlite3_stmt, Error> {
+    let sql_len = c_int::try_from(sql.len()).map_err(|_| {
+        Error::Query(QueryError {
+            kind: QueryErrorKind::DataTruncation,
+            sql: None,
+            sqlstate: None,
+            message: "SQL exceeds the SQLite prepare API's maximum byte length".into(),
+            detail: None,
+            hint: None,
+            position: None,
+            source: None,
+        })
+    })?;
     let c_sql = CString::new(sql).map_err(|_| {
         Error::Query(QueryError {
             kind: QueryErrorKind::Syntax,
@@ -1670,7 +1682,7 @@ fn prepare_stmt(db: *mut ffi::sqlite3, sql: &str) -> Result<*mut ffi::sqlite3_st
         ffi::sqlite3_prepare_v2(
             db,
             c_sql.as_ptr(),
-            c_sql.as_bytes().len() as c_int,
+            sql_len,
             &mut stmt,
             ptr::null_mut(),
         )
@@ -3104,6 +3116,23 @@ mod tests {
             .expect("a backup-step failure must retain its direct native result");
         assert_eq!(code.primary(), ffi::SQLITE_IOERR);
         assert_eq!(code.extended(), direct_extended);
+    }
+
+    #[test]
+    fn variable_length_bindings_preserve_storage_class_and_interior_nuls() {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for (text, blob) in [("", &[][..]), ("café\0雪", &[0, 255, 0][..])] {
+            let rows = conn
+                .query_sync(
+                    "SELECT typeof(?1) AS t, typeof(?2) AS b, ?1 AS txt, ?2 AS bytes",
+                    &[Value::Text(text.to_owned()), Value::Bytes(blob.to_vec())],
+                )
+                .unwrap();
+            assert_eq!(rows[0].get_named::<String>("t").unwrap(), "text");
+            assert_eq!(rows[0].get_named::<String>("b").unwrap(), "blob");
+            assert_eq!(rows[0].get_named::<String>("txt").unwrap(), text);
+            assert_eq!(rows[0].get_named::<Vec<u8>>("bytes").unwrap(), blob);
+        }
     }
 
     #[test]

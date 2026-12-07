@@ -28,6 +28,27 @@ use std::ffi::{CStr, c_int};
 pub unsafe fn bind_value(stmt: *mut ffi::sqlite3_stmt, index: c_int, value: &Value) -> c_int {
     // SAFETY: All FFI calls require unsafe in Rust 2024
     unsafe {
+        // Pass the full byte length even when SQLite will reject it as too
+        // large. A negative text length would make SQLite scan for a NUL.
+        let bind_text = |text: &str| {
+            ffi::sqlite3_bind_text64(
+                stmt,
+                index,
+                text.as_ptr().cast(),
+                text.len() as u64,
+                ffi::sqlite_transient(),
+                ffi::SQLITE_UTF8,
+            )
+        };
+        let bind_blob = |bytes: &[u8]| {
+            ffi::sqlite3_bind_blob64(
+                stmt,
+                index,
+                bytes.as_ptr().cast(),
+                bytes.len() as u64,
+                ffi::sqlite_transient(),
+            )
+        };
         match value {
             Value::Null => ffi::sqlite3_bind_null(stmt, index),
 
@@ -45,109 +66,19 @@ pub unsafe fn bind_value(stmt: *mut ffi::sqlite3_stmt, index: c_int, value: &Val
 
             Value::Double(v) => ffi::sqlite3_bind_double(stmt, index, *v),
 
-            Value::Decimal(s) => {
-                let bytes = s.as_bytes();
-                ffi::sqlite3_bind_text(
-                    stmt,
-                    index,
-                    bytes.as_ptr().cast(),
-                    bytes.len() as c_int,
-                    ffi::sqlite_transient(),
-                )
-            }
+            Value::Decimal(text) | Value::Text(text) => bind_text(text),
+            Value::Bytes(bytes) => bind_blob(bytes),
+            Value::Uuid(bytes) => bind_blob(bytes),
 
-            Value::Text(s) => {
-                let bytes = s.as_bytes();
-                ffi::sqlite3_bind_text(
-                    stmt,
-                    index,
-                    bytes.as_ptr().cast(),
-                    bytes.len() as c_int,
-                    ffi::sqlite_transient(),
-                )
-            }
-
-            Value::Bytes(b) => ffi::sqlite3_bind_blob(
-                stmt,
-                index,
-                b.as_ptr().cast(),
-                b.len() as c_int,
-                ffi::sqlite_transient(),
-            ),
-
-            // Date stored as ISO-8601 text (YYYY-MM-DD)
-            Value::Date(days) => {
-                let date = days_to_date(*days);
-                let bytes = date.as_bytes();
-                ffi::sqlite3_bind_text(
-                    stmt,
-                    index,
-                    bytes.as_ptr().cast(),
-                    bytes.len() as c_int,
-                    ffi::sqlite_transient(),
-                )
-            }
-
-            // Time stored as ISO-8601 text (HH:MM:SS.sss)
-            Value::Time(micros) => {
-                let time = micros_to_time(*micros);
-                let bytes = time.as_bytes();
-                ffi::sqlite3_bind_text(
-                    stmt,
-                    index,
-                    bytes.as_ptr().cast(),
-                    bytes.len() as c_int,
-                    ffi::sqlite_transient(),
-                )
-            }
-
-            // Timestamp stored as ISO-8601 text
+            // Store temporal values as ISO-8601 text.
+            Value::Date(days) => bind_text(&days_to_date(*days)),
+            Value::Time(micros) => bind_text(&micros_to_time(*micros)),
             Value::Timestamp(micros) | Value::TimestampTz(micros) => {
-                let ts = micros_to_timestamp(*micros);
-                let bytes = ts.as_bytes();
-                ffi::sqlite3_bind_text(
-                    stmt,
-                    index,
-                    bytes.as_ptr().cast(),
-                    bytes.len() as c_int,
-                    ffi::sqlite_transient(),
-                )
+                bind_text(&micros_to_timestamp(*micros))
             }
 
-            // UUID stored as 16-byte blob
-            Value::Uuid(bytes) => ffi::sqlite3_bind_blob(
-                stmt,
-                index,
-                bytes.as_ptr().cast(),
-                16,
-                ffi::sqlite_transient(),
-            ),
-
-            // JSON stored as text
-            Value::Json(json) => {
-                let s = json.to_string();
-                let bytes = s.as_bytes();
-                ffi::sqlite3_bind_text(
-                    stmt,
-                    index,
-                    bytes.as_ptr().cast(),
-                    bytes.len() as c_int,
-                    ffi::sqlite_transient(),
-                )
-            }
-
-            // Arrays stored as JSON text
-            Value::Array(arr) => {
-                let s = sqlmodel_core::value::array_json_text(arr);
-                let bytes = s.as_bytes();
-                ffi::sqlite3_bind_text(
-                    stmt,
-                    index,
-                    bytes.as_ptr().cast(),
-                    bytes.len() as c_int,
-                    ffi::sqlite_transient(),
-                )
-            }
+            Value::Json(json) => bind_text(&json.to_string()),
+            Value::Array(items) => bind_text(&sqlmodel_core::value::array_json_text(items)),
 
             // Default should never reach bind_value - query builder puts "DEFAULT"
             // directly in SQL text. Bind NULL as defensive fallback.

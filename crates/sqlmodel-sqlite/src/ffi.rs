@@ -81,6 +81,9 @@ pub const SQLITE_TEXT: c_int = 3;
 pub const SQLITE_BLOB: c_int = 4;
 pub const SQLITE_NULL: c_int = 5;
 
+/// UTF-8 encoding tag for sqlite3_bind_text64.
+pub const SQLITE_UTF8: u8 = 1;
+
 // Type alias for destructor callback
 pub type sqlite3_destructor_type = Option<unsafe extern "C" fn(*mut c_void)>;
 
@@ -175,6 +178,23 @@ unsafe extern "C" {
     ) -> c_int;
 
     pub fn sqlite3_bind_parameter_count(pStmt: *mut sqlite3_stmt) -> c_int;
+
+    pub fn sqlite3_bind_text64(
+        stmt: *mut sqlite3_stmt,
+        index: c_int,
+        text: *const c_char,
+        bytes: u64,
+        destructor: sqlite3_destructor_type,
+        encoding: u8,
+    ) -> c_int;
+
+    pub fn sqlite3_bind_blob64(
+        stmt: *mut sqlite3_stmt,
+        index: c_int,
+        blob: *const c_void,
+        bytes: u64,
+        destructor: sqlite3_destructor_type,
+    ) -> c_int;
     pub fn sqlite3_bind_parameter_index(pStmt: *mut sqlite3_stmt, name: *const c_char) -> c_int;
     pub fn sqlite3_bind_parameter_name(pStmt: *mut sqlite3_stmt, index: c_int) -> *const c_char;
 
