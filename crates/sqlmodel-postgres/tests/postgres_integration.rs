@@ -233,6 +233,48 @@ fn postgres_timestamps_preserve_instants_in_a_non_utc_session() {
 
 #[test]
 #[ignore = "requires SQLMODEL_TEST_POSTGRES_URL (run with -- --ignored)"]
+fn returning_conversion_errors_leave_the_transaction_under_caller_control() {
+    let cfg = common::require_postgres_integration_config();
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = rt.request_cx_with_budget(Budget::INFINITE);
+    rt.block_on(async {
+        let conn = unwrap_outcome(SharedPgConnection::connect(&cx, cfg).await);
+        unwrap_outcome(
+            conn.execute(&cx, "CREATE TEMP TABLE deadlines (revision INT)", &[])
+                .await,
+        );
+        unwrap_outcome(
+            conn.execute(&cx, "INSERT INTO deadlines VALUES (0), (0)", &[])
+                .await,
+        );
+        // No Rust date can represent infinity. PostgreSQL still executes the
+        // UPDATE, so the caller must retain the choice to commit or roll back.
+        let sql = "UPDATE deadlines SET revision = revision + $1 RETURNING DATE 'infinity'";
+        for commit in [false, true] {
+            let tx = unwrap_outcome(conn.begin(&cx).await);
+            assert!(matches!(
+                tx.query(&cx, sql, &[Value::Int(1)]).await,
+                Outcome::Err(Error::Type(_))
+            ));
+            assert_eq!(
+                unwrap_outcome(tx.execute(&cx, sql, &[Value::Int(2)]).await),
+                2
+            );
+            if commit {
+                unwrap_outcome(tx.commit(&cx).await);
+            } else {
+                unwrap_outcome(tx.rollback(&cx).await);
+            }
+            let rows = unwrap_outcome(conn.query(&cx, "SELECT revision FROM deadlines", &[]).await);
+            assert_eq!(rows.len(), 2);
+            let expected = Value::Int(if commit { 3 } else { 0 });
+            assert!(rows.iter().all(|row| row.get(0) == Some(&expected)));
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires SQLMODEL_TEST_POSTGRES_URL (run with -- --ignored)"]
 fn postgres_array_bindings_round_trip_through_queries_and_prepared_statements() {
     let cfg = common::require_postgres_integration_config();
     let rt = RuntimeBuilder::current_thread().build().expect("runtime");

@@ -623,7 +623,10 @@ impl PgAsyncConnection {
         sql: &str,
         params: &[Value],
     ) -> Outcome<Vec<Row>, Error> {
-        match self.run_extended(cx, sql, params).await {
+        match self
+            .run_extended(cx, sql, params, ResultRows::Collect)
+            .await
+        {
             Outcome::Ok(result) => Outcome::Ok(result.rows),
             Outcome::Err(e) => Outcome::Err(e),
             Outcome::Cancelled(r) => Outcome::Cancelled(r),
@@ -638,7 +641,10 @@ impl PgAsyncConnection {
         sql: &str,
         params: &[Value],
     ) -> Outcome<u64, Error> {
-        match self.run_extended(cx, sql, params).await {
+        match self
+            .run_extended(cx, sql, params, ResultRows::Discard)
+            .await
+        {
             Outcome::Ok(result) => {
                 Outcome::Ok(parse_rows_affected(result.command_tag.as_deref()).unwrap_or(0))
             }
@@ -651,7 +657,7 @@ impl PgAsyncConnection {
     /// Preserve the terminal command tag for owners that need to distinguish
     /// a committed transaction from PostgreSQL rolling back an aborted one.
     async fn finish_transaction(&mut self, cx: &Cx, sql: &str) -> Outcome<(), Error> {
-        let result = match self.run_extended(cx, sql, &[]).await {
+        let result = match self.run_extended(cx, sql, &[], ResultRows::Discard).await {
             Outcome::Ok(result) => result,
             Outcome::Err(error) => return Outcome::Err(error),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -698,7 +704,10 @@ impl PgAsyncConnection {
         sql: &str,
         params: &[Value],
     ) -> Outcome<i64, Error> {
-        let result = match self.run_extended(cx, sql, params).await {
+        let result = match self
+            .run_extended(cx, sql, params, ResultRows::Collect)
+            .await
+        {
             Outcome::Ok(r) => r,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -1056,7 +1065,10 @@ impl PgAsyncConnection {
             ));
         }
 
-        match self.run_prepared(cx, &meta, params).await {
+        match self
+            .run_prepared(cx, &meta, params, ResultRows::Collect)
+            .await
+        {
             Outcome::Ok(result) => Outcome::Ok(result.rows),
             Outcome::Err(e) => Outcome::Err(e),
             Outcome::Cancelled(r) => Outcome::Cancelled(r),
@@ -1095,7 +1107,10 @@ impl PgAsyncConnection {
             ));
         }
 
-        match self.run_prepared(cx, &meta, params).await {
+        match self
+            .run_prepared(cx, &meta, params, ResultRows::Discard)
+            .await
+        {
             Outcome::Ok(result) => {
                 Outcome::Ok(parse_rows_affected(result.command_tag.as_deref()).unwrap_or(0))
             }
@@ -1111,6 +1126,7 @@ impl PgAsyncConnection {
         &mut self,
         cx: &Cx,
         created_statement: Option<&str>,
+        result_rows: ResultRows,
     ) -> Outcome<PgQueryResult, Error> {
         // Read responses until ReadyForQuery
         let mut parsed = false;
@@ -1124,6 +1140,7 @@ impl PgAsyncConnection {
         // the stream, and the *next* statement consumed it as its own terminator and
         // came back empty -- the migration runner then re-applied every migration.
         let mut failure: Option<Error> = None;
+        let mut conversion_error = None;
 
         loop {
             let msg = match self.receive_message(cx).await {
@@ -1150,8 +1167,10 @@ impl PgAsyncConnection {
                 }
                 _ if failure.is_some() => {}
                 BackendMessage::RowDescription(desc) => {
-                    let names: Vec<String> = desc.iter().map(|f| f.name.clone()).collect();
-                    columns = Some(Arc::new(ColumnInfo::new(names)));
+                    if matches!(result_rows, ResultRows::Collect) {
+                        let names: Vec<String> = desc.iter().map(|f| f.name.clone()).collect();
+                        columns = Some(Arc::new(ColumnInfo::new(names)));
+                    }
                     field_descs = Some(desc);
                 }
                 BackendMessage::DataRow(raw_values) => {
@@ -1160,33 +1179,36 @@ impl PgAsyncConnection {
                             "DataRow received before RowDescription",
                         ));
                     };
-                    let Some(ref cols) = columns else {
-                        return Outcome::Err(protocol_error("Row column metadata missing"));
-                    };
                     if raw_values.len() != desc.len() {
                         return Outcome::Err(protocol_error("DataRow field count mismatch"));
                     }
+                    if matches!(result_rows, ResultRows::Discard) || conversion_error.is_some() {
+                        continue;
+                    }
+                    let Some(ref cols) = columns else {
+                        return Outcome::Err(protocol_error("Row column metadata missing"));
+                    };
 
-                    let mut values = Vec::with_capacity(raw_values.len());
-                    for (i, raw) in raw_values.into_iter().enumerate() {
-                        match raw {
-                            None => values.push(Value::Null),
-                            Some(bytes) => {
-                                let field = &desc[i];
-                                let format = Format::from_code(field.format);
-                                let decoded = match decode_value(
-                                    field.type_oid,
-                                    Some(bytes.as_slice()),
-                                    format,
-                                ) {
-                                    Ok(v) => v,
-                                    Err(e) => return Outcome::Err(e),
-                                };
-                                values.push(decoded);
-                            }
+                    let values = desc
+                        .iter()
+                        .zip(raw_values)
+                        .map(|(field, bytes)| {
+                            decode_value(
+                                field.type_oid,
+                                bytes.as_deref(),
+                                Format::from_code(field.format),
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>();
+                    match values {
+                        Ok(values) => rows.push(Row::with_columns(Arc::clone(cols), values)),
+                        Err(error) => {
+                            // A local conversion failure does not end the server's
+                            // transaction. Drain the response through ReadyForQuery.
+                            rows.clear();
+                            conversion_error = Some(error);
                         }
                     }
-                    rows.push(Row::with_columns(Arc::clone(cols), values));
                 }
                 BackendMessage::CommandComplete(tag) => {
                     // CommandComplete acknowledges the server-side effect even
@@ -1204,7 +1226,7 @@ impl PgAsyncConnection {
             }
         }
 
-        if let Some(e) = failure {
+        if let Some(e) = failure.or(conversion_error) {
             if parsed
                 && !deallocated_all_statements
                 && let Some(name) = created_statement
@@ -1227,6 +1249,7 @@ impl PgAsyncConnection {
         cx: &Cx,
         sql: &str,
         params: &[Value],
+        result_rows: ResultRows,
     ) -> Outcome<PgQueryResult, Error> {
         if params.len() > usize::from(u16::MAX) {
             return Outcome::Err(query_error_msg(
@@ -1243,7 +1266,11 @@ impl PgAsyncConnection {
         };
         await_cancellable(
             cx,
-            Box::pin(guard.connection.run_extended_exchange(cx, sql, params)),
+            Box::pin(
+                guard
+                    .connection
+                    .run_extended_exchange(cx, sql, params, result_rows),
+            ),
         )
         .await
     }
@@ -1253,6 +1280,7 @@ impl PgAsyncConnection {
         cx: &Cx,
         sql: &str,
         params: &[Value],
+        result_rows: ResultRows,
     ) -> Outcome<PgQueryResult, Error> {
         match self.close_pending_statements(cx).await {
             Outcome::Ok(()) => {}
@@ -1336,7 +1364,7 @@ impl PgAsyncConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             }
-            return self.read_extended_result(cx, None).await;
+            return self.read_extended_result(cx, None, result_rows).await;
         }
 
         // Encode parameters
@@ -1430,7 +1458,7 @@ impl PgAsyncConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             }
-            return self.read_extended_result(cx, None).await;
+            return self.read_extended_result(cx, None, result_rows).await;
         }
 
         // Cache miss: evict oldest entry if at or above capacity
@@ -1531,7 +1559,9 @@ impl PgAsyncConnection {
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         }
 
-        let outcome = self.read_extended_result(cx, Some(&stmt_name)).await;
+        let outcome = self
+            .read_extended_result(cx, Some(&stmt_name), result_rows)
+            .await;
         // A command can discard the named statement that was just parsed for it.
         if matches!(&outcome, Outcome::Ok(result) if !result.deallocated_all_statements) {
             self.statement_cache.insert(cache_key.clone(), stmt_name);
@@ -1545,6 +1575,7 @@ impl PgAsyncConnection {
         cx: &Cx,
         meta: &PgPreparedMeta,
         params: &[Value],
+        result_rows: ResultRows,
     ) -> Outcome<PgQueryResult, Error> {
         let guard = match PgExchangeGuard::new(self) {
             Ok(guard) => guard,
@@ -1552,7 +1583,11 @@ impl PgAsyncConnection {
         };
         await_cancellable(
             cx,
-            Box::pin(guard.connection.run_prepared_exchange(cx, meta, params)),
+            Box::pin(
+                guard
+                    .connection
+                    .run_prepared_exchange(cx, meta, params, result_rows),
+            ),
         )
         .await
     }
@@ -1562,6 +1597,7 @@ impl PgAsyncConnection {
         cx: &Cx,
         meta: &PgPreparedMeta,
         params: &[Value],
+        result_rows: ResultRows,
     ) -> Outcome<PgQueryResult, Error> {
         match self.close_pending_statements(cx).await {
             Outcome::Ok(()) => {}
@@ -1653,7 +1689,7 @@ impl PgAsyncConnection {
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         }
 
-        self.read_extended_result(cx, None).await
+        self.read_extended_result(cx, None, result_rows).await
     }
 
     // ==================== Startup + auth ====================
@@ -2863,6 +2899,12 @@ impl<'conn> TransactionOps for SharedPgTransaction<'conn> {
 
 // ==================== Helpers ====================
 
+#[derive(Clone, Copy)]
+enum ResultRows {
+    Collect,
+    Discard,
+}
+
 struct PgQueryResult {
     rows: Vec<Row>,
     command_tag: Option<String>,
@@ -3500,6 +3542,100 @@ mod tests {
                 assert!(conn.physically_closed.load(Ordering::Acquire));
             });
         }
+    }
+
+    #[test]
+    fn local_conversion_errors_preserve_transaction_and_execute_discards_returning_rows() {
+        // Infinity is a real PostgreSQL DATE the finite Unix-day Value cannot represent.
+        const SQL: &str = "UPDATE deadlines SET due = 'infinity' RETURNING due";
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let config = PgConfig::new("127.0.0.1", "test", "test")
+            .port(listener.local_addr().unwrap().port())
+            .ssl_mode(SslMode::Disable);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            read_server_frame(&mut stream, false);
+            send_frame(&mut stream, b'R', &[0; 4]);
+            send_frame(&mut stream, b'Z', b"I");
+
+            let mut desc = b"\0\x01due\0".to_vec();
+            desc.extend_from_slice(&[0; 6]); // anonymous column
+            desc.extend_from_slice(&crate::types::oid::DATE.to_be_bytes());
+            desc.extend_from_slice(&4_i16.to_be_bytes());
+            desc.extend_from_slice(&(-1_i32).to_be_bytes());
+            desc.extend_from_slice(&[0; 2]); // text format
+
+            for (frames, command, status) in [
+                ("PBDES", "BEGIN", b'T'),
+                ("PBDES", "UPDATE 2", b'T'), // ordinary query
+                ("PBDES", "UPDATE 2", b'T'), // ordinary execute
+                ("PDS", "", b'T'),           // explicit prepare
+                ("BDES", "UPDATE 2", b'T'),  // prepared query
+                ("BDES", "UPDATE 2", b'T'),  // prepared execute
+                ("PBDES", "COMMIT", b'I'),
+            ] {
+                for request in frames.bytes() {
+                    assert_eq!(read_server_frame(&mut stream, true).0, Some(request));
+                }
+                if frames.starts_with('P') {
+                    send_frame(&mut stream, b'1', &[]);
+                }
+                if command.is_empty() {
+                    send_frame(&mut stream, b't', &[0; 2]);
+                    send_frame(&mut stream, b'T', &desc);
+                } else {
+                    send_frame(&mut stream, b'2', &[]);
+                    if command == "UPDATE 2" {
+                        send_frame(&mut stream, b'T', &desc);
+                        send_frame(&mut stream, b'D', b"\0\x01\0\0\0\x08infinity");
+                        send_frame(&mut stream, b'D', b"\0\x01\0\0\0\x0a2026-01-01");
+                    } else {
+                        send_frame(&mut stream, b'n', &[]);
+                    }
+                    let mut tag = command.as_bytes().to_vec();
+                    tag.push(0);
+                    send_frame(&mut stream, b'C', &tag);
+                }
+                send_frame(&mut stream, b'Z', &[status]);
+            }
+            assert_eq!(read_server_frame(&mut stream, true).0, Some(b'X'));
+        });
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        runtime.block_on(async {
+            let Outcome::Ok(mut conn) = PgAsyncConnection::connect(&cx, config).await else {
+                panic!("connect scripted transaction");
+            };
+            assert!(conn.execute_async(&cx, "BEGIN", &[]).await.is_ok());
+            assert!(matches!(
+                conn.query_async(&cx, SQL, &[]).await,
+                Outcome::Err(Error::Type(_))
+            ));
+            assert!(matches!(
+                conn.execute_async(&cx, SQL, &[]).await,
+                Outcome::Ok(2)
+            ));
+            let Outcome::Ok(handle) = conn.prepare_async(&cx, SQL).await else {
+                panic!("prepare returning statement");
+            };
+            assert!(matches!(
+                conn.query_prepared_async(&cx, &handle, &[]).await,
+                Outcome::Err(Error::Type(_))
+            ));
+            assert!(matches!(
+                conn.execute_prepared_async(&cx, &handle, &[]).await,
+                Outcome::Ok(2)
+            ));
+            assert!(conn.finish_transaction(&cx, "COMMIT").await.is_ok());
+            assert!(conn.close_async(&cx).await.is_ok());
+        });
+        server.join().unwrap();
     }
 
     #[test]
