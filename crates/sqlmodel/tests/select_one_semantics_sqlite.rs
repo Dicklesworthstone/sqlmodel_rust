@@ -175,6 +175,18 @@ fn typed_compounds_keep_scope_bindings_multiplicity_and_transaction_visibility()
         let values = unwrap_outcome(page.values::<String>(&cx, &reader).await).unwrap();
         assert_eq!(values, ["Ada", "Ada"]);
 
+        let first_name = names()
+            .union(aliases(1))
+            .order_by(Expr::col("name").asc())
+            .limit(1);
+        let recombined = first_name
+            .union_all(aliases(3))
+            .order_by(Expr::col("name").asc());
+        assert_eq!(
+            unwrap_outcome(recombined.values::<String>(&cx, &reader).await).unwrap(),
+            ["Ada", "Di"],
+        );
+
         let partial = users(1).columns(&["name", "id"]).union(users(2));
         assert!(matches!(partial.all(&cx, &reader).await, Outcome::Err(_)));
         let invalid = names().union(aliases(1).project("id", Expr::col("id")));

@@ -306,13 +306,7 @@ pub trait SetQuery: Send + Sync + 'static {
     where
         Self: Sized,
     {
-        CompoundSelect {
-            first: Arc::new(self),
-            rest: Vec::new(),
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-        }
+        CompoundSelect::from_operand(self)
     }
 
     /// Apply a SQL set operator to this result and another query.
@@ -382,7 +376,8 @@ pub trait SetQuery: Send + Sync + 'static {
 }
 
 /// A dialect-independent compound SELECT. Operators accumulate from the left.
-/// A compound query passed as a right operand keeps its grouping and pagination.
+/// Combining an already ordered or paginated result keeps its clauses local
+/// to that operand. A compound right operand always keeps its grouping.
 pub struct CompoundSelect<T: 'static> {
     first: Arc<dyn SetQuery<Output = T>>,
     rest: Vec<(SetOpType, Arc<dyn SetQuery<Output = T>>)>,
@@ -404,6 +399,16 @@ impl<T: 'static> Clone for CompoundSelect<T> {
 }
 
 impl<T: 'static> CompoundSelect<T> {
+    fn from_operand(first: impl SetQuery<Output = T>) -> Self {
+        Self {
+            first: Arc::new(first),
+            rest: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        }
+    }
+
     /// Order the completed result using its output columns.
     pub fn order_by(mut self, order: OrderBy) -> Self {
         self.order_by.push(order);
@@ -517,7 +522,13 @@ impl<T: 'static> SetQuery for CompoundSelect<T> {
     }
 
     fn into_compound(self) -> Self {
-        self
+        if self.limit.is_some() || self.offset.is_some() || !self.order_by.is_empty() {
+            // A new operator follows the previous result's ORDER BY / page.
+            // Keep those clauses on that operand and start a fresh result.
+            Self::from_operand(self)
+        } else {
+            self
+        }
     }
 }
 
