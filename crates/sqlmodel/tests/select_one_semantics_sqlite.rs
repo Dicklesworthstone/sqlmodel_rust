@@ -110,6 +110,64 @@ fn typed_reads_share_the_callers_transaction_and_savepoints() {
 }
 
 #[test]
+fn attached_schema_joins_return_only_the_selected_models_columns() {
+    #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+    #[sqlmodel(table = "archive.accounts")]
+    struct ArchivedAccount {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(column = "display name")]
+        label: String,
+        #[sqlmodel(column = "label size", skip_insert, skip_update)]
+        label_size: i64,
+        #[sqlmodel(computed)]
+        caption: String,
+    }
+
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for statement in [
+            "ATTACH ':memory:' AS archive",
+            "PRAGMA short_column_names=OFF",
+            "PRAGMA full_column_names=ON",
+            r#"CREATE TABLE archive.accounts (id INTEGER PRIMARY KEY, "display name" TEXT,
+                "label size" INTEGER GENERATED ALWAYS AS (length("display name")) STORED)"#,
+            r#"CREATE TABLE main.accounts (id INTEGER PRIMARY KEY, "display name" TEXT)"#,
+            r#"INSERT INTO archive.accounts (id, "display name") VALUES (1, 'Ada')"#,
+            "INSERT INTO main.accounts VALUES (9, 'other'), (10, 'another')",
+        ] {
+            unwrap_outcome(conn.execute(&cx, statement, &[]).await).unwrap();
+        }
+        let query = || {
+            select!(ArchivedAccount)
+                .join(sqlmodel_query::Join::inner(
+                    "main.accounts",
+                    Expr::table_column(ArchivedAccount::TABLE_NAME, "id")
+                        .lt(Expr::table_column("main.accounts", "id")),
+                ))
+                .distinct()
+        };
+        let direct = query().build_with_dialect(conn.dialect());
+        let deferred = query().into_query().build_with_dialect(conn.dialect());
+        assert_eq!(direct, deferred);
+        let account = unwrap_outcome(query().one(&cx, &conn).await).unwrap();
+        assert_eq!(
+            account,
+            ArchivedAccount {
+                id: 1,
+                label: "Ada".to_string(),
+                label_size: 3,
+                caption: String::new(),
+            }
+        );
+        assert_eq!(unwrap_outcome(query().count(&cx, &conn).await).unwrap(), 1);
+        assert!(!unwrap_outcome(query().offset(1).exists(&cx, &conn).await).unwrap());
+    });
+}
+
+#[test]
 fn inferred_primary_keys_keep_metadata_and_key_hooks_consistent() {
     #[derive(sqlmodel::Model, Debug, Clone)]
     struct GeneratedIdentity {

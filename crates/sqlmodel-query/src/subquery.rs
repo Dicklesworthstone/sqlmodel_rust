@@ -3,7 +3,7 @@
 use crate::clause::{Limit, Offset, OrderBy, Where, append_pagination};
 use crate::expr::{Dialect, Expr};
 use crate::join::Join;
-use sqlmodel_core::Value;
+use sqlmodel_core::{FieldInfo, Value};
 
 /// Non-generic SELECT representation for subqueries.
 ///
@@ -15,6 +15,10 @@ pub struct SelectQuery {
     pub table: String,
     /// Columns to select (empty = all)
     pub columns: Vec<String>,
+    /// Fields available for a default joined projection of a schema-qualified SQLite table.
+    /// `Select::into_query` supplies the model's fields. For a manually constructed query,
+    /// use `None` to keep the raw wildcard or supply `Some(ModelType::fields())`.
+    pub model_fields: Option<&'static [FieldInfo]>,
     /// WHERE clause conditions
     pub where_clause: Option<Where>,
     /// ORDER BY clauses
@@ -33,6 +37,39 @@ pub struct SelectQuery {
     pub distinct: bool,
     /// FOR UPDATE flag
     pub for_update: bool,
+}
+
+/// SQLite accepts `schema.table.column` but rejects `schema.table.*`. Using
+/// `table.*` instead can expand multiple tables with the same basename.
+pub(crate) fn default_projection(
+    dialect: Dialect,
+    table: &str,
+    fields: Option<&[FieldInfo]>,
+    joined: bool,
+) -> String {
+    if !joined {
+        return "*".to_owned();
+    }
+    let source = dialect.quote_table(table);
+    if dialect == Dialect::Sqlite
+        && table.contains('.')
+        && let Some(fields) = fields
+    {
+        let columns: Vec<_> = fields
+            .iter()
+            .filter(|field| !field.computed)
+            .map(|field| {
+                let column = dialect.quote_identifier(field.column_name);
+                format!("{source}.{column} AS {column}")
+            })
+            .collect();
+        // A model can consist entirely of serialization-only fields.
+        if columns.is_empty() {
+            return "1".to_owned();
+        }
+        return columns.join(", ");
+    }
+    format!("{source}.*")
 }
 
 impl SelectQuery {
@@ -75,11 +112,12 @@ impl SelectQuery {
         if for_exists && self.columns.is_empty() && !self.distinct {
             sql.push('1');
         } else if self.columns.is_empty() {
-            if !self.joins.is_empty() {
-                sql.push_str(&dialect.quote_table(&self.table));
-                sql.push('.');
-            }
-            sql.push('*');
+            sql.push_str(&default_projection(
+                dialect,
+                &self.table,
+                self.model_fields,
+                !self.joins.is_empty(),
+            ));
         } else {
             sql.push_str(&self.columns.join(", "));
         }

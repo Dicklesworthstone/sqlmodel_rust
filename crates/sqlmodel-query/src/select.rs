@@ -8,7 +8,7 @@ use crate::eager::{
 };
 use crate::expr::{Dialect, Expr};
 use crate::join::Join;
-use crate::subquery::SelectQuery;
+use crate::subquery::{SelectQuery, default_projection};
 use asupersync::{Cx, Outcome};
 use sqlmodel_core::{
     Connection, EagerRelation, Model, RelationshipInfo, Row, Value, hydrate_eager_rows,
@@ -1485,16 +1485,12 @@ impl<M: Model> Select<M> {
                 &self.aliased_projection,
             ));
         } else if self.columns.is_empty() {
-            if joins.is_empty() {
-                sql.push('*');
-            } else {
-                // With a JOIN, `*` also returns the joined table's columns, and
-                // a same-named column (`id`, `name`) from the joined table wins
-                // the by-name lookup: the model was silently mapped from the
-                // wrong table. Project this model's own columns instead.
-                sql.push_str(&dialect.quote_table(M::TABLE_NAME));
-                sql.push_str(".*");
-            }
+            sql.push_str(&default_projection(
+                dialect,
+                M::TABLE_NAME,
+                Some(M::fields()),
+                !joins.is_empty(),
+            ));
         } else {
             sql.push_str(&self.columns.join(", "));
         }
@@ -1717,6 +1713,7 @@ impl<M: Model> Select<M> {
         SelectQuery {
             table: M::TABLE_NAME.to_string(),
             columns,
+            model_fields: Some(M::fields()),
             where_clause,
             order_by,
             joins,
