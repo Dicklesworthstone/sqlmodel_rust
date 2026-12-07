@@ -440,91 +440,87 @@ impl LinkTableOp {
         }
     }
 
-    /// Execute this link table operation.
+    /// Execute this operation and verify the stored membership. An absent
+    /// unlink and an ignored insert of an existing association are idempotent.
     #[tracing::instrument(level = "debug", skip(cx, conn))]
     pub async fn execute<C: Connection>(&self, cx: &Cx, conn: &C) -> Outcome<(), Error> {
+        let (table, local_columns, local_values, remote_columns, remote_values) = match self {
+            Self::Link {
+                table,
+                local_columns,
+                local_values,
+                remote_columns,
+                remote_values,
+            }
+            | Self::Unlink {
+                table,
+                local_columns,
+                local_values,
+                remote_columns,
+                remote_values,
+            } => (table, local_columns, local_values, remote_columns, remote_values),
+        };
+        if local_columns.len() != local_values.len() || remote_columns.len() != remote_values.len() {
+            return Outcome::Err(Error::Custom("link table columns/values length mismatch".into()));
+        }
+        let params: Vec<_> = local_values.iter().chain(remote_values).cloned().collect();
+        if params.is_empty() || params.iter().any(|value| matches!(value, Value::Null | Value::Default)) {
+            return Outcome::Err(Error::Custom("link table operation requires a complete association key".into()));
+        }
+
         let dialect = conn.dialect();
-        match self {
-            LinkTableOp::Link {
-                table,
-                local_columns,
-                local_values,
-                remote_columns,
-                remote_values,
-            } => {
-                if local_columns.len() != local_values.len()
-                    || remote_columns.len() != remote_values.len()
-                {
-                    return Outcome::Err(Error::Custom(
-                        "link op columns/values length mismatch".to_string(),
-                    ));
-                }
+        let table_sql = dialect.quote_table(table);
+        let columns: Vec<_> = local_columns
+            .iter()
+            .chain(remote_columns)
+            .map(|column| dialect.quote_identifier(column))
+            .collect();
+        let placeholders: Vec<_> = (1..=params.len()).map(|i| dialect.placeholder(i)).collect();
+        let predicate = columns
+            .iter()
+            .zip(&placeholders)
+            .map(|(column, parameter)| format!("{column} = {parameter}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let linking = self.is_link();
+        let sql = if linking {
+            format!(
+                "INSERT INTO {table_sql} ({}) VALUES ({})",
+                columns.join(", "),
+                placeholders.join(", ")
+            )
+        } else {
+            format!("DELETE FROM {table_sql} WHERE {predicate}")
+        };
+        tracing::trace!(sql = %sql, "Executing link table operation");
+        let affected = match conn.execute(cx, &sql, &params).await {
+            Outcome::Ok(count) => count,
+            failure => return failure.map(|_| ()),
+        };
+        if linking && affected > 1 {
+            return Outcome::Err(Error::Custom(format!(
+                "single association INSERT into {table} affected {affected} rows"
+            )));
+        }
 
-                let mut params: Vec<Value> =
-                    Vec::with_capacity(local_values.len() + remote_values.len());
-                params.extend(local_values.iter().cloned());
-                params.extend(remote_values.iter().cloned());
-
-                let col_list = local_columns
-                    .iter()
-                    .chain(remote_columns.iter())
-                    .map(|c| dialect.quote_identifier(c))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let placeholders = (1..=params.len())
-                    .map(|i| dialect.placeholder(i))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!(
-                    "INSERT INTO {} ({}) VALUES ({})",
-                    dialect.quote_table(table),
-                    col_list,
-                    placeholders
-                );
-                tracing::trace!(sql = %sql, "Executing link INSERT");
-                conn.execute(cx, &sql, &params).await.map(|_| ())
-            }
-            LinkTableOp::Unlink {
-                table,
-                local_columns,
-                local_values,
-                remote_columns,
-                remote_values,
-            } => {
-                if local_columns.len() != local_values.len()
-                    || remote_columns.len() != remote_values.len()
-                {
-                    return Outcome::Err(Error::Custom(
-                        "unlink op columns/values length mismatch".to_string(),
-                    ));
-                }
-
-                let mut params: Vec<Value> =
-                    Vec::with_capacity(local_values.len() + remote_values.len());
-                params.extend(local_values.iter().cloned());
-                params.extend(remote_values.iter().cloned());
-
-                let where_clause = local_columns
-                    .iter()
-                    .chain(remote_columns.iter())
-                    .enumerate()
-                    .map(|(i, c)| {
-                        format!(
-                            "{} = {}",
-                            dialect.quote_identifier(c),
-                            dialect.placeholder(i + 1)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" AND ");
-                let sql = format!(
-                    "DELETE FROM {} WHERE {}",
-                    dialect.quote_table(table),
-                    where_clause
-                );
-                tracing::trace!(sql = %sql, "Executing link DELETE");
-                conn.execute(cx, &sql, &params).await.map(|_| ())
-            }
+        // AFTER triggers can change the membership after the reported row
+        // count. Use native equality and a current read under MySQL repeatable read.
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = crate::enforce_budget(cx) {
+            return outcome;
+        }
+        let lock = if dialect == Dialect::Sqlite { "" } else { " FOR UPDATE" };
+        let query = format!(
+            "SELECT 1 AS __sqlmodel_association FROM {table_sql} WHERE {predicate} LIMIT 1{lock}"
+        );
+        match conn.query_one(cx, &query, &params).await {
+            Outcome::Ok(row) if row.is_some() == linking => Outcome::Ok(()),
+            Outcome::Ok(_) if linking => Outcome::Err(Error::Custom(format!(
+                "association in {table} was absent after INSERT (affected {affected} rows)"
+            ))),
+            Outcome::Ok(_) => Outcome::Err(Error::Custom(format!(
+                "association in {table} was still present after DELETE (affected {affected} rows)"
+            ))),
+            failure => failure.map(|_| ()),
         }
     }
 }

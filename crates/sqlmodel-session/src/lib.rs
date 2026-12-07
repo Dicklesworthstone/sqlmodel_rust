@@ -9723,6 +9723,9 @@ impl<C: Connection> Session<C> {
     /// via `RelatedMany::link()` and `RelatedMany::unlink()` calls.
     /// It uses the session transaction, beginning one when `auto_begin` is set.
     /// With `auto_begin = false`, call [`Self::begin`] before flushing links.
+    /// After each write the Session checks the requested membership by its full
+    /// association key, before moving on to the next operation. Later operations
+    /// and their triggers can change memberships verified earlier in the batch.
     /// No relationship intent is consumed until the complete batch succeeds.
     /// If this flush fails or is interrupted during execution, roll back with a
     /// live context before retrying; the collections retain the entire batch.
@@ -12965,10 +12968,24 @@ mod tests {
         fn query_one(
             &self,
             _cx: &Cx,
-            _sql: &str,
-            _params: &[Value],
+            sql: &str,
+            params: &[Value],
         ) -> impl Future<Output = Outcome<Option<Row>, Error>> + Send {
-            async { Outcome::Ok(None) }
+            let row = sql.strip_prefix("SELECT 1 AS __sqlmodel_association FROM ")
+                .and_then(|source| source.split_once(" WHERE "))
+                .and_then(|(table, _)| {
+                    // Association readbacks see the last write for this full
+                    // tuple. Other owners and other link tables stay distinct.
+                    let insert = format!("INSERT INTO {table} (");
+                    let delete = format!("DELETE FROM {table} WHERE ");
+                    let state = self.state.lock().expect("lock poisoned");
+                    let (statement, _) = state.executed.iter().rev().find(|(statement, values)| {
+                        values.as_slice() == params
+                            && (statement.starts_with(&insert) || statement.starts_with(&delete))
+                    })?;
+                    statement.starts_with(&insert).then(|| Row::new(vec!["membership".into()], vec![1_i64.into()]))
+                });
+            async move { Outcome::Ok(row) }
         }
 
         fn execute(

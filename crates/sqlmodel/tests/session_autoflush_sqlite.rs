@@ -1504,6 +1504,62 @@ fn inherited_alternate_associations_load_reset_and_write_the_declared_keys() {
 }
 
 #[test]
+fn association_flush_retains_the_batch_when_triggers_reverse_or_suppress_membership() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for (link, trigger, expected) in [
+            (true, "CREATE TRIGGER refuse BEFORE INSERT ON mapped_associations WHEN NEW.owner_code='empty' BEGIN SELECT RAISE(IGNORE); END", "affected 0"),
+            (true, "CREATE TRIGGER refuse AFTER INSERT ON mapped_associations WHEN NEW.owner_code='empty' BEGIN DELETE FROM mapped_associations WHERE owner_code=NEW.owner_code AND tenant=NEW.tenant AND tag_code=NEW.tag_code; END", "absent after INSERT"),
+            (false, "CREATE TRIGGER refuse BEFORE DELETE ON mapped_associations WHEN OLD.tenant=20 BEGIN SELECT RAISE(IGNORE); END", "still present after DELETE"),
+            (false, "CREATE TRIGGER refuse AFTER DELETE ON mapped_associations WHEN OLD.tenant=20 BEGIN INSERT INTO mapped_associations VALUES (OLD.owner_code,OLD.tenant,OLD.tag_code); END", "still present after DELETE"),
+        ] {
+            let (mut session, mut owners, tags) = mapped_association_fixture(&cx).await;
+            ok(session.connection().execute(&cx, trigger, &[]).await);
+            owners[0].tags.link(&tags[2]);
+            let victim = if link { 2 } else { 1 };
+            if link {
+                owners[victim].tags.link(&tags[2]);
+            } else {
+                owners[victim].tags.unlink(&tags[1]);
+            }
+            let result = session.flush_related_many_pk(
+                &cx, &mut owners, |owner| &mut owner.tags, Model::primary_key_value, &MAPPED_ASSOCIATIONS,
+            ).await;
+            assert!(matches!(result, Outcome::Err(Error::Custom(ref message)) if message.contains(expected)), "{result:?}");
+            assert!(owners[0].tags.has_pending_ops() && owners[victim].tags.has_pending_ops());
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            ok(session.rollback(&cx).await);
+            let rows = ok(session.connection().query(&cx,
+                "SELECT owner_code FROM main.mapped_associations WHERE tag_code='blue'", &[],
+            ).await);
+            assert!(rows.is_empty(), "rollback must undo the acknowledged prefix");
+            ok(session.connection().execute(&cx, "DROP TRIGGER refuse", &[]).await);
+            assert_eq!(ok(session.flush_related_many_pk(
+                &cx, &mut owners, |owner| &mut owner.tags, Model::primary_key_value, &MAPPED_ASSOCIATIONS,
+            ).await), 2);
+            ok(session.commit(&cx).await);
+            assert!(!owners[0].tags.has_pending_ops() && !owners[victim].tags.has_pending_ops());
+            if link {
+                ok(session.connection().execute(&cx,
+                    "CREATE TRIGGER ignore_duplicate BEFORE INSERT ON mapped_associations WHEN EXISTS (SELECT 1 FROM mapped_associations WHERE owner_code=NEW.owner_code AND tenant=NEW.tenant AND tag_code=NEW.tag_code) BEGIN SELECT RAISE(IGNORE); END", &[],
+                ).await);
+                owners[victim].tags.link(&tags[2]);
+                assert_eq!(ok(session.flush_related_many_pk(
+                    &cx, &mut owners, |owner| &mut owner.tags, Model::primary_key_value, &MAPPED_ASSOCIATIONS,
+                ).await), 1, "an ignored INSERT may confirm existing membership");
+            } else {
+                owners[victim].tags.unlink(&tags[1]);
+                assert_eq!(ok(session.flush_related_many_pk(
+                    &cx, &mut owners, |owner| &mut owner.tags, Model::primary_key_value, &MAPPED_ASSOCIATIONS,
+                ).await), 1, "an already absent association is a successful unlink");
+            }
+        }
+    });
+}
+
+#[test]
 fn mapped_association_preflight_and_failed_flush_retain_every_pending_snapshot() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();
