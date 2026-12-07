@@ -947,7 +947,7 @@ fn cancellation_sweep_transaction_and_inheritance_ops_on_c_sqlite_memory() {
         // verification all participate in the same rollback boundary.
         for operation in [
             "instance update", "explicit update", "explicit update returning",
-            "delete", "delete returning",
+            "delete", "delete returning", "borrowed delete", "borrowed delete returning",
         ] {
             sweep(
                 &format!("joined mutation {operation}"),
@@ -974,6 +974,26 @@ fn cancellation_sweep_transaction_and_inheritance_ops_on_c_sqlite_memory() {
                         };
                     }
                     let delete = sqlmodel::DeleteBuilder::<Student>::new();
+                    if operation.starts_with("borrowed delete") {
+                        let tx = match conn.begin(cx).await {
+                            Outcome::Ok(tx) => tx,
+                            Outcome::Err(error) => return Outcome::Err(error),
+                            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                            Outcome::Panicked(info) => return Outcome::Panicked(info),
+                        };
+                        let result = if operation.ends_with("returning") {
+                            delete.execute_returning_in_transaction(cx, &tx, conn.dialect()).await.map(|rows| assert_eq!(rows.len(), 1))
+                        } else {
+                            delete.execute_in_transaction(cx, &tx, conn.dialect()).await.map(|count| assert_eq!(count, 2))
+                        };
+                        return match result {
+                            Outcome::Ok(()) => tx.commit(cx).await,
+                            failure => {
+                                let _ = tx.rollback(&Cx::for_testing()).await;
+                                failure
+                            }
+                        };
+                    }
                     if operation.ends_with("returning") {
                         delete.execute_returning(cx, conn).await.map(|rows| assert_eq!(rows.len(), 1))
                     } else {

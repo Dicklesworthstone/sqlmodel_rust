@@ -61,6 +61,58 @@ struct Note {
 }
 
 #[test]
+fn caller_owned_delete_returns_joined_preimages_and_leaves_rollback_to_the_caller() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        let dialect = conn.dialect();
+        let parent = dialect.quote_table(Person::TABLE_NAME);
+        let child = dialect.quote_table(Student::TABLE_NAME);
+        for sql in SchemaBuilder::new()
+            .create_table::<Person>()
+            .create_table::<Student>()
+            .create_table::<Note>()
+            .build()
+        {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        for sql in [
+            format!("INSERT INTO {parent} (id,name) VALUES (1,'one'),(2,'two'),(3,'three')"),
+            format!("INSERT INTO {child} (id,grade) VALUES (1,'A'),(2,'B'),(3,'C')"),
+            format!("CREATE TRIGGER keep_two BEFORE DELETE ON {parent} WHEN OLD.id=2 BEGIN SELECT RAISE(IGNORE); END"),
+        ] {
+            unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+        }
+        let target = |id| DeleteBuilder::<Student>::new().filter(Expr::table_column(Person::TABLE_NAME, "id").eq(id));
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        unwrap_outcome(tx.execute(&cx, "INSERT INTO notes VALUES ('prefix')", &[]).await);
+        let rows = unwrap_outcome(target(1_i64).execute_returning_in_transaction(&cx, &tx, dialect).await);
+        assert_eq!(rows.len(), 1);
+        let model = Student::from_row(&rows[0]).unwrap();
+        assert_eq!((model.id, model.person.name.as_str(), model.grade.as_str()), (Some(1), "one", "A"));
+        let failed = target(2_i64).execute_in_transaction(&cx, &tx, dialect).await;
+        assert!(matches!(failed, Outcome::Err(_)), "{failed:?}");
+        let inside = unwrap_outcome(tx.query(&cx, "SELECT body FROM notes", &[]).await);
+        assert_eq!(inside.len(), 1);
+        unwrap_outcome(tx.rollback(&cx).await);
+        assert_joined_counts(&cx, &conn, 3, 3).await;
+        assert!(unwrap_outcome(conn.query(&cx, "SELECT body FROM notes", &[]).await).is_empty());
+
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        assert_eq!(unwrap_outcome(target(1_i64).execute_in_transaction(&cx, &tx, dialect).await), 2);
+        assert!(unwrap_outcome(target(1_i64).execute_returning_in_transaction(&cx, &tx, dialect).await).is_empty());
+        unwrap_outcome(tx.execute(&cx, "INSERT INTO notes VALUES ('suffix')", &[]).await);
+        let notes = unwrap_outcome(DeleteBuilder::<Note>::new().filter(Expr::col("body").eq("suffix")).execute_returning_in_transaction(&cx, &tx, dialect).await);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].get_as::<String>(0).unwrap(), "suffix");
+        unwrap_outcome(tx.commit(&cx).await);
+        assert_joined_counts(&cx, &conn, 2, 2).await;
+        assert!(unwrap_outcome(conn.query(&cx, "SELECT body FROM notes", &[]).await).is_empty());
+    });
+}
+
+#[test]
 fn explicit_joined_updates_compose_with_caller_transaction_commit_and_rollback() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();

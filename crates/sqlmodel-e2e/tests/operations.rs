@@ -374,6 +374,26 @@ impl Scenario for Operations {
             "{d}"
         );
 
+        // Compose DELETE with the caller's writes and verify a rollback
+        // restores both the count-only delete and the returned preimages.
+        let tx = if dialect == Dialect::Mysql {
+            expect_outcome(conn.begin_with(cx, IsolationLevel::RepeatableRead).await, "begin locking deletes")
+        } else {
+            expect_outcome(conn.begin(cx).await, "begin deletes")
+        };
+        let rows = expect_outcome(DeleteBuilder::<Player>::new()
+            .filter(Expr::col("id").in_list(vec![3, 5]))
+            .execute_returning_in_transaction(cx, &tx, dialect).await, "delete and return preimages");
+        let mut names = rows.iter().map(|row| row.get_named::<String>("name").unwrap()).collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["player-3", "player-5"], "{d}");
+        let deleted = expect_outcome(DeleteBuilder::<Player>::new()
+            .filter(Expr::col("id").in_list(vec![3, 4]))
+            .execute_in_transaction(cx, &tx, dialect).await, "delete the single remaining match");
+        assert_eq!(deleted, 1, "{d}");
+        expect_outcome(tx.rollback(cx).await, "undo both deletes");
+        assert_eq!(count(cx, conn, select!(Player), "after rollback").await, 100, "{d}");
+
         // ---- Eager loading -------------------------------------------------
         // Many-to-one: players come back with their team loaded; the player
         // without a team is loaded-as-None, not left unloaded.
@@ -3772,6 +3792,28 @@ impl Scenario for JoinedModelReturning {
             };
             assert_eq!(rows, expected, "{}: commit={commit}", driver.name());
         }
+        // Deleting a joined model must also compose with caller-owned work.
+        // Rolling back restores both halves of each composite identity.
+        let tx = expect_outcome(conn.begin(cx).await, "begin joined deletes");
+        let delete = |tenant: i64| {
+            DeleteBuilder::<JoinedReturningLeaf>::new().filter(
+                Expr::table_column(JoinedReturningLeaf::TABLE_NAME, "tenant").eq(tenant),
+            )
+        };
+        let rows = expect_outcome(
+            delete(7).execute_returning_in_transaction(cx, &tx, dialect).await,
+            "borrowed delete returns joined preimage",
+        );
+        assert_eq!(rows.len(), 1);
+        let removed = JoinedReturningLeaf::from_row(&rows[0]).expect("complete joined preimage");
+        assert_eq!((removed.tenant, removed.id, removed.score), (7, 2, 16));
+        assert_eq!(removed.base.name, "NEIGHBOR");
+        assert_eq!(expect_outcome(
+            delete(8).execute_in_transaction(cx, &tx, dialect).await,
+            "delete both physical rows in remaining tenant",
+        ), 2);
+        expect_outcome(tx.rollback(cx).await, "restore both joined models");
+        assert_eq!(expect_outcome(select!(JoinedReturningLeaf).all(cx, conn).await, "read restored joins").len(), 2);
         for table in [&child, &parent] {
             expect_outcome(
                 conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
