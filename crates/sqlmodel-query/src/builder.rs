@@ -2915,13 +2915,13 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
     /// Execute the INSERT and return the inserted ID.
     ///
     /// With a conflict clause the insert may be skipped (`DO NOTHING`) or turn
-    /// into an update; the result is then the key of the row that was inserted
-    /// or updated where the database reports one (PostgreSQL), else the model's
-    /// own key, else 0. Subtype DO UPDATE returns the actual surviving scalar
-    /// integer key and requires a connection without an active transaction.
-    /// Plain SQLite and MySQL inserts report their last-insert-id as usual.
+    /// into an update. For a scalar integer primary key this reports the key
+    /// of the inserted or updated row. A skipped insert returns the model's
+    /// supplied integer key, or zero if none was supplied. Subtype DO UPDATE
+    /// requires a connection without an active transaction. Plain SQLite and
+    /// MySQL inserts report their last-insert-id as usual.
     pub async fn execute<C: Connection>(
-        self,
+        mut self,
         cx: &Cx,
         conn: &C,
     ) -> Outcome<i64, sqlmodel_core::Error> {
@@ -3015,36 +3015,33 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
                 }
             });
         }
-        let wants_returning = self.returning;
+        // execute() returns an ID, even if returning() was also set. With
+        // RETURNING * PostgreSQL would read the first physical column as the ID.
+        self.returning = false;
         let (mut sql, params) = self.build_with_dialect(dialect);
-        // PostgreSQL has no last-insert-id: the driver reads the id from the first
-        // column of the result, so ask for the primary key explicitly. Without this,
-        // `insert!(model).execute()` never worked on PostgreSQL (found by the e2e
-        // smoke test against a live server).
-        if matches!(dialect, Dialect::Postgres) && !wants_returning && M::PRIMARY_KEY.len() == 1 {
+        // SQLite's last_insert_rowid() belongs to the most recent insert on
+        // the connection. Neither a conflict update nor a skip establishes it.
+        if dialect == Dialect::Postgres
+            || (dialect == Dialect::Sqlite && self.on_conflict.is_some())
+        {
+            let [pk] = M::PRIMARY_KEY else {
+                return conn.execute(cx, &sql, &params).await.map(|_| 0);
+            };
             sql.push_str(" RETURNING ");
-            sql.push_str(&dialect.quote_identifier(M::PRIMARY_KEY[0]));
+            sql.push_str(&dialect.quote_identifier(pk));
             if self.on_conflict.is_some() {
-                // A conflict clause may skip the insert (DO NOTHING), and then
-                // nothing is returned; that is not an error. Report the key of
-                // the inserted or updated row, else the model's own key, else 0.
-                return match conn.query(cx, &sql, &params).await {
-                    Outcome::Ok(rows) => Outcome::Ok(
-                        rows.first()
-                            .and_then(|row| row.get(0))
+                return conn
+                    .query_one(cx, &sql, &params)
+                    .await
+                    .map(|row| match row {
+                        Some(row) => row.get(0).and_then(Value::as_i64).unwrap_or(0),
+                        None => self
+                            .model
+                            .primary_key_value()
+                            .first()
                             .and_then(Value::as_i64)
-                            .or_else(|| {
-                                self.model
-                                    .primary_key_value()
-                                    .first()
-                                    .and_then(Value::as_i64)
-                            })
                             .unwrap_or(0),
-                    ),
-                    Outcome::Err(e) => Outcome::Err(e),
-                    Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => Outcome::Panicked(p),
-                };
+                    });
             }
         }
         conn.insert(cx, &sql, &params).await

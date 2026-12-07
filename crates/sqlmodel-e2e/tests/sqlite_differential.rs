@@ -25,32 +25,15 @@ use sqlmodel_sqlite::SqliteConnection;
 /// this list short and every entry justified; the test fails if an entry
 /// stops diverging.
 ///
-/// The C SQLite side of every entry was cross-checked against the `sqlite3`
-/// CLI (3.46): a failed INSERT and both UPSERT paths leave
-/// `last_insert_rowid()` unchanged, `INSERT ... RETURNING` sets it to the new
-/// rowid, and `sqlite_master.sql` stores `CREATE TABLE IF NOT EXISTS` as
-/// `CREATE TABLE`. FrankenSQLite (fsqlite 0.3.14) differs on exactly these.
-/// `insert!(..).execute()` after a *successful* insert agrees on both drivers
-/// (see "insert team", "insert plain"); the drift shows only when the counter
-/// is read without a successful insert in between.
-const KNOWN_DIVERGENCES: &[(&str, &str)] = &[
-    (
-        "upsert do update",
-        "fsqlite bumps last_insert_rowid() for a failed INSERT (the rowid reserved for the \
-         rejected row leaks into the counter); C SQLite leaves it unchanged, so the value an \
-         updating UPSERT reports differs",
-    ),
-    (
-        "upsert do nothing",
-        "same stale counter as `upsert do update` (a DO NOTHING upsert changes it on neither side)",
-    ),
-    (
-        "syntax error",
-        "fsqlite >= 0.4.4 reports an unexpected token as SyntaxError, which the frankensqlite \
+/// Typed upsert IDs and the connection's raw last-insert counter are tested
+/// independently. Updating a row reports its primary key; skipping a row with
+/// an explicit integer key reports the supplied key.
+const KNOWN_DIVERGENCES: &[(&str, &str)] = &[(
+    "syntax error",
+    "fsqlite >= 0.4.4 reports an unexpected token as SyntaxError, which the frankensqlite \
          driver maps to QueryErrorKind::Syntax; C SQLite returns a plain SQLITE_ERROR \
          (`near \"SELEC\": syntax error`), which the C driver maps to Database",
-    ),
-];
+)];
 
 #[derive(sqlmodel::Model, Debug, Clone)]
 #[sqlmodel(table = "diff_teams")]

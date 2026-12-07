@@ -909,10 +909,11 @@ fn every_query_builder_operation_executes_on_every_available_driver() {
 #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
 #[sqlmodel(table = "e2e_ops_bulk_values")]
 struct BulkValue {
-    #[sqlmodel(primary_key, auto_increment)]
-    id: Option<i64>,
+    // Keep a non-key first: scalar insert acknowledgements cannot read column zero of RETURNING *.
     #[sqlmodel(unique, sql_type = "VARCHAR(80)")]
     name: String,
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
     #[sqlmodel(nullable, sql_type = "VARCHAR(80)", default = "'server-default'")]
     note: Option<String>,
 }
@@ -997,6 +998,33 @@ impl Scenario for BulkValueSemantics {
                 .await,
             &format!("{d}: single NULL control"),
         );
+        // The last inserted row is 14. An alternate-key upsert of row 10
+        // must report 10, even though the candidate supplies a different ID.
+        assert_eq!(
+            expect_outcome(
+                insert!(&bulk_value(Some(97), "null-a", None))
+                    .returning()
+                    .on_conflict_target_do_update(&["name"], &["note"])
+                    .execute(cx, conn)
+                    .await,
+                "scalar key of the surviving upsert row",
+            ),
+            10,
+            "{d}"
+        );
+        for supplied in [Some(98), None] {
+            assert_eq!(
+                expect_outcome(
+                    insert!(&bulk_value(supplied, "null-a", None))
+                        .on_conflict_do_nothing()
+                        .execute(cx, conn)
+                        .await,
+                    "skipped insert key",
+                ),
+                supplied.unwrap_or(0),
+                "{d}"
+            );
+        }
         let stored = bulk_values(cx, conn).await;
         for row in stored
             .iter()
@@ -2886,6 +2914,19 @@ impl Scenario for ReturningIdentities {
         expect_outcome(
             insert_many!(&seed).execute(cx, conn).await,
             "seed returning identities",
+        );
+
+        assert_eq!(
+            expect_outcome(
+                insert!(&seed[0])
+                    .on_conflict_do_nothing()
+                    .execute(cx, conn)
+                    .await,
+                "skipped composite identity has no scalar insert ID",
+            ),
+            0,
+            "{}",
+            driver.name()
         );
 
         let moved = expect_outcome(
