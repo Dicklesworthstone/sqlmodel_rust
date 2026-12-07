@@ -2270,15 +2270,7 @@ impl<M: Model> ProjectedSelect<M> {
         };
         let (joins, filter) = self.select.model_joins_and_filter();
         let mut params = Vec::new();
-        let columns = self
-            .items
-            .iter()
-            .map(|(alias, expr)| {
-                let expr = expr.build_with_dialect(dialect, &mut params, 0);
-                format!("{expr} AS {}", dialect.quote_identifier(alias))
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+        let columns = render_named_projection(&self.items, dialect, &mut params);
         let distinct = if self.select.distinct {
             "DISTINCT "
         } else {
@@ -2323,6 +2315,21 @@ impl<M: Model> ProjectedSelect<M> {
         }
         self.all(cx, conn).await.and_then(decode_projected_values)
     }
+}
+
+pub(crate) fn render_named_projection(
+    items: &[(String, Expr)],
+    dialect: Dialect,
+    params: &mut Vec<Value>,
+) -> String {
+    items
+        .iter()
+        .map(|(alias, expr)| {
+            let expr = expr.build_with_dialect(dialect, params, 0);
+            format!("{expr} AS {}", dialect.quote_identifier(alias))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(crate) fn decode_projected_values<T: sqlmodel_core::row::FromValue>(

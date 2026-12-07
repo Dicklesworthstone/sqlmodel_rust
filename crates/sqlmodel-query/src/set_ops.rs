@@ -302,6 +302,24 @@ pub trait SetQuery: Send + Sync + 'static {
         None
     }
 
+    /// Select from the completed query as a named derived table. The outer
+    /// query can filter window results, group projected values and join other
+    /// tables without changing the source's pagination or set semantics.
+    ///
+    /// ```ignore
+    /// let scores = select!(Score).project("points", Expr::col("points"))
+    ///     .union_all(select!(Bonus).project("points", Expr::col("amount")))
+    ///     .derived("scores");
+    /// let points = scores.col("points");
+    /// let totals = scores.filter(points.clone().gt(0)).project("total", points.sum());
+    /// ```
+    fn derived(self, alias: impl Into<String>) -> crate::DerivedSelect<Self>
+    where
+        Self: Sized,
+    {
+        crate::DerivedSelect::new(self, alias.into())
+    }
+
     /// Insert this projection directly into another model's table.
     ///
     /// ```ignore

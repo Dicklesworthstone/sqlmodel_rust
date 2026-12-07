@@ -303,6 +303,31 @@ impl Scenario for Expressions {
 
         assert_json_extraction(cx, conn, driver).await;
 
+        // A window result becomes a filterable column in a new SELECT scope.
+        let ranked = select!(Item)
+            .project("item id", Expr::col("id"))
+            .project(
+                "category rank",
+                Expr::row_number()
+                    .over()
+                    .partition_by(Expr::col("category"))
+                    .order_by(Expr::col("price").desc())
+                    .build(),
+            )
+            .derived("ranked.items");
+        let rank = ranked.col("category rank");
+        let id = ranked.col("item id");
+        let winners = ranked
+            .filter(rank.eq(1_i64))
+            .order_by(id.clone().asc())
+            .project("winner", id)
+            .values::<i64>(cx, conn)
+            .await;
+        assert_eq!(
+            expect_outcome(winners, &format!("{d}: top item per category")),
+            [2, 4, 5]
+        );
+
         // JSON object labels are literal values, including path punctuation.
         let doc = Expr::lit(
             r#"{"a.b":{"O'Neil":"match"},"a":{"b":"other"},"q\"\\key":null,"items":["first","last"]}"#,

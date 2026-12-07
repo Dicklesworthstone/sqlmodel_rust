@@ -181,13 +181,13 @@ pub struct ReadmeDoctests;
 pub mod guide;
 
 pub use sqlmodel_query::{
-    BinaryOp, CompoundSelect, Cte, CteDefinition, CteRef, DeleteBuilder, EagerLoader, Expr,
-    IncludePath, InsertBuilder, InsertManyBuilder, InsertSelect, Join, JoinType, KeysetPage, Limit,
-    Offset, OnConflict, OrderBy, OrderDirection, PolymorphicConcrete, PolymorphicConcrete2,
-    PolymorphicConcrete3, PolymorphicConcreteSelect, PolymorphicConcreteSelect2,
-    PolymorphicConcreteSelect3, PolymorphicJoined, PolymorphicJoined2, PolymorphicJoined3,
-    PolymorphicJoined4, PolymorphicJoined5, PolymorphicJoined6, PolymorphicJoined7,
-    PolymorphicJoined8, PolymorphicJoinedSelect, PolymorphicJoinedSelect2,
+    BinaryOp, CompoundSelect, Cte, CteDefinition, CteRef, DeleteBuilder, DerivedSelect,
+    EagerLoader, Expr, IncludePath, InsertBuilder, InsertManyBuilder, InsertSelect, Join, JoinType,
+    KeysetPage, Limit, Offset, OnConflict, OrderBy, OrderDirection, PolymorphicConcrete,
+    PolymorphicConcrete2, PolymorphicConcrete3, PolymorphicConcreteSelect,
+    PolymorphicConcreteSelect2, PolymorphicConcreteSelect3, PolymorphicJoined, PolymorphicJoined2,
+    PolymorphicJoined3, PolymorphicJoined4, PolymorphicJoined5, PolymorphicJoined6,
+    PolymorphicJoined7, PolymorphicJoined8, PolymorphicJoinedSelect, PolymorphicJoinedSelect2,
     PolymorphicJoinedSelect3, PolymorphicJoinedSelect4, PolymorphicJoinedSelect5,
     PolymorphicJoinedSelect6, PolymorphicJoinedSelect7, PolymorphicJoinedSelect8, ProjectedSelect,
     QueryBuilder, Select, SelectExecutor, SelectQuery, SetOpType, SetOperation, SetQuery,
@@ -694,6 +694,7 @@ pub mod prelude {
         ConnectionSession,
         ConnectionSessionBuilder,
         Cx,
+        DerivedSelect,
         Dialect,
         DumpMode,
         DumpOptions,

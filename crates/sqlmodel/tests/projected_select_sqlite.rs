@@ -525,3 +525,145 @@ fn membership_subqueries_use_all_projected_values_and_keep_null_semantics() {
             assert!(ok(nullable.values::<i64>(&cx, &conn).await).is_empty());
         });
 }
+
+#[test]
+fn derived_select_filters_and_groups_a_paged_union_and_preserves_nested_bindings() {
+    let half = |predicate| {
+        select!(Score)
+            .filter(predicate)
+            .project("team id", Expr::col("team_id"))
+            .project("score", Expr::col("points"))
+    };
+    let source = half(Expr::col("id").le(2_i64))
+        .union_all(half(Expr::col("id").ge(3_i64)))
+        .order_by(Expr::col("score").desc())
+        .limit(3)
+        .cte("top scores")
+        .select()
+        .derived("top.scores");
+    let team = source.col("team id");
+    let score = source.col("score");
+    let totals = source
+        .project("adjusted total", score.clone().sum().add(5_i64))
+        .join(Join::inner(
+            "teams",
+            Expr::table_column("teams", "id")
+                .eq(team.clone())
+                .and(Expr::table_column("teams", "id").gt(0_i64)),
+        ))
+        .filter(score.clone().ge(10_i64))
+        .group_by(team)
+        .having(score.sum().ge(25_i64))
+        .derived("totals");
+    let total = totals.col("adjusted total");
+    let query = totals
+        .filter(total.clone().ge(35_i64))
+        .order_by(total.asc());
+    for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+        let (sql, params) = query.build_with_dialect(dialect).unwrap();
+        assert_eq!(params, [5_i64, 2, 3, 0, 10, 25, 35].map(Value::BigInt));
+        assert!(
+            sql.contains(&dialect.quote_identifier("top.scores")),
+            "{sql}"
+        );
+        assert!(sql.contains("LIMIT 3") && sql.contains(" HAVING "), "{sql}");
+        assert!(
+            sql.ends_with(&format!(
+                "{}.{} ASC",
+                dialect.quote_identifier("totals"),
+                dialect.quote_identifier("adjusted total")
+            )),
+            "{sql}"
+        );
+        if dialect != Dialect::Mysql {
+            assert!(
+                sql.contains(&format!(" + {}", dialect.placeholder(1))),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(&format!(" >= {}", dialect.placeholder(7))),
+                "{sql}"
+            );
+        }
+    }
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = SqliteConnection::open_memory().unwrap();
+            db.execute_raw(
+                "CREATE TABLE teams(id INTEGER PRIMARY KEY);
+            CREATE TABLE scores(id INTEGER PRIMARY KEY,team_id INTEGER,points INTEGER);
+            INSERT INTO teams VALUES(1),(2),(3);
+            INSERT INTO scores VALUES(1,1,10),(2,1,30),(3,2,20),(4,3,40);",
+            )
+            .unwrap();
+            let tx = ok(db.begin(&cx).await);
+            ok(tx
+                .execute(&cx, "INSERT INTO scores VALUES(5,3,50)", &[])
+                .await);
+            let reader = TransactionReader::new(&tx, Dialect::Sqlite);
+            // The inner page is [50,40,30]; aggregate only those three rows.
+            assert_eq!(ok(query.values::<i64>(&cx, &reader).await), [35, 95]);
+            ok(tx.rollback(&cx).await);
+            assert_eq!(ok(query.values::<i64>(&cx, &db).await), [35, 45]);
+            // The outer wildcard preserves the inner projection width for UNION.
+            let wrong_width = query.union_all(half(Expr::col("id").eq(1_i64)));
+            assert!(wrong_width.build_with_dialect(Dialect::Sqlite).is_err());
+        });
+}
+
+#[test]
+fn derived_select_filters_window_results_and_keeps_source_columns_on_join() {
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = SqliteConnection::open_memory().unwrap();
+            db.execute_raw(
+                "CREATE TABLE teams(id INTEGER PRIMARY KEY);
+            CREATE TABLE scores(id INTEGER PRIMARY KEY,team_id INTEGER,points INTEGER);
+            INSERT INTO teams VALUES(1),(2),(3);
+            INSERT INTO scores VALUES(1,1,10),(2,1,30),(3,2,20),(4,3,40);",
+            )
+            .unwrap();
+            let ranked = select!(Score)
+                .project("original id", Expr::col("id"))
+                .project("team", Expr::col("team_id"))
+                .project(
+                    "rank",
+                    Expr::row_number()
+                        .over()
+                        .partition_by(Expr::col("team_id"))
+                        .order_by(Expr::col("points").desc())
+                        .build(),
+                )
+                .derived("ranked");
+            let rank = ranked.col("rank");
+            let team = ranked.col("team");
+            let id = ranked.col("original id");
+            let query = ranked
+                .join(Join::inner(
+                    "teams",
+                    Expr::table_column("teams", "id").eq(team),
+                ))
+                .filter(rank.eq(1_i64))
+                .order_by(id.asc())
+                .offset(1);
+            let rows = ok(query.all(&cx, &db).await);
+            assert_eq!(
+                rows.iter()
+                    .map(|r| r.get_named::<i64>("original id").unwrap())
+                    .collect::<Vec<_>>(),
+                [3, 4]
+            );
+            assert!(rows.iter().all(|r| r.len() == 3));
+            assert!(matches!(
+                query.values::<i64>(&cx, &db).await,
+                Outcome::Err(_)
+            ));
+        });
+}

@@ -335,7 +335,7 @@ pub enum JsonPath {
     Index(i64),
 }
 
-fn embed_query(
+pub(crate) fn embed_query(
     (sql, inner): (String, Vec<Value>),
     dialect: Dialect,
     params: &mut Vec<Value>,
