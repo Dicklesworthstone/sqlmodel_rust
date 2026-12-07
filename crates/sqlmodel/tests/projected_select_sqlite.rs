@@ -33,6 +33,170 @@ fn ok<T>(outcome: Outcome<T, Error>) -> T {
 }
 
 #[test]
+fn derived_queries_filter_windows_join_aggregates_and_preserve_transaction_scope() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "derived_steps")]
+    struct DerivedStep {
+        value: i64,
+    }
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let conn = SqliteConnection::open_memory().unwrap();
+            conn.execute_raw(
+                "CREATE TABLE teams(id INTEGER PRIMARY KEY);
+             CREATE TABLE scores(id INTEGER PRIMARY KEY, team_id INTEGER, points INTEGER);
+             INSERT INTO teams VALUES (1), (2), (3);
+             INSERT INTO scores VALUES (1,1,10), (2,1,10), (3,1,5), (4,2,7), (5,2,3);",
+            )
+            .unwrap();
+
+            let ranked = || {
+                select!(Score).project("id", Expr::col("id")).project(
+                    "rank",
+                    Expr::row_number()
+                        .over()
+                        .partition_by(Expr::col("team_id"))
+                        .order_by(Expr::col("points").desc())
+                        .order_by(Expr::col("id").asc())
+                        .build(),
+                )
+            };
+            let winners = ranked()
+                .derived("rank.ed")
+                .filter(Expr::qualified("rank.ed", "rank").eq(1_i64))
+                .order_by(Expr::qualified("rank.ed", "id").asc())
+                .project("winner", Expr::qualified("rank.ed", "id"));
+            assert_eq!(ok(winners.values::<i64>(&cx, &conn).await), [1, 4]);
+
+            let branch = |team, limit| {
+                select!(Score)
+                    .filter(Expr::col("team_id").eq(team))
+                    .order_by(Expr::col("points").desc())
+                    .order_by(Expr::col("id").asc())
+                    .limit(limit)
+                    .project("team", Expr::col("team_id"))
+                    .project("points", Expr::col("points"))
+            };
+            let totals = branch(1_i64, 2)
+                .union_all(branch(2_i64, 1))
+                .derived("page")
+                .group_by(Expr::qualified("page", "team"))
+                .having(Expr::qualified("page", "points").sum().gt(0_i64))
+                .order_by(Expr::qualified("page", "team").asc())
+                .offset(1)
+                .limit(1)
+                .project("team", Expr::qualified("page", "team"))
+                .project(
+                    "adjusted",
+                    Expr::qualified("page", "points").sum().add(5_i64),
+                );
+            let rows = ok(totals.all(&cx, &conn).await);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<i64>("team").unwrap(), 2);
+            assert_eq!(rows[0].get_named::<i64>("adjusted").unwrap(), 12);
+
+            let grouped = || {
+                select!(Score)
+                    .group_by(&["team_id"])
+                    .project("team", Expr::col("team_id"))
+                    .project("total", Expr::col("points").sum())
+            };
+            let joined = || {
+                select!(Team)
+                    .derived("team source")
+                    .join_query(
+                        JoinType::Left,
+                        grouped(),
+                        "group.stats",
+                        Expr::qualified("team source", "id")
+                            .eq(Expr::qualified("group.stats", "team")),
+                    )
+                    .order_by(Expr::qualified("team source", "id").asc())
+            };
+            // alias.* keeps joined columns out of the original model decoder.
+            let models = ok(joined().all(&cx, &conn).await);
+            assert_eq!(
+                models.iter().map(|team| team.id).collect::<Vec<_>>(),
+                [1, 2, 3]
+            );
+            let joined_rows = joined()
+                .project("team", Expr::qualified("team source", "id"))
+                .project("total", Expr::qualified("group.stats", "total"));
+            let rows = ok(joined_rows.all(&cx, &conn).await);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.get_named::<Option<i64>>("total").unwrap())
+                    .collect::<Vec<_>>(),
+                [Some(25), Some(10), None]
+            );
+
+            // An explicit CTE column list can disambiguate a source's labels.
+            let renamed = select!(Score)
+                .filter(Expr::col("id").eq(1_i64))
+                .project("same", Expr::col("id"))
+                .project("same", Expr::col("points"))
+                .cte("renamed")
+                .columns(&["key", "value"])
+                .derived("outer")
+                .filter(Expr::qualified("outer", "value").gt(9_i64))
+                .project("key", Expr::qualified("outer", "key"));
+            assert_eq!(ok(renamed.values::<i64>(&cx, &conn).await), [1]);
+
+            let steps = select!(Team)
+                .filter(Expr::col("id").eq(1_i64))
+                .project("value", Expr::lit(1_i64))
+                .cte("derived_steps")
+                .recursive_union_all(
+                    select!(DerivedStep)
+                        .filter(Expr::col("value").lt(4_i64))
+                        .project("value", Expr::col("value").add(1_i64)),
+                )
+                .derived("completed steps")
+                .filter(Expr::qualified("completed steps", "value").gt(2_i64))
+                .order_by(Expr::qualified("completed steps", "value").asc());
+            assert_eq!(ok(steps.values::<i64>(&cx, &conn).await), [3, 4]);
+
+            // This reader borrows the caller's transaction; derived SELECTs must
+            // neither open another transaction nor finalize this one.
+            let tx = ok(conn.begin(&cx).await);
+            ok(tx
+                .execute(&cx, "INSERT INTO scores VALUES (6,3,99)", &[])
+                .await);
+            let reader = sqlmodel::TransactionReader::new(&tx, Dialect::Sqlite);
+            assert_eq!(ok(winners.values::<i64>(&cx, &reader).await), [1, 4, 6]);
+            let inserted = select!(Score)
+                .derived("scores")
+                .filter(Expr::qualified("scores", "id").eq(6_i64));
+            assert_eq!(
+                ok(inserted.all(&cx, &reader).await),
+                [Score {
+                    id: 6,
+                    team_id: 3,
+                    points: 99
+                }]
+            );
+            ok(tx.rollback(&cx).await);
+            assert_eq!(ok(winners.values::<i64>(&cx, &conn).await), [1, 4]);
+            assert!(ok(inserted.all(&cx, &conn).await).is_empty());
+
+            let ids = select!(Score)
+                .filter(Expr::col("id").lt(3_i64))
+                .project("id", Expr::col("id"))
+                .derived("ids")
+                .order_by(Expr::col("id").asc());
+            assert_eq!(ok(ids.values::<i64>(&cx, &conn).await), [1, 2]);
+            assert!(matches!(
+                ranked().derived("ranked").values::<i64>(&cx, &conn).await,
+                Outcome::Err(_)
+            ));
+        });
+}
+
+#[test]
 fn eager_pages_keep_distinct_stored_keys_under_a_case_insensitive_column() {
     #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
     #[sqlmodel(table = "entries")]

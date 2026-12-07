@@ -25,6 +25,7 @@
 
 use crate::clause::{Limit, Offset, OrderBy, append_pagination};
 use crate::cte::{CteDefinition, TypedCte, WithQuery};
+use crate::derived::DerivedSelect;
 use crate::expr::{Dialect, adjust_placeholder_indices};
 use crate::select::SelectExecutor;
 use asupersync::{Cx, Outcome};
@@ -302,22 +303,35 @@ pub trait SetQuery: Send + Sync + 'static {
         None
     }
 
-    /// Select from the completed query as a named derived table. The outer
-    /// query can filter window results, group projected values and join other
-    /// tables without changing the source's pagination or set semantics.
+    /// Known output labels, used to validate references to a derived table.
+    /// Custom operands with an unknown result shape may leave this unspecified.
+    #[doc(hidden)]
+    fn projection_labels(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Select from this query in a new SQL scope, retaining its row decoder.
+    ///
+    /// This makes window results, grouped projections, compound queries and
+    /// recursive CTEs available to outer filters, joins and aggregations. The
+    /// source keeps its own ordering and pagination. Use `Expr::qualified`
+    /// with the alias to address the source's output columns.
     ///
     /// ```ignore
-    /// let scores = select!(Score).project("points", Expr::col("points"))
-    ///     .union_all(select!(Bonus).project("points", Expr::col("amount")))
-    ///     .derived("scores");
-    /// let points = scores.col("points");
-    /// let totals = scores.filter(points.clone().gt(0)).project("total", points.sum());
+    /// let ranked = select!(Score)
+    ///     .project("team", Expr::col("team_id"))
+    ///     .project("rank", Expr::row_number().over()
+    ///         .partition_by(Expr::col("team_id"))
+    ///         .order_by(Expr::col("points").desc()).build());
+    /// let winners = ranked.derived("ranked")
+    ///     .filter(Expr::qualified("ranked", "rank").eq(1_i64))
+    ///     .all(cx, &reader).await?;
     /// ```
-    fn derived(self, alias: impl Into<String>) -> crate::DerivedSelect<Self>
+    fn derived(self, alias: impl Into<String>) -> DerivedSelect<Self::Output>
     where
         Self: Sized,
     {
-        crate::DerivedSelect::new(self, alias.into())
+        DerivedSelect::new(self, alias)
     }
 
     /// Insert this projection directly into another model's table.
@@ -602,6 +616,10 @@ impl<T: 'static> SetQuery for CompoundSelect<T> {
         self.first.projection_width()
     }
 
+    fn projection_labels(&self) -> Option<Vec<String>> {
+        self.first.projection_labels()
+    }
+
     fn with_cte(self, definition: impl CteDefinition + 'static) -> Self {
         CompoundSelect::with_cte(self, definition)
     }
@@ -728,6 +746,8 @@ where
 mod tests {
     use super::*;
     use crate::expr::Expr;
+    use crate::{EagerLoader, Join, JoinType, Select};
+    use sqlmodel_core::{Error, FieldInfo, InheritanceInfo, InheritanceStrategy, Model, SqlType};
 
     #[test]
     fn test_union_basic() {
@@ -1079,6 +1099,729 @@ mod tests {
         assert_eq!(
             sql,
             "SELECT * FROM (SELECT 1 AS id) UNION SELECT * FROM (SELECT 2 AS id) INTERSECT SELECT * FROM (SELECT 2 AS id)"
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DerivedPerson {
+        id: i64,
+        name: String,
+    }
+
+    impl Model for DerivedPerson {
+        const TABLE_NAME: &'static str = "derived_people";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+        fn fields() -> &'static [FieldInfo] {
+            static FIELDS: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("name", "display_name", SqlType::Text),
+                FieldInfo::new("rendered", "rendered", SqlType::Text).computed(true),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("id", self.id.into()),
+                ("display_name", self.name.clone().into()),
+            ]
+        }
+
+        fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self {
+                id: row.get_named("id")?,
+                name: row.get_named("display_name")?,
+            })
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![self.id.into()]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DerivedStaff {
+        person: DerivedPerson,
+        department: String,
+    }
+
+    impl Model for DerivedStaff {
+        const TABLE_NAME: &'static str = "derived_staff";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+        fn fields() -> &'static [FieldInfo] {
+            static FIELDS: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("department", "department", SqlType::Text),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("id", self.person.id.into()),
+                ("department", self.department.clone().into()),
+            ]
+        }
+
+        fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+            let id = row.get_named::<i64>("derived_staff__id")?;
+            if id != row.get_named::<i64>("derived_people__id")? {
+                return Err(Error::Custom("joined primary keys differ".into()));
+            }
+            Ok(Self {
+                person: DerivedPerson {
+                    id,
+                    name: row.get_named("derived_people__display_name")?,
+                },
+                department: row.get_named("derived_staff__department")?,
+            })
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![self.person.id.into()]
+        }
+
+        fn is_new(&self) -> bool {
+            false
+        }
+
+        fn inheritance() -> InheritanceInfo {
+            InheritanceInfo {
+                strategy: InheritanceStrategy::Joined,
+                parent: Some(DerivedPerson::TABLE_NAME),
+                parent_fields_fn: Some(DerivedPerson::fields),
+                discriminator_column: None,
+                discriminator_value: None,
+            }
+        }
+    }
+
+    fn derived_id() -> crate::ProjectedSelect<DerivedPerson> {
+        Select::<DerivedPerson>::new().project("id", Expr::col("id"))
+    }
+
+    fn assert_operand_error(query: &impl SetQuery, dialect: Dialect, message: &str) {
+        let error = query.render_operand(dialect).unwrap_err();
+        assert!(error.to_string().contains(message), "{dialect:?}: {error}");
+    }
+
+    #[test]
+    fn derived_projection_preserves_lexical_bindings_across_every_clause() {
+        let query = Select::<DerivedPerson>::new()
+            .filter(Expr::col("display_name").eq("source"))
+            .order_by(Expr::col("id").desc())
+            .limit(3)
+            .offset(1)
+            .project("id", Expr::col("id").add(10))
+            .derived("source")
+            .join_query(
+                JoinType::Left,
+                Select::<DerivedPerson>::new()
+                    .filter(Expr::col("id").gt(20))
+                    .project("other_id", Expr::col("id").add(30)),
+                "lookup",
+                Expr::qualified("lookup", "other_id").gt(40),
+            )
+            .filter(Expr::qualified("source", "id").gt(50))
+            .group_by_many([Expr::qualified("source", "id").add(60)])
+            .having(Expr::count_star().gt(70))
+            .order_by(Expr::count_star().add(80).asc().nulls_last())
+            .limit(5)
+            .offset(2)
+            .distinct()
+            .project("total", Expr::count_star().add(1));
+
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, params) = query.build_with_dialect(dialect).unwrap();
+            let q = |name: &str| dialect.quote_identifier(name);
+            let p = |index| dialect.placeholder(index);
+            let ordering = if dialect == Dialect::Mysql {
+                "(COUNT(*) + ?) IS NULL ASC, COUNT(*) + ? ASC".to_string()
+            } else {
+                format!("COUNT(*) + {} ASC NULLS LAST", p(10))
+            };
+            assert_eq!(
+                sql,
+                format!(
+                    "SELECT DISTINCT COUNT(*) + {} AS {} FROM (SELECT {} + {} AS {} FROM {} WHERE {} = {} ORDER BY {} DESC LIMIT 3 OFFSET 1) AS {} LEFT JOIN (SELECT {} + {} AS {} FROM {} WHERE {} > {}) AS {} ON {}.{} > {} WHERE {}.{} > {} GROUP BY {}.{} + {} HAVING COUNT(*) > {} ORDER BY {ordering} LIMIT 5 OFFSET 2",
+                    p(1),
+                    q("total"),
+                    q("id"),
+                    p(2),
+                    q("id"),
+                    q("derived_people"),
+                    q("display_name"),
+                    p(3),
+                    q("id"),
+                    q("source"),
+                    q("id"),
+                    p(4),
+                    q("other_id"),
+                    q("derived_people"),
+                    q("id"),
+                    p(5),
+                    q("lookup"),
+                    q("lookup"),
+                    q("other_id"),
+                    p(6),
+                    q("source"),
+                    q("id"),
+                    p(7),
+                    q("source"),
+                    q("id"),
+                    p(8),
+                    p(9),
+                ),
+                "{dialect:?}",
+            );
+            let mut expected = vec![
+                Value::Int(1),
+                Value::Int(10),
+                Value::Text("source".into()),
+                Value::Int(30),
+                Value::Int(20),
+                Value::Int(40),
+                Value::Int(50),
+                Value::Int(60),
+                Value::Int(70),
+                Value::Int(80),
+            ];
+            if dialect == Dialect::Mysql {
+                expected.push(Value::Int(80));
+            }
+            assert_eq!(params, expected, "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn derived_cross_join_keeps_source_shape_and_never_renders_on() {
+        let query = Select::<DerivedPerson>::new()
+            .project("id", Expr::lit(10))
+            .derived("base")
+            .join_query(
+                JoinType::Cross,
+                Select::<DerivedPerson>::new().project("joined_id", Expr::lit(20)),
+                "joined",
+                // Rendering this invalid row comparison would both panic and
+                // append bindings. CROSS JOIN must ignore it completely.
+                Expr::tuple([Expr::lit(700), Expr::lit(701)]).eq(Expr::lit(702)),
+            )
+            .filter(Expr::qualified("joined", "joined_id").gt(30));
+
+        assert_eq!(query.projection_width(), Some(1));
+        assert_eq!(query.projection_labels(), Some(vec!["id".into()]));
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, params) = query.build_with_dialect(dialect).unwrap();
+            let q = |name: &str| dialect.quote_identifier(name);
+            assert_eq!(
+                sql,
+                format!(
+                    "SELECT {}.* FROM (SELECT {} AS {} FROM {}) AS {} CROSS JOIN (SELECT {} AS {} FROM {}) AS {} WHERE {}.{} > {}",
+                    q("base"),
+                    dialect.placeholder(1),
+                    q("id"),
+                    q("derived_people"),
+                    q("base"),
+                    dialect.placeholder(2),
+                    q("joined_id"),
+                    q("derived_people"),
+                    q("joined"),
+                    q("joined"),
+                    q("joined_id"),
+                    dialect.placeholder(3),
+                ),
+            );
+            assert_eq!(params, [Value::Int(10), Value::Int(20), Value::Int(30)]);
+        }
+    }
+
+    #[test]
+    fn derived_aliases_are_single_quoted_identifiers() {
+        let alias = "row.scope\"`";
+        let joined_alias = "joined scope\"`";
+        let column = "value.label\"`";
+        let query = Select::<DerivedPerson>::new()
+            .project(column, Expr::col("id"))
+            .derived(alias)
+            .join_query(
+                JoinType::Inner,
+                derived_id(),
+                joined_alias,
+                Expr::qualified(alias, column).eq(Expr::qualified(joined_alias, "id")),
+            );
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, params) = query.build_with_dialect(dialect).unwrap();
+            let q = |name: &str| dialect.quote_identifier(name);
+            assert_eq!(
+                sql,
+                format!(
+                    "SELECT {}.* FROM (SELECT {} AS {} FROM {}) AS {} INNER JOIN (SELECT {} AS {} FROM {}) AS {} ON {}.{} = {}.{}",
+                    q(alias),
+                    q("id"),
+                    q(column),
+                    q("derived_people"),
+                    q(alias),
+                    q("id"),
+                    q("id"),
+                    q("derived_people"),
+                    q(joined_alias),
+                    q(alias),
+                    q(column),
+                    q(joined_alias),
+                    q("id"),
+                ),
+            );
+            assert!(params.is_empty());
+        }
+    }
+
+    #[test]
+    fn derived_relations_reject_empty_nul_and_colliding_aliases() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for alias in ["", "bad\0name"] {
+                assert_operand_error(&derived_id().derived(alias), dialect, "table alias");
+                assert_operand_error(
+                    &derived_id().derived("base").join_query(
+                        JoinType::Inner,
+                        derived_id(),
+                        alias,
+                        Expr::raw("TRUE"),
+                    ),
+                    dialect,
+                    "join alias",
+                );
+                assert_operand_error(
+                    &Select::<DerivedPerson>::new()
+                        .project(alias, Expr::col("id"))
+                        .derived("base"),
+                    dialect,
+                    "column alias",
+                );
+            }
+            assert_operand_error(
+                &derived_id().derived("base").join_query(
+                    JoinType::Left,
+                    derived_id(),
+                    "base",
+                    Expr::raw("TRUE"),
+                ),
+                dialect,
+                "duplicate derived table alias",
+            );
+            assert_operand_error(
+                &derived_id()
+                    .derived("base")
+                    .join_query(JoinType::Left, derived_id(), "lookup", Expr::raw("TRUE"))
+                    .join_query(JoinType::Inner, derived_id(), "lookup", Expr::raw("TRUE")),
+                dialect,
+                "duplicate derived table alias",
+            );
+            let case_distinct = derived_id().derived("Rows").join_query(
+                JoinType::Inner,
+                derived_id(),
+                "rows",
+                Expr::raw("TRUE"),
+            );
+            assert_eq!(
+                case_distinct.build_with_dialect(dialect).is_ok(),
+                dialect == Dialect::Postgres
+            );
+        }
+    }
+
+    #[test]
+    fn derived_output_labels_follow_final_cte_names_and_dialect_case_rules() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let duplicate = || {
+                Select::<DerivedPerson>::new()
+                    .project("same", Expr::col("id"))
+                    .project("same", Expr::col("display_name"))
+            };
+            assert_operand_error(
+                &duplicate().derived("base"),
+                dialect,
+                "duplicate output column",
+            );
+            assert_operand_error(
+                &derived_id().derived("base").join_query(
+                    JoinType::Inner,
+                    duplicate(),
+                    "lookup",
+                    Expr::raw("TRUE"),
+                ),
+                dialect,
+                "duplicate output column",
+            );
+            assert_operand_error(
+                &derived_id()
+                    .derived("base")
+                    .project("same", Expr::lit(1))
+                    .project("same", Expr::lit(2)),
+                dialect,
+                "duplicate output column",
+            );
+            let renamed = duplicate()
+                .cte("renamed")
+                .columns(&["identifier", "name"])
+                .derived("base");
+            assert!(renamed.build_with_dialect(dialect).is_ok());
+            assert_eq!(
+                renamed.projection_labels(),
+                Some(vec!["identifier".into(), "name".into()])
+            );
+            assert_eq!(renamed.projection_width(), Some(2));
+
+            let case_distinct = Select::<DerivedPerson>::new()
+                .project("ID", Expr::col("id"))
+                .project("id", Expr::col("id"))
+                .derived("base");
+            assert_eq!(
+                case_distinct.build_with_dialect(dialect).is_ok(),
+                dialect == Dialect::Postgres
+            );
+        }
+    }
+
+    #[test]
+    fn derived_queries_propagate_source_errors_through_nested_join_operands() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for (source, message) in [
+                (
+                    Select::<DerivedPerson>::new().columns(&["id"]),
+                    "full mapped model",
+                ),
+                (
+                    Select::<DerivedPerson>::new().eager(EagerLoader::new().include("missing")),
+                    "eager relationships",
+                ),
+            ] {
+                let invalid = source.derived("invalid");
+                assert_operand_error(&invalid, dialect, message);
+                assert_operand_error(
+                    &derived_id().derived("base").join_query(
+                        JoinType::Inner,
+                        invalid,
+                        "lookup",
+                        Expr::raw("TRUE"),
+                    ),
+                    dialect,
+                    message,
+                );
+            }
+            let mismatched = derived_id()
+                .union_all(derived_id().project("extra", Expr::lit(2)))
+                .derived("invalid");
+            assert_operand_error(&mismatched, dialect, "matching projection widths");
+            assert_operand_error(
+                &derived_id().derived("base").join_query(
+                    JoinType::Inner,
+                    mismatched,
+                    "lookup",
+                    Expr::raw("TRUE"),
+                ),
+                dialect,
+                "matching projection widths",
+            );
+        }
+        for op in [SetOpType::IntersectAll, SetOpType::ExceptAll] {
+            let unsupported = derived_id().combine(op, derived_id()).derived("invalid");
+            assert_operand_error(&unsupported, Dialect::Sqlite, "SQLite does not support");
+            assert_operand_error(
+                &derived_id().derived("base").join_query(
+                    JoinType::Inner,
+                    unsupported,
+                    "lookup",
+                    Expr::raw("TRUE"),
+                ),
+                Dialect::Sqlite,
+                "SQLite does not support",
+            );
+        }
+        assert_operand_error(
+            &derived_id().derived("base").join_query(
+                JoinType::Full,
+                derived_id(),
+                "lookup",
+                Expr::raw("TRUE"),
+            ),
+            Dialect::Mysql,
+            "MySQL does not support FULL OUTER JOIN",
+        );
+    }
+
+    #[test]
+    fn derived_cte_and_compound_scopes_preserve_labels_and_binding_order() {
+        let query = Select::<DerivedPerson>::new()
+            .filter(Expr::col("id").eq(10))
+            .project("first_label", Expr::col("id"))
+            .union_all(
+                Select::<DerivedPerson>::new()
+                    .filter(Expr::col("id").eq(20))
+                    .project("ignored_label", Expr::col("id")),
+            )
+            .cte("source_cte")
+            .columns(&["renamed"])
+            .derived("source")
+            .filter(Expr::qualified("source", "renamed").gt(30))
+            .project("tag", Expr::lit(40))
+            .cte("exported")
+            .derived("outer")
+            .filter(Expr::qualified("outer", "tag").ne(50));
+        assert_eq!(query.projection_labels(), Some(vec!["tag".into()]));
+        assert_eq!(query.projection_width(), Some(1));
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, params) = query.build_with_dialect(dialect).unwrap();
+            let q = |name: &str| dialect.quote_identifier(name);
+            assert_eq!(
+                params,
+                [
+                    Value::Int(40),
+                    Value::Int(10),
+                    Value::Int(20),
+                    Value::Int(30),
+                    Value::Int(50)
+                ]
+            );
+            assert!(sql.starts_with(&format!(
+                "SELECT {}.* FROM (WITH {} AS (SELECT {} AS {} FROM (WITH {} ({}) AS (",
+                q("outer"),
+                q("exported"),
+                dialect.placeholder(1),
+                q("tag"),
+                q("source_cte"),
+                q("renamed")
+            )));
+            for index in [2, 3] {
+                assert!(sql.contains(&format!(
+                    "WHERE {} = {}",
+                    q("id"),
+                    dialect.placeholder(index)
+                )));
+            }
+            assert!(sql.contains(&format!(
+                "WHERE {}.{} > {}",
+                q("source"),
+                q("renamed"),
+                dialect.placeholder(4)
+            )));
+            assert!(sql.ends_with(&format!(
+                "WHERE {}.{} <> {}",
+                q("outer"),
+                q("tag"),
+                dialect.placeholder(5)
+            )));
+        }
+    }
+
+    #[test]
+    fn derived_model_decoders_survive_joins_ctes_and_reprojection() {
+        // Neither model implements Clone: cloning the query must only clone
+        // its shared source, without imposing an unrelated Output bound.
+        let ordinary = Select::<DerivedPerson>::new().derived("people");
+        let decoded = ordinary
+            .clone()
+            .cte("named_people")
+            .derived("outer")
+            .decode_operand_row(Row::new(
+                vec!["id".into(), "display_name".into()],
+                vec![Value::Int(7), Value::Text("Ada".into())],
+            ))
+            .unwrap();
+        assert_eq!(
+            decoded,
+            DerivedPerson {
+                id: 7,
+                name: "Ada".into()
+            }
+        );
+
+        let joined = Select::<DerivedStaff>::new()
+            .derived("staff.view")
+            .join_query(JoinType::Left, derived_id(), "other", Expr::raw("TRUE"));
+        let labels: Vec<String> = [
+            "derived_staff__id",
+            "derived_staff__department",
+            "derived_people__id",
+            "derived_people__display_name",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(joined.projection_labels(), Some(labels.clone()));
+        let row = Row::new(
+            labels.clone(),
+            vec![
+                Value::Int(7),
+                Value::Text("Research".into()),
+                Value::Int(7),
+                Value::Text("Ada".into()),
+            ],
+        );
+        let decoded = joined
+            .clone()
+            .cte("named_staff")
+            .derived("outer")
+            .decode_operand_row(row)
+            .unwrap();
+        assert_eq!(
+            decoded,
+            DerivedStaff {
+                person: DerivedPerson {
+                    id: 7,
+                    name: "Ada".into()
+                },
+                department: "Research".into(),
+            }
+        );
+        let error = joined
+            .decode_operand_row(Row::new(
+                labels,
+                vec![
+                    Value::Int(7),
+                    Value::Text("Research".into()),
+                    Value::Int(8),
+                    Value::Text("Ada".into()),
+                ],
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains("joined primary keys differ"));
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, _) = joined.build_with_dialect(dialect).unwrap();
+            assert!(sql.starts_with(&format!(
+                "SELECT {}.* FROM (SELECT ",
+                dialect.quote_identifier("staff.view")
+            )));
+            assert!(sql.contains(&dialect.quote_identifier("derived_staff__id")));
+            assert!(sql.contains(&dialect.quote_identifier("derived_people__id")));
+            assert!(sql.contains(&dialect.quote_identifier("derived_people__display_name")));
+            assert!(!sql.contains("rendered"));
+        }
+        let projected = ordinary.project("length", Expr::lit(3));
+        let row = projected
+            .clone()
+            .derived("row_result")
+            .decode_operand_row(Row::new(vec!["length".into()], vec![Value::Int(3)]))
+            .unwrap();
+        assert_eq!(row.get_named::<i32>("length").unwrap(), 3);
+        assert_eq!(projected.projection_width(), Some(1));
+        assert_eq!(projected.projection_labels(), Some(vec!["length".into()]));
+    }
+
+    #[test]
+    fn derived_projection_keeps_fluent_clauses_and_mixed_join_order() {
+        let source = Select::<DerivedPerson>::new()
+            .filter(Expr::col("id").gt(2))
+            .project("id", Expr::col("id"))
+            .derived("base");
+        let id = source.col("id");
+        let projected = source.project("total", id.clone().sum().add(1));
+        let outer_id = projected.col("id");
+        let query = projected
+            .join(
+                Join::inner(
+                    "lookup_table",
+                    Expr::qualified("lookup.with.dot", "id")
+                        .eq(outer_id.clone())
+                        .and(Expr::qualified("lookup.with.dot", "enabled").eq(3)),
+                )
+                .alias("lookup.with.dot"),
+            )
+            .join_query(
+                JoinType::Cross,
+                Select::<DerivedPerson>::new().project("score", Expr::lit(4)),
+                "typed",
+                Expr::lit(900),
+            )
+            .filter(outer_id.clone().gt(5))
+            .group_by(outer_id)
+            .group_by_many([Expr::qualified("typed", "score")])
+            .having(id.sum().gt(6))
+            .order_by(Expr::col("total").asc())
+            .distinct()
+            .limit(7)
+            .offset(1);
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let (sql, params) = query.build_with_dialect(dialect).unwrap();
+            let q = |name: &str| dialect.quote_identifier(name);
+            assert_eq!(params, [1, 2, 3, 4, 5, 6].map(Value::Int));
+            assert!(sql.starts_with(&format!(
+                "SELECT DISTINCT SUM({}.{}) + {} AS {} FROM (",
+                q("base"),
+                q("id"),
+                dialect.placeholder(1),
+                q("total"),
+            )));
+            let ordinary_join = format!(
+                " INNER JOIN {} AS {} ON ",
+                q("lookup_table"),
+                q("lookup.with.dot")
+            );
+            let typed_join = format!(
+                " CROSS JOIN (SELECT {} AS {}",
+                dialect.placeholder(4),
+                q("score")
+            );
+            assert!(sql.find(&ordinary_join).unwrap() < sql.find(&typed_join).unwrap());
+            assert!(sql.ends_with(&format!(
+                "WHERE {}.{} > {} GROUP BY {}.{}, {}.{} HAVING SUM({}.{}) > {} ORDER BY {} ASC LIMIT 7 OFFSET 1",
+                q("base"), q("id"), dialect.placeholder(5), q("base"), q("id"),
+                q("typed"), q("score"), q("base"), q("id"), dialect.placeholder(6), q("total"),
+            )));
+        }
+        assert_eq!(query.projection_width(), Some(1));
+        assert_eq!(query.projection_labels(), Some(vec!["total".into()]));
+    }
+
+    #[test]
+    fn derived_plain_joins_validate_explicit_and_implicit_relation_names() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            assert_operand_error(
+                &derived_id()
+                    .derived("base")
+                    .join(Join::inner("lookups", Expr::raw("TRUE")).alias("base")),
+                dialect,
+                "duplicate derived table alias",
+            );
+            assert_operand_error(
+                &derived_id()
+                    .derived("lookups")
+                    .join(Join::inner("app.lookups", Expr::raw("TRUE"))),
+                dialect,
+                "duplicate derived table alias",
+            );
+            assert_operand_error(
+                &derived_id().derived("lookups.with.dot").join(Join::inner(
+                    dialect.quote_identifier("lookups.with.dot"),
+                    Expr::raw("TRUE"),
+                )),
+                dialect,
+                "duplicate derived table alias",
+            );
+            for alias in ["", "bad\0name"] {
+                assert_operand_error(
+                    &derived_id()
+                        .derived("base")
+                        .join(Join::inner("lookups", Expr::raw("TRUE")).alias(alias)),
+                    dialect,
+                    "join alias",
+                );
+            }
+        }
+        assert_operand_error(
+            &derived_id().derived("base").join(Join::lateral_query(
+                JoinType::Left,
+                Select::<DerivedPerson>::new().into_query(),
+                "lookup",
+                Expr::raw("TRUE"),
+            )),
+            Dialect::Sqlite,
+            "SQLite does not support LATERAL joins",
         );
     }
 }

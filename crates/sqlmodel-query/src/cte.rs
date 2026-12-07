@@ -342,6 +342,14 @@ impl<T: 'static> SetQuery for TypedCte<T> {
     fn projection_width(&self) -> Option<usize> {
         self.anchor.projection_width()
     }
+
+    fn projection_labels(&self) -> Option<Vec<String>> {
+        if self.aliases.is_empty() {
+            self.anchor.projection_labels()
+        } else {
+            Some(self.aliases.clone())
+        }
+    }
 }
 
 /// A reference to a CTE for use in expressions.

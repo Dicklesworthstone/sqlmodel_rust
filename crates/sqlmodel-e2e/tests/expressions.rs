@@ -275,6 +275,136 @@ async fn assert_json_extraction<C: Connection>(cx: &Cx, conn: &C, driver: &Drive
     }
 }
 
+async fn assert_derived_queries<C: Connection>(cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+    let d = driver.name();
+    let winners = || {
+        select!(Item)
+            .project("id", Expr::col("id"))
+            .project(
+                "place",
+                Expr::row_number()
+                    .over()
+                    .partition_by(Expr::col("category"))
+                    .order_by(Expr::col("price").desc())
+                    .order_by(Expr::col("id").asc())
+                    .build(),
+            )
+            .derived("rank.ed")
+            .filter(Expr::qualified("rank.ed", "place").eq(1_i64))
+            .order_by(Expr::qualified("rank.ed", "id").asc())
+            .project("id", Expr::qualified("rank.ed", "id"))
+    };
+    assert_eq!(
+        expect_outcome(
+            winners().values::<i64>(cx, conn).await,
+            "outer window filter"
+        ),
+        [2, 4, 5],
+        "{d}: window ranking precedes the outer filter"
+    );
+
+    let branch = |category: &str| {
+        select!(Item)
+            .filter(Expr::col("category").eq(category))
+            .order_by(Expr::col("price").desc())
+            .limit(1)
+            .project("id", Expr::col("id"))
+            .project("price", Expr::col("price"))
+    };
+    let compound = branch("tools").union_all(branch("fluids"));
+    let total = compound.clone().derived("limited").project(
+        "total",
+        Expr::qualified("limited", "price").sum().add(9_i64),
+    );
+    let rows = expect_outcome(total.all(cx, conn).await, "aggregate paginated UNION ALL");
+    assert_eq!(rows.len(), 1, "{d}");
+    assert_eq!(
+        as_i64(rows[0].get(0).unwrap()),
+        1109,
+        "{d}: local limits remain inside the union operands"
+    );
+    let after_cte = compound
+        .cte("top prices")
+        .derived("cte result")
+        .filter(Expr::qualified("cte result", "price").gt(500_i64))
+        .project("id", Expr::qualified("cte result", "id"));
+    assert_eq!(
+        expect_outcome(after_cte.values::<i64>(cx, conn).await, "outer CTE filter"),
+        [5],
+        "{d}"
+    );
+
+    let grouped = select!(Item)
+        .filter(Expr::col("price").ge(100_i64))
+        .group_by(&["category"])
+        .project("category", Expr::col("category"))
+        .project("total", Expr::col("price").sum());
+    let joined = select!(Item)
+        .derived("base")
+        .join_query(
+            JoinType::Left,
+            grouped,
+            "group.stats",
+            Expr::qualified("base", "category").eq(Expr::qualified("group.stats", "category")),
+        )
+        .order_by(Expr::qualified("base", "id").asc());
+    let decoded = expect_outcome(joined.all(cx, conn).await, "derived join model decoder");
+    assert_eq!(
+        decoded,
+        items(),
+        "{d}: joined columns do not change the model projection"
+    );
+    let rows = expect_outcome(
+        joined
+            .project("id", Expr::qualified("base", "id"))
+            .project("total", Expr::qualified("group.stats", "total"))
+            .all(cx, conn)
+            .await,
+        "left join grouped derived query",
+    );
+    let totals = rows
+        .iter()
+        .map(|row| match row.get(1).unwrap() {
+            Value::Null => None,
+            value => Some(as_i64(value)),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        totals,
+        [Some(420), Some(420), None, None, Some(800), Some(800)],
+        "{d}"
+    );
+
+    let tx = expect_outcome(conn.begin(cx).await, "begin derived reader transaction");
+    let pending = item(99, "pending", "tools", 500, None);
+    let (sql, params) = insert!(&pending).build_with_dialect(driver.dialect());
+    expect_outcome(
+        tx.execute(cx, &sql, &params).await,
+        "insert before derived read",
+    );
+    let reader = sqlmodel::TransactionReader::new(&tx, driver.dialect());
+    assert_eq!(
+        expect_outcome(
+            winners().values::<i64>(cx, &reader).await,
+            "derived read inside caller transaction"
+        ),
+        [4, 5, 99],
+        "{d}"
+    );
+    expect_outcome(
+        tx.rollback(cx).await,
+        "caller rolls back derived reader transaction",
+    );
+    assert_eq!(
+        expect_outcome(
+            winners().values::<i64>(cx, conn).await,
+            "derived read after rollback"
+        ),
+        [2, 4, 5],
+        "{d}"
+    );
+}
+
 struct Expressions;
 
 impl Scenario for Expressions {
@@ -302,6 +432,7 @@ impl Scenario for Expressions {
         }
 
         assert_json_extraction(cx, conn, driver).await;
+        assert_derived_queries(cx, conn, driver).await;
 
         // A window result becomes a filterable column in a new SELECT scope.
         let ranked = select!(Item)

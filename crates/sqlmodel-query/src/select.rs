@@ -2365,6 +2365,37 @@ impl<M: Model + 'static> crate::SetQuery for Select<M> {
     fn decode_operand_row(&self, row: Row) -> sqlmodel_core::Result<M> {
         M::from_row(&row)
     }
+
+    fn projection_labels(&self) -> Option<Vec<String>> {
+        let labels: Vec<String> =
+            if let Some((parent, parent_fields)) = joined_inheritance_parent::<M>() {
+                M::fields()
+                    .iter()
+                    .filter(|field| !field.computed)
+                    .map(|field| format!("{}__{}", M::TABLE_NAME, field.column_name))
+                    .chain(
+                        parent_fields()
+                            .iter()
+                            .filter(|field| !field.computed)
+                            .map(|field| format!("{parent}__{}", field.column_name)),
+                    )
+                    .collect()
+            } else if !self.aliased_projection.is_empty() {
+                self.aliased_projection
+                    .iter()
+                    .map(|(table, column)| format!("{table}__{column}"))
+                    .collect()
+            } else {
+                M::fields()
+                    .iter()
+                    .filter(|field| !field.computed)
+                    .map(|field| field.column_name.to_owned())
+                    .collect()
+            };
+        // The computed-only model fallback SELECT 1 has an engine-dependent
+        // label, so it must not advertise a fabricated portable column name.
+        (!labels.is_empty()).then_some(labels)
+    }
 }
 
 impl<M: Model + 'static> crate::SetQuery for ProjectedSelect<M> {
@@ -2380,6 +2411,10 @@ impl<M: Model + 'static> crate::SetQuery for ProjectedSelect<M> {
 
     fn projection_width(&self) -> Option<usize> {
         Some(self.items.len())
+    }
+
+    fn projection_labels(&self) -> Option<Vec<String>> {
+        Some(self.items.iter().map(|(alias, _)| alias.clone()).collect())
     }
 }
 
