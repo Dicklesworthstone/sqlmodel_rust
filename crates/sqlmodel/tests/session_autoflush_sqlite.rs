@@ -7,6 +7,64 @@ use sqlmodel::prelude::*;
 use sqlmodel_sqlite::SqliteConnection;
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "measurements")]
+struct Measurement {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    reading: f64,
+    label: String,
+    note: String,
+}
+
+#[test]
+fn nonfinite_readings_preserve_sparse_updates_and_rollback() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE measurements (id INTEGER PRIMARY KEY, reading REAL, label TEXT, note TEXT)",
+            "INSERT INTO measurements VALUES (1, 1e999, 'initial', 'old')",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        let mut sample = ok(session.get::<Measurement>(&cx, 1_i64).await).unwrap();
+        assert_eq!(sample.reading, f64::INFINITY);
+        ok(session.connection().execute(
+            &cx,
+            "UPDATE measurements SET note = 'independent edit' WHERE id = 1",
+            &[],
+        ).await);
+        sample.label = "reviewed".into();
+        session.mark_dirty(&sample);
+        assert_eq!(session.modified_attributes(&sample), ["label"]);
+        ok(session.commit(&cx).await);
+        let mut stored = ok(session.get::<Measurement>(&cx, 1_i64).await).unwrap();
+        assert_eq!(stored.label, "reviewed");
+        assert_eq!(stored.note, "independent edit");
+        assert_eq!(stored.reading, f64::INFINITY);
+
+        stored.reading = f64::NEG_INFINITY;
+        session.mark_dirty(&stored);
+        assert_eq!(session.modified_attributes(&stored), ["reading"]);
+        ok(session.flush(&cx).await);
+        let row = ok(session.connection().query_one(
+            &cx,
+            "SELECT reading FROM measurements WHERE id = 1",
+            &[],
+        ).await).unwrap();
+        assert_eq!(row.get_named::<f64>("reading").unwrap(), f64::NEG_INFINITY);
+        ok(session.rollback(&cx).await);
+        let restored = ok(session.get::<Measurement>(&cx, 1_i64).await).unwrap();
+        assert_eq!(restored.reading, f64::INFINITY);
+        assert_eq!(restored.label, "reviewed");
+        assert_eq!(restored.note, "independent edit");
+        assert!(session.modified_attributes(&restored).is_empty());
+    });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "parents")]
 struct Parent {
     #[sqlmodel(primary_key)]

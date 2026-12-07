@@ -227,7 +227,7 @@ enum ModelEvent {
 }
 
 type ModelEventDispatch =
-    fn(&(dyn Any + Send + Sync), Option<&[u8]>, ModelEvent) -> Result<PreparedModelEvent, Error>;
+    fn(&(dyn Any + Send + Sync), Option<&[Value]>, ModelEvent) -> Result<PreparedModelEvent, Error>;
 
 /// Type-specific adapters keep ModelEvents opt-in without requiring every
 /// Model to implement it or relying on specialization after type erasure.
@@ -242,7 +242,7 @@ impl ModelEventRegistry {
         &self,
         type_id: TypeId,
         object: &(dyn Any + Send + Sync),
-        original_state: Option<&[u8]>,
+        original_state: Option<&[Value]>,
         event: ModelEvent,
     ) -> Result<Option<PreparedModelEvent>, Error> {
         self.dispatch
@@ -289,9 +289,8 @@ impl PreparedModelEvent {
     }
 }
 
-/// Preserve actual bound values, including non-finite floating-point values
-/// that JSON snapshots cannot distinguish from one another.
-fn same_model_event_value(left: &Value, right: &Value) -> bool {
+/// Compare actual bound values, including NaN payloads and signed zero.
+fn same_bound_value(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Float(left), Value::Float(right)) => left.to_bits() == right.to_bits(),
         (Value::Double(left), Value::Double(right)) => left.to_bits() == right.to_bits(),
@@ -300,86 +299,38 @@ fn same_model_event_value(left: &Value, right: &Value) -> bool {
                 && left
                     .iter()
                     .zip(right)
-                    .all(|(left, right)| same_model_event_value(left, right))
+                    .all(|(left, right)| same_bound_value(left, right))
         }
         _ => left == right,
     }
 }
 
-/// Decode the payload of an older tagged SQL-value snapshot. JSON stores
-/// non-finite floats as null, so their original NaN/infinity identity is lost.
-/// Preserve that unknown payload as null, including inside SQL arrays.
-#[allow(clippy::result_large_err)]
-fn model_event_snapshot_json(raw: serde_json::Value) -> Result<serde_json::Value, Error> {
-    if let serde_json::Value::Object(tagged) = &raw
-        && tagged.len() == 1
-    {
-        if tagged
-            .get("Float")
-            .or_else(|| tagged.get("Double"))
-            .is_some_and(serde_json::Value::is_null)
-        {
-            return Ok(serde_json::Value::Null);
-        }
-        if let Some(serde_json::Value::Array(values)) = tagged.get("Array") {
-            return values
-                .iter()
-                .cloned()
-                .map(model_event_snapshot_json)
-                .collect::<Result<Vec<_>, _>>()
-                .map(serde_json::Value::Array);
-        }
-    }
-    serde_json::from_value::<Value>(raw)
-        .map(sqlmodel_core::value_to_json)
-        .map_err(|error| {
-            Error::Custom(format!(
-                "cannot decode model-event attribute value: {error}"
-            ))
-        })
-}
-
 #[allow(clippy::result_large_err)]
 fn model_event_attribute_changes<M: Model>(
     model: &M,
-    original_state: Option<&[u8]>,
+    original_state: Option<&[Value]>,
 ) -> Result<Vec<sqlmodel_core::AttributeChange>, Error> {
     let Some(original_state) = original_state else {
         // An unknown baseline cannot provide trustworthy old values.
         return Ok(Vec::new());
     };
-    let original: Vec<serde_json::Value> =
-        serde_json::from_slice(original_state).map_err(|error| {
-            Error::Custom(format!(
-                "cannot decode model-event attribute snapshot: {error}"
-            ))
-        })?;
     let parent = model.joined_parent_row().unwrap_or_default();
     let inheritance = M::inheritance();
     let parent_fields = inheritance
         .parent_fields_fn
         .map_or(&[][..], |fields| fields());
     let rows = [(M::fields(), model.to_row()), (parent_fields, parent)];
-    if original.len() != rows.iter().map(|(_, row)| row.len()).sum::<usize>() {
+    if original_state.len() != rows.iter().map(|(_, row)| row.len()).sum::<usize>() {
         return Err(Error::Custom(
             "model-event attribute snapshot does not match the complete mapped row".into(),
         ));
     }
-    let mut original = original.into_iter();
+    let mut original = original_state.iter();
     let mut changes = Vec::new();
     for (fields, row) in rows {
         for (column, value) in row {
             let previous = original.next().expect("snapshot length was checked");
-            let current = serde_json::to_value(&value).map_err(|error| {
-                Error::Custom(format!(
-                    "cannot encode model-event attribute value: {error}"
-                ))
-            })?;
-            // Compare the representation the snapshot actually retained before
-            // decoding it. Unchanged NaN/Inf tags must not reject other edits;
-            // an old null float tag cannot distinguish one non-finite value
-            // from another, and we do not invent a distinction it did not save.
-            if previous == current {
+            if same_bound_value(previous, &value) {
                 continue;
             }
             let field = fields
@@ -391,7 +342,7 @@ fn model_event_attribute_changes<M: Model>(
             if !field.computed {
                 changes.push(sqlmodel_core::AttributeChange {
                     field_name: field.name,
-                    old_value: model_event_snapshot_json(previous)?,
+                    old_value: sqlmodel_core::value_to_json(previous.clone()),
                     new_value: sqlmodel_core::value_to_json(value),
                 });
             }
@@ -403,7 +354,7 @@ fn model_event_attribute_changes<M: Model>(
 #[allow(clippy::result_large_err)]
 fn prepare_model_event<M>(
     object: &(dyn Any + Send + Sync),
-    original_state: Option<&[u8]>,
+    original_state: Option<&[Value]>,
     event: ModelEvent,
 ) -> Result<PreparedModelEvent, Error>
 where
@@ -452,7 +403,7 @@ where
         || !previous_pk
             .iter()
             .zip(&pk_values)
-            .all(|(old, new)| same_model_event_value(old, new))
+            .all(|(old, new)| same_bound_value(old, new))
     {
         return Err(Error::Custom(format!(
             "{event:?} model event cannot change a primary key"
@@ -475,7 +426,7 @@ where
             )));
         }
         for ((column, previous), (_, current)) in before.iter().zip(after) {
-            if same_model_event_value(previous, current) {
+            if same_bound_value(previous, current) {
                 continue;
             }
             let field = fields.iter().find(|field| field.column_name == *column);
@@ -851,11 +802,11 @@ struct TrackedObject {
     insert_tracking: Option<InsertTracking>,
     /// Extract the embedded parent of a joined-table model after type erasure.
     parent_row: fn(&TrackedObject) -> Option<ModelRow>,
-    /// Original serialized child values followed by any embedded parent values.
-    original_state: Option<Vec<u8>>,
-    /// Decode database values through the model before serializing a snapshot,
+    /// Original child values followed by any embedded parent values.
+    original_state: Option<RowSnapshot>,
+    /// Decode database values through the model before capturing a snapshot,
     /// preserving its integer widths, custom conversions and skipped fields.
-    snapshot_row: fn(&sqlmodel_core::Row) -> Result<Vec<u8>, Error>,
+    snapshot_row: fn(&sqlmodel_core::Row) -> Result<RowSnapshot, Error>,
     /// Read this concrete model by primary key, including any inherited
     /// projections or subtype predicate used by ordinary Session lookups.
     snapshot_query: fn(sqlmodel_core::Dialect, &[Value]) -> (String, Cow<'_, [Value]>),
@@ -1029,7 +980,7 @@ fn resolve_flush_foreign_table(
 struct PreDeleteSaves {
     inserts: Vec<ObjectKey>,
     updates: Vec<ObjectKey>,
-    snapshots: HashMap<ObjectKey, Vec<u8>>,
+    snapshots: HashMap<ObjectKey, RowSnapshot>,
 }
 
 /// Matches established in the referenced parent's SQL domain. A child's
@@ -1272,30 +1223,45 @@ fn key_needs_model_conversion(stored: &Value, raw: &Value) -> bool {
 
 // Child columns retain their original positions for dependency and cascade
 // planning. Rollback snapshots also carry the parent's values in field order.
-fn snapshot_values(
-    values: &[Value],
-    parent: Option<&[(&str, Value)]>,
-) -> serde_json::Result<Vec<u8>> {
-    if let Some(parent) = parent {
-        let all: Vec<_> = values
-            .iter()
-            .chain(parent.iter().map(|(_, value)| value))
-            .collect();
-        serde_json::to_vec(&all)
-    } else {
-        serde_json::to_vec(values)
+#[derive(Clone, Debug)]
+struct RowSnapshot(Vec<Value>);
+
+impl std::ops::Deref for RowSnapshot {
+    type Target = [Value];
+
+    fn deref(&self) -> &[Value] {
+        &self.0
     }
 }
 
+impl PartialEq for RowSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && self
+                .iter()
+                .zip(other.iter())
+                .all(|(left, right)| same_bound_value(left, right))
+    }
+}
+
+fn snapshot_values(values: &[Value], parent: Option<&[(&str, Value)]>) -> RowSnapshot {
+    RowSnapshot(
+        values
+            .iter()
+            .chain(parent.unwrap_or_default().iter().map(|(_, value)| value))
+            .cloned()
+            .collect(),
+    )
+}
+
 #[allow(clippy::result_large_err)]
-fn snapshot_model_row<M: Model>(row: &sqlmodel_core::Row) -> Result<Vec<u8>, Error> {
+fn snapshot_model_row<M: Model>(row: &sqlmodel_core::Row) -> Result<RowSnapshot, Error> {
     let model = M::from_row(row)?;
     let values: Vec<_> = model.to_row().into_iter().map(|(_, value)| value).collect();
-    snapshot_values(&values, model.joined_parent_row().as_deref()).map_err(|error| {
-        Error::Custom(format!(
-            "cannot snapshot a rollback-expired DELETE row: {error}"
-        ))
-    })
+    Ok(snapshot_values(
+        &values,
+        model.joined_parent_row().as_deref(),
+    ))
 }
 
 /// Use the same subtype filtering and row aliases as a typed SELECT. Plain
@@ -2440,14 +2406,13 @@ impl TrackedObject {
     fn flush_table_rows<'a>(
         &'a self,
         object: usize,
-        stored_values: Option<&[u8]>,
+        stored_values: Option<&[Value]>,
         rows: &mut Vec<FlushTableRow<'a>>,
     ) {
         // DELETE acts on stored FKs and alternate keys, even if a tracked
         // clone has since been edited. Joined snapshots store child values
         // first, followed by the embedded parent's to_row() order.
-        let mut snapshot: Option<Vec<Value>> =
-            stored_values.and_then(|bytes| serde_json::from_slice(bytes).ok());
+        let mut snapshot = stored_values.map(<[Value]>::to_vec);
         if self.inheritance.strategy.requires_join()
             && let Some(table) = self.inheritance.parent
             && let Some(fields) = self.inheritance.parent_fields_fn
@@ -2476,7 +2441,7 @@ impl TrackedObject {
         });
     }
 
-    fn serialized_values(&self) -> serde_json::Result<Vec<u8>> {
+    fn row_snapshot(&self) -> RowSnapshot {
         snapshot_values(&self.values, (self.parent_row)(self).as_deref())
     }
 
@@ -2498,7 +2463,9 @@ impl TrackedObject {
         let mut params = Vec::new();
         for (index, (column, value)) in row.enumerate() {
             if self.pk_columns.contains(&column)
-                || before.and_then(|values| values.get(index)) == Some(value)
+                || before
+                    .and_then(|values| values.get(index))
+                    .is_some_and(|old| same_bound_value(old, value))
                 || fields
                     .iter()
                     .any(|field| field.column_name == column && field.skip_update)
@@ -3218,7 +3185,7 @@ pub struct Session<C: Connection> {
     inserted_in_transaction: std::collections::HashSet<ObjectKey>,
     /// First database snapshot displaced by an UPDATE or reload in this
     /// transaction. Subsequent flushes compare against the latest write/read.
-    rollback_snapshots: HashMap<ObjectKey, Vec<u8>>,
+    rollback_snapshots: HashMap<ObjectKey, RowSnapshot>,
     /// A rollback can invalidate a row first observed after an untracked
     /// write, so even the first saved snapshot need not describe durable data.
     /// Keep this separately from ObjectState: add/merge/delete can replace the
@@ -3325,8 +3292,8 @@ impl<C: Connection> Session<C> {
     /// Their errors leave the transaction requiring rollback. External effects
     /// of a callback are not transactional, and after-write does not mean commit.
     ///
-    /// Attribute snapshots retain non-finite floats as JSON null. Their payloads
-    /// preserve that null and cannot distinguish historical NaN from infinity.
+    /// Attribute comparisons preserve floating-point bits, including non-finite
+    /// values. JSON event payloads represent non-finite values as null.
     ///
     /// These are instance events for tracked Session writes, single-object
     /// get/refresh/merge and relationship materialization. Batch loaders prepare
@@ -3429,9 +3396,7 @@ impl<C: Connection> Session<C> {
                     continue;
                 }
                 if event == ModelEvent::BeforeUpdate {
-                    let current = tracked.serialized_values().map_err(|error| {
-                        Error::Custom(format!("cannot snapshot a model-event candidate: {error}"))
-                    })?;
+                    let current = tracked.row_snapshot();
                     if tracked.original_state.as_ref() == Some(&current) {
                         continue;
                     }
@@ -3513,7 +3478,7 @@ impl<C: Connection> Session<C> {
                 self.pending_delete.retain(|pending| *pending != key);
             }
             if let Some(snapshot) = &tracked.original_state {
-                let changed = tracked.serialized_values().ok().as_ref() != Some(snapshot);
+                let changed = tracked.row_snapshot() != *snapshot;
                 if changed {
                     tracked.state = ObjectState::Persistent;
                     tracked.expired_attributes = None;
@@ -3981,8 +3946,8 @@ impl<C: Connection> Session<C> {
         let column_names: Vec<&'static str> = row_data.iter().map(|(name, _)| *name).collect();
         let values: Vec<Value> = row_data.into_iter().map(|(_, v)| v).collect();
 
-        // Serialize values for dirty checking
-        let serialized = snapshot_values(&values, obj.joined_parent_row().as_deref()).ok();
+        // Preserve the mapped row for dirty checking.
+        let snapshot = snapshot_values(&values, obj.joined_parent_row().as_deref());
 
         // Extract primary key info
         let pk_cols: Vec<&'static str> = M::PRIMARY_KEY.to_vec();
@@ -3990,7 +3955,7 @@ impl<C: Connection> Session<C> {
         let tracked = TrackedObject {
             object: Box::new(obj.clone()),
             insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
-            original_state: serialized,
+            original_state: Some(snapshot),
             parent_row: tracked_parent_row::<M>,
             snapshot_row: snapshot_model_row::<M>,
             snapshot_query: model_lookup_query::<M>,
@@ -4132,8 +4097,7 @@ impl<C: Connection> Session<C> {
                     return true;
                 }
 
-                // Compare serialized values
-                let current_state = tracked.serialized_values().unwrap_or_default();
+                let current_state = tracked.row_snapshot();
                 tracked.original_state.as_ref() != Some(&current_state)
             }
         }
@@ -4174,13 +4138,7 @@ impl<C: Connection> Session<C> {
         }
 
         // Need original state for comparison
-        let Some(original_bytes) = &tracked.original_state else {
-            return Vec::new();
-        };
-
-        // Deserialize original values
-        let Ok(original_values): Result<Vec<Value>, _> = serde_json::from_slice(original_bytes)
-        else {
+        let Some(original_values) = &tracked.original_state else {
             return Vec::new();
         };
 
@@ -4193,7 +4151,11 @@ impl<C: Connection> Session<C> {
             .chain(parent.iter().map(|(name, value)| (*name, value)));
         let mut modified = Vec::new();
         for (i, (column, current)) in columns.enumerate() {
-            if original_values.get(i) != Some(current) && !modified.contains(&column) {
+            if original_values
+                .get(i)
+                .is_none_or(|old| !same_bound_value(old, current))
+                && !modified.contains(&column)
+            {
                 modified.push(column);
             }
         }
@@ -5289,7 +5251,7 @@ impl<C: Connection> Session<C> {
         table: &str,
         columns: &[&str],
         parent_tuples: &[Vec<Value>],
-        snapshots: &HashMap<ObjectKey, Vec<u8>>,
+        snapshots: &HashMap<ObjectKey, RowSnapshot>,
     ) -> Outcome<(), Error> {
         let mut parents: HashMap<u64, Vec<&[Value]>> = HashMap::new();
         for tuple in parent_tuples {
@@ -5304,12 +5266,11 @@ impl<C: Connection> Session<C> {
                 }
                 // Compare the last acknowledged FK. Pre-delete reference saves
                 // have already advanced this snapshot for children that moved.
-                let snapshot = snapshots
+                let row = snapshots
                     .get(key)
-                    .map(Vec::as_slice)
+                    .map(std::ops::Deref::deref)
                     .or(child.original_state.as_deref())
-                    .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(bytes).ok());
-                let row = snapshot.as_deref().unwrap_or(&child.values);
+                    .unwrap_or(&child.values);
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 let mut components = Vec::with_capacity(columns.len());
                 for column in columns {
@@ -5680,7 +5641,7 @@ impl<C: Connection> Session<C> {
         &self,
         keys: &[ObjectKey],
         state: ObjectState,
-        locked_snapshots: &HashMap<ObjectKey, Vec<u8>>,
+        locked_snapshots: &HashMap<ObjectKey, RowSnapshot>,
     ) -> Result<Vec<ObjectKey>, Error> {
         use std::collections::HashSet;
 
@@ -5699,7 +5660,7 @@ impl<C: Connection> Session<C> {
             let stored_values = if children_first {
                 locked_snapshots
                     .get(key)
-                    .map(Vec::as_slice)
+                    .map(std::ops::Deref::deref)
                     .or(tracked.original_state.as_deref())
             } else {
                 None
@@ -6045,7 +6006,7 @@ impl<C: Connection> Session<C> {
     async fn saves_before_deletes(
         &mut self,
         cx: &Cx,
-        locked_snapshots: &HashMap<ObjectKey, Vec<u8>>,
+        locked_snapshots: &HashMap<ObjectKey, RowSnapshot>,
         cascade_targets: &HashMap<FlushReference, CollectionBatchKeys>,
     ) -> Outcome<PreDeleteSaves, Error> {
         use std::collections::HashSet;
@@ -6069,7 +6030,7 @@ impl<C: Connection> Session<C> {
         for (index, (key, tracked)) in objects.iter().enumerate() {
             let snapshot = locked_snapshots
                 .get(key)
-                .map(Vec::as_slice)
+                .map(std::ops::Deref::deref)
                 .or(tracked.original_state.as_deref());
             tracked.flush_table_rows(index, snapshot, &mut before);
             tracked.flush_table_rows(index, tracked.original_state.as_deref(), &mut original);
@@ -6461,14 +6422,7 @@ impl<C: Connection> Session<C> {
                         .zip(row.values.iter().cloned())
                         .collect::<Vec<_>>()
                 });
-            let snapshot = match snapshot_values(&row.values, parent.as_deref()) {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    return Outcome::Err(Error::Custom(format!(
-                        "cannot snapshot a reference save: {error}",
-                    )));
-                }
-            };
+            let snapshot = snapshot_values(&row.values, parent.as_deref());
             snapshots.insert(key, snapshot);
         }
         Outcome::Ok(PreDeleteSaves {
@@ -6638,7 +6592,7 @@ impl<C: Connection> Session<C> {
                     return Outcome::Err(error);
                 }
                 tracked.state = ObjectState::Persistent;
-                tracked.original_state = tracked.serialized_values().ok();
+                tracked.original_state = Some(tracked.row_snapshot());
             }
             if persisted_key != *key {
                 if self.identity_map.contains_key(&persisted_key) {
@@ -6691,8 +6645,8 @@ impl<C: Connection> Session<C> {
                     tracked.expired_attributes = None;
                 }
 
-                // Check if actually dirty by comparing serialized state
-                let current_state = tracked.serialized_values().unwrap_or_default();
+                // Compare the current bound values with the last acknowledged row.
+                let current_state = tracked.row_snapshot();
                 let is_dirty = tracked.original_state.as_ref() != Some(&current_state);
 
                 if !is_dirty {
@@ -6707,11 +6661,8 @@ impl<C: Connection> Session<C> {
                 // snapshot. Setting every column resent every value and turned
                 // concurrent updates of different columns into lost updates
                 // (found 2026-09; SQLAlchemy only SETs changed attributes).
-                // Without a readable snapshot every non-key column is set.
-                let snapshot: Option<Vec<Value>> = tracked
-                    .original_state
-                    .as_deref()
-                    .and_then(|bytes| serde_json::from_slice(bytes).ok());
+                // Without a baseline every writable non-key column is set.
+                let snapshot = tracked.original_state.as_deref();
                 let parent = match tracked.validated_parent() {
                     Ok(parent) => parent,
                     Err(error) => return Outcome::Err(error),
@@ -6722,9 +6673,7 @@ impl<C: Connection> Session<C> {
                         table,
                         fields,
                         row.iter().map(|(column, value)| (*column, value)),
-                        snapshot
-                            .as_deref()
-                            .and_then(|values| values.get(tracked.values.len()..)),
+                        snapshot.and_then(|values| values.get(tracked.values.len()..)),
                     )
                 });
                 let child_update = tracked.update_statement(
@@ -6732,7 +6681,7 @@ impl<C: Connection> Session<C> {
                     tracked.table_name,
                     tracked.fields,
                     tracked.column_names.iter().copied().zip(&tracked.values),
-                    snapshot.as_deref(),
+                    snapshot,
                 );
                 if parent_update.is_none() && child_update.is_none() {
                     continue;
@@ -8467,13 +8416,13 @@ impl<C: Connection> Session<C> {
             let column_names: Vec<&'static str> = row_data.iter().map(|(name, _)| *name).collect();
             let values: Vec<Value> = row_data.into_iter().map(|(_, v)| v).collect();
 
-            // Serialize values for dirty checking (must match format used in flush)
-            let serialized = snapshot_values(&values, obj.joined_parent_row().as_deref()).ok();
+            // Preserve the loaded values for changed-column updates.
+            let snapshot = snapshot_values(&values, obj.joined_parent_row().as_deref());
 
             let tracked = TrackedObject {
                 object: Box::new(obj.clone()),
                 insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
-                original_state: serialized,
+                original_state: Some(snapshot),
                 parent_row: tracked_parent_row::<T>,
                 snapshot_row: snapshot_model_row::<T>,
                 snapshot_query: model_lookup_query::<T>,
@@ -9041,7 +8990,10 @@ impl<C: Connection> Session<C> {
                 .identity_map
                 .get(&key)
                 .and_then(|item| item.insert_tracking),
-            original_state: snapshot_values(&values, child.joined_parent_row().as_deref()).ok(),
+            original_state: Some(snapshot_values(
+                &values,
+                child.joined_parent_row().as_deref(),
+            )),
             parent_row: tracked_parent_row::<Child>,
             snapshot_row: snapshot_model_row::<Child>,
             snapshot_query: model_lookup_query::<Child>,
@@ -11122,7 +11074,7 @@ mod tests {
         let mut model = EventProbe::new(1, 0);
         let key = session.add(&model);
         let tracked = session.identity_map.get_mut(&key).unwrap();
-        tracked.original_state = Some(tracked.serialized_values().unwrap());
+        tracked.original_state = Some(tracked.row_snapshot());
         tracked.state = ObjectState::Persistent;
         session.pending_new.clear();
         model.label = "edited child".into();
@@ -11149,7 +11101,7 @@ mod tests {
             assert_eq!(change.new_value, serde_json::json!(new));
         }
 
-        // An absent baseline never fabricates old values; an unreadable one
+        // An absent baseline never fabricates old values; an incomplete one
         // rejects preparation without changing even transient callback state.
         let missing = prepare_model_event::<EventProbe>(&model, None, ModelEvent::BeforeUpdate)
             .unwrap()
@@ -11159,7 +11111,7 @@ mod tests {
         assert_eq!(missing.calls, ["before_update"]);
         assert!(missing.observed.is_empty());
         assert!(
-            prepare_model_event::<EventProbe>(&model, Some(b"invalid"), ModelEvent::BeforeUpdate)
+            prepare_model_event::<EventProbe>(&model, Some(&[]), ModelEvent::BeforeUpdate)
                 .is_err()
         );
         assert!(model.calls.is_empty());
@@ -11214,15 +11166,14 @@ mod tests {
     }
 
     #[test]
-    fn model_event_snapshots_preserve_nonfinite_unknowns_without_rejecting_edits() {
+    fn model_events_compare_nonfinite_values_before_building_json_payloads() {
         let model = EventProbe::new(1, 0);
         let values: Vec<Value> = model
             .to_row()
             .into_iter()
-            .chain(model.joined_parent_row().unwrap())
             .map(|(_, value)| value)
             .collect();
-        let snapshot = serde_json::to_vec(&values).unwrap();
+        let snapshot = snapshot_values(&values, model.joined_parent_row().as_deref());
         assert!(
             model_event_attribute_changes(&model, Some(&snapshot))
                 .unwrap()
@@ -11236,18 +11187,29 @@ mod tests {
         assert_eq!(changes[0].old_value, serde_json::Value::Null);
         assert_eq!(changes[0].new_value, serde_json::json!(12.5));
 
-        // Arrays use the same lossy representation recursively. A malformed
-        // numeric tag remains an error instead of becoming an invented null.
-        let raw = serde_json::to_value(Value::Array(vec![
-            Value::Float(f32::INFINITY),
-            Value::Array(vec![Value::Double(f64::NAN), Value::Int(4)]),
-        ]))
-        .unwrap();
-        assert_eq!(
-            model_event_snapshot_json(raw).unwrap(),
-            serde_json::json!([null, [null, 4]])
-        );
-        assert!(model_event_snapshot_json(serde_json::json!({"Double": "invalid"})).is_err());
+        changed.measurement = f64::INFINITY;
+        let changes = model_event_attribute_changes(&changed, Some(&snapshot)).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field_name, "measurement");
+        assert_eq!(changes[0].old_value, serde_json::Value::Null);
+        assert_eq!(changes[0].new_value, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn nested_snapshot_arrays_preserve_nan_payloads_and_signed_zero() {
+        let nested = |bits, zero| {
+            snapshot_values(
+                &[Value::Array(vec![
+                    Value::Float(f32::from_bits(bits)),
+                    Value::Array(vec![Value::Double(zero)]),
+                ])],
+                None,
+            )
+        };
+        let original = nested(0x7fc0_0001, 0.0);
+        assert_eq!(original, nested(0x7fc0_0001, 0.0));
+        assert_ne!(original, nested(0x7fc0_0002, 0.0));
+        assert_ne!(original, nested(0x7fc0_0001, -0.0));
     }
 
     #[test]
@@ -11332,7 +11294,7 @@ mod tests {
         let unqueued = session.add(&EventProbe::new(3, 0));
         for key in [first, second, unqueued] {
             let tracked = session.identity_map.get_mut(&key).unwrap();
-            tracked.original_state = Some(tracked.serialized_values().unwrap());
+            tracked.original_state = Some(tracked.row_snapshot());
             tracked.state = ObjectState::Persistent;
         }
         session.pending_new.clear();
