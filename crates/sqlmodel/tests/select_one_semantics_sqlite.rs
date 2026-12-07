@@ -110,6 +110,102 @@ fn typed_reads_share_the_callers_transaction_and_savepoints() {
 }
 
 #[test]
+fn typed_compounds_keep_scope_bindings_multiplicity_and_transaction_visibility() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "aliases")]
+    struct Alias {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        label: String,
+    }
+
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE TABLE aliases(id INTEGER PRIMARY KEY, label TEXT)",
+            "INSERT INTO users VALUES(1,'Ada'), (2,'Bea'), (3,'Cy')",
+            "INSERT INTO aliases VALUES(1,'Ada'), (2,'Ada'), (3,'Di')",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await).unwrap();
+        }
+        let dialect = conn.dialect();
+        let tx = unwrap_outcome(conn.begin(&cx).await).unwrap();
+        let reader = TransactionReader::new(&tx, dialect);
+        unwrap_outcome(
+            tx.execute(&cx, "INSERT INTO users VALUES(4,'Di')", &[])
+                .await,
+        )
+        .unwrap();
+
+        let users = |min: i64| select!(User).filter(Expr::col("id").ge(min));
+        let models = users(3).union(users(4)).order_by(Expr::col("id").desc());
+        let actual = unwrap_outcome(models.all(&cx, &reader).await).unwrap();
+        assert_eq!(actual.iter().map(|u| u.id).collect::<Vec<_>>(), [4, 3]);
+
+        let names = || users(1).project("name", Expr::col("name"));
+        let aliases = |min: i64| {
+            select!(Alias)
+                .filter(Expr::col("id").ge(min))
+                .project("alias", Expr::col("label"))
+        };
+        let overlap = names()
+            .intersect(aliases(1))
+            .order_by(Expr::col("name").asc());
+        let rows = unwrap_outcome(overlap.all(&cx, &reader).await).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.get_named::<String>("name").unwrap())
+                .collect::<Vec<_>>(),
+            ["Ada", "Di"]
+        );
+
+        // Apply the page inside the right operand. Its union removes duplicate
+        // aliases before LIMIT. The outer UNION ALL keeps the duplicate Ada.
+        let right = aliases(2)
+            .union(aliases(3))
+            .order_by(Expr::col("alias").asc())
+            .limit(1);
+        let page = names()
+            .union_all(right)
+            .order_by(Expr::col("name").asc())
+            .limit(2);
+        let values = unwrap_outcome(page.values::<String>(&cx, &reader).await).unwrap();
+        assert_eq!(values, ["Ada", "Ada"]);
+
+        let partial = users(1).columns(&["name", "id"]).union(users(2));
+        assert!(matches!(partial.all(&cx, &reader).await, Outcome::Err(_)));
+        let invalid = names().union(aliases(1).project("id", Expr::col("id")));
+        assert!(matches!(invalid.all(&cx, &reader).await, Outcome::Err(_)));
+        assert!(matches!(
+            names().except_all(aliases(1)).all(&cx, &reader).await,
+            Outcome::Err(_)
+        ));
+        for dialect in [
+            sqlmodel::Dialect::Postgres,
+            sqlmodel::Dialect::Mysql,
+            sqlmodel::Dialect::Sqlite,
+        ] {
+            let (sql, params) = page.build_with_dialect(dialect).unwrap();
+            assert_eq!(
+                params,
+                [Value::BigInt(1), Value::BigInt(2), Value::BigInt(3)]
+            );
+            assert!(sql.contains(&dialect.quote_identifier("aliases")), "{sql}");
+            if dialect != sqlmodel::Dialect::Mysql {
+                assert!(sql.contains(&dialect.placeholder(3)), "{sql}");
+            }
+        }
+
+        unwrap_outcome(tx.rollback(&cx).await).unwrap();
+        let actual = unwrap_outcome(models.all(&cx, &conn).await).unwrap();
+        assert_eq!(actual.iter().map(|u| u.id).collect::<Vec<_>>(), [3]);
+    });
+}
+
+#[test]
 fn attached_schema_joins_return_only_the_selected_models_columns() {
     #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
     #[sqlmodel(table = "archive.accounts")]

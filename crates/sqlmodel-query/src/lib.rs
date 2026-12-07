@@ -45,7 +45,8 @@ pub use select::{
     Select, SelectExecutor, TransactionReader,
 };
 pub use set_ops::{
-    SetOpType, SetOperation, except, except_all, intersect, intersect_all, union, union_all,
+    CompoundSelect, SetOpType, SetOperation, SetQuery, except, except_all, intersect,
+    intersect_all, union, union_all,
 };
 pub use subquery::SelectQuery;
 

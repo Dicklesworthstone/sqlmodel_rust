@@ -55,21 +55,26 @@ pub(crate) fn default_projection(
         && table.contains('.')
         && let Some(fields) = fields
     {
-        let columns: Vec<_> = fields
-            .iter()
-            .filter(|field| !field.computed)
-            .map(|field| {
-                let column = dialect.quote_identifier(field.column_name);
-                format!("{source}.{column} AS {column}")
-            })
-            .collect();
-        // A model can consist entirely of serialization-only fields.
-        if columns.is_empty() {
-            return "1".to_owned();
-        }
-        return columns.join(", ");
+        return mapped_projection(dialect, &source, fields);
     }
     format!("{source}.*")
+}
+
+/// Enumerate the mapped columns in model order with stable result labels.
+pub(crate) fn mapped_projection(dialect: Dialect, source: &str, fields: &[FieldInfo]) -> String {
+    let columns: Vec<_> = fields
+        .iter()
+        .filter(|field| !field.computed)
+        .map(|field| {
+            let column = dialect.quote_identifier(field.column_name);
+            format!("{source}.{column} AS {column}")
+        })
+        .collect();
+    // A model can consist entirely of serialization-only fields.
+    if columns.is_empty() {
+        return "1".to_owned();
+    }
+    columns.join(", ")
 }
 
 impl SelectQuery {

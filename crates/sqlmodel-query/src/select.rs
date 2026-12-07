@@ -8,7 +8,7 @@ use crate::eager::{
 };
 use crate::expr::{Dialect, Expr};
 use crate::join::Join;
-use crate::subquery::{SelectQuery, default_projection};
+use crate::subquery::{SelectQuery, default_projection, mapped_projection};
 use asupersync::{Cx, Outcome};
 use sqlmodel_core::{
     Connection, EagerRelation, Model, RelationshipInfo, Row, Value, hydrate_eager_rows,
@@ -1465,6 +1465,10 @@ impl<M: Model> Select<M> {
 
     /// Build the SQL query and parameters with a specific dialect.
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
+        self.build_model_select(dialect, false)
+    }
+
+    fn build_model_select(&self, dialect: Dialect, enumerate_model: bool) -> (String, Vec<Value>) {
         let mut sql = String::new();
         let mut params = Vec::new();
         let (joins, where_clause) = self.model_joins_and_filter();
@@ -1483,6 +1487,12 @@ impl<M: Model> Select<M> {
             sql.push_str(&render_aliased_projection(
                 dialect,
                 &self.aliased_projection,
+            ));
+        } else if enumerate_model {
+            sql.push_str(&mapped_projection(
+                dialect,
+                &dialect.quote_table(M::TABLE_NAME),
+                M::fields(),
             ));
         } else if self.columns.is_empty() {
             sql.push_str(&default_projection(
@@ -2051,16 +2061,58 @@ impl<M: Model> ProjectedSelect<M> {
                 "values() requires exactly one projected expression".to_string(),
             ));
         }
-        self.all(cx, conn).await.and_then(|rows| {
-            match rows
-                .iter()
-                .map(|row| row.get_as(0))
-                .collect::<sqlmodel_core::Result<_>>()
-            {
-                Ok(values) => Outcome::Ok(values),
-                Err(error) => Outcome::Err(error),
-            }
-        })
+        self.all(cx, conn).await.and_then(decode_projected_values)
+    }
+}
+
+pub(crate) fn decode_projected_values<T: sqlmodel_core::row::FromValue>(
+    rows: Vec<Row>,
+) -> Outcome<Vec<T>, sqlmodel_core::Error> {
+    match rows
+        .iter()
+        .map(|row| row.get_as(0))
+        .collect::<sqlmodel_core::Result<_>>()
+    {
+        Ok(values) => Outcome::Ok(values),
+        Err(error) => Outcome::Err(error),
+    }
+}
+
+impl<M: Model + 'static> crate::SetQuery for Select<M> {
+    type Output = M;
+
+    fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        if self.has_eager_includes() {
+            return Err(sqlmodel_core::Error::Custom(
+                "compound model queries cannot hydrate eager relationships; project the required columns to combine relationship rows".to_string(),
+            ));
+        }
+        if !self.columns.is_empty() {
+            return Err(sqlmodel_core::Error::Custom(
+                "compound model queries require the full mapped model; use project() for a custom result shape".to_string(),
+            ));
+        }
+        Ok(self.build_model_select(dialect, true))
+    }
+
+    fn decode_operand_row(&self, row: Row) -> sqlmodel_core::Result<M> {
+        M::from_row(&row)
+    }
+}
+
+impl<M: Model + 'static> crate::SetQuery for ProjectedSelect<M> {
+    type Output = Row;
+
+    fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.build_with_dialect(dialect)
+    }
+
+    fn decode_operand_row(&self, row: Row) -> sqlmodel_core::Result<Row> {
+        Ok(row)
+    }
+
+    fn projection_width(&self) -> Option<usize> {
+        Some(self.items.len())
     }
 }
 

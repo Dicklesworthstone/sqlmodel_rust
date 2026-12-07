@@ -6,7 +6,7 @@
 //! # Example
 //!
 //! ```ignore
-//! use sqlmodel_query::{select, union, union_all, SetOperation};
+//! use sqlmodel::prelude::*;
 //!
 //! // UNION - removes duplicates
 //! let admins = select!(User).filter(Expr::col("role").eq("admin"));
@@ -14,7 +14,7 @@
 //! let query = admins.union(managers);
 //!
 //! // UNION ALL - keeps duplicates
-//! let query = union_all([query1, query2, query3]);
+//! let query = query1.union_all(query2).union_all(query3);
 //!
 //! // With ORDER BY on final result
 //! let query = select!(User)
@@ -25,7 +25,10 @@
 
 use crate::clause::{Limit, Offset, OrderBy, append_pagination};
 use crate::expr::{Dialect, adjust_placeholder_indices};
-use sqlmodel_core::Value;
+use crate::select::SelectExecutor;
+use asupersync::{Cx, Outcome};
+use sqlmodel_core::{Row, Value};
+use std::sync::Arc;
 
 /// Type of set operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +266,258 @@ impl SetOperation {
         );
 
         (sql, params)
+    }
+}
+
+/// A SELECT that can participate in a typed SQL set operation.
+///
+/// Full model queries combine with queries for the same model. Named projections can
+/// combine across models and return rows labeled by the first projection. Model
+/// operands with eager includes require an explicit projection of the relationship
+/// columns. All operands render for the executor's dialect at execution time.
+/// SQLite returns an error for INTERSECT ALL and EXCEPT ALL.
+///
+/// ```ignore
+/// use sqlmodel::prelude::*;
+/// let users = select!(User).filter(Expr::col("role").eq("admin"))
+///     .union(select!(User).filter(Expr::col("on_call").eq(true)))
+///     .order_by(Expr::col("id").asc())
+///     .all(cx, &reader).await?;
+/// ```
+pub trait SetQuery: Send + Sync + 'static {
+    /// Value returned for each result row.
+    type Output: 'static;
+
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)>;
+
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    fn decode_operand_row(&self, row: Row) -> sqlmodel_core::Result<Self::Output>;
+
+    #[doc(hidden)]
+    fn projection_width(&self) -> Option<usize> {
+        None
+    }
+
+    /// Start a compound SELECT with this operand.
+    fn into_compound(self) -> CompoundSelect<Self::Output>
+    where
+        Self: Sized,
+    {
+        CompoundSelect {
+            first: Arc::new(self),
+            rest: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        }
+    }
+
+    /// Apply a SQL set operator to this result and another query.
+    fn combine(
+        self,
+        op: SetOpType,
+        other: impl SetQuery<Output = Self::Output>,
+    ) -> CompoundSelect<Self::Output>
+    where
+        Self: Sized,
+    {
+        let mut query = self.into_compound();
+        query.rest.push((op, Arc::new(other)));
+        query
+    }
+
+    /// Combine the distinct rows of both queries.
+    fn union(self, other: impl SetQuery<Output = Self::Output>) -> CompoundSelect<Self::Output>
+    where
+        Self: Sized,
+    {
+        self.combine(SetOpType::Union, other)
+    }
+
+    /// Keep every row from both queries.
+    fn union_all(self, other: impl SetQuery<Output = Self::Output>) -> CompoundSelect<Self::Output>
+    where
+        Self: Sized,
+    {
+        self.combine(SetOpType::UnionAll, other)
+    }
+
+    /// Return the distinct rows shared by both queries.
+    fn intersect(self, other: impl SetQuery<Output = Self::Output>) -> CompoundSelect<Self::Output>
+    where
+        Self: Sized,
+    {
+        self.combine(SetOpType::Intersect, other)
+    }
+
+    /// Keep shared rows with their minimum multiplicity.
+    fn intersect_all(
+        self,
+        other: impl SetQuery<Output = Self::Output>,
+    ) -> CompoundSelect<Self::Output>
+    where
+        Self: Sized,
+    {
+        self.combine(SetOpType::IntersectAll, other)
+    }
+
+    /// Return distinct rows absent from the other query.
+    fn except(self, other: impl SetQuery<Output = Self::Output>) -> CompoundSelect<Self::Output>
+    where
+        Self: Sized,
+    {
+        self.combine(SetOpType::Except, other)
+    }
+
+    /// Subtract row multiplicities.
+    fn except_all(self, other: impl SetQuery<Output = Self::Output>) -> CompoundSelect<Self::Output>
+    where
+        Self: Sized,
+    {
+        self.combine(SetOpType::ExceptAll, other)
+    }
+}
+
+/// A dialect-independent compound SELECT. Operators accumulate from the left.
+/// A compound query passed as a right operand keeps its grouping and pagination.
+pub struct CompoundSelect<T: 'static> {
+    first: Arc<dyn SetQuery<Output = T>>,
+    rest: Vec<(SetOpType, Arc<dyn SetQuery<Output = T>>)>,
+    order_by: Vec<OrderBy>,
+    limit: Option<u64>,
+    offset: Option<u64>,
+}
+
+impl<T: 'static> Clone for CompoundSelect<T> {
+    fn clone(&self) -> Self {
+        Self {
+            first: self.first.clone(),
+            rest: self.rest.clone(),
+            order_by: self.order_by.clone(),
+            limit: self.limit,
+            offset: self.offset,
+        }
+    }
+}
+
+impl<T: 'static> CompoundSelect<T> {
+    /// Order the completed result using its output columns.
+    pub fn order_by(mut self, order: OrderBy) -> Self {
+        self.order_by.push(order);
+        self
+    }
+
+    /// Limit the completed result.
+    pub fn limit(mut self, limit: u64) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Skip rows in the completed result.
+    pub fn offset(mut self, offset: u64) -> Self {
+        self.offset = Some(offset);
+        self
+    }
+
+    /// Render each operand in the supplied dialect and combine their bindings.
+    #[allow(clippy::result_large_err)]
+    pub fn build_with_dialect(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        let (sql, params) = self.first.render_operand(dialect)?;
+        let mut compound = SetOperation::new(sql, params);
+        let width = self.first.projection_width();
+        for (op, rhs) in &self.rest {
+            if dialect == Dialect::Sqlite
+                && matches!(op, SetOpType::IntersectAll | SetOpType::ExceptAll)
+            {
+                return Err(sqlmodel_core::Error::Custom(format!(
+                    "SQLite does not support {}",
+                    op.as_sql()
+                )));
+            }
+            if let (Some(left), Some(right)) = (width, rhs.projection_width())
+                && left != right
+            {
+                return Err(sqlmodel_core::Error::Custom(format!(
+                    "{} requires matching projection widths, got {left} and {right}",
+                    op.as_sql()
+                )));
+            }
+            let (sql, params) = rhs.render_operand(dialect)?;
+            compound = compound.add_op(*op, sql, params);
+        }
+        compound.order_by.clone_from(&self.order_by);
+        compound.limit = self.limit;
+        compound.offset = self.offset;
+        Ok(compound.build_with_dialect(dialect))
+    }
+
+    /// Execute on a connection or transaction reader and decode the result.
+    pub async fn all(
+        &self,
+        cx: &Cx,
+        reader: &impl SelectExecutor,
+    ) -> Outcome<Vec<T>, sqlmodel_core::Error> {
+        let (sql, params) = match self.build_with_dialect(reader.select_dialect()) {
+            Ok(query) => query,
+            Err(error) => return Outcome::Err(error),
+        };
+        reader
+            .select_rows(cx, &sql, &params)
+            .await
+            .and_then(|rows| {
+                match rows
+                    .into_iter()
+                    .map(|row| self.first.decode_operand_row(row))
+                    .collect::<sqlmodel_core::Result<_>>()
+                {
+                    Ok(values) => Outcome::Ok(values),
+                    Err(error) => Outcome::Err(error),
+                }
+            })
+    }
+}
+
+impl CompoundSelect<Row> {
+    /// Decode a single projected column from every result row.
+    pub async fn values<T: sqlmodel_core::row::FromValue>(
+        &self,
+        cx: &Cx,
+        reader: &impl SelectExecutor,
+    ) -> Outcome<Vec<T>, sqlmodel_core::Error> {
+        if self.projection_width() != Some(1) {
+            return Outcome::Err(sqlmodel_core::Error::Custom(
+                "values() requires exactly one projected expression".to_string(),
+            ));
+        }
+        self.all(cx, reader)
+            .await
+            .and_then(crate::select::decode_projected_values)
+    }
+}
+
+impl<T: 'static> SetQuery for CompoundSelect<T> {
+    type Output = T;
+
+    fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.build_with_dialect(dialect)
+    }
+
+    fn decode_operand_row(&self, row: Row) -> sqlmodel_core::Result<T> {
+        self.first.decode_operand_row(row)
+    }
+
+    fn projection_width(&self) -> Option<usize> {
+        self.first.projection_width()
+    }
+
+    fn into_compound(self) -> Self {
+        self
     }
 }
 
