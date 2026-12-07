@@ -3698,6 +3698,99 @@ mod tests {
     }
 
     #[test]
+    fn available_read_uses_any_returned_replica_and_releases_other_waiters() {
+        let pool = || Pool::new(PoolConfig::new(1));
+        let cluster = ReplicaPool::new(pool(), vec![pool(), pool()]);
+        let cx = Cx::for_testing();
+        let factory = |target| {
+            let ReplicaTarget::Replica(index) = target else {
+                panic!("read reached primary")
+            };
+            std::future::ready(Outcome::Ok(MockConnection::new(u32::try_from(index + 1).unwrap())))
+        };
+        let first = match poll_routing_ready(cluster.acquire_read(&cx, factory)) {
+            Outcome::Ok(lease) => lease,
+            other => panic!("first replica checkout: {other:?}"),
+        };
+        let second = match poll_routing_ready(cluster.acquire_read(&cx, factory)) {
+            Outcome::Ok(lease) => lease,
+            other => panic!("second replica checkout: {other:?}"),
+        };
+        let mut read = Box::pin(cluster.acquire_read_available(&cx, factory));
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut task).is_pending());
+        for replica in cluster.replicas() {
+            assert_eq!(replica.stats().pending_requests, 1);
+        }
+        drop(second);
+        match read.as_mut().poll(&mut task) {
+            Poll::Ready(Outcome::Ok(lease)) => assert_eq!(lease.id, 2),
+            other => panic!("returned replica should satisfy the waiting read: {other:?}"),
+        }
+        assert_eq!(cluster.replicas()[0].stats().pending_requests, 0);
+        drop(first);
+    }
+
+    #[test]
+    fn available_read_drops_losing_connects_on_success_and_abandonment() {
+        let pool = || Pool::new(PoolConfig::new(1));
+        let cluster = ReplicaPool::new(pool(), vec![pool(), pool()]);
+        let cx = Cx::for_testing();
+        let factory = |target| async move {
+            if target == ReplicaTarget::Replica(0) {
+                std::future::pending::<()>().await;
+            }
+            assert_eq!(target, ReplicaTarget::Replica(1));
+            Outcome::Ok(MockConnection::new(2))
+        };
+        match poll_routing_ready(cluster.acquire_read_available(&cx, factory)) {
+            Outcome::Ok(lease) => assert_eq!(lease.id, 2),
+            other => panic!("healthy replica checkout: {other:?}"),
+        }
+        assert_eq!(cluster.replicas()[0].total_count(), 0);
+        cluster.replicas()[1].clear_idle();
+        let mut abandoned = Box::pin(cluster.acquire_read_available(&cx, |_| {
+            std::future::pending::<Outcome<MockConnection, Error>>()
+        }));
+        assert!(
+            abandoned
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(cluster.replicas().iter().all(|p| p.active_count() == 1));
+        drop(abandoned);
+        assert!(cluster.replicas().iter().all(|p| p.total_count() == 0));
+    }
+
+    #[test]
+    fn available_read_reports_replica_failures_without_using_primary() {
+        let pool = || Pool::new(PoolConfig::new(1));
+        let cluster = ReplicaPool::new(pool(), vec![pool(), pool()]);
+        let cx = Cx::for_testing();
+        let failure = |target| {
+            let ReplicaTarget::Replica(index) = target else {
+                panic!("read reached primary")
+            };
+            std::future::ready(Outcome::<MockConnection, _>::Err(Error::Custom(
+                index.to_string(),
+            )))
+        };
+        match poll_routing_ready(cluster.acquire_read_available(&cx, failure)) {
+            Outcome::Err(Error::Custom(message)) => assert_eq!(message, "0"),
+            other => panic!("expected preferred replica's error: {other:?}"),
+        }
+        cluster.replicas()[1].close();
+        match poll_routing_ready(cluster.acquire_read_available(&cx, |target| {
+            assert_eq!(target, ReplicaTarget::Replica(0));
+            std::future::ready(Outcome::Ok(MockConnection::new(1)))
+        })) {
+            Outcome::Ok(lease) => assert_eq!(lease.id, 1),
+            other => panic!("closed replica blocked healthy replica: {other:?}"),
+        }
+    }
+
+    #[test]
     fn routed_shards_do_not_open_connections_for_a_cancelled_request() {
         let shards = routing_shards();
         let cx = Cx::for_testing();

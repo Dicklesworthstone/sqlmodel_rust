@@ -115,6 +115,67 @@ impl<C: Connection> ReplicaPool<C> {
             .await
     }
 
+    /// Acquire the first available read lease, starting at the replica chosen
+    /// by the configured strategy. Use this when reads may use any replica and
+    /// must keep moving while a replica is saturated, slow to open, or down.
+    ///
+    /// A ready checkout wins before later factories are polled. Pending
+    /// checkouts may overlap (including connection opens and health checks).
+    /// Returning a lease or dropping this future cancels the other attempts and
+    /// releases their reservations. Each pool enforces its checkout timeout and
+    /// the caller's budget. If every replica fails, return the first observed
+    /// error. Cancellation and panic propagate immediately. Only an empty
+    /// replica list routes to the primary.
+    pub async fn acquire_read_available<F, Fut>(
+        &self,
+        cx: &Cx,
+        factory: F,
+    ) -> Outcome<PooledConnection<C>, Error>
+    where
+        F: Fn(ReplicaTarget) -> Fut,
+        Fut: Future<Output = Outcome<C, Error>>,
+    {
+        if self.replicas.len() <= 1 {
+            return self.acquire_read(cx, factory).await;
+        }
+
+        let first = self.select_replica();
+        let factory = &factory;
+        let mut attempts: Vec<_> = (first..self.replicas.len())
+            .chain(0..first)
+            .map(|index| {
+                Some(Box::pin(self.replicas[index].acquire(cx, move || {
+                    factory(ReplicaTarget::Replica(index))
+                })))
+            })
+            .collect();
+        let mut first_error = None;
+        std::future::poll_fn(|task| {
+            let mut waiting = false;
+            for attempt in &mut attempts {
+                let Some(future) = attempt.as_mut() else {
+                    continue;
+                };
+                match future.as_mut().poll(task) {
+                    std::task::Poll::Pending => waiting = true,
+                    std::task::Poll::Ready(Outcome::Err(error)) => {
+                        first_error.get_or_insert(error);
+                        *attempt = None;
+                    }
+                    std::task::Poll::Ready(outcome) => return std::task::Poll::Ready(outcome),
+                }
+            }
+            if waiting {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(Outcome::Err(
+                    first_error.take().expect("every read replica failed"),
+                ))
+            }
+        })
+        .await
+    }
+
     /// Acquire a connection for write operations (always uses primary).
     pub async fn acquire_write<F, Fut>(
         &self,
