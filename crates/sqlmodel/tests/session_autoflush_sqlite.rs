@@ -476,6 +476,73 @@ fn primary_key_batch_misses_retire_only_missing_clean_relationship_targets() {
 }
 
 #[test]
+fn failed_flush_prefix_cannot_be_reloaded_or_cached_by_a_relationship() {
+    fn blocked<T>(result: Outcome<T, Error>) {
+        assert!(matches!(
+            result,
+            Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired
+        ));
+    }
+
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for auto_flush in [false, true] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            ok(conn.execute(
+                &cx,
+                "CREATE TABLE assignment_db_parents (id INTEGER PRIMARY KEY, tenant INTEGER, code TEXT UNIQUE NOT NULL)",
+                &[],
+            ).await);
+            let mut session = Session::with_config(conn, SessionConfig {
+                auto_flush,
+                ..SessionConfig::default()
+            });
+            let parent = AssignmentDbParent {
+                id: None,
+                tenant: 7,
+                code: "written before failure".into(),
+                children: RelatedMany::new("owner_tenant"),
+            };
+            let token = session.add(&parent);
+            let duplicate = session.add(&parent);
+            assert_ne!(token, duplicate);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+            let local = session.tracked::<AssignmentDbParent>(&token).unwrap();
+            let id = local.id.unwrap();
+            // The INSERT has already happened inside this transaction.
+            let row = ok(session.connection().query_one(
+                &cx, "SELECT code FROM assignment_db_parents WHERE id = ?1", &[Value::from(id)],
+            ).await).unwrap();
+            assert_eq!(row.get_named::<String>("code").unwrap(), local.code);
+            blocked(session.get::<AssignmentDbParent>(&cx, id).await);
+            blocked(session.refresh(&cx, &local).await);
+            let mut edited = local.clone();
+            edited.code = "after failure".into();
+            blocked(session.merge_without_load(&cx, edited).await);
+            assert_eq!(session.pending_dirty_count(), 0);
+
+            let owners = [AssignmentLookupProbe {
+                id: 10,
+                owner_tenant: None,
+                owner_code: None,
+                related: Related::empty(),
+                lazy: Lazy::from_fk(id),
+            }];
+            blocked(session.load_many(&cx, &owners, |p| &p.lazy).await);
+            assert!(!owners[0].lazy.is_loaded());
+            ok(session.rollback(&cx).await);
+            assert!(session.tracked::<AssignmentDbParent>(&token).is_none());
+            assert!(session.tracked::<AssignmentDbParent>(&duplicate).is_none());
+            assert!(ok(session.get::<AssignmentDbParent>(&cx, id).await).is_none());
+            assert_eq!(ok(session.load_many(&cx, &owners, |p| &p.lazy).await), 0);
+            assert!(owners[0].lazy.is_loaded() && owners[0].lazy.get().is_none());
+        }
+    });
+}
+
+#[test]
 fn null_to_one_rows_keep_declared_mappings_after_hydration_and_reset() {
     for (tenant, code) in [(Some(7_i64), None), (None, Some("alpha")), (None, None)] {
         let row = Row::new(

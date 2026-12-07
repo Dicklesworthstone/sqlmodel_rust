@@ -476,7 +476,10 @@ pub struct SessionConfig {
     /// Flush pending model changes before a session lookup or relationship
     /// load issues a database query. Cache hits and empty batches do not
     /// flush. Explicit refresh bypasses autoflush to discard unflushed edits.
-    /// Direct calls on [`Session::connection`] bypass the unit of work.
+    /// A failed or interrupted write must be rolled back before a lookup,
+    /// refresh, merge, or database-backed relationship load can observe its rows.
+    /// [`Session::tracked`] still exposes the last local clone. Direct calls
+    /// on [`Session::connection`] bypass the unit of work.
     pub auto_flush: bool,
     /// Whether to expire objects after commit (reload from DB on next access).
     pub expire_on_commit: bool,
@@ -4076,6 +4079,9 @@ impl<C: Connection> Session<C> {
         options: &GetOptions,
         purpose: LookupPurpose,
     ) -> Outcome<Option<M>, Error> {
+        if let Some(error) = self.rollback_required_error() {
+            return Outcome::Err(error);
+        }
         let refresh = purpose == LookupPurpose::Refresh;
         let key = match ObjectKey::try_from_pk::<M>(pk_values) {
             Ok(key) => key,
@@ -5739,11 +5745,11 @@ impl<C: Connection> Session<C> {
     /// Only a read that will reach the database can trigger a flush. Internal
     /// reads used by flush itself bypass this hook.
     async fn flush_before_query(&mut self, cx: &Cx) -> Outcome<(), Error> {
-        if !self.config.auto_flush {
-            return Outcome::Ok(());
-        }
         if let Some(error) = self.rollback_required_error() {
             return Outcome::Err(error);
+        }
+        if !self.config.auto_flush {
+            return Outcome::Ok(());
         }
         if !self.pending_new.is_empty()
             || !self.pending_dirty.is_empty()
@@ -10681,6 +10687,9 @@ impl<C: Connection> Session<C> {
     ) -> Outcome<M, Error> {
         if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
             return outcome.map(|()| model);
+        }
+        if let Some(error) = self.rollback_required_error() {
+            return Outcome::Err(error);
         }
         let pk_values = model.primary_key_value();
         let key = ObjectKey::from_model(&model);
@@ -22577,6 +22586,15 @@ mod tests {
                 session.object_state(&retry_team(3)),
                 Some(ObjectState::Persistent)
             );
+            let reads = state.lock().unwrap().query_calls;
+            assert_commit_outcome_unknown(session.get::<Team>(&cx, 3_i64).await);
+            assert_commit_outcome_unknown(session.get::<Team>(&cx, 1_i64).await);
+            assert_commit_outcome_unknown(session.refresh(&cx, &retry_team(3)).await);
+            assert_commit_outcome_unknown(session.merge_without_load(&cx, retry_team(3)).await);
+            let owners = [Hero { id: Some(1), team: Lazy::from_fk(3_i64) }];
+            assert_commit_outcome_unknown(session.load_many(&cx, &owners, |hero| &hero.team).await);
+            assert!(!owners[0].team.is_loaded());
+            assert_eq!(state.lock().unwrap().query_calls, reads);
             let calls = state.lock().unwrap().execute_calls;
             assert_commit_outcome_unknown(session.begin(&cx).await);
             assert_commit_outcome_unknown(session.flush(&cx).await);
