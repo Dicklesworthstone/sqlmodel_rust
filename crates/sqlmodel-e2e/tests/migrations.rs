@@ -603,14 +603,19 @@ async fn check_mysql_clock_default_rename<C: Connection>(cx: &Cx, conn: &C) {
     let table = Dialect::Mysql.quote_identifier(&name);
     let history = unique_table("e2e_clock_history");
     for sql in [
-        format!("CREATE TABLE {table} (recorded DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6))"),
+        format!(
+            "CREATE TABLE {table} (recorded DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6))"
+        ),
         format!("INSERT INTO {table} VALUES ('2001-02-03 04:05:06.123456')"),
     ] {
         expect_outcome(conn.execute(cx, &sql, &[]).await, "seed clock rename");
     }
 
     let inspector = Introspector::new(Dialect::Mysql);
-    let source = expect_outcome(inspector.table_info(cx, conn, &name).await, "read native default");
+    let source = expect_outcome(
+        inspector.table_info(cx, conn, &name).await,
+        "read native default",
+    );
     let mut before = DatabaseSchema::new(Dialect::Mysql);
     before.tables.insert(name.clone(), source);
     let mut after = before.clone();
@@ -619,16 +624,21 @@ async fn check_mysql_clock_default_rename<C: Connection>(cx: &Cx, conn: &C) {
     column.default = Some("((current_timestamp(6)))".into());
 
     let changes = schema_diff(&before, &after);
-    assert!(matches!(changes.operations.as_slice(), [SchemaOperation::RenameColumn { .. }]));
+    assert!(matches!(
+        changes.operations.as_slice(),
+        [SchemaOperation::RenameColumn { .. }]
+    ));
     let ddl = generator_for_dialect(Dialect::Mysql);
-    let migration = Migration::from_operations(&changes.operations, &*ddl, "rename event timestamp");
+    let migration =
+        Migration::from_operations(&changes.operations, &*ddl, "rename event timestamp");
     let runner = MigrationRunner::new(vec![migration]).table_name(&history);
     expect_outcome(runner.migrate(cx, conn).await, "rename populated column");
     for col in ["created", "recorded"] {
         if col == "recorded" {
             expect_outcome(runner.rollback(cx, conn).await, "restore original column");
         }
-        let sql = format!("SELECT COUNT(*) FROM {table} WHERE {col} = '2001-02-03 04:05:06.123456'");
+        let sql =
+            format!("SELECT COUNT(*) FROM {table} WHERE {col} = '2001-02-03 04:05:06.123456'");
         let rows = expect_outcome(conn.query(cx, &sql, &[]).await, "retain original value");
         assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 1);
     }
@@ -662,8 +672,12 @@ async fn check_native_linked_type_changes<C: Connection>(
         ""
     };
     for sql in [
-        format!("CREATE TABLE {p} (a INTEGER NOT NULL, b INTEGER NOT NULL, self_a INTEGER, PRIMARY KEY(a,b), UNIQUE(a), CONSTRAINT {self_key} FOREIGN KEY(self_a) REFERENCES {p}(a) ON UPDATE CASCADE{deferred})"),
-        format!("CREATE TABLE {c} (id INTEGER PRIMARY KEY, x INTEGER NOT NULL, y INTEGER NOT NULL, scalar_a INTEGER, CONSTRAINT {pair} FOREIGN KEY(y,x) REFERENCES {p}(a,b) ON UPDATE CASCADE{deferred}, CONSTRAINT {scalar} FOREIGN KEY(scalar_a) REFERENCES {p}(a) ON UPDATE CASCADE{deferred})"),
+        format!(
+            "CREATE TABLE {p} (a INTEGER NOT NULL, b INTEGER NOT NULL, self_a INTEGER, PRIMARY KEY(a,b), UNIQUE(a), CONSTRAINT {self_key} FOREIGN KEY(self_a) REFERENCES {p}(a) ON UPDATE CASCADE{deferred})"
+        ),
+        format!(
+            "CREATE TABLE {c} (id INTEGER PRIMARY KEY, x INTEGER NOT NULL, y INTEGER NOT NULL, scalar_a INTEGER, CONSTRAINT {pair} FOREIGN KEY(y,x) REFERENCES {p}(a,b) ON UPDATE CASCADE{deferred}, CONSTRAINT {scalar} FOREIGN KEY(scalar_a) REFERENCES {p}(a) ON UPDATE CASCADE{deferred})"
+        ),
         format!("INSERT INTO {p} (a,b,self_a) VALUES (1,7,NULL),(2,8,1)"),
         format!("INSERT INTO {c} (id,x,y,scalar_a) VALUES (1,7,1,1)"),
     ] {
@@ -687,7 +701,12 @@ async fn check_native_linked_type_changes<C: Connection>(
         }
     }
     let planned = schema_diff(&current, &expected);
-    assert_eq!(planned.operations.len(), 10, "{d}: {:?}", planned.operations);
+    assert_eq!(
+        planned.operations.len(),
+        10,
+        "{d}: {:?}",
+        planned.operations
+    );
     let ddl = generator_for_dialect(dialect);
     let migration = Migration::from_operations(&planned.operations, &*ddl, "widen linked keys");
     let runner = MigrationRunner::new(vec![migration]).table_name(&history);
@@ -708,7 +727,8 @@ async fn check_native_linked_type_changes<C: Connection>(
         let remaining = schema_diff(&actual, wanted);
         assert!(remaining.is_empty(), "{d}: {:?}", remaining.operations);
         let rows = expect_outcome(
-            conn.query(cx, &format!("SELECT x,y,scalar_a FROM {c} WHERE id=1"), &[]).await,
+            conn.query(cx, &format!("SELECT x,y,scalar_a FROM {c} WHERE id=1"), &[])
+                .await,
             d,
         );
         assert_eq!(rows.len(), 1, "{d}: retained child");
@@ -720,35 +740,47 @@ async fn check_native_linked_type_changes<C: Connection>(
             format!("UPDATE {c} SET scalar_a=999 WHERE id=1"),
             format!("UPDATE {p} SET self_a=999 WHERE a=2"),
         ] {
-            assert!(matches!(conn.execute(cx, &sql, &[]).await, Outcome::Err(_)), "{d}: restored constraint must reject {sql}");
+            assert!(
+                matches!(conn.execute(cx, &sql, &[]).await, Outcome::Err(_)),
+                "{d}: restored constraint must reject {sql}"
+            );
         }
         // InnoDB treats recursive self-table update cascades as RESTRICT.
         // Clear that reference while exercising the two child cascades,
         // then restore the valid self-reference and original row values.
         expect_outcome(
-            conn.execute(cx, &format!("UPDATE {p} SET self_a=NULL WHERE a=2"), &[]).await,
+            conn.execute(cx, &format!("UPDATE {p} SET self_a=NULL WHERE a=2"), &[])
+                .await,
             d,
         );
         for (from, to) in [(1, 3), (3, 1)] {
             expect_outcome(
-                conn.execute(cx, &format!("UPDATE {p} SET a={to} WHERE a={from}"), &[]).await,
+                conn.execute(cx, &format!("UPDATE {p} SET a={to} WHERE a={from}"), &[])
+                    .await,
                 d,
             );
             let rows = expect_outcome(
-                conn.query(cx, &format!("SELECT y,scalar_a FROM {c} WHERE id=1"), &[]).await,
+                conn.query(cx, &format!("SELECT y,scalar_a FROM {c} WHERE id=1"), &[])
+                    .await,
                 d,
             );
             assert_eq!(rows[0].get_as::<i64>(0).unwrap(), to);
             assert_eq!(rows[0].get_as::<i64>(1).unwrap(), to);
         }
         expect_outcome(
-            conn.execute(cx, &format!("UPDATE {p} SET self_a=1 WHERE a=2"), &[]).await,
+            conn.execute(cx, &format!("UPDATE {p} SET self_a=1 WHERE a=2"), &[])
+                .await,
             d,
         );
     }
     for table in [&child, &parent, &history] {
         expect_outcome(
-            conn.execute(cx, &format!("DROP TABLE {}", dialect.quote_identifier(table)), &[]).await,
+            conn.execute(
+                cx,
+                &format!("DROP TABLE {}", dialect.quote_identifier(table)),
+                &[],
+            )
+            .await,
             d,
         );
     }
@@ -1555,8 +1587,30 @@ fn race_two_runners<C: Connection + 'static>(first: &C, second: &C, driver: &Dri
     let tracking = unique_table("e2e_race_history");
     let runner =
         MigrationRunner::new(runner_migrations(&widgets, &gadgets, &quote)).table_name(&tracking);
+    let namespace = if dialect == Dialect::Sqlite {
+        "main".to_owned()
+    } else {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let sql = if dialect == Dialect::Postgres {
+                "SELECT current_schema()"
+            } else {
+                "SELECT DATABASE()"
+            };
+            expect_outcome(
+                second.query(&Cx::for_testing(), sql, &[]).await,
+                "race namespace",
+            )[0]
+            .get_as::<String>(0)
+            .unwrap()
+        })
+    };
+    let qualified_runner = MigrationRunner::new(runner_migrations(&widgets, &gadgets, &quote))
+        .table_name(format!("{}.{}", quote(&namespace), quote(&tracking)));
 
-    let run = |conn: &C, who: &str| {
+    let run = |conn: &C, runner: &MigrationRunner, who: &str| {
         let rt = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .expect("runtime");
@@ -1584,8 +1638,8 @@ fn race_two_runners<C: Connection + 'static>(first: &C, second: &C, driver: &Dri
         (who.to_string(), applied, first_error)
     };
     let (result_first, result_second) = std::thread::scope(|scope| {
-        let thread_first = scope.spawn(|| run(first, "a"));
-        let thread_second = scope.spawn(|| run(second, "b"));
+        let thread_first = scope.spawn(|| run(first, &runner, "a"));
+        let thread_second = scope.spawn(|| run(second, &qualified_runner, "b"));
         (
             thread_first.join().expect("runner a"),
             thread_second.join().expect("runner b"),
@@ -2305,6 +2359,69 @@ fn sqlite_rebuild_preserves_live_triggers_and_views_or_rolls_back() {
         .collect();
     let ran = run_on_drivers(&cx, &drivers, &DependentObjectRebuilds);
     assert_eq!(ran.len(), 3, "{ran:?}");
+}
+
+#[test]
+fn quoted_sqlite_migration_history_stays_in_main_under_temp_shadowing() {
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let cx = Cx::for_testing();
+        let conn = sqlmodel_sqlite::SqliteConnection::open_memory().unwrap();
+        let name = "history.\"select";
+        let quoted = Dialect::Sqlite.quote_identifier(name);
+        expect_outcome(
+            conn.execute(
+                &cx,
+                &format!("CREATE TEMP TABLE {quoted}(sentinel INTEGER)"),
+                &[],
+            )
+            .await,
+            "temporary history decoy",
+        );
+        expect_outcome(
+            conn.execute(&cx, &format!("INSERT INTO temp.{quoted} VALUES (41)"), &[])
+                .await,
+            "temporary history sentinel",
+        );
+        let migration = Migration::new(
+            "001",
+            "quoted history",
+            "CREATE TABLE main.payload(id INTEGER)",
+            "DROP TABLE main.payload",
+        );
+        let qualified =
+            MigrationRunner::new(vec![migration.clone()]).table_name(format!("main.{quoted}"));
+        let local = MigrationRunner::new(vec![migration]).table_name(&quoted);
+        assert_eq!(
+            expect_outcome(qualified.migrate(&cx, &conn).await, "qualified apply"),
+            ["001"]
+        );
+        let rows = expect_outcome(
+            conn.query(&cx, &format!("SELECT id FROM main.{quoted}"), &[])
+                .await,
+            "physical history rows",
+        );
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), "001");
+        assert!(
+            expect_outcome(local.migrate(&cx, &conn).await, "unqualified idempotence").is_empty()
+        );
+        assert_eq!(
+            expect_outcome(local.rollback(&cx, &conn).await, "unqualified rollback").as_deref(),
+            Some("001")
+        );
+        let rows = expect_outcome(
+            conn.query(&cx, &format!("SELECT sentinel FROM temp.{quoted}"), &[])
+                .await,
+            "temporary history unchanged",
+        );
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 41);
+        assert_eq!(
+            expect_outcome(qualified.status(&cx, &conn).await, "qualified status")[0].1,
+            MigrationStatus::Pending
+        );
+    });
 }
 
 #[test]

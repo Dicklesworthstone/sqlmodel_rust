@@ -142,6 +142,11 @@ fn postgres_native_column_roundtrip_preserves_generation_identity_types_and_coll
                 assert_eq!(live.column(name).unwrap().postgres, original.column(name).unwrap().postgres);
             }
         }
+        let history = unwrap_outcome(conn.query(&cx,
+            &format!("SELECT COUNT(*) AS n FROM \"{schema}\".\"history\""), &[],
+        ).await);
+        assert_eq!(history[0].get_named::<i64>("n").unwrap(), 0,
+            "rollback must remove the row from the requested schema's history table");
         assert!(matches!(conn.execute(&cx,
             &format!("INSERT INTO {copy}(id,qty,label) VALUES (500,1,'explicit')"), &[],
         ).await, Outcome::Err(_)), "ALWAYS policy was lost");

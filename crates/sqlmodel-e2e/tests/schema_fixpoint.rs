@@ -1134,18 +1134,26 @@ impl Scenario for SqliteStorageOptions {
         let rows = expect_outcome(conn.query(cx, &value, &[]).await, d);
         assert_eq!(rows[0].get_as::<String>(0).unwrap(), "text:'00042'", "{d}");
         expect_outcome(
-            conn.execute(cx, &format!("INSERT INTO {table} VALUES (10, 1, X'FF00')"), &[])
-                .await,
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {table} VALUES (10, 1, X'FF00')"),
+                &[],
+            )
+            .await,
             d,
         );
-        assert!(matches!(runner.rollback(cx, conn).await, Outcome::Err(_)), "{d}");
+        assert!(
+            matches!(runner.rollback(cx, conn).await, Outcome::Err(_)),
+            "{d}"
+        );
         assert_eq!(count(cx, conn, &history, d).await, 1, "{d}");
         let rows = expect_outcome(conn.query(cx, &value, &[]).await, d);
         assert_eq!(rows.len(), 2, "{d}");
         assert_eq!(rows[0].get_as::<String>(0).unwrap(), "text:'00042'", "{d}");
         assert_eq!(rows[1].get_as::<String>(0).unwrap(), "blob:X'FF00'", "{d}");
         expect_outcome(
-            conn.execute(cx, &format!("DELETE FROM {table} WHERE id=10"), &[]).await,
+            conn.execute(cx, &format!("DELETE FROM {table} WHERE id=10"), &[])
+                .await,
             d,
         );
         expect_outcome(runner.rollback(cx, conn).await, d);
@@ -1614,7 +1622,11 @@ impl Scenario for NativeNamespaceMigrations {
         let d = driver.name();
         let left = unique_table("e2e_ns_left");
         let right = unique_table("e2e_ns_right");
-        let moved = unique_table("e2e_ns_moved");
+        let moved = if dialect == Dialect::Postgres {
+            format!("{}.data", unique_table("e2e_ns_moved"))
+        } else {
+            unique_table("e2e_ns_moved")
+        };
         let history = unique_table("e2e_ns_history");
         let namespace_kind = if dialect == Dialect::Postgres {
             "SCHEMA"
@@ -1741,11 +1753,34 @@ impl Scenario for NativeNamespaceMigrations {
             format!("{left}.child"),
             format!("{right}.child"),
         ];
-        let mut original = DatabaseSchema::new(dialect);
-        for name in &names {
-            let table = expect_outcome(introspector.table_info(cx, conn, name).await, d);
-            original.tables.insert(name.clone(), table);
-        }
+        let left_scope = q(&left);
+        let right_scope = q(&right);
+        let moved_scope = q(&moved);
+        assert_eq!(
+            expect_outcome(introspector.table_names_in(cx, conn, &left_scope).await, d),
+            vec![format!("{left}.child"), format!("{left}.parent")]
+        );
+        assert!(
+            expect_outcome(introspector.table_names_in(cx, conn, &moved_scope).await, d).is_empty()
+        );
+        let original = expect_outcome(
+            introspector
+                .introspect_namespaces(cx, conn, &[&left_scope, &right_scope, &moved_scope, &left])
+                .await,
+            d,
+        );
+        assert_eq!(
+            original.tables.len(),
+            4,
+            "{d}: repeated scope must not duplicate tables"
+        );
+        assert!(original.default_namespace.is_none());
+        assert!(schema_diff(&original, &original).is_empty());
+        let missing_scope = unique_table("e2e_ns_missing");
+        assert!(matches!(
+            introspector.table_names_in(cx, conn, &missing_scope).await,
+            Outcome::Err(_)
+        ));
         for name in [&names[2], &names[3]] {
             let child = &original.tables[name];
             assert_eq!(child.foreign_keys.len(), 2, "{d}: {name}");
@@ -1841,13 +1876,12 @@ impl Scenario for NativeNamespaceMigrations {
             if phase == "down" {
                 expect_outcome(runner.rollback(cx, conn).await, d);
             }
-            let mut actual = DatabaseSchema::new(dialect);
-            for name in &names {
-                actual.tables.insert(
-                    name.clone(),
-                    expect_outcome(introspector.table_info(cx, conn, name).await, d),
-                );
-            }
+            let actual = expect_outcome(
+                introspector
+                    .introspect_namespaces(cx, conn, &[&left_scope, &right_scope])
+                    .await,
+                d,
+            );
             assert!(
                 schema_diff(&actual, desired).is_empty(),
                 "{d}: {phase} fixpoint"
@@ -1900,7 +1934,7 @@ impl Scenario for NativeNamespaceMigrations {
         }
         let rename = SchemaOperation::RenameTable {
             from: names[2].clone(),
-            to: format!("{moved}.moved_child"),
+            to: qualified(&moved, "moved_child"),
         };
         let mut migration =
             Migration::from_operations(&[rename], &*generator, "move and rename a qualified table");
@@ -1953,6 +1987,87 @@ impl Scenario for NativeNamespaceMigrations {
             1,
             "{d}: decoy parent retained"
         );
+
+        // History has its own explicit namespace and a reserved local name.
+        // Every script changes the connection's default before recording, so
+        // an unqualified/re-resolved tracking write would hit the decoy table.
+        let scoped_history = qualified(&moved, "select");
+        let decoy_history = qualified(&right, "select");
+        let writes = qualified(&left, "history_writes");
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("CREATE TABLE {writes}(id INTEGER PRIMARY KEY)"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        let decoy = MigrationRunner::new(Vec::new()).table_name(&decoy_history);
+        expect_outcome(decoy.init(cx, conn).await, d);
+        let change_default = set_namespace(&right);
+        let migration = Migration::new(
+            "0001_scoped_history",
+            "record in the configured namespace",
+            format!("{change_default}; INSERT INTO {writes} VALUES (1)"),
+            format!("{change_default}; DELETE FROM {writes} WHERE id=1"),
+        );
+        let scoped_runner =
+            MigrationRunner::new(vec![migration.clone()]).table_name(&scoped_history);
+        expect_outcome(scoped_runner.init(cx, conn).await, d);
+        expect_outcome(conn.execute(cx, &set_namespace(&moved), &[]).await, d);
+        let unqualified_runner = MigrationRunner::new(vec![migration.clone()]).table_name("select");
+        assert_eq!(
+            expect_outcome(unqualified_runner.migrate(cx, conn).await, d),
+            vec!["0001_scoped_history"]
+        );
+        assert_eq!(count(cx, conn, &scoped_history, d).await, 1);
+        assert_eq!(count(cx, conn, &decoy_history, d).await, 0);
+        assert_eq!(count(cx, conn, &writes, d).await, 1);
+        assert!(expect_outcome(scoped_runner.migrate(cx, conn).await, d).is_empty());
+        assert!(matches!(
+            expect_outcome(scoped_runner.status(cx, conn).await, d)[0].1,
+            sqlmodel_schema::MigrationStatus::Applied { .. }
+        ));
+        assert_eq!(
+            expect_outcome(scoped_runner.rollback(cx, conn).await, d).as_deref(),
+            Some("0001_scoped_history")
+        );
+        assert_eq!(count(cx, conn, &scoped_history, d).await, 0);
+        assert_eq!(count(cx, conn, &decoy_history, d).await, 0);
+        assert_eq!(count(cx, conn, &writes, d).await, 0);
+        expect_outcome(scoped_runner.migrate(cx, conn).await, d);
+        expect_outcome(conn.execute(cx, &set_namespace(&moved), &[]).await, d);
+        assert_eq!(
+            expect_outcome(unqualified_runner.rollback(cx, conn).await, d).as_deref(),
+            Some("0001_scoped_history")
+        );
+
+        // Preserve literal dots/quotes in a history table component on
+        // PostgreSQL, whose native identifier rules admit these spellings.
+        if dialect == Dialect::Postgres {
+            let dotted = qualified(&moved, "history.\"quoted");
+            let dotted_runner = MigrationRunner::new(Vec::new()).table_name(&dotted);
+            expect_outcome(dotted_runner.init(cx, conn).await, d);
+            let names =
+                expect_outcome(introspector.table_names_in(cx, conn, &moved_scope).await, d);
+            assert!(names.contains(&dotted));
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {dotted}"), &[]).await,
+                d,
+            );
+        }
+        expect_outcome(
+            conn.execute(cx, &set_namespace(&default_namespace), &[])
+                .await,
+            d,
+        );
+        for table in [&scoped_history, &decoy_history, &writes] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                d,
+            );
+        }
         for table in [&lc, &rc, &lp, &rp, &q(&history)] {
             expect_outcome(
                 conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,

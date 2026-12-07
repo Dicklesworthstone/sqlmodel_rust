@@ -526,7 +526,9 @@ impl Introspector {
         Self { dialect }
     }
 
-    /// List all table names in the database.
+    /// List table names in the current native namespace, or SQLite's `main`.
+    /// Names remain unqualified; use [`Self::table_names_in`] to select an
+    /// explicit PostgreSQL schema or MySQL/MariaDB database.
     pub async fn table_names<C: Connection>(
         &self,
         cx: &Cx,
@@ -568,6 +570,116 @@ impl Introspector {
             .collect();
 
         Outcome::Ok(names)
+    }
+
+    /// List tables in one PostgreSQL schema or MySQL/MariaDB database.
+    ///
+    /// `namespace` is one identifier, with dialect-specific quoting when it
+    /// contains a literal dot (for example `"tenant.data"` on PostgreSQL).
+    /// Every returned name includes its catalog namespace. An empty existing
+    /// namespace returns an empty list; a missing or inaccessible namespace is
+    /// an error. This method does not change the connection's default namespace.
+    /// SQLite keeps its literal table-name contract and uses [`Self::table_names`].
+    pub async fn table_names_in<C: Connection>(
+        &self,
+        cx: &Cx,
+        conn: &C,
+        namespace: &str,
+    ) -> Outcome<Vec<String>, Error> {
+        let namespace = match scoped_namespace(namespace, self.dialect) {
+            Ok(namespace) => namespace,
+            Err(error) => return Outcome::Err(error),
+        };
+        let (sql, params) = match self.dialect {
+            Dialect::Postgres => (
+                "SELECT s.schema_name::text AS namespace_name, t.table_name::text AS table_name \
+                 FROM information_schema.schemata s \
+                 LEFT JOIN information_schema.tables t \
+                   ON t.table_schema = s.schema_name AND t.table_type = 'BASE TABLE' \
+                 WHERE s.schema_name = $1 ORDER BY t.table_name",
+                vec![sqlmodel_core::Value::Text(namespace.clone())],
+            ),
+            Dialect::Mysql => (
+                "SELECT s.SCHEMA_NAME AS namespace_name, t.TABLE_NAME AS table_name \
+                 FROM information_schema.SCHEMATA s \
+                 LEFT JOIN information_schema.TABLES t \
+                   ON BINARY IF(@@lower_case_table_names = 0, t.TABLE_SCHEMA, LOWER(t.TABLE_SCHEMA)) \
+                    = BINARY IF(@@lower_case_table_names = 0, s.SCHEMA_NAME, LOWER(s.SCHEMA_NAME)) \
+                  AND t.TABLE_TYPE = 'BASE TABLE' \
+                 WHERE BINARY IF(@@lower_case_table_names = 0, s.SCHEMA_NAME, LOWER(s.SCHEMA_NAME)) \
+                     = BINARY IF(@@lower_case_table_names = 0, ?, LOWER(?)) \
+                 ORDER BY t.TABLE_NAME",
+                vec![
+                    sqlmodel_core::Value::Text(namespace.clone()),
+                    sqlmodel_core::Value::Text(namespace.clone()),
+                ],
+            ),
+            Dialect::Sqlite => unreachable!("scoped_namespace rejects SQLite"),
+        };
+        let rows = match conn.query(cx, sql, &params).await {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        match scoped_table_names(&rows, self.dialect) {
+            Ok(names) => Outcome::Ok(names),
+            Err(error) => Outcome::Err(Error::Custom(format!(
+                "Cannot introspect namespace {namespace:?}: {error}"
+            ))),
+        }
+    }
+
+    /// Introspect explicitly selected PostgreSQL schemas or MySQL/MariaDB databases.
+    ///
+    /// Tables and foreign-key targets retain complete qualified identities,
+    /// including same-named tables in different namespaces. Repeated namespace
+    /// spellings are deduplicated by their catalog identities. The returned
+    /// snapshot has no implicit default namespace; unqualified expected models
+    /// must supply one explicitly before comparison. No namespace is created,
+    /// selected on the connection, or included implicitly.
+    pub async fn introspect_namespaces<C: Connection>(
+        &self,
+        cx: &Cx,
+        conn: &C,
+        namespaces: &[&str],
+    ) -> Outcome<DatabaseSchema, Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        if self.dialect == Dialect::Sqlite {
+            return Outcome::Err(Error::Custom(
+                "Explicit namespace introspection requires PostgreSQL or MySQL/MariaDB".into(),
+            ));
+        }
+        // Validate the complete request before performing any catalog reads.
+        for namespace in namespaces {
+            if let Err(error) = scoped_namespace(namespace, self.dialect) {
+                return Outcome::Err(error);
+            }
+        }
+        let mut schema = DatabaseSchema::new(self.dialect);
+        for namespace in namespaces {
+            let names = match self.table_names_in(cx, conn, namespace).await {
+                Outcome::Ok(names) => names,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+            for name in names {
+                if schema.tables.contains_key(&name) {
+                    continue;
+                }
+                let info = match self.table_info(cx, conn, &name).await {
+                    Outcome::Ok(info) => info,
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                };
+                schema.tables.insert(name, info);
+            }
+        }
+        Outcome::Ok(schema)
     }
 
     /// Get detailed information about a table.
@@ -859,7 +971,11 @@ impl Introspector {
         }
     }
 
-    /// Introspect the entire database schema.
+    /// Introspect the current native namespace, or SQLite's durable `main` schema.
+    ///
+    /// Native catalog reads are pinned to the captured default namespace while
+    /// the returned table names retain their unqualified form. Use
+    /// [`Self::introspect_namespaces`] for a fully qualified multi-namespace snapshot.
     pub async fn introspect_all<C: Connection>(
         &self,
         cx: &Cx,
@@ -888,7 +1004,21 @@ impl Introspector {
                 Err(error) => return Outcome::Err(error),
             };
         }
-        let table_names = match self.table_names(cx, conn).await {
+        let names = if self.dialect == Dialect::Sqlite {
+            self.table_names(cx, conn).await
+        } else if let Some(namespace) = &schema.default_namespace {
+            self.table_names_in(
+                cx,
+                conn,
+                &encode_identifier_parts(std::slice::from_ref(namespace), self.dialect),
+            )
+            .await
+        } else {
+            // No current schema/database means there are no implicitly selected
+            // tables. Explicit namespace introspection remains available.
+            return Outcome::Ok(schema);
+        };
+        let table_names = match names {
             Outcome::Ok(names) => names,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -898,13 +1028,26 @@ impl Introspector {
         for name in table_names {
             // Names came from main.sqlite_master. A TEMP table or view with
             // the same name must not become the source for a migration diff.
-            let info = match self.table_info_in(cx, conn, &name, Some("main")).await {
+            let mut info = match self.table_info_in(cx, conn, &name, Some("main")).await {
                 Outcome::Ok(info) => info,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-            schema.tables.insert(name, info);
+            if self.dialect != Dialect::Sqlite {
+                let (namespace, local) = native_table_parts(&name, self.dialect)
+                    .expect("scoped catalog names are qualified identifiers");
+                info.name = encode_identifier_parts(&[local], self.dialect);
+                for fk in &mut info.foreign_keys {
+                    if let Some((target_namespace, target)) =
+                        native_table_parts(&fk.foreign_table, self.dialect)
+                        && target_namespace == namespace
+                    {
+                        fk.foreign_table = encode_identifier_parts(&[target], self.dialect);
+                    }
+                }
+            }
+            schema.tables.insert(info.name.clone(), info);
         }
 
         Outcome::Ok(schema)
@@ -2750,6 +2893,54 @@ fn native_plain_index(terms: &str, columns: &[String], dialect: Dialect) -> bool
 // Helper Functions
 // ============================================================================
 
+fn scoped_namespace(name: &str, dialect: Dialect) -> Result<String, Error> {
+    if dialect == Dialect::Sqlite {
+        return Err(Error::Custom(
+            "Explicit namespace introspection requires PostgreSQL or MySQL/MariaDB".into(),
+        ));
+    }
+    let mut parts = identifier_parts(name, dialect)
+        .filter(|parts| parts.len() == 1 && !parts[0].contains('\0'))
+        .ok_or_else(|| Error::Custom(format!("Invalid namespace identifier: {name:?}")))?;
+    Ok(parts.pop().expect("exactly one identifier"))
+}
+
+fn scoped_table_names(rows: &[sqlmodel_core::Row], dialect: Dialect) -> Result<Vec<String>, Error> {
+    if rows.is_empty() {
+        return Err(Error::Custom("namespace is missing or inaccessible".into()));
+    }
+    let mut namespace = None;
+    let mut names = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for row in rows {
+        let owner = row.get_named::<String>("namespace_name")?;
+        if owner.is_empty()
+            || owner.contains('\0')
+            || namespace
+                .as_ref()
+                .is_some_and(|previous| previous != &owner)
+        {
+            return Err(Error::Custom(
+                "inconsistent namespace catalog metadata".into(),
+            ));
+        }
+        namespace = Some(owner.clone());
+        let Some(table) = row.get_named::<Option<String>>("table_name")? else {
+            if rows.len() != 1 {
+                return Err(Error::Custom("incomplete namespace table metadata".into()));
+            }
+            continue;
+        };
+        if table.is_empty() || table.contains('\0') || !seen.insert(table.clone()) {
+            return Err(Error::Custom(
+                "invalid or duplicate namespace table metadata".into(),
+            ));
+        }
+        names.push(encode_identifier_parts(&[owner, table], dialect));
+    }
+    Ok(names)
+}
+
 /// Split a native reference without treating quoted dots as separators.
 pub(crate) fn identifier_parts(name: &str, dialect: Dialect) -> Option<Vec<String>> {
     let quote = if dialect == Dialect::Mysql { '`' } else { '"' };
@@ -4271,6 +4462,83 @@ pub(crate) fn sqlite_constraint_name(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_namespace_identifiers_preserve_quoted_components() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            for name in ["select", "tenant.data", "owner\"name", "owner`name"] {
+                assert_eq!(
+                    scoped_namespace(&dialect.quote_identifier(name), dialect).unwrap(),
+                    name
+                );
+            }
+            for invalid in ["", "tenant.data", "tenant.", "nul\0namespace"] {
+                assert!(scoped_namespace(invalid, dialect).is_err(), "{invalid:?}");
+            }
+        }
+        assert!(scoped_namespace("main", Dialect::Sqlite).is_err());
+    }
+
+    #[test]
+    fn scoped_catalog_names_are_complete_and_keep_namespace_identity() {
+        use sqlmodel_core::{Row, Value};
+        let row = |namespace: &str, table: Option<&str>| {
+            Row::new(
+                vec!["namespace_name".into(), "table_name".into()],
+                vec![
+                    Value::from(namespace),
+                    table.map_or(Value::Null, Value::from),
+                ],
+            )
+        };
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let names = scoped_table_names(
+                &[
+                    row("tenant.data", Some("select")),
+                    row("tenant.data", Some("event.log")),
+                ],
+                dialect,
+            )
+            .unwrap();
+            assert_eq!(
+                names,
+                vec![
+                    format!(
+                        "{}.{}",
+                        dialect.quote_identifier("tenant.data"),
+                        dialect.quote_identifier("select")
+                    ),
+                    format!(
+                        "{}.{}",
+                        dialect.quote_identifier("tenant.data"),
+                        dialect.quote_identifier("event.log")
+                    ),
+                ]
+            );
+            assert!(
+                scoped_table_names(&[row("empty", None)], dialect)
+                    .unwrap()
+                    .is_empty()
+            );
+            for invalid in [
+                Vec::new(),
+                vec![row("one", Some("items")), row("two", Some("items"))],
+                vec![row("one", Some("items")), row("one", Some("items"))],
+                vec![row("one", None), row("one", Some("items"))],
+                vec![row("one", Some(""))],
+                vec![row("", Some("items"))],
+                vec![Row::new(
+                    vec!["table_name".into()],
+                    vec![Value::from("items")],
+                )],
+            ] {
+                assert!(
+                    scoped_table_names(&invalid, dialect).is_err(),
+                    "{invalid:?}"
+                );
+            }
+        }
+    }
 
     fn mysql_index_test_context(maria: bool) -> MysqlIndexContext {
         MysqlIndexContext {

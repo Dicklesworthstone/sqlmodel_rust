@@ -60,7 +60,11 @@ impl Migration {
     /// reported as [`MigrationStatus::Drifted`] instead of silently trusted.
     #[must_use]
     pub fn checksum(&self) -> String {
-        format!("v2:{:016x}:{:016x}", Self::sql_digest(&self.up), Self::sql_digest(&self.down))
+        format!(
+            "v2:{:016x}:{:016x}",
+            Self::sql_digest(&self.up),
+            Self::sql_digest(&self.down)
+        )
     }
 
     fn sql_digest(sql: &str) -> u64 {
@@ -82,26 +86,38 @@ impl Migration {
         let path = path.as_ref();
         let sql = std::fs::read_to_string(path)?;
         Self::from_sql_document(&sql).map_err(|reason| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {reason}", path.display()))
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {reason}", path.display()),
+            )
         })
     }
 
     fn from_sql_document(sql: &str) -> Result<Self, &'static str> {
         // Normalize a CRLF checkout only when its envelope also uses CRLF.
         let normalized;
-        let sql = if sql.split_once('\n').is_some_and(|(line, _)| line.ends_with('\r')) {
+        let sql = if sql
+            .split_once('\n')
+            .is_some_and(|(line, _)| line.ends_with('\r'))
+        {
             normalized = sql.replace("\r\n", "\n");
             normalized.as_str()
         } else {
             sql
         };
         let (header, body) = sql.split_once(SQL_UP).ok_or("missing UP section")?;
-        let header = header.strip_prefix("-- Migration: ").ok_or("missing migration description")?;
-        let (header, generated) = header.rsplit_once("\n-- Generated: ").ok_or("missing generation header")?;
+        let header = header
+            .strip_prefix("-- Migration: ")
+            .ok_or("missing migration description")?;
+        let (header, generated) = header
+            .rsplit_once("\n-- Generated: ")
+            .ok_or("missing generation header")?;
         if generated.parse::<u64>().is_err() {
             return Err("invalid generation timestamp");
         }
-        let (description, id) = header.rsplit_once("\n-- Version: ").ok_or("missing migration ID")?;
+        let (description, id) = header
+            .rsplit_once("\n-- Version: ")
+            .ok_or("missing migration ID")?;
         if id.trim().is_empty() || id.contains(['\n', '\r', '\0']) || id.chars().count() > 255 {
             return Err("invalid migration ID");
         }
@@ -111,10 +127,15 @@ impl Migration {
         if !down.is_empty() {
             let down = down.strip_suffix('\n').unwrap_or(down);
             for part in down.split_inclusive(['\n', '\r']) {
-                rollback.push_str(part.strip_prefix("-- ").ok_or("uncommented SQL in DOWN section")?);
+                rollback.push_str(
+                    part.strip_prefix("-- ")
+                        .ok_or("uncommented SQL in DOWN section")?,
+                );
             }
         }
-        let description = description.replace("\n--   ", "\n").replace("\r--   ", "\r");
+        let description = description
+            .replace("\n--   ", "\n")
+            .replace("\r--   ", "\r");
         Ok(Self::new(id, description, up, rollback))
     }
 
@@ -1202,10 +1223,14 @@ impl MigrationWriter {
             "Writing migration file"
         );
 
-        if migration.id.trim().is_empty() || migration.id.chars().count() > 255
+        if migration.id.trim().is_empty()
+            || migration.id.chars().count() > 255
             || migration.id.contains(['/', '\\', ':', '\0', '\r', '\n'])
         {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "migration ID must be a valid filename component"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "migration ID must be a valid filename component",
+            ));
         }
         std::fs::create_dir_all(&self.migrations_dir)?;
 
@@ -1261,7 +1286,10 @@ impl MigrationWriter {
         let mut content = String::new();
 
         // Header
-        let description = m.description.replace('\r', "\r--   ").replace('\n', "\n--   ");
+        let description = m
+            .description
+            .replace('\r', "\r--   ")
+            .replace('\n', "\n--   ");
         content.push_str(&format!("-- Migration: {description}\n"));
         content.push_str(&format!("-- Version: {}\n", m.id));
         content.push_str(&format!(
@@ -1290,7 +1318,10 @@ impl MigrationWriter {
 
         // Module header
         content.push_str("//! Auto-generated migration.\n");
-        content.push_str(&format!("//! Description: {}\n", m.description.replace(['\r', '\n'], " ")));
+        content.push_str(&format!(
+            "//! Description: {}\n",
+            m.description.replace(['\r', '\n'], " ")
+        ));
         content.push_str(&format!("//! Version: {}\n\n", m.id));
 
         content.push_str("use sqlmodel_schema::Migration;\n\n");
@@ -1333,7 +1364,7 @@ pub enum MigrationStatus {
 pub struct MigrationRunner {
     /// The migrations to manage
     migrations: Vec<Migration>,
-    /// Name of the migrations tracking table (validated to be safe)
+    /// Requested tracking-table reference, validated and resolved per operation.
     table_name: String,
     /// How long `migrate`/`rollback` wait for the server-side migration lock.
     lock_timeout: Duration,
@@ -1352,6 +1383,118 @@ struct AppliedMigration {
 }
 
 type MigrationHistory = HashMap<String, AppliedMigration>;
+
+/// One physical history target, captured before locking or reading history.
+/// Passing it through the operation prevents search_path/USE in a migration
+/// from changing either the tracking table or the lock released at the end.
+#[derive(Debug)]
+struct HistoryTable {
+    sql: String,
+    lock_key: u64,
+}
+
+impl HistoryTable {
+    fn new(namespace: &str, table: &str, dialect: Dialect) -> Result<Self, Error> {
+        if namespace.is_empty()
+            || table.is_empty()
+            || namespace.contains('\0')
+            || table.contains('\0')
+        {
+            return Err(Error::Custom(
+                "incomplete migration history identity".into(),
+            ));
+        }
+        let sql = if dialect == Dialect::Sqlite {
+            format!("main.{}", dialect.quote_identifier(table))
+        } else {
+            format!(
+                "{}.{}",
+                dialect.quote_identifier(namespace),
+                dialect.quote_identifier(table)
+            )
+        };
+        // Separators are unambiguous because identifiers cannot contain NUL.
+        // Hash decoded catalog identities, not the caller's quoting/spelling.
+        let mut lock_key: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in namespace
+            .bytes()
+            .chain(std::iter::once(0))
+            .chain(table.bytes())
+        {
+            lock_key ^= u64::from(byte);
+            lock_key = lock_key.wrapping_mul(0x0100_0000_01b3);
+        }
+        Ok(Self { sql, lock_key })
+    }
+}
+
+fn decode_history_table(
+    rows: &[sqlmodel_core::Row],
+    dialect: Dialect,
+    requested_namespace: Option<&str>,
+    requested_table: &str,
+) -> Result<HistoryTable, Error> {
+    let [row] = rows else {
+        return Err(Error::Custom(
+            "invalid migration history identity response".into(),
+        ));
+    };
+    let namespace = row
+        .get_named::<Option<String>>("namespace")?
+        .ok_or_else(|| {
+            Error::Custom(
+                "migration history needs an explicit namespace or a selected default".into(),
+            )
+        })?;
+    let table = row.get_named::<String>("table_name")?;
+    if dialect == Dialect::Postgres {
+        let limit = row.get_named::<i64>("identifier_limit")?;
+        let limit = usize::try_from(limit)
+            .ok()
+            .filter(|limit| *limit > 0)
+            .ok_or_else(|| Error::Custom("invalid PostgreSQL identifier length limit".into()))?;
+        if requested_table.len() > limit
+            || requested_namespace.is_some_and(|name| name.len() > limit)
+            || namespace.len() > limit
+            || table.len() > limit
+        {
+            return Err(Error::Custom(
+                "migration history identifier would be truncated by PostgreSQL".into(),
+            ));
+        }
+        let kind = row.get_named::<Option<String>>("relation_kind")?;
+        let persistence = row.get_named::<Option<String>>("persistence")?;
+        if kind
+            .as_deref()
+            .is_some_and(|kind| !matches!(kind, "r" | "p"))
+            || kind.is_some() != persistence.is_some()
+            || persistence
+                .as_deref()
+                .is_some_and(|kind| !matches!(kind, "p" | "u"))
+            || row.get_named::<bool>("temporary_namespace")?
+        {
+            return Err(Error::Custom(
+                "migration history must resolve to a durable table".into(),
+            ));
+        }
+    } else if dialect == Dialect::Mysql {
+        if !matches!(row.get_named::<i64>("table_case_mode")?, 0..=2)
+            || requested_table.chars().count() > 64
+            || requested_namespace.is_some_and(|name| name.chars().count() > 64)
+            || namespace.chars().count() > 64
+            || table.chars().count() > 64
+        {
+            return Err(Error::Custom(
+                "invalid MySQL migration history identity".into(),
+            ));
+        }
+    } else {
+        return Err(Error::Custom(
+            "unexpected native migration history dialect".into(),
+        ));
+    }
+    HistoryTable::new(&namespace, &table, dialect)
+}
 
 #[allow(clippy::result_large_err)]
 fn decode_migration_history(rows: &[sqlmodel_core::Row]) -> Result<MigrationHistory, Error> {
@@ -1388,15 +1531,6 @@ fn decode_migration_history(rows: &[sqlmodel_core::Row]) -> Result<MigrationHist
         }
     }
     Ok(applied)
-}
-
-/// Validate and sanitize a table name to prevent SQL injection.
-///
-/// Only allows alphanumeric characters and underscores.
-fn sanitize_table_name(name: &str) -> String {
-    name.chars()
-        .filter(|c| c.is_alphanumeric() || *c == '_')
-        .collect()
 }
 
 fn lock_acknowledgement(
@@ -1453,8 +1587,10 @@ impl MigrationRunner {
             if path.extension().is_some_and(|ext| ext == "sql") && path.metadata()?.is_file() {
                 let migration = Migration::from_sql_file(&path)?;
                 if migrations.insert(migration.id.clone(), migration).is_some() {
-                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
-                        format!("duplicate migration ID in {}", path.display())));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("duplicate migration ID in {}", path.display()),
+                    ));
                 }
             }
         }
@@ -1481,23 +1617,109 @@ impl MigrationRunner {
         self
     }
 
-    /// Set a custom migrations tracking table name.
+    /// Set the migrations tracking table reference.
     ///
-    /// The name is sanitized to only allow alphanumeric characters and underscores
-    /// to prevent SQL injection.
+    /// PostgreSQL and MySQL/MariaDB accept `namespace.table`. Quote components
+    /// containing literal dots with the dialect's identifier quotes. Components
+    /// are validated and quoted without deleting or replacing characters.
+    /// Unqualified native references resolve on each operation's connection;
+    /// an explicit namespace keeps the same target when its defaults change.
+    /// SQLite history always resides in `main` and also accepts `main.table`.
     pub fn table_name(mut self, name: impl Into<String>) -> Self {
-        self.table_name = sanitize_table_name(&name.into());
+        self.table_name = name.into();
         self
     }
 
-    /// SQLite resolves unqualified reads and writes against temp before main.
-    /// Every history access, including rechecks inside the migration transaction,
-    /// must refer to the same durable table that init creates.
-    fn history_table_sql(&self, dialect: Dialect) -> String {
+    fn history_table_parts(&self, dialect: Dialect) -> Result<(Option<String>, String), Error> {
+        let (namespace, table) = crate::introspect::native_table_parts(&self.table_name, dialect)
+            .filter(|(namespace, table)| {
+                !table.contains('\0') && namespace.as_ref().is_none_or(|name| !name.contains('\0'))
+            })
+            .ok_or_else(|| {
+                Error::Custom(format!(
+                    "invalid migration history table reference: {:?}",
+                    self.table_name
+                ))
+            })?;
+        if dialect == Dialect::Sqlite
+            && namespace
+                .as_deref()
+                .is_some_and(|name| !name.eq_ignore_ascii_case("main"))
+        {
+            return Err(Error::Custom(
+                "SQLite migration history must reside in main".into(),
+            ));
+        }
+        Ok((namespace, table))
+    }
+
+    async fn resolve_history_table<C: Connection>(
+        &self,
+        cx: &Cx,
+        conn: &C,
+    ) -> Outcome<HistoryTable, Error> {
+        let dialect = conn.dialect();
+        let (namespace, table) = match self.history_table_parts(dialect) {
+            Ok(parts) => parts,
+            Err(error) => return Outcome::Err(error),
+        };
         if dialect == Dialect::Sqlite {
-            format!("main.{}", dialect.quote_identifier(&self.table_name))
+            return match HistoryTable::new("main", &table, dialect) {
+                Ok(history) => Outcome::Ok(history),
+                Err(error) => Outcome::Err(error),
+            };
+        }
+        let (sql, params) = if dialect == Dialect::Postgres {
+            // Resolve an existing visible relation exactly as an unqualified
+            // history query would. If it is absent, CREATE uses the explicit
+            // namespace or current_schema(). Existing and new-table runners
+            // consequently derive the same lock identity.
+            (
+                "SELECT COALESCE(n.nspname::text, $2::text, pg_catalog.current_schema()::text) AS namespace, \
+                        COALESCE(c.relname::text, $3::text) AS table_name, \
+                        c.relkind::text AS relation_kind, c.relpersistence::text AS persistence, \
+                        COALESCE(chosen.oid = pg_catalog.pg_my_temp_schema() \
+                          OR pg_catalog.pg_is_other_temp_schema(chosen.oid), false) AS temporary_namespace, \
+                        pg_catalog.current_setting('max_identifier_length')::integer AS identifier_limit \
+                 FROM (SELECT pg_catalog.to_regclass($1) AS oid) resolved \
+                 LEFT JOIN pg_catalog.pg_class c ON c.oid = resolved.oid \
+                 LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 LEFT JOIN pg_catalog.pg_namespace chosen \
+                   ON chosen.nspname::text = COALESCE(n.nspname::text, $2::text, pg_catalog.current_schema()::text)",
+                vec![
+                    Value::Text(crate::introspect::quote_table_reference(
+                        &self.table_name,
+                        dialect,
+                    )),
+                    namespace.clone().map_or(Value::Null, Value::Text),
+                    Value::Text(table.clone()),
+                ],
+            )
         } else {
-            self.table_name.clone()
+            // GET_LOCK is server-wide. Include the selected database, and use
+            // the server's own case folding when table/database lookups do so.
+            (
+                "SELECT IF(@@lower_case_table_names = 0, COALESCE(?, DATABASE()), \
+                           LOWER(COALESCE(?, DATABASE()))) AS namespace, \
+                        IF(@@lower_case_table_names = 0, ?, LOWER(?)) AS table_name, \
+                        @@lower_case_table_names AS table_case_mode",
+                vec![
+                    namespace.clone().map_or(Value::Null, Value::Text),
+                    namespace.clone().map_or(Value::Null, Value::Text),
+                    Value::Text(table.clone()),
+                    Value::Text(table.clone()),
+                ],
+            )
+        };
+        let rows = match conn.query(cx, sql, &params).await {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        match decode_history_table(&rows, dialect, namespace.as_deref(), &table) {
+            Ok(history) => Outcome::Ok(history),
+            Err(error) => Outcome::Err(error),
         }
     }
 
@@ -1507,7 +1729,9 @@ impl MigrationRunner {
     #[allow(clippy::result_large_err)]
     fn validate_definitions(&self) -> Result<(), Error> {
         if self.table_name.is_empty() {
-            return Err(Error::Custom("migration history table name is empty".into()));
+            return Err(Error::Custom(
+                "migration history table name is empty".into(),
+            ));
         }
         let mut ids = HashSet::with_capacity(self.migrations.len());
         for migration in &self.migrations {
@@ -1538,6 +1762,20 @@ impl MigrationRunner {
         if let Err(error) = self.validate_definitions() {
             return Outcome::Err(error);
         }
+        let history = match self.resolve_history_table(cx, conn).await {
+            Outcome::Ok(history) => history,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        Self::init_history(cx, conn, &history).await
+    }
+
+    async fn init_history<C: Connection>(
+        cx: &Cx,
+        conn: &C,
+        history: &HistoryTable,
+    ) -> Outcome<(), Error> {
         let sql = format!(
             "CREATE TABLE IF NOT EXISTS {} (
                 id VARCHAR(255) PRIMARY KEY,
@@ -1545,10 +1783,38 @@ impl MigrationRunner {
                 applied_at BIGINT NOT NULL,
                 checksum VARCHAR(64) NOT NULL DEFAULT ''
             )",
-            self.history_table_sql(conn.dialect())
+            history.sql
         );
 
-        conn.execute(cx, &sql, &[]).await.map(|_| ())
+        match conn.execute(cx, &sql, &[]).await {
+            Outcome::Ok(_) => {}
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        }
+        if conn.dialect() == Dialect::Mysql {
+            // MySQL can resolve a qualified name to a session TEMPORARY table
+            // even when a durable table with the same name exists. SHOW CREATE
+            // observes the same object as subsequent history reads and writes.
+            let sql = format!("SHOW CREATE TABLE {}", history.sql);
+            let rows = match conn.query(cx, &sql, &[]).await {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+            if rows.len() != 1
+                || rows[0]
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .is_none_or(|definition| !definition.starts_with("CREATE TABLE "))
+            {
+                return Outcome::Err(Error::Custom(
+                    "migration history must resolve to a durable table".into(),
+                ));
+            }
+        }
+        Outcome::Ok(())
     }
 
     /// Get the status of all migrations.
@@ -1557,14 +1823,28 @@ impl MigrationRunner {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Vec<(String, MigrationStatus)>, Error> {
-        self.history(cx, conn)
+        if let Err(error) = self.validate_definitions() {
+            return Outcome::Err(error);
+        }
+        let history = match self.resolve_history_table(cx, conn).await {
+            Outcome::Ok(history) => history,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        self.history(cx, conn, &history)
             .await
             .map(|applied| self.status_from_history(&applied))
     }
 
-    async fn history<C: Connection>(&self, cx: &Cx, conn: &C) -> Outcome<MigrationHistory, Error> {
+    async fn history<C: Connection>(
+        &self,
+        cx: &Cx,
+        conn: &C,
+        history: &HistoryTable,
+    ) -> Outcome<MigrationHistory, Error> {
         // First ensure table exists
-        match self.init(cx, conn).await {
+        match Self::init_history(cx, conn, history).await {
             Outcome::Ok(()) => {}
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -1572,10 +1852,7 @@ impl MigrationRunner {
         }
 
         // Query applied migrations
-        let sql = format!(
-            "SELECT id, applied_at, checksum FROM {}",
-            self.history_table_sql(conn.dialect())
-        );
+        let sql = format!("SELECT id, applied_at, checksum FROM {}", history.sql);
         let rows = match conn.query(cx, &sql, &[]).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -1665,9 +1942,10 @@ impl MigrationRunner {
         conn: &C,
         migration: &Migration,
         direction: ScriptDirection,
-        record_sql: &str,
-        record_params: &[Value],
+        history: &HistoryTable,
+        record: (&str, &[Value]),
     ) -> Outcome<bool, Error> {
+        let (record_sql, record_params) = record;
         let id = migration.id.as_str();
         let script = match direction {
             ScriptDirection::Up => migration.up.as_str(),
@@ -1838,7 +2116,7 @@ impl MigrationRunner {
             };
             // Re-check under the lock: another runner may have applied (or
             // rolled back) this migration between our status read and BEGIN.
-            let table = self.history_table_sql(dialect);
+            let table = &history.sql;
             let (check_sql, check_params) = match direction_kind {
                 ScriptDirection::Up => (
                     format!(
@@ -1994,18 +2272,6 @@ impl MigrationRunner {
             .map(|_| true)
     }
 
-    /// Key for the server-side lock that serializes runners on one database:
-    /// a hash of the tracking table name, so runners sharing a history table
-    /// exclude each other and unrelated ones do not.
-    fn lock_key(&self) -> u64 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in self.table_name.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        hash
-    }
-
     /// Take the migration lock: `pg_advisory_lock` on PostgreSQL and
     /// `GET_LOCK` on MySQL, both session-level and held until
     /// [`Self::release_lock`]. SQLite has no server to hold a lock; there the
@@ -2016,18 +2282,22 @@ impl MigrationRunner {
     /// its parameters: `pg_try_advisory_lock(key)` (non-blocking; polled by
     /// [`Self::acquire_lock`]) or `GET_LOCK(name, seconds)` with the configured
     /// timeout. `None` on SQLite, which holds no server lock.
-    fn lock_statement(&self, dialect: sqlmodel_core::Dialect) -> Option<(String, Vec<Value>)> {
+    fn lock_statement(
+        &self,
+        dialect: sqlmodel_core::Dialect,
+        history: &HistoryTable,
+    ) -> Option<(String, Vec<Value>)> {
         match dialect {
             sqlmodel_core::Dialect::Postgres => {
                 #[allow(clippy::cast_possible_wrap)] // any bigint is a valid key
-                let key = self.lock_key() as i64;
+                let key = history.lock_key as i64;
                 Some((
                     "SELECT pg_try_advisory_lock($1)".to_string(),
                     vec![Value::BigInt(key)],
                 ))
             }
             sqlmodel_core::Dialect::Mysql => {
-                let name = format!("sqlmodel_migrate_{:016x}", self.lock_key());
+                let name = format!("sqlmodel_migrate_{:016x}", history.lock_key);
                 let seconds = i64::try_from(self.lock_timeout.as_secs()).unwrap_or(i64::MAX);
                 Some((
                     "SELECT GET_LOCK(?, ?)".to_string(),
@@ -2042,16 +2312,25 @@ impl MigrationRunner {
         &self,
         cx: &Cx,
         conn: &C,
-    ) -> Outcome<MigrationLease, Error> {
+    ) -> Outcome<(MigrationLease, HistoryTable), Error> {
+        if let Err(error) = self.history_table_parts(conn.dialect()) {
+            return Outcome::Err(error);
+        }
         let lease = match conn.acquire_migration_lease(cx).await {
             Outcome::Ok(lease) => lease,
             Outcome::Err(error) => return Outcome::Err(error),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         };
+        let history = match self.resolve_history_table(cx, conn).await {
+            Outcome::Ok(history) => history,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
         let dialect = conn.dialect();
-        let Some((sql, params)) = self.lock_statement(dialect) else {
-            return Outcome::Ok(lease);
+        let Some((sql, params)) = self.lock_statement(dialect, &history) else {
+            return Outcome::Ok((lease, history));
         };
         let deadline = Instant::now() + self.lock_timeout;
         loop {
@@ -2066,7 +2345,7 @@ impl MigrationRunner {
                 Err(error) => return Outcome::Err(error),
             };
             if granted {
-                return Outcome::Ok(lease);
+                return Outcome::Ok((lease, history));
             }
             // MySQL already waited inside GET_LOCK; PostgreSQL's try-lock
             // returns at once, so poll until the deadline.
@@ -2074,7 +2353,7 @@ impl MigrationRunner {
                 return Outcome::Err(Error::Custom(format!(
                     "could not acquire the migration lock for `{}` within {:?}; \
                      another runner is still migrating this database",
-                    self.table_name, self.lock_timeout
+                    history.sql, self.lock_timeout
                 )));
             }
             if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
@@ -2088,20 +2367,20 @@ impl MigrationRunner {
     /// query cannot run (including an already-cancelled Cx), dropping the owner
     /// disconnects the physical session and prevents pooled/shared reuse.
     async fn release_lock<C: Connection>(
-        &self,
         cx: &Cx,
         conn: &C,
         lease: MigrationLease,
+        history: &HistoryTable,
     ) -> Outcome<(), Error> {
         let dialect = conn.dialect();
         let (sql, params) = match dialect {
             sqlmodel_core::Dialect::Postgres => {
                 #[allow(clippy::cast_possible_wrap)]
-                let key = self.lock_key() as i64;
+                let key = history.lock_key as i64;
                 ("SELECT pg_advisory_unlock($1)", vec![Value::BigInt(key)])
             }
             sqlmodel_core::Dialect::Mysql => {
-                let name = format!("sqlmodel_migrate_{:016x}", self.lock_key());
+                let name = format!("sqlmodel_migrate_{:016x}", history.lock_key);
                 ("SELECT RELEASE_LOCK(?)", vec![Value::Text(name)])
             }
             sqlmodel_core::Dialect::Sqlite => {
@@ -2122,7 +2401,7 @@ impl MigrationRunner {
             }
             Ok(false) => Outcome::Err(Error::Custom(format!(
                 "server did not acknowledge migration lock release for `{}`; connection abandoned",
-                self.table_name
+                history.sql
             ))),
             Err(error) => Outcome::Err(error),
         }
@@ -2173,14 +2452,14 @@ impl MigrationRunner {
         if let Err(error) = self.validate_definitions() {
             return Outcome::Err(error);
         }
-        let lease = match self.acquire_lock(cx, conn).await {
-            Outcome::Ok(lease) => lease,
+        let (lease, history) = match self.acquire_lock(cx, conn).await {
+            Outcome::Ok(locked) => locked,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-        let result = self.migrate_locked(cx, conn).await;
-        let release = self.release_lock(cx, conn, lease).await;
+        let result = self.migrate_locked(cx, conn, &history).await;
+        let release = Self::release_lock(cx, conn, lease, &history).await;
         finish_migration_lock(result, release)
     }
 
@@ -2189,9 +2468,10 @@ impl MigrationRunner {
         &self,
         cx: &Cx,
         conn: &C,
+        history: &HistoryTable,
     ) -> Outcome<Vec<String>, Error> {
-        let status = match self.status(cx, conn).await {
-            Outcome::Ok(s) => s,
+        let status = match self.history(cx, conn, history).await {
+            Outcome::Ok(applied) => self.status_from_history(&applied),
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
@@ -2229,7 +2509,7 @@ impl MigrationRunner {
                 let dialect = conn.dialect();
                 let record_sql = format!(
                     "INSERT INTO {} (id, description, applied_at, checksum) VALUES ({}, {}, {}, {})",
-                    self.history_table_sql(dialect),
+                    history.sql,
                     dialect.placeholder(1),
                     dialect.placeholder(2),
                     dialect.placeholder(3),
@@ -2251,8 +2531,8 @@ impl MigrationRunner {
                         conn,
                         migration,
                         ScriptDirection::Up,
-                        &record_sql,
-                        &record_params,
+                        history,
+                        (&record_sql, &record_params),
                     )
                     .await
                 {
@@ -2284,14 +2564,14 @@ impl MigrationRunner {
         if let Err(error) = self.validate_definitions() {
             return Outcome::Err(error);
         }
-        let lease = match self.acquire_lock(cx, conn).await {
-            Outcome::Ok(lease) => lease,
+        let (lease, history) = match self.acquire_lock(cx, conn).await {
+            Outcome::Ok(locked) => locked,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-        let result = self.rollback_locked(cx, conn).await;
-        let release = self.release_lock(cx, conn, lease).await;
+        let result = self.rollback_locked(cx, conn, &history).await;
+        let release = Self::release_lock(cx, conn, lease, &history).await;
         finish_migration_lock(result, release)
     }
 
@@ -2300,8 +2580,9 @@ impl MigrationRunner {
         &self,
         cx: &Cx,
         conn: &C,
+        history_table: &HistoryTable,
     ) -> Outcome<Option<String>, Error> {
-        let history = match self.history(cx, conn).await {
+        let history = match self.history(cx, conn, history_table).await {
             Outcome::Ok(history) => history,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -2319,7 +2600,7 @@ impl MigrationRunner {
         // statement splitting and transaction rules as `migrate`.
         let delete_sql = format!(
             "DELETE FROM {} WHERE id = {}",
-            self.history_table_sql(conn.dialect()),
+            history_table.sql,
             conn.dialect().placeholder(1)
         );
         match self
@@ -2328,8 +2609,8 @@ impl MigrationRunner {
                 conn,
                 migration,
                 ScriptDirection::Down,
-                &delete_sql,
-                &[Value::Text(id.clone())],
+                history_table,
+                (&delete_sql, &[Value::Text(id.clone())]),
             )
             .await
         {
@@ -2512,13 +2793,20 @@ mod tests {
     fn sql_documents_preserve_script_bytes_and_read_existing_writer_files() {
         let writer = MigrationWriter::new(".");
         let up = format!("SELECT 'quoted{}section';\n", SQL_DOWN);
-        let m = Migration::new("0001", "新表\nsecond line", up, "-- comment\r\nDROP TABLE t;\r");
+        let m = Migration::new(
+            "0001",
+            "新表\nsecond line",
+            up,
+            "-- comment\r\nDROP TABLE t;\r",
+        );
         let loaded = Migration::from_sql_document(&writer.format_sql(&m)).unwrap();
         assert_eq!((&loaded.id, &loaded.description), (&m.id, &m.description));
         assert_eq!((&loaded.up, &loaded.down), (&m.up, &m.down));
         assert_eq!(loaded.checksum(), m.checksum());
 
-        let legacy = format!("-- Migration: old\n-- Version: 01\n-- Generated: 1{SQL_UP}CREATE TABLE old(id){SQL_DOWN}-- DROP TABLE old\n");
+        let legacy = format!(
+            "-- Migration: old\n-- Version: 01\n-- Generated: 1{SQL_UP}CREATE TABLE old(id){SQL_DOWN}-- DROP TABLE old\n"
+        );
         for document in [legacy.clone(), legacy.replace('\n', "\r\n")] {
             let loaded = Migration::from_sql_document(&document).unwrap();
             assert_eq!(loaded.down, "DROP TABLE old");
@@ -3090,36 +3378,41 @@ mod tests {
     #[test]
     fn lock_statement_carries_the_configured_timeout() {
         let runner = MigrationRunner::new(vec![]);
+        let history = HistoryTable::new("app", "_sqlmodel_migrations", Dialect::Mysql).unwrap();
         assert_eq!(runner.lock_timeout, DEFAULT_LOCK_TIMEOUT);
         let (sql, params) = runner
-            .lock_statement(sqlmodel_core::Dialect::Mysql)
+            .lock_statement(sqlmodel_core::Dialect::Mysql, &history)
             .expect("mysql locks");
         assert_eq!(sql, "SELECT GET_LOCK(?, ?)");
         assert_eq!(params[1], Value::BigInt(120), "default wait is two minutes");
 
         let quick = MigrationRunner::new(vec![]).lock_timeout(Duration::from_secs(5));
         let (_, params) = quick
-            .lock_statement(sqlmodel_core::Dialect::Mysql)
+            .lock_statement(sqlmodel_core::Dialect::Mysql, &history)
             .expect("mysql locks");
         assert_eq!(params[1], Value::BigInt(5));
         let (sql, params) = quick
-            .lock_statement(sqlmodel_core::Dialect::Postgres)
+            .lock_statement(sqlmodel_core::Dialect::Postgres, &history)
             .expect("postgres locks");
         assert_eq!(sql, "SELECT pg_try_advisory_lock($1)");
         assert!(matches!(params[0], Value::BigInt(_)));
         assert!(
             quick
-                .lock_statement(sqlmodel_core::Dialect::Sqlite)
+                .lock_statement(sqlmodel_core::Dialect::Sqlite, &history)
                 .is_none(),
             "SQLite holds no server lock"
         );
 
-        // Two runners on the same tracking table contend for the same key;
-        // different tables do not.
-        let same = MigrationRunner::new(vec![]).table_name("_sqlmodel_migrations");
-        assert_eq!(runner.lock_key(), same.lock_key());
-        let other = MigrationRunner::new(vec![]).table_name("other_history");
-        assert_ne!(runner.lock_key(), other.lock_key());
+        let other_namespace =
+            HistoryTable::new("tenant", "_sqlmodel_migrations", Dialect::Mysql).unwrap();
+        assert_ne!(
+            runner.lock_statement(Dialect::Mysql, &history).unwrap().1[0],
+            runner
+                .lock_statement(Dialect::Mysql, &other_namespace)
+                .unwrap()
+                .1[0],
+            "independent native namespaces do not share a server-wide MySQL lock"
+        );
     }
 
     #[test]
@@ -3136,6 +3429,149 @@ mod tests {
     fn test_migration_runner_custom_table() {
         let runner = MigrationRunner::new(vec![]).table_name("custom_migrations");
         assert_eq!(runner.table_name, "custom_migrations");
+    }
+
+    #[test]
+    fn migration_history_references_preserve_names_without_sanitization() {
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let requested = format!(
+                "{}.{}",
+                dialect.quote_identifier("tenant.data"),
+                dialect.quote_identifier("select")
+            );
+            let runner = MigrationRunner::new(vec![]).table_name(&requested);
+            assert_eq!(runner.table_name, requested);
+            assert_eq!(
+                runner.history_table_parts(dialect).unwrap(),
+                (Some("tenant.data".into()), "select".into())
+            );
+            for invalid in ["", "schema.", ".history", "a.b.history", "a\0b"] {
+                assert!(
+                    MigrationRunner::new(vec![])
+                        .table_name(invalid)
+                        .history_table_parts(dialect)
+                        .is_err(),
+                    "{invalid:?}"
+                );
+            }
+        }
+        let sqlite = MigrationRunner::new(vec![]).table_name("main.\"event.log\"");
+        assert_eq!(
+            sqlite.history_table_parts(Dialect::Sqlite).unwrap(),
+            (Some("main".into()), "event.log".into())
+        );
+        assert_eq!(
+            HistoryTable::new("main", "event.log", Dialect::Sqlite)
+                .unwrap()
+                .sql,
+            "main.\"event.log\""
+        );
+        assert!(
+            MigrationRunner::new(vec![])
+                .table_name("temp.history")
+                .history_table_parts(Dialect::Sqlite)
+                .is_err()
+        );
+    }
+
+    fn postgres_history_identity_row(namespace: Value, table: Value) -> sqlmodel_core::Row {
+        sqlmodel_core::Row::new(
+            vec![
+                "namespace",
+                "table_name",
+                "relation_kind",
+                "persistence",
+                "temporary_namespace",
+                "identifier_limit",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            vec![
+                namespace,
+                table,
+                Value::from("r"),
+                Value::from("p"),
+                Value::Bool(false),
+                Value::Int(63),
+            ],
+        )
+    }
+
+    #[test]
+    fn native_history_resolution_uses_one_catalog_identity_for_sql_and_lock() {
+        let row = postgres_history_identity_row("tenant.data".into(), "event.log".into());
+        let unqualified =
+            decode_history_table(&[row.clone()], Dialect::Postgres, None, "event.log").unwrap();
+        let qualified =
+            decode_history_table(&[row], Dialect::Postgres, Some("tenant.data"), "event.log")
+                .unwrap();
+        assert_eq!(unqualified.sql, "\"tenant.data\".\"event.log\"");
+        assert_eq!(unqualified.sql, qualified.sql);
+        assert_eq!(unqualified.lock_key, qualified.lock_key);
+        let other = decode_history_table(
+            &[postgres_history_identity_row(
+                "other".into(),
+                "event.log".into(),
+            )],
+            Dialect::Postgres,
+            Some("other"),
+            "event.log",
+        )
+        .unwrap();
+        assert_ne!(unqualified.lock_key, other.lock_key);
+
+        let mysql = sqlmodel_core::Row::new(
+            vec![
+                "namespace".into(),
+                "table_name".into(),
+                "table_case_mode".into(),
+            ],
+            vec!["tenant".into(), "history".into(), Value::Int(2)],
+        );
+        let native =
+            decode_history_table(&[mysql.clone()], Dialect::Mysql, Some("Tenant"), "History")
+                .unwrap();
+        let alias = decode_history_table(&[mysql], Dialect::Mysql, None, "history").unwrap();
+        assert_eq!(native.sql, "`tenant`.`history`");
+        assert_eq!(native.lock_key, alias.lock_key);
+    }
+
+    #[test]
+    fn native_history_resolution_rejects_missing_or_truncated_identities() {
+        let row = postgres_history_identity_row("app".into(), "history".into());
+        assert!(decode_history_table(&[], Dialect::Postgres, None, "history").is_err());
+        assert!(
+            decode_history_table(
+                &[row.clone(), row.clone()],
+                Dialect::Postgres,
+                None,
+                "history"
+            )
+            .is_err()
+        );
+        assert!(
+            decode_history_table(&[row.clone()], Dialect::Postgres, None, &"x".repeat(64)).is_err()
+        );
+        assert!(
+            decode_history_table(&[row], Dialect::Postgres, Some(&"x".repeat(64)), "history")
+                .is_err()
+        );
+        for (namespace, table) in [
+            (Value::Null, "history".into()),
+            ("app".into(), Value::Null),
+            ("".into(), "history".into()),
+        ] {
+            assert!(
+                decode_history_table(
+                    &[postgres_history_identity_row(namespace, table)],
+                    Dialect::Postgres,
+                    None,
+                    "history"
+                )
+                .is_err()
+            );
+        }
     }
 
     fn history_row(id: Value, at: Value, checksum: Value) -> sqlmodel_core::Row {
