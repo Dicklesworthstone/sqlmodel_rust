@@ -861,8 +861,42 @@ struct BulkReceipt {
     #[sqlmodel(primary_key, auto_increment)]
     id: Option<i64>,
     label: String,
-    #[sqlmodel(skip_insert)]
+    #[sqlmodel(skip_insert, skip_update)]
     revision: i64,
+}
+
+#[test]
+fn bulk_update_returning_keeps_sql_and_decode_failures_recoverable() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE bulk_receipts (id INTEGER PRIMARY KEY, label TEXT UNIQUE, revision GENERATED ALWAYS AS (CASE WHEN label = 'wrong type' THEN 'invalid' ELSE 41 END))",
+            "INSERT INTO bulk_receipts (label) VALUES ('one'), ('two')",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        let receipt = |id, label: &str| BulkReceipt { id: Some(id), label: label.into(), revision: 0 };
+        for suffix in ["prefix", "wrong type"] {
+            let changes = [receipt(1, "prefix"), receipt(2, suffix)];
+            assert!(matches!(session.bulk_update_returning(&cx, &changes).await, Outcome::Err(_)));
+            assert!(matches!(session.bulk_update_returning::<BulkReceipt>(&cx, &[]).await,
+                Outcome::Err(Error::Transaction(error)) if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            let rows = ok(session.connection().query(&cx, "SELECT label FROM bulk_receipts ORDER BY id", &[]).await);
+            assert_eq!(rows[0].get_named::<String>("label").unwrap(), "prefix");
+            assert_eq!(rows[1].get_named::<String>("label").unwrap(),
+                       if suffix == "prefix" { "two" } else { "wrong type" });
+            ok(session.rollback(&cx).await);
+            let rows = ok(session.connection().query(&cx, "SELECT label FROM bulk_receipts ORDER BY id", &[]).await);
+            assert_eq!(rows[0].get_named::<String>("label").unwrap(), "one");
+            assert_eq!(rows[1].get_named::<String>("label").unwrap(), "two");
+        }
+        let saved = ok(session.bulk_update_returning(&cx, &[receipt(2, "valid retry")]).await);
+        assert_eq!((saved[0].id, saved[0].label.as_str(), saved[0].revision), (Some(2), "valid retry", 41));
+        ok(session.commit(&cx).await);
+    });
 }
 
 #[test]
@@ -2589,6 +2623,62 @@ fn missing_or_trigger_suppressed_updates_cannot_commit_an_earlier_successful_wri
     });
 }
 
+#[derive(sqlmodel::Model, Debug)]
+#[sqlmodel(table = "main.collated_records")]
+struct QualifiedRecordUpdate {
+    #[sqlmodel(primary_key)]
+    id: String,
+    name: String,
+}
+
+#[test]
+fn bulk_update_returning_resolves_stored_keys_and_preserves_pending_edits() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE collated_records (id TEXT COLLATE NOCASE PRIMARY KEY, name TEXT NOT NULL)",
+            "INSERT INTO collated_records VALUES ('Alpha', 'original'), ('Beta', 'other')",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::with_config(
+            connection,
+            SessionConfig { auto_begin: false, ..SessionConfig::default() },
+        );
+        let updated = |id: &str, name: &str| QualifiedRecordUpdate { id: id.into(), name: name.into() };
+        let changes = [
+            updated("ALPHA", "first"),
+            updated("not present", "unmatched"),
+            updated("alpha", "second"),
+            updated("beta", "from bulk"),
+        ];
+        assert!(ok(session.bulk_update_returning::<QualifiedRecordUpdate>(&cx, &[]).await).is_empty());
+        assert!(!session.in_transaction());
+        assert!(matches!(session.bulk_update_returning(&cx, &changes).await, Outcome::Err(_)));
+        let alpha = ok(session.get::<CollatedRecord>(&cx, "Alpha").await).unwrap();
+        let mut beta = ok(session.get::<CollatedRecord>(&cx, "Beta").await).unwrap();
+        beta.name = "pending edit".into();
+        session.mark_dirty(&beta);
+
+        ok(session.begin(&cx).await);
+        let returned = ok(session.bulk_update_returning(&cx, &changes).await);
+        assert_eq!(
+            returned.iter().map(|row| (row.id.as_str(), row.name.as_str())).collect::<Vec<_>>(),
+            [("Alpha", "first"), ("Alpha", "second"), ("Beta", "from bulk")]
+        );
+        assert!(session.in_transaction() && session.is_expired(&alpha));
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "Alpha").await).unwrap().name, "second");
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "Beta").await), Some(beta.clone()));
+        ok(session.flush(&cx).await);
+        ok(session.rollback(&cx).await);
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "Alpha").await), Some(alpha));
+        assert_eq!(ok(session.get::<CollatedRecord>(&cx, "Beta").await).unwrap().name, "other");
+    });
+}
+
 #[test]
 fn bulk_update_collated_aliases_invalidate_cached_rows_without_losing_pending_state() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
@@ -3123,6 +3213,29 @@ async fn mapped_association_fixture(
         .all(cx, &connection)
         .await);
     (Session::new(connection), owners, tags)
+}
+
+#[test]
+fn bulk_update_returning_hydrates_joined_fields_and_expires_tracked_base() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let (mut session, _, tags) = mapped_association_fixture(&cx).await;
+        let original = ok(session.get::<MappedTagBase>(&cx, 11_i64).await).unwrap();
+        let mut changed = tags[0].clone();
+        changed.base.tag_code = "changed base".into();
+        changed.label = "changed child".into();
+        let returned = ok(session.bulk_update_returning(&cx, &[changed]).await);
+        assert_eq!(returned.len(), 1);
+        assert_eq!((returned[0].id, returned[0].base.id), (Some(11), Some(11)));
+        assert_eq!(returned[0].base.tag_code, "changed base");
+        assert_eq!(returned[0].label, "changed child");
+        assert!(session.is_expired(&original));
+        assert_eq!(ok(session.get::<MappedTagBase>(&cx, 11_i64).await).unwrap().tag_code, "changed base");
+        ok(session.rollback(&cx).await);
+        let restored = ok(session.get::<MappedTag>(&cx, 11_i64).await).unwrap();
+        assert_eq!((restored.base.tag_code, restored.label), ("red".into(), "first tenant".into()));
+    });
 }
 
 #[test]

@@ -1230,6 +1230,22 @@ fn flush_table_parts(table: &str) -> Option<(Option<&str>, &str)> {
         .then_some((schema, name))
 }
 
+/// Whether two declared names could identify the same physical table.
+fn may_share_physical_table(dialect: sqlmodel_core::Dialect, left: &str, right: &str) -> bool {
+    let same = |a: &str, b: &str| {
+        if dialect == sqlmodel_core::Dialect::Postgres {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(b)
+        }
+    };
+    match (flush_table_parts(left), flush_table_parts(right)) {
+        (Some((ls, l)), Some((rs, r))) => same(l, r) && ls.zip(rs).is_none_or(|(a, b)| same(a, b)),
+        // An unrecognized spelling cannot prove two tracked views independent.
+        _ => true,
+    }
+}
+
 /// Resolve a model FK to a tracked physical table without assuming where an
 /// unqualified model lives. In particular, SQLite references stay in the owning
 /// table's schema; an unqualified owner could be in main or temp.
@@ -5576,27 +5592,6 @@ impl<C: Connection> Session<C> {
             return;
         }
         let dialect = self.connection.dialect();
-        let same = |left: &str, right: &str| {
-            if dialect == sqlmodel_core::Dialect::Postgres {
-                left == right
-            } else {
-                left.eq_ignore_ascii_case(right)
-            }
-        };
-        let may_share_table = |table: &str| match (
-            flush_table_parts(source.table_name),
-            flush_table_parts(table),
-        ) {
-            (Some((left_schema, left)), Some((right_schema, right))) => {
-                same(left, right)
-                    && left_schema
-                        .zip(right_schema)
-                        .is_none_or(|(a, b)| same(a, b))
-            }
-            // Quoting or a search path can make a Rust string comparison
-            // inconclusive. Expiration is safe even if the two tables differ.
-            _ => true,
-        };
         let integer_key = source.has_integer_identity();
         let stale: Vec<_> = self
             .identity_map
@@ -5611,7 +5606,7 @@ impl<C: Connection> Session<C> {
                     .filter(|_| row.inheritance.strategy.requires_join());
                 if !std::iter::once(row.table_name)
                     .chain(parent)
-                    .any(may_share_table)
+                    .any(|table| may_share_physical_table(dialect, source.table_name, table))
                 {
                     return None;
                 }
@@ -12368,10 +12363,9 @@ impl<C: Connection> Session<C> {
         let parent = inheritance
             .parent
             .filter(|_| inheritance.strategy.requires_join());
+        let dialect = self.connection.dialect();
         for row in self.identity_map.values_mut() {
-            if !matches!(row.state, ObjectState::Persistent | ObjectState::Expired)
-                || row.pk_columns.len() != M::PRIMARY_KEY.len()
-            {
+            if !matches!(row.state, ObjectState::Persistent | ObjectState::Expired) {
                 continue;
             }
             let row_parent = row
@@ -12380,7 +12374,10 @@ impl<C: Connection> Session<C> {
                 .filter(|_| row.inheritance.strategy.requires_join());
             if !std::iter::once(row.table_name)
                 .chain(row_parent)
-                .any(|table| table == M::TABLE_NAME || Some(table) == parent)
+                .any(|table| {
+                    may_share_physical_table(dialect, table, M::TABLE_NAME)
+                        || parent.is_some_and(|base| may_share_physical_table(dialect, table, base))
+                })
             {
                 continue;
             }
@@ -12399,6 +12396,8 @@ impl<C: Connection> Session<C> {
             // Invalidate all compatible views in those domains; keep the narrow
             // indexed path only when both sides have exact integer identities.
             let affected = !exact_identity
+                || !row.has_integer_identity()
+                || row.pk_columns.len() != M::PRIMARY_KEY.len()
                 || tuple.is_none_or(|values| {
                     !integer_tuple(&values) || keys.lookup(&Value::Array(values)).is_some()
                 });
@@ -12430,14 +12429,10 @@ impl<C: Connection> Session<C> {
         cx: &Cx,
         models: &[M],
     ) -> Outcome<u64, Error> {
-        match self.begin_bulk_write(cx, models.is_empty()).await {
+        match self.begin_bulk_update(cx, models).await {
             Outcome::Ok(()) => {}
             failure => return failure.map(|()| 0),
         }
-
-        // An interrupted statement can already have changed the physical row.
-        // Expire before issuing SQL so a lost reply never leaves a clean stale clone.
-        self.expire_bulk_update_views(models);
         let mut total_updated: u64 = 0;
         let dialect = self.connection.dialect();
         let executor = SessionWriteExecutor {
@@ -12456,6 +12451,61 @@ impl<C: Connection> Session<C> {
 
         self.rollback_required = false;
         Outcome::Ok(total_updated)
+    }
+
+    /// Update each input by its complete primary key and return its database
+    /// values in input order. Missing rows contribute no result. Repeated keys
+    /// return each successive update, including keys equal under native collation.
+    /// Joined models include both the parent and child fields. Ordinary native
+    /// RETURNING follows the backend's rules for values produced by triggers.
+    ///
+    /// Like [`Self::bulk_update`], this bypasses model events, expires compatible
+    /// tracked views, and preserves pending local edits for a later flush. Results
+    /// are provisional until [`Self::commit`]. A failed write, readback, or decode
+    /// leaves the transaction requiring rollback and returns no partial batch.
+    pub async fn bulk_update_returning<M: Model>(
+        &mut self,
+        cx: &Cx,
+        models: &[M],
+    ) -> Outcome<Vec<M>, Error> {
+        match self.begin_bulk_update(cx, models).await {
+            Outcome::Ok(()) => {}
+            failure => return failure.map(|()| Vec::new()),
+        }
+        let dialect = self.connection.dialect();
+        let executor = SessionWriteExecutor {
+            connection: &self.connection,
+        };
+        let mut updated = Vec::with_capacity(models.len());
+        for model in models {
+            let rows = match sqlmodel_query::UpdateBuilder::new(model)
+                .execute_returning_in_transaction(cx, &executor, dialect)
+                .await
+            {
+                Outcome::Ok(rows) => rows,
+                failure => return failure.map(|_| Vec::new()),
+            };
+            for row in &rows {
+                match M::from_row(row) {
+                    Ok(model) => updated.push(model),
+                    Err(error) => return Outcome::Err(error),
+                }
+            }
+        }
+        self.rollback_required = false;
+        Outcome::Ok(updated)
+    }
+
+    async fn begin_bulk_update<M: Model>(&mut self, cx: &Cx, models: &[M]) -> Outcome<(), Error> {
+        match self.begin_bulk_write(cx, models.is_empty()).await {
+            Outcome::Ok(()) => {
+                // A lost response may follow a completed UPDATE. Expire before
+                // dispatch, keeping dirty snapshots for changed-column flushes.
+                self.expire_bulk_update_views(models);
+                Outcome::Ok(())
+            }
+            failure => failure,
+        }
     }
 }
 
