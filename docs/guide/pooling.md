@@ -6,29 +6,24 @@ In high-throughput services, establishing a new TCP/TLS database connection for 
 
 ## Configuring and Creating a Pool
 
-A connection pool is configured via `PoolConfig` and instantiated with a factory closure:
+`Pool::connect` opens the configured minimum before returning. All startup connections share the acquisition deadline. Use `Pool::new` to defer opening until the first checkout.
 
 ```rust,ignore
 use sqlmodel::prelude::*;
 use sqlmodel_pool::{Pool, PoolConfig};
 use sqlmodel_postgres::{PgConfig, SharedPgConnection};
-use std::time::Duration;
 
 async fn create_pg_pool(cx: &Cx) -> Outcome<Pool<SharedPgConnection>, Error> {
     let pg_cfg = PgConfig::new("127.0.0.1", "postgres", "app_db")
         .password("secret");
 
-    let pool_cfg = PoolConfig::default()
+    let pool_cfg = PoolConfig::new(20)
         .min_connections(5)
-        .max_connections(20)
-        .acquire_timeout(Duration::from_secs(5))
-        .idle_timeout(Duration::from_secs(300))
-        .max_lifetime(Duration::from_secs(3600));
+        .acquire_timeout(5_000)
+        .idle_timeout(300_000)
+        .max_lifetime(3_600_000);
 
-    Pool::new(pool_cfg, move |cx| {
-        let cfg = pg_cfg.clone();
-        async move { SharedPgConnection::connect(cx, cfg).await }
-    })
+    Pool::connect(cx, pool_cfg, || SharedPgConnection::connect(cx, pg_cfg.clone())).await
 }
 ```
 
@@ -41,13 +36,10 @@ Acquiring a pooled connection returns a smart-pointer lease (`PooledConnection<C
 ```rust,ignore
 use sqlmodel::prelude::*;
 use sqlmodel_pool::Pool;
+use sqlmodel_postgres::{PgConfig, SharedPgConnection};
 
-# #[derive(Model, Debug, Clone)]
-# #[sqlmodel(table = "users")]
-# pub struct User { #[sqlmodel(primary_key)] pub id: i64 }
-async fn get_user_count(cx: &Cx, pool: &Pool<impl Connection>) -> Outcome<i64, Error> {
-    // Acquire a connection from the pool
-    let conn = match pool.acquire(cx).await {
+async fn get_user_count(cx: &Cx, pool: &Pool<SharedPgConnection>, pg_cfg: &PgConfig) -> Outcome<i64, Error> {
+    let conn = match pool.acquire(cx, || SharedPgConnection::connect(cx, pg_cfg.clone())).await {
         Outcome::Ok(c) => c,
         Outcome::Err(e) => return Outcome::Err(e),
         Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -55,15 +47,8 @@ async fn get_user_count(cx: &Cx, pool: &Pool<impl Connection>) -> Outcome<i64, E
     };
 
     // Use the pooled connection like any other Connection
-    let rows = match conn.query(cx, "SELECT count(*) FROM users", &[]).await {
-        Outcome::Ok(r) => r,
-        Outcome::Err(e) => return Outcome::Err(e),
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
-
-    Outcome::Ok(rows[0].get_as::<i64>(0).unwrap_or(0))
-    // Connection is automatically returned to the pool when `conn` drops
+    conn.query(cx, "SELECT count(*) FROM users", &[]).await
+        .and_then(|rows| Outcome::from(rows[0].get_as::<i64>(0)))
 }
 ```
 
@@ -97,7 +82,7 @@ runtime thread.
 `PooledConnection` implements `Drop`. If a task panics during request processing, the unwind logic returns the connection to the pool without corrupting internal pool counters.
 
 ### Health Checks & Idle Retirement
-- Connections that exceed `max_lifetime` or `idle_timeout` are retired and replaced automatically.
+- Checkout retires idle connections above `min_connections` once they exceed `idle_timeout`. The maximum lifetime and driver health checks apply to every connection.
 - Optional test-on-borrow validation ensures broken server connections are discarded before being handed to application logic.
 
 Every reused connection also passes the driver's `validate_for_pool` hook.

@@ -50,22 +50,22 @@
 //!
 //! ```rust,ignore
 //! use sqlmodel_pool::{Pool, PoolConfig};
+//! use sqlmodel_postgres::SharedPgConnection;
 //!
 //! // Create a pool
 //! let config = PoolConfig::new(10)
 //!     .min_connections(2)
 //!     .acquire_timeout(5000);
 //!
-//! let pool: Pool<PgConnection> = Pool::new(config);
+//! let factory = || SharedPgConnection::connect(&cx, pg_config.clone());
+//! let pool = Pool::connect(&cx, config, &factory).await.expect("open pool");
 //!
 //! // Acquire a connection; the factory opens a new one when the pool has no
 //! // idle connection and is below its maximum.
-//! let conn = pool
-//!     .acquire(&cx, || async { PgConnection::connect(&cx, pg_config.clone()).await })
-//!     .await?;
+//! let conn = pool.acquire(&cx, &factory).await.expect("acquire connection");
 //!
 //! // Use the connection (automatically returned to pool on drop)
-//! conn.query(&cx, "SELECT 1", &[]).await?;
+//! conn.query(&cx, "SELECT 1", &[]).await.expect("execute query");
 //! ```
 
 pub mod replica;
@@ -96,7 +96,8 @@ use sqlmodel_core::{
 /// Connection pool configuration.
 #[derive(Debug, Clone)]
 pub struct PoolConfig {
-    /// Minimum number of connections to maintain
+    /// Number opened by [`Pool::connect`] and protected from idle-timeout
+    /// eviction once idle. Unhealthy or over-age connections still retire.
     pub min_connections: usize,
     /// Maximum number of connections allowed
     pub max_connections: usize,
@@ -872,7 +873,7 @@ pub struct Pool<C: Connection> {
 }
 
 impl<C: Connection> Pool<C> {
-    /// Create a new connection pool with the given configuration.
+    /// Create a lazy pool. To open the minimum at startup, use [`Pool::connect`].
     ///
     /// Timestamps and deadlines are read from asupersync's wall-clock timer
     /// driver. Use [`Pool::with_timer_driver`] to supply a different clock
@@ -880,6 +881,57 @@ impl<C: Connection> Pool<C> {
     #[must_use]
     pub fn new(config: PoolConfig) -> Self {
         Self::with_timer_driver(config, TimerDriverHandle::with_wall_clock())
+    }
+
+    /// Open the configured minimum before making the pool available. The
+    /// factory and all initial connections share one acquisition deadline.
+    /// On failure or cancellation the private pool disposes of its resources.
+    /// A minimum of zero creates a lazy pool without calling the factory.
+    pub async fn connect<F, Fut>(cx: &Cx, config: PoolConfig, factory: F) -> Outcome<Self, Error>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Outcome<C, Error>>,
+    {
+        if config.min_connections > config.max_connections {
+            return Outcome::Err(Error::Pool(PoolError {
+                kind: PoolErrorKind::Config,
+                message: "min_connections exceeds max_connections".to_owned(),
+                source: None,
+            }));
+        }
+        let pool = Self::new(config.clone());
+        let deadline = pool.acquire_deadline(cx, config.acquire_timeout_ms);
+        if let Some(outcome) = pool.acquire_interruption(cx, deadline) {
+            return outcome;
+        }
+        // Hold all startup leases until every open succeeds. Otherwise acquire
+        // could repeatedly hand us the same connection. The pool is private,
+        // so unrelated borrowers cannot take a slot or block initialization.
+        let mut opened = Vec::new();
+        for _ in 0..config.min_connections {
+            match pool
+                .acquire_before(cx, &factory, config.clone(), deadline)
+                .await
+            {
+                Outcome::Ok(lease) => opened.push(lease),
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            }
+        }
+        drop(opened);
+        if let Some(outcome) = pool.acquire_interruption(cx, deadline) {
+            return outcome;
+        }
+        if pool.idle_count() != config.min_connections {
+            return Outcome::Err(Error::Pool(PoolError {
+                kind: PoolErrorKind::Config,
+                message: "a connection exceeded max_lifetime before pool startup completed"
+                    .to_owned(),
+                source: None,
+            }));
+        }
+        Outcome::Ok(pool)
     }
 
     /// Create a new connection pool whose clock is the given timer driver.
@@ -954,8 +1006,17 @@ impl<C: Connection> Pool<C> {
         Fut: Future<Output = Outcome<C, Error>>,
     {
         let config = self.config();
+        let deadline = self.acquire_deadline(cx, config.acquire_timeout_ms);
+        let outcome = self.acquire_before(cx, factory, config, deadline).await;
+        if matches!(outcome, Outcome::Ok(_)) {
+            self.shared.acquires.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
+    }
+
+    fn acquire_deadline(&self, cx: &Cx, timeout_ms: u64) -> AcquireDeadline {
         let mut deadline = AcquireDeadline {
-            at: self.shared.clock.now() + Duration::from_millis(config.acquire_timeout_ms),
+            at: self.shared.clock.now() + Duration::from_millis(timeout_ms),
             budget_limited: false,
         };
         if let Some(budget_deadline) = cx.budget().deadline
@@ -964,7 +1025,20 @@ impl<C: Connection> Pool<C> {
             deadline.at = budget_deadline;
             deadline.budget_limited = true;
         }
+        deadline
+    }
 
+    async fn acquire_before<F, Fut>(
+        &self,
+        cx: &Cx,
+        factory: F,
+        config: PoolConfig,
+        deadline: AcquireDeadline,
+    ) -> Outcome<PooledConnection<C>, Error>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Outcome<C, Error>>,
+    {
         // Register wake sources independently of driver cooperation. A ping
         // parked on a stale reactor may never wake itself; this runtime's timer
         // and the caller's cancellation waker still wake the acquisition.
@@ -1070,7 +1144,13 @@ impl<C: Connection> Pool<C> {
                 } else {
                     let mut found_conn = None;
                     while let Some(mut meta) = inner.idle.pop_front() {
-                        if meta.age() > max_lifetime || meta.idle_time() > idle_timeout {
+                        // This candidate has already been popped. Only expire
+                        // it for idle time when the remaining idle inventory
+                        // covers the configured reserve. Age limits always win.
+                        if meta.age() > max_lifetime
+                            || (inner.idle.len() >= config.min_connections
+                                && meta.idle_time() > idle_timeout)
+                        {
                             inner.active_count += 1;
                             retired
                                 .push(ActiveConnectionGuard::new(Arc::clone(&self.shared), meta));
@@ -1245,7 +1325,6 @@ impl<C: Connection> Pool<C> {
                 }),
             };
         }
-        self.shared.acquires.fetch_add(1, Ordering::Relaxed);
         AcquirePublish::Published(PooledConnection::new(
             guard.into_meta(),
             Arc::downgrade(&self.shared),
@@ -2574,6 +2653,63 @@ mod tests {
     fn seed_idle(pool: &Pool<MockConnection>, conn: MockConnection) {
         drop(acquire_mock(pool, conn));
         assert_eq!(pool.stats().idle_connections, 1);
+    }
+
+    #[test]
+    fn dropping_startup_closes_every_connection_already_opened() {
+        let cx = Cx::for_testing();
+        let closes = Arc::new(AtomicUsize::new(0));
+        let opens = std::cell::Cell::new(0);
+        let mut startup = Box::pin(Pool::connect(
+            &cx,
+            PoolConfig::new(3).min_connections(3),
+            || {
+                let id = opens.get() + 1;
+                opens.set(id);
+                let closes = Arc::clone(&closes);
+                async move {
+                    if id == 3 {
+                        std::future::pending::<()>().await;
+                    }
+                    let mut conn = MockConnection::new(id);
+                    conn.pool_close_synchronous = true;
+                    conn.pool_sync_close_calls = closes;
+                    Outcome::Ok(conn)
+                }
+            },
+        ));
+        assert!(
+            startup
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(opens.get(), 3);
+        drop(startup);
+        assert_eq!(closes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn idle_timeout_retires_only_connections_above_the_minimum() {
+        let (clock, driver) = virtual_clock();
+        let pool = Pool::with_timer_driver(
+            PoolConfig::new(3)
+                .min_connections(2)
+                .idle_timeout(100)
+                .test_on_checkout(false),
+            driver,
+        );
+        let leases: Vec<_> = (1..=3)
+            .map(|id| acquire_mock(&pool, MockConnection::new(id)))
+            .collect();
+        drop(leases);
+        clock.advance(250_000_000);
+        let lease = acquire_mock(&pool, MockConnection::new(4));
+        assert_ne!(lease.id, 4);
+        let stats = pool.stats();
+        assert_eq!(stats.connections_closed, 1);
+        assert_eq!(stats.total_connections, 2);
+        assert_eq!(stats.connections_created, 3);
     }
 
     fn assert_sticky_retirement_failure(pool: &Pool<MockConnection>) {
@@ -6272,6 +6408,7 @@ mod tests {
     fn lab_idle_timeout_retires_exactly_the_expired_idle_connections() {
         let (mut runtime, pool, region) = lab_pool(
             PoolConfig::new(3)
+                .min_connections(0)
                 .idle_timeout(100)
                 .test_on_checkout(false)
                 .acquire_timeout(5_000),

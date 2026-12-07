@@ -79,6 +79,52 @@ async fn database_route(cx: &Cx, conn: &impl Connection) -> String {
 }
 
 #[test]
+fn sqlite_pool_opens_its_minimum_before_serving_callers() {
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let opens = std::cell::Cell::new(0);
+        let factory = || {
+            let id = opens.get() + 1;
+            opens.set(id);
+            open_routed_database(&cx, id.to_string())
+        };
+        assert!(matches!(
+            Pool::connect(&cx, PoolConfig::new(1).min_connections(2), &factory).await,
+            Outcome::Err(Error::Pool(error)) if error.kind == PoolErrorKind::Config
+        ));
+        let lazy = expect_outcome(
+            Pool::connect(&cx, PoolConfig::new(1).min_connections(0), &factory).await,
+            "empty pool",
+        );
+        assert_eq!(lazy.total_count(), 0);
+        assert_eq!(opens.get(), 0);
+        let pool = expect_outcome(
+            Pool::connect(&cx, PoolConfig::new(3).min_connections(2), &factory).await,
+            "open the minimum",
+        );
+        let stats = pool.stats();
+        assert_eq!(
+            (
+                stats.idle_connections,
+                stats.active_connections,
+                stats.acquires
+            ),
+            (2, 0, 0)
+        );
+        let a = expect_outcome(pool.acquire(&cx, &factory).await, "first warm connection");
+        let b = expect_outcome(pool.acquire(&cx, &factory).await, "second warm connection");
+        assert_ne!(database_route(&cx, &a).await, database_route(&cx, &b).await);
+        assert_eq!(opens.get(), 2);
+        let c = expect_outcome(pool.acquire(&cx, &factory).await, "grow pool");
+        assert_eq!(database_route(&cx, &c).await, "3");
+        assert_eq!(opens.get(), 3);
+        drop((a, b, c));
+        assert_eq!((pool.idle_count(), pool.stats().acquires), (3, 3));
+    });
+}
+
+#[test]
 fn session_owns_a_sqlite_lease_until_commit_or_abandonment() {
     let rt = RuntimeBuilder::current_thread().build().expect("runtime");
     let cx = Cx::for_testing();
