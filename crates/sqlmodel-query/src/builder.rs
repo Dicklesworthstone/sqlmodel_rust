@@ -1462,12 +1462,13 @@ impl NativeSubtypeUpsert {
             ));
         };
         for column in columns {
-            let writable = fields
-                .iter()
-                .find(|field| field.column_name == column)
-                .map_or(column == discriminator, |field| {
-                    !field.skip_insert && !field.skip_update && !field.computed
-                });
+            let writable = !M::PRIMARY_KEY.contains(&column.as_str())
+                && fields
+                    .iter()
+                    .find(|field| field.column_name == column)
+                    .map_or(column == discriminator, |field| {
+                        !field.skip_insert && !field.skip_update && !field.computed
+                    });
             if !writable || !row.iter().any(|(name, _)| *name == column.as_str()) {
                 return Err(sqlmodel_core::Error::Custom(format!(
                     "unknown or unwritable subtype upsert column '{column}'"
@@ -1607,6 +1608,32 @@ fn quoted_list(dialect: Dialect, columns: &[&str]) -> String {
         .join(", ")
 }
 
+// Conflict updates copy only fields the model allows both inserting and updating.
+fn writable_upsert_column<M: Model>(column: &str) -> bool {
+    !M::PRIMARY_KEY.contains(&column)
+        && M::fields()
+            .iter()
+            .find(|f| f.column_name == column)
+            .map_or_else(
+                || M::inheritance().discriminator_column == Some(column),
+                |f| !f.primary_key && !f.skip_insert && !f.skip_update && !f.computed,
+            )
+}
+
+#[allow(clippy::result_large_err)]
+fn validate_upsert_columns<M: Model>(conflict: Option<&OnConflict>) -> sqlmodel_core::Result<()> {
+    if let Some(OnConflict::DoUpdate { columns, .. }) = conflict {
+        for column in columns {
+            if !writable_upsert_column::<M>(column) {
+                return Err(sqlmodel_core::Error::Custom(format!(
+                    "unknown or unwritable upsert column '{column}'; primary keys and protected fields must remain unchanged"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn append_on_conflict_clause<M: Model>(
     dialect: Dialect,
     sql: &mut String,
@@ -1615,6 +1642,22 @@ fn append_on_conflict_clause<M: Model>(
     on_conflict: &OnConflict,
 ) {
     let pk_cols = M::PRIMARY_KEY;
+    let update_columns = |requested: &[String]| -> Vec<String> {
+        if requested.is_empty() {
+            insert_columns
+                .iter()
+                .copied()
+                .filter(|c| writable_upsert_column::<M>(c))
+                .map(str::to_owned)
+                .collect()
+        } else {
+            requested
+                .iter()
+                .filter(|c| writable_upsert_column::<M>(c))
+                .cloned()
+                .collect()
+        }
+    };
     if dialect == Dialect::Mysql {
         match on_conflict {
             OnConflict::DoNothing => {
@@ -1622,15 +1665,7 @@ fn append_on_conflict_clause<M: Model>(
                 return;
             }
             OnConflict::DoUpdate { columns, .. } => {
-                let update_cols: Vec<String> = if columns.is_empty() {
-                    insert_columns
-                        .iter()
-                        .filter(|c| !pk_cols.contains(c))
-                        .map(|c| (*c).to_string())
-                        .collect()
-                } else {
-                    columns.clone()
-                };
+                let update_cols = update_columns(columns);
 
                 if update_cols.is_empty() {
                     rewrite_insert_as_ignore(sql);
@@ -1685,22 +1720,7 @@ fn append_on_conflict_clause<M: Model>(
             );
             sql.push(')');
 
-            let update_cols: Vec<String> = if columns.is_empty() {
-                insert_columns
-                    .iter()
-                    .filter(|c| !pk_cols.contains(c))
-                    .filter(|column| {
-                        ownership.is_none()
-                            || !M::fields().iter().any(|field| {
-                                field.column_name == **column
-                                    && (field.skip_update || field.computed)
-                            })
-                    })
-                    .map(|c| (*c).to_string())
-                    .collect()
-            } else {
-                columns.clone()
-            };
+            let update_cols = update_columns(columns);
 
             let update = if update_cols.is_empty() {
                 if let Some(key) = pk_cols.first().filter(|_| ownership.is_some()) {
@@ -2795,7 +2815,7 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
 
     /// Handle conflicts by updating specified columns (UPSERT).
     ///
-    /// If `columns` is empty, all non-primary-key columns are updated.
+    /// If `columns` is empty, all inserted, update-writable non-key columns are updated.
     /// The conflict target defaults to the primary key.
     /// A subtype may update only a row with its own discriminator. Execution
     /// reports a sibling conflict as an error and rolls back its owned batch.
@@ -3017,6 +3037,9 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
         }
         // execute() returns an ID, even if returning() was also set. With
         // RETURNING * PostgreSQL would read the first physical column as the ID.
+        if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
+            return Outcome::Err(error);
+        }
         self.returning = false;
         let (mut sql, params) = self.build_with_dialect(dialect);
         // SQLite's last_insert_rowid() belongs to the most recent insert on
@@ -3080,6 +3103,9 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
 
         // Preserve the single-model row shape, including hand-written Model
         // implementations whose to_row() differs from bulk field metadata.
+        if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
+            return Outcome::Err(error);
+        }
         let (sql, params) = self.build_with_dialect(dialect);
         executor.query_one_dml(cx, &sql, &params).await
     }
@@ -3126,6 +3152,9 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
             )
             .await
             .map(|mut rows| rows.pop());
+        }
+        if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
+            return Outcome::Err(error);
         }
         let (sql, params) = self.build_with_dialect(dialect);
         conn.query_one(cx, &sql, &params).await
@@ -3471,6 +3500,9 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 }
             }
         } else {
+            if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
+                return Outcome::Err(error);
+            }
             for (sql, params) in self.build_batches_with_dialect(dialect) {
                 match executor.execute_dml(cx, &sql, &params).await {
                     Outcome::Ok(count) => total += count,
@@ -3527,6 +3559,9 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             return finish_dml_transaction(tx, cx, result).await;
         }
 
+        if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
+            return Outcome::Err(error);
+        }
         let batches = self.build_batches_with_dialect(conn.dialect());
         if batches.is_empty() {
             return Outcome::Ok(0);
@@ -3671,6 +3706,9 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             return run_native_subtype_upsert_returning::<_, M>(cx, executor, dialect, plans).await;
         }
 
+        if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
+            return Outcome::Err(error);
+        }
         let batches = self.build_batches_with_dialect(dialect);
         query_insert_returning_batches(cx, executor, &batches).await
     }
@@ -3735,6 +3773,9 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             return native_subtype_upsert_returning(cx, conn, self.models, conflict).await;
         }
 
+        if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
+            return Outcome::Err(error);
+        }
         let batches = self.build_batches_with_dialect(dialect);
         if batches.is_empty() {
             return Outcome::Ok(Vec::new());

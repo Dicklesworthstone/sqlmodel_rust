@@ -225,3 +225,59 @@ fn qualified_joined_expression_updates_preserve_table_ownership_and_atomicity() 
         assert_eq!((member.person.points, member.rank), (13, 3));
     });
 }
+
+#[test]
+fn upserts_preserve_stored_insert_only_columns_across_single_and_bulk_writes() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "protected_upserts")]
+    struct Record {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(unique)]
+        code: String,
+        #[sqlmodel(skip_update)]
+        created_by: String,
+        label: String,
+    }
+    fn record(id: i64, code: &str, creator: &str, label: &str) -> Record {
+        Record {
+            id,
+            code: code.into(),
+            created_by: creator.into(),
+            label: label.into(),
+        }
+    }
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let db = SqliteConnection::open_memory().unwrap();
+        ok(db.execute(&cx, "CREATE TABLE protected_upserts(id INTEGER PRIMARY KEY, code TEXT UNIQUE, created_by TEXT, label TEXT)", &[]).await);
+        ok(insert!(&record(1,"alpha","Ada","first")).execute(&cx,&db).await);
+        let changed = record(100,"alpha","unexpected","updated");
+        let sql = insert!(&changed).on_conflict_target_do_update(&["code"], &[]);
+        for dialect in [Dialect::Sqlite,Dialect::Postgres,Dialect::Mysql] {
+            let (sql, _) = sql.build_with_dialect(dialect);
+            let assignments = sql.split("UPDATE ").last().unwrap();
+            assert!(assignments.contains(&dialect.quote_identifier("label")));
+            assert!(!assignments.contains(&dialect.quote_identifier("created_by")));
+        }
+        let row = ok(sql.execute_returning(&cx,&db).await).unwrap();
+        let stored = Record::from_row(&row).unwrap();
+        assert_eq!((stored.id,stored.created_by.as_str(),stored.label.as_str()), (1,"Ada","updated"));
+
+        let tx = ok(db.begin(&cx).await);
+        let rows = [record(1,"alpha","unexpected","again"),record(2,"beta","Bea","new")];
+        let returned = ok(insert_many!(&rows).on_conflict_do_update(&[]).execute_returning_in_transaction(&cx,&tx,Dialect::Sqlite).await);
+        assert_eq!(returned.len(), 2);
+        assert_eq!(returned[0].get_named::<String>("created_by").unwrap(),"Ada");
+        assert_eq!(returned[1].get_named::<String>("created_by").unwrap(),"Bea");
+        let invalid = [record(3,"fresh","new","fresh"),changed.clone()];
+        for field in ["id","created_by"] {
+            assert!(matches!(insert_many!(&invalid).on_conflict_target_do_update(&["code"], &[field]).execute_in_transaction(&cx,&tx,Dialect::Sqlite).await, Outcome::Err(_)));
+        }
+        assert!(ok(tx.query(&cx,"SELECT id FROM protected_upserts WHERE code='fresh'",&[]).await).is_empty());
+        ok(tx.commit(&cx).await);
+        let stored = ok(select!(Record).filter(Expr::col("code").eq("alpha")).one(&cx,&db).await);
+        assert_eq!((stored.id,stored.created_by.as_str(),stored.label.as_str()), (1,"Ada","again"));
+    });
+}
