@@ -11221,26 +11221,13 @@ impl<C: Connection> Session<C> {
         models: &[M],
         batch_size: usize,
     ) -> Outcome<u64, Error> {
-        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            return Outcome::Cancelled(reason);
-        }
-        if let Some(error) = self.rollback_required_error() {
-            return Outcome::Err(error);
-        }
-        if models.is_empty() {
-            return Outcome::Ok(0);
-        }
-
-        match self.ensure_transaction(cx).await {
+        match self.begin_bulk_write(cx, models.is_empty()).await {
             Outcome::Ok(()) => {}
-            Outcome::Err(error) => return Outcome::Err(error),
-            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            failure => return failure.map(|()| 0),
         }
 
         let batch_size = batch_size.max(1);
         let mut total_inserted: u64 = 0;
-        self.rollback_required = true;
         let dialect = self.connection.dialect();
         let executor = SessionWriteExecutor {
             connection: &self.connection,
@@ -11260,6 +11247,78 @@ impl<C: Connection> Session<C> {
 
         self.rollback_required = false;
         Outcome::Ok(total_inserted)
+    }
+
+    /// Bulk insert and hydrate the rows returned by the database, including
+    /// generated primary keys, column defaults, and joined parent fields.
+    /// Native RETURNING preserves the database's result order within each
+    /// statement. Use a returned key or business identifier to correlate rows.
+    ///
+    /// Like [`Self::bulk_insert`], this bypasses identity tracking and model
+    /// events. The returned values are provisional until [`Self::commit`].
+    /// If any statement or model decode fails, no partial result is returned
+    /// and [`Self::rollback`] is required before further database operations.
+    pub async fn bulk_insert_returning<M: Model>(
+        &mut self,
+        cx: &Cx,
+        models: &[M],
+    ) -> Outcome<Vec<M>, Error> {
+        self.bulk_insert_returning_with_batch_size(cx, models, 1000)
+            .await
+    }
+
+    /// Bulk insert with typed results, limiting the number of input models
+    /// per chunk. The dialect's bind limit can split a chunk further.
+    pub async fn bulk_insert_returning_with_batch_size<M: Model>(
+        &mut self,
+        cx: &Cx,
+        models: &[M],
+        batch_size: usize,
+    ) -> Outcome<Vec<M>, Error> {
+        match self.begin_bulk_write(cx, models.is_empty()).await {
+            Outcome::Ok(()) => {}
+            failure => return failure.map(|()| Vec::new()),
+        }
+        let dialect = self.connection.dialect();
+        let executor = SessionWriteExecutor {
+            connection: &self.connection,
+        };
+        let mut result = Vec::with_capacity(models.len());
+        for chunk in models.chunks(batch_size.max(1)) {
+            let rows = match sqlmodel_query::InsertManyBuilder::new(chunk)
+                .execute_returning_in_transaction(cx, &executor, dialect)
+                .await
+            {
+                Outcome::Ok(rows) => rows,
+                failure => return failure.map(|_| Vec::new()),
+            };
+            for row in &rows {
+                match M::from_row(row) {
+                    Ok(model) => result.push(model),
+                    Err(error) => return Outcome::Err(error),
+                }
+            }
+        }
+        self.rollback_required = false;
+        Outcome::Ok(result)
+    }
+
+    /// Arm recovery before dispatching any part of a bulk write. An empty
+    /// batch still reports cancellation or a failed transaction, without BEGIN.
+    async fn begin_bulk_write(&mut self, cx: &Cx, empty: bool) -> Outcome<(), Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        if let Some(error) = self.rollback_required_error() {
+            return Outcome::Err(error);
+        }
+        if !empty {
+            match self.ensure_transaction(cx).await {
+                Outcome::Ok(()) => self.rollback_required = true,
+                failure => return failure,
+            }
+        }
+        Outcome::Ok(())
     }
 
     /// A bulk UPDATE can change the row behind several tracked model types.
@@ -11351,28 +11410,15 @@ impl<C: Connection> Session<C> {
         cx: &Cx,
         models: &[M],
     ) -> Outcome<u64, Error> {
-        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            return Outcome::Cancelled(reason);
-        }
-        if let Some(error) = self.rollback_required_error() {
-            return Outcome::Err(error);
-        }
-        if models.is_empty() {
-            return Outcome::Ok(0);
-        }
-
-        match self.ensure_transaction(cx).await {
+        match self.begin_bulk_write(cx, models.is_empty()).await {
             Outcome::Ok(()) => {}
-            Outcome::Err(error) => return Outcome::Err(error),
-            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            failure => return failure.map(|()| 0),
         }
 
         // An interrupted statement can already have changed the physical row.
         // Expire before issuing SQL so a lost reply never leaves a clean stale clone.
         self.expire_bulk_update_views(models);
         let mut total_updated: u64 = 0;
-        self.rollback_required = true;
         let dialect = self.connection.dialect();
         let executor = SessionWriteExecutor {
             connection: &self.connection,

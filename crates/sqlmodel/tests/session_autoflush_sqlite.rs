@@ -786,6 +786,73 @@ struct AcknowledgedInsert {
     label: String,
 }
 
+#[derive(sqlmodel::Model, Debug)]
+#[sqlmodel(table = "bulk_receipts")]
+struct BulkReceipt {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    label: String,
+    #[sqlmodel(skip_insert)]
+    revision: i64,
+}
+
+#[test]
+fn bulk_insert_returning_hydrates_generated_values_and_recovers_failed_suffixes() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        ok(connection.execute(&cx, "CREATE TABLE bulk_receipts (id INTEGER PRIMARY KEY, label TEXT UNIQUE, revision GENERATED ALWAYS AS (CASE WHEN label = 'wrong type' THEN 'invalid' ELSE 41 END))", &[]).await);
+        let mut session = Session::with_config(connection, SessionConfig {
+            auto_begin: false,
+            ..SessionConfig::default()
+        });
+        let receipt = |label: &str| BulkReceipt {
+            id: None,
+            label: label.into(),
+            revision: -1,
+        };
+        let empty = ok(session.bulk_insert_returning::<BulkReceipt>(&cx, &[]).await);
+        assert!(empty.is_empty() && !session.in_transaction());
+        assert!(matches!(
+            session.bulk_insert_returning(&cx, &[receipt("no transaction")]).await,
+            Outcome::Err(_)
+        ));
+
+        ok(session.begin(&cx).await);
+        let mut saved = ok(session.bulk_insert_returning(&cx, &[receipt("one"), receipt("two")]).await);
+        saved.sort_by_key(|row| row.id);
+        assert_eq!(
+            saved.iter().map(|r| (r.id, r.label.as_str(), r.revision)).collect::<Vec<_>>(),
+            [(Some(1), "one", 41), (Some(2), "two", 41)]
+        );
+        assert_eq!(session.tracked_count(), 0);
+        assert!(session.in_transaction());
+        ok(session.commit(&cx).await);
+
+        for (suffix, rows_before_rollback) in [("one", 3_i64), ("wrong type", 4_i64)] {
+            ok(session.begin(&cx).await);
+            let rows = [receipt("prefix"), receipt(suffix)];
+            assert!(matches!(
+                session.bulk_insert_returning_with_batch_size(&cx, &rows, 1).await,
+                Outcome::Err(_)
+            ));
+            let count = ok(session.connection().query_one(&cx, "SELECT count(*) AS n FROM bulk_receipts", &[]).await)
+                .unwrap().get_named::<i64>("n").unwrap();
+            assert_eq!(count, rows_before_rollback);
+            assert!(matches!(
+                session.bulk_insert_returning::<BulkReceipt>(&cx, &[]).await,
+                Outcome::Err(Error::Transaction(error))
+                    if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired
+            ));
+            ok(session.rollback(&cx).await);
+            let count = ok(session.connection().query_one(&cx, "SELECT count(*) AS n FROM bulk_receipts", &[]).await)
+                .unwrap().get_named::<i64>("n").unwrap();
+            assert_eq!(count, 2);
+        }
+    });
+}
+
 #[test]
 fn session_savepoints_restore_pending_edits_deletes_and_generated_key_tokens() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
@@ -2192,6 +2259,41 @@ struct MappedTag {
     id: Option<i64>,
     tenant: i64,
     label: String,
+}
+
+#[test]
+fn bulk_insert_returning_hydrates_both_joined_tables_and_rolls_them_back() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE mapped_tag_bases (id INTEGER PRIMARY KEY, tag_code TEXT NOT NULL)",
+            "CREATE TABLE mapped_tags (id INTEGER PRIMARY KEY REFERENCES mapped_tag_bases(id), tenant INTEGER NOT NULL, label TEXT NOT NULL)",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        let inputs = [(None, "first"), (Some(87), "explicit")].map(|(id, label)| MappedTag {
+            base: MappedTagBase { id, tag_code: format!("code-{label}") },
+            id,
+            tenant: 9,
+            label: label.into(),
+        });
+        let result = ok(session.bulk_insert_returning_with_batch_size(&cx, &inputs, 1).await);
+        assert_eq!(result.len(), 2);
+        for (row, id, label) in [(&result[0], 1, "first"), (&result[1], 87, "explicit")] {
+            assert_eq!((row.id, row.base.id), (Some(id), Some(id)));
+            assert_eq!(row.base.tag_code, format!("code-{label}"));
+            assert_eq!((row.tenant, row.label.as_str()), (9, label));
+        }
+        ok(session.rollback(&cx).await);
+        for table in ["mapped_tag_bases", "mapped_tags"] {
+            let count = ok(session.connection().query_one(&cx, &format!("SELECT count(*) AS n FROM {table}"), &[]).await)
+                .unwrap().get_named::<i64>("n").unwrap();
+            assert_eq!(count, 0);
+        }
+    });
 }
 
 const MAPPED_ASSOCIATIONS: LinkTableInfo = LinkTableInfo::composite(
