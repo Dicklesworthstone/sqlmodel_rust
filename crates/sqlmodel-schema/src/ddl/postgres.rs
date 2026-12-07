@@ -87,7 +87,9 @@ impl DdlGenerator for PostgresDdlGenerator {
             SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
                 vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
             }
-            SchemaOperation::AddSqliteDefaultColumn { .. } => {
+            SchemaOperation::AddSqliteDefaultColumn { .. }
+            | SchemaOperation::AddSqliteColumns { .. }
+            | SchemaOperation::DropSqliteColumns { .. } => {
                 vec![super::SQLITE_COLUMN_REBUILD_ONLY.to_owned()]
             }
             SchemaOperation::AlterSqliteGeneratedColumn { .. } => {

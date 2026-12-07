@@ -201,6 +201,21 @@ impl DdlGenerator for SqliteDdlGenerator {
             }
 
             // Columns
+            SchemaOperation::AddSqliteColumns { table_info, .. }
+            | SchemaOperation::DropSqliteColumns { table_info, .. } => {
+                let updated = op.table_info_after().expect("SQLite column set carries a snapshot");
+                let replacement = format!(
+                    "__sqlmodel_new_{}_columns",
+                    sanitize_temp_ident(&table_info.name)
+                );
+                // Copy only surviving inputs. SQLite computes both defaults
+                // and generated expressions against the complete new row.
+                let columns: Vec<_> = writable_columns(table_info)
+                    .filter(|col| updated.column(&col.name).is_some())
+                    .map(|col| quote_identifier(&col.name, Dialect::Sqlite))
+                    .collect();
+                sqlite_recreate_table(table_info, &updated, &replacement, &columns, &columns)
+            }
             SchemaOperation::AddSqliteDefaultColumn { table_info, column } => {
                 let updated = op
                     .table_info_after()

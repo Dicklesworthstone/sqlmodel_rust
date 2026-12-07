@@ -54,6 +54,17 @@ pub enum SchemaOperation {    // Tables
         table_info: TableInfo,
         column: ColumnInfo,
     },
+    /// Install new SQLite columns together when a STORED column or a forward
+    /// reference needs the complete schema during backfill.
+    AddSqliteColumns {
+        table_info: TableInfo,
+        columns: Vec<ColumnInfo>,
+    },
+    /// Remove the entire set installed by a generated-column rebuild.
+    DropSqliteColumns {
+        table_info: TableInfo,
+        columns: Vec<String>,
+    },
     /// Drop a column from a table.
     ///
     /// For SQLite, safely dropping a column on versions < 3.35 requires table
@@ -186,6 +197,7 @@ impl SchemaOperation {
             self,
             SchemaOperation::DropTable(_)
                 | SchemaOperation::DropColumn { .. }
+                | SchemaOperation::DropSqliteColumns { .. }
                 | SchemaOperation::AlterColumnType { .. }
                 | SchemaOperation::AlterSqliteGeneratedColumn { .. }
         )
@@ -196,6 +208,8 @@ impl SchemaOperation {
     pub(crate) fn table_info_before(&self) -> Option<&TableInfo> {
         match self {
             SchemaOperation::AddSqliteDefaultColumn { table_info, .. }
+            | SchemaOperation::AddSqliteColumns { table_info, .. }
+            | SchemaOperation::DropSqliteColumns { table_info, .. }
             | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
             | SchemaOperation::ReorderPrimaryKey { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. }
@@ -267,7 +281,11 @@ impl SchemaOperation {
                 column: column.name.clone(),
                 table_info: self.table_info_after(),
             }),
-            SchemaOperation::DropColumn { .. } => None,
+            SchemaOperation::AddSqliteColumns { columns, .. } => Some(Self::DropSqliteColumns {
+                table_info: self.table_info_after()?,
+                columns: columns.iter().map(|col| col.name.clone()).collect(),
+            }),
+            SchemaOperation::DropColumn { .. } | SchemaOperation::DropSqliteColumns { .. } => None,
             SchemaOperation::AlterColumnType {
                 table,
                 column,
@@ -457,7 +475,14 @@ impl SchemaOperation {
     /// A move out of an implicit source namespace has no automatic inverse:
     /// its original namespace cannot be recovered from the operation alone.
     pub fn inverse_with_dialect(&self, dialect: Dialect) -> Option<Self> {
-        if matches!(self, Self::AddSqliteDefaultColumn { .. }) && dialect != Dialect::Sqlite {
+        if dialect != Dialect::Sqlite
+            && matches!(
+                self,
+                Self::AddSqliteDefaultColumn { .. }
+                    | Self::AddSqliteColumns { .. }
+                    | Self::DropSqliteColumns { .. }
+            )
+        {
             return None;
         }
         if let Self::RenameTable { from, to } = self {
@@ -484,6 +509,8 @@ impl SchemaOperation {
     pub fn table(&self) -> Option<&str> {
         match self {
             SchemaOperation::AddSqliteDefaultColumn { table_info, .. }
+            | SchemaOperation::AddSqliteColumns { table_info, .. }
+            | SchemaOperation::DropSqliteColumns { table_info, .. }
             | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
             | SchemaOperation::ReorderPrimaryKey { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. }
@@ -539,16 +566,18 @@ impl SchemaOperation {
             SchemaOperation::DropIndex { .. } => 2,
             SchemaOperation::DropUnique { .. } => 3,
             SchemaOperation::DropPrimaryKey { .. } => 4,
-            SchemaOperation::DropColumn { .. } => 5,
+            SchemaOperation::DropColumn { .. } | SchemaOperation::DropSqliteColumns { .. } => 5,
             SchemaOperation::AlterColumnType { .. } => 6,
             SchemaOperation::AlterColumnNullable { .. } => 7,
             SchemaOperation::AlterColumnDefault { .. } => 8,
+            SchemaOperation::AddColumn { column, .. } if column.sqlite_generated.is_some() => 13,
             SchemaOperation::AddColumn { .. } | SchemaOperation::AddSqliteDefaultColumn { .. } => 9,
             SchemaOperation::CreateTable(_) => 10,
             SchemaOperation::RenameTable { .. } => 11,
             SchemaOperation::RenameColumn { .. } => 12,
             // The new expression may reference an added or renamed column.
             SchemaOperation::AlterSqliteGeneratedColumn { .. }
+            | SchemaOperation::AddSqliteColumns { .. }
             | SchemaOperation::AddPrimaryKey { .. }
             | SchemaOperation::ReorderPrimaryKey { .. } => 13,
             SchemaOperation::AddUnique { .. } => 14,
@@ -696,6 +725,8 @@ impl SchemaDiff {
 
             match op {
                 SchemaOperation::AddSqliteDefaultColumn { table_info, .. }
+                | SchemaOperation::AddSqliteColumns { table_info, .. }
+                | SchemaOperation::DropSqliteColumns { table_info, .. }
                 | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
                 | SchemaOperation::ReorderPrimaryKey { table_info, .. }
                 | SchemaOperation::SetCompositeForeignKey { table_info, .. }
@@ -1357,6 +1388,12 @@ fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
         }
         SchemaOperation::AddColumn { column, .. } | SchemaOperation::AddSqliteDefaultColumn { column, .. } => {
             table.columns.push(column.clone());
+        }
+        SchemaOperation::AddSqliteColumns { columns, .. } => {
+            table.columns.extend_from_slice(columns);
+        }
+        SchemaOperation::DropSqliteColumns { columns, .. } => {
+            table.columns.retain(|column| !columns.contains(&column.name));
         }
         SchemaOperation::DropColumn { column, .. } => {
             table.columns.retain(|c| c.name != *column);
@@ -2250,6 +2287,36 @@ fn diff_check_constraints(
     }
 }
 
+/// A VIRTUAL expression can be added natively after its inputs. Forward
+/// references among generated columns and all STORED additions need a rebuild.
+fn sqlite_additions_need_rebuild(added: &[&ColumnInfo]) -> bool {
+    added.iter().enumerate().any(|(i, col)| {
+        let Some(clause) = col.sqlite_generated.as_deref() else {
+            return false;
+        };
+        let mut tokens = crate::introspect::sqlite_tokens(clause).map(|(_, token)| token);
+        if !tokens.any(|token| token.eq_ignore_ascii_case("AS")) {
+            return false;
+        }
+        let mut expression: Vec<_> = tokens.collect();
+        if expression.last().is_some_and(|token| token.eq_ignore_ascii_case("STORED")) {
+            return true;
+        }
+        if expression.last().is_some_and(|token| token.eq_ignore_ascii_case("VIRTUAL")) {
+            expression.pop();
+        }
+        expression.iter().any(|token| {
+            if token.starts_with('\'') {
+                return false;
+            }
+            let name = crate::introspect::sqlite_constraint_name(token);
+            added[i + 1..].iter().any(|next| {
+                next.sqlite_generated.is_some() && next.name.eq_ignore_ascii_case(&name)
+            })
+        })
+    })
+}
+
 /// Compare columns between tables.
 fn diff_columns(
     current_table: &TableInfo,
@@ -2300,26 +2367,30 @@ fn diff_columns(
         }
     }
 
-    // New columns
-    for col in added {
-        if renamed_to.contains(col.name.as_str()) {
-            continue;
-        }
-        if dialect == Dialect::Sqlite
-            && col
-                .default
-                .as_deref()
-                .is_some_and(crate::ddl::sqlite_default_needs_rebuild)
-        {
-            diff.add_op(SchemaOperation::AddSqliteDefaultColumn {
-                table_info: current_table.clone(),
-                column: col.clone(),
-            });
-        } else {
-            diff.add_op(SchemaOperation::AddColumn {
-                table: table.to_string(),
-                column: col.clone(),
-            });
+    let added: Vec<_> = added
+        .into_iter()
+        .filter(|col| !renamed_to.contains(col.name.as_str()))
+        .collect();
+    if dialect == Dialect::Sqlite && sqlite_additions_need_rebuild(&added) {
+        diff.add_op(SchemaOperation::AddSqliteColumns {
+            table_info: current_table.clone(),
+            columns: added.into_iter().cloned().collect(),
+        });
+    } else {
+        for col in added {
+            if dialect == Dialect::Sqlite
+                && col.default.as_deref().is_some_and(crate::ddl::sqlite_default_needs_rebuild)
+            {
+                diff.add_op(SchemaOperation::AddSqliteDefaultColumn {
+                    table_info: current_table.clone(),
+                    column: col.clone(),
+                });
+            } else {
+                diff.add_op(SchemaOperation::AddColumn {
+                    table: table.to_string(),
+                    column: col.clone(),
+                });
+            }
         }
     }
 
@@ -4533,6 +4604,49 @@ mod tests {
                 ),
                 "{left} must differ from {right}"
             );
+        }
+    }
+
+    #[test]
+    fn sqlite_generated_additions_resolve_new_inputs_and_preserve_native_adds() {
+        let mut current = DatabaseSchema::new(Dialect::Sqlite);
+        current.tables.insert(
+            "lines".into(),
+            make_table("lines", vec![make_column("qty", "INT", true)]),
+        );
+        for (expression, rebuild) in [
+            ("AS ([net] + 2) VIRTUAL", true),
+            ("AS (units + 2) stored /* catalog comment */", true),
+            ("AS (length('net') + fee) VIRTUAL", false),
+        ] {
+            let mut expected = current.clone();
+            let columns = &mut expected.tables.get_mut("lines").unwrap().columns;
+            columns[0].name = "units".into();
+            let mut gross = make_column("gross", "INT", true);
+            gross.sqlite_generated = Some(expression.into());
+            let mut net = make_column("net", "INT", true);
+            net.sqlite_generated = Some("AS (units * 2)".into());
+            let mut fee = make_column("fee", "INT", false);
+            fee.default = Some("3".into());
+            columns.extend([gross, net, fee]);
+            let diff = schema_diff(&current, &expected);
+            if rebuild {
+                assert!(matches!(diff.operations.as_slice(), [
+                    SchemaOperation::RenameColumn { .. },
+                    SchemaOperation::AddSqliteColumns { table_info, columns },
+                ] if table_info.column("units").is_some() && columns.len() == 3));
+                let op = &diff.operations[1];
+                assert!(matches!(op.inverse(), Some(SchemaOperation::DropSqliteColumns { table_info, columns })
+                    if table_info.columns.len() == 4 && columns == ["gross", "net", "fee"]));
+                assert!(op.inverse_with_dialect(Dialect::Postgres).is_none());
+            } else {
+                assert!(matches!(diff.operations.as_slice(), [
+                    SchemaOperation::AddColumn { column: input, .. },
+                    SchemaOperation::RenameColumn { .. },
+                    SchemaOperation::AddColumn { column: first, .. },
+                    SchemaOperation::AddColumn { column: second, .. },
+                ] if input.name == "fee" && first.name == "gross" && second.name == "net"));
+            }
         }
     }
 

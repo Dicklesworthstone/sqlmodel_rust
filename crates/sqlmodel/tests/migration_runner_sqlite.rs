@@ -206,6 +206,55 @@ fn schema_diff_backfills_clock_and_expression_defaults_on_existing_rows() {
 }
 
 #[test]
+fn generated_column_additions_backfill_together_and_rollback_on_sqlite() {
+    use sqlmodel_schema::{Dialect, Introspector, SqliteDdlGenerator, diff::schema_diff};
+
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        let desired = SqliteConnection::open_memory().unwrap();
+        for (db, columns) in [
+            (&conn, "qty INT, price INT"),
+            (&desired, "units INT, price INT, gross INT AS (net + fee) STORED, net INT AS (units * price), fee INT NOT NULL DEFAULT (1 + 2)"),
+        ] {
+            unwrap_outcome(db.execute(&cx, &format!("CREATE TABLE lines ({columns})"), &[]).await);
+            unwrap_outcome(db.execute(&cx, "CREATE INDEX by_price ON lines(price)", &[]).await);
+        }
+        unwrap_outcome(desired.execute(&cx, "CREATE INDEX by_gross ON lines(gross)", &[]).await);
+        unwrap_outcome(conn.execute(&cx, "INSERT INTO lines(rowid,qty,price) VALUES (-7,2,10),(80,3,20)", &[]).await);
+        let inspector = Introspector::new(Dialect::Sqlite);
+        let before = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        let expected = unwrap_outcome(inspector.introspect_all(&cx, &desired).await);
+        let changes = schema_diff(&before, &expected);
+        let migration = Migration::from_operations(&changes.operations, &SqliteDdlGenerator, "add computed prices");
+        assert_eq!(migration.up.matches("BEGIN /* sqlmodel:sqlite-rebuild:v1 */").count(), 1);
+        assert_eq!(migration.down.matches("BEGIN /* sqlmodel:sqlite-rebuild:v1 */").count(), 1);
+        let runner = MigrationRunner::new(vec![migration]);
+        unwrap_outcome(runner.migrate(&cx, &conn).await);
+        let mut actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        actual.tables.remove("_sqlmodel_migrations");
+        assert!(schema_diff(&actual, &expected).is_empty());
+        let prices = "SELECT rowid, gross FROM lines INDEXED BY by_gross ORDER BY rowid";
+        let row_prices = |rows: Vec<sqlmodel_core::Row>| {
+            rows.iter()
+                .map(|r| (r.get_as::<i64>(0).unwrap(), r.get_as::<i64>(1).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(row_prices(unwrap_outcome(conn.query(&cx, prices, &[]).await)), [(-7, 23), (80, 63)]);
+        unwrap_outcome(conn.execute(&cx, "UPDATE lines SET units=5 WHERE rowid=-7", &[]).await);
+        unwrap_outcome(conn.execute(&cx, "INSERT INTO lines(units, price, fee) VALUES (4, 5, 1)", &[]).await);
+        assert_eq!(row_prices(unwrap_outcome(conn.query(&cx, prices, &[]).await)), [(-7, 53), (80, 63), (81, 21)]);
+        unwrap_outcome(runner.rollback(&cx, &conn).await);
+        actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        actual.tables.remove("_sqlmodel_migrations");
+        assert!(schema_diff(&actual, &before).is_empty());
+        let rows = unwrap_outcome(conn.query(&cx, "SELECT rowid, qty FROM lines INDEXED BY by_price ORDER BY rowid", &[]).await);
+        assert_eq!(row_prices(rows), [(-7, 5), (80, 3), (81, 4)]);
+    });
+}
+
+#[test]
 fn temp_history_cannot_redirect_status_apply_or_rollback() {
     let rt = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();
