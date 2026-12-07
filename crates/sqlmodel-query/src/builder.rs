@@ -4661,6 +4661,20 @@ pub struct DeleteBuilder<'a, M: Model> {
     _marker: PhantomData<M>,
 }
 
+/// A locking read must protect the complete selection until its deletion.
+/// InnoDB also needs gap locks to exclude new aliases of joined parents.
+async fn begin_delete_transaction<'conn, C: Connection>(
+    cx: &Cx,
+    conn: &'conn C,
+) -> Outcome<C::Tx<'conn>, sqlmodel_core::Error> {
+    if conn.dialect() == Dialect::Mysql {
+        conn.begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
+            .await
+    } else {
+        conn.begin(cx).await
+    }
+}
+
 impl<'a, M: Model> DeleteBuilder<'a, M> {
     /// Create a new DELETE builder for the model type.
     pub fn new() -> Self {
@@ -4767,7 +4781,10 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
         parent_table: &'static str,
         return_rows: bool,
     ) -> Outcome<(u64, Vec<Row>), sqlmodel_core::Error> {
-        let keys = match self.select_joined_keys(executor, cx, dialect, parent_table).await {
+        let keys = match self
+            .select_joined_keys(executor, cx, dialect, parent_table)
+            .await
+        {
             Outcome::Ok(keys) => keys,
             Outcome::Err(error) => return Outcome::Err(error),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -4784,9 +4801,17 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
             Vec::new()
         };
         let count = match write_joined_rows::<_, M>(
-            executor, cx, dialect, &keys,
-            [(M::TABLE_NAME, JoinedWrite::Delete), (parent_table, JoinedWrite::Delete)],
-        ).await {
+            executor,
+            cx,
+            dialect,
+            &keys,
+            [
+                (M::TABLE_NAME, JoinedWrite::Delete),
+                (parent_table, JoinedWrite::Delete),
+            ],
+        )
+        .await
+        {
             Outcome::Ok(count) => count,
             Outcome::Err(error) => return Outcome::Err(error),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -4799,7 +4824,11 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
             Ok(size) => size,
             Err(error) => return Outcome::Err(error),
         };
-        let lock = if dialect == Dialect::Mysql { " FOR UPDATE" } else { "" };
+        let lock = if dialect == Dialect::Mysql {
+            " FOR UPDATE"
+        } else {
+            ""
+        };
         for (table, identities) in [(M::TABLE_NAME, &keys.child), (parent_table, &keys.parent)] {
             let table_q = dialect.quote_table(table);
             for batch in identities.chunks(size) {
@@ -4807,9 +4836,11 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 let sql = format!("SELECT 1 FROM {table_q} WHERE {predicate} LIMIT 1{lock}");
                 match executor.query_one_dml(cx, &sql, &params).await {
                     Outcome::Ok(None) => {}
-                    Outcome::Ok(Some(_)) => return Outcome::Err(sqlmodel_core::Error::Custom(
-                        format!("joined delete left a selected identity in {table}"),
-                    )),
+                    Outcome::Ok(Some(_)) => {
+                        return Outcome::Err(sqlmodel_core::Error::Custom(format!(
+                            "joined delete left a selected identity in {table}"
+                        )));
+                    }
                     Outcome::Err(error) => return Outcome::Err(error),
                     Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                     Outcome::Panicked(info) => return Outcome::Panicked(info),
@@ -4820,8 +4851,10 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
     }
 
     /// Delete matching rows in the caller's active transaction. For joined
-    /// inheritance, the count includes physical child and parent rows. Roll
-    /// back the caller's transaction after an error or cancellation.
+    /// inheritance, the count includes physical child and parent rows.
+    /// On MySQL, joined deletes require REPEATABLE READ or SERIALIZABLE so
+    /// locking reads protect the selected parents from new child aliases.
+    /// Roll back the caller's transaction after an error or cancellation.
     pub async fn execute_in_transaction<E: DmlExecutor>(
         mut self,
         cx: &Cx,
@@ -4833,7 +4866,10 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 Ok(metadata) => metadata,
                 Err(error) => return Outcome::Err(error),
             };
-            return self.delete_joined(cx, executor, dialect, parent, false).await.map(|(count, _)| count);
+            return self
+                .delete_joined(cx, executor, dialect, parent, false)
+                .await
+                .map(|(count, _)| count);
         }
         self.returning = false;
         let (sql, params) = self.build_with_dialect(dialect);
@@ -4857,7 +4893,7 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 Err(e) => return Outcome::Err(e),
             };
 
-            let tx_out = conn.begin(cx).await;
+            let tx_out = begin_delete_transaction(cx, conn).await;
             let tx = match tx_out {
                 Outcome::Ok(t) => t,
                 Outcome::Err(e) => return Outcome::Err(e),
@@ -4889,7 +4925,10 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 Ok(metadata) => metadata,
                 Err(error) => return Outcome::Err(error),
             };
-            return self.delete_joined(cx, executor, dialect, parent, true).await.map(|(_, rows)| rows);
+            return self
+                .delete_joined(cx, executor, dialect, parent, true)
+                .await
+                .map(|(_, rows)| rows);
         }
         if dialect == Dialect::Mysql {
             return match MysqlDeleteReturning::plan(&self) {
@@ -4922,7 +4961,7 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 Err(e) => return Outcome::Err(e),
             };
 
-            let tx_out = conn.begin(cx).await;
+            let tx_out = begin_delete_transaction(cx, conn).await;
             let tx = match tx_out {
                 Outcome::Ok(t) => t,
                 Outcome::Err(e) => return Outcome::Err(e),
@@ -4939,10 +4978,7 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 Ok(plan) => plan,
                 Err(error) => return Outcome::Err(error),
             };
-            let tx = match conn
-                .begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
-                .await
-            {
+            let tx = match begin_delete_transaction(cx, conn).await {
                 Outcome::Ok(t) => t,
                 Outcome::Err(e) => return Outcome::Err(e),
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -4965,12 +5001,21 @@ struct MysqlDeleteReturning {
 impl MysqlDeleteReturning {
     #[allow(clippy::result_large_err)]
     fn plan<M: Model>(delete: &DeleteBuilder<'_, M>) -> Result<Self, sqlmodel_core::Error> {
-        let (select, params) = mysql_returning_target::<M>(delete.where_clause.as_ref(), delete.model, true)?;
+        let (select, params) =
+            mysql_returning_target::<M>(delete.where_clause.as_ref(), delete.model, true)?;
         let batch_size = keys_per_statement(Dialect::Mysql, M::PRIMARY_KEY.len(), 0)?;
-        Ok(Self { select, params, batch_size })
+        Ok(Self {
+            select,
+            params,
+            batch_size,
+        })
     }
 
-    async fn run<E: DmlExecutor, M: Model>(self, cx: &Cx, executor: &E) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+    async fn run<E: DmlExecutor, M: Model>(
+        self,
+        cx: &Cx,
+        executor: &E,
+    ) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
         let rows = match executor.query_dml(cx, &self.select, &self.params).await {
             Outcome::Ok(rows) => rows,
             failure => return failure,
@@ -4980,12 +5025,19 @@ impl MysqlDeleteReturning {
             Err(error) => return Outcome::Err(error),
         };
         for batch in keys.chunks(self.batch_size) {
-            let (sql, params) = build_delete_sql_for_table_pk_in(Dialect::Mysql, M::TABLE_NAME, M::PRIMARY_KEY, batch);
+            let (sql, params) = build_delete_sql_for_table_pk_in(
+                Dialect::Mysql,
+                M::TABLE_NAME,
+                M::PRIMARY_KEY,
+                batch,
+            );
             match executor.execute_dml(cx, &sql, &params).await {
                 Outcome::Ok(count) if count == batch.len() as u64 => {}
-                Outcome::Ok(_) => return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "MySQL DELETE RETURNING did not delete every selected row".into(),
-                )),
+                Outcome::Ok(_) => {
+                    return Outcome::Err(sqlmodel_core::Error::Custom(
+                        "MySQL DELETE RETURNING did not delete every selected row".into(),
+                    ));
+                }
                 Outcome::Err(error) => return Outcome::Err(error),
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
