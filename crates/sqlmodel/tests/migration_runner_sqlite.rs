@@ -158,6 +158,43 @@ fn related_table_renames_preserve_populated_rows_in_both_directions() {
     });
 }
 
+#[test]
+fn version_targets_bound_apply_and_preflight_the_full_rollback_range() {
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        let defs = migrations();
+        let first = defs[0].id.clone();
+        let second = defs[1].id.clone();
+        let third = defs[2].id.clone();
+        let runner = MigrationRunner::new(defs.clone());
+        assert!(matches!(runner.migrate_through(&cx, &conn, "absent").await, Outcome::Err(_)));
+        assert!(!table_exists(&cx, &conn, "_sqlmodel_migrations").await);
+        assert_eq!(unwrap_outcome(runner.migrate_through(&cx, &conn, &second).await), [first.clone(), second.clone()]);
+        assert!(!table_exists(&cx, &conn, "gadgets").await);
+        assert!(matches!(runner.rollback_to(&cx, &conn, &third).await, Outcome::Err(_)));
+        assert_eq!(unwrap_outcome(runner.migrate(&cx, &conn).await), [third.clone()]);
+        assert!(unwrap_outcome(runner.migrate_through(&cx, &conn, &first).await).is_empty());
+        unwrap_outcome(conn.execute(&cx, "UPDATE _sqlmodel_migrations SET applied_at=10", &[]).await);
+
+        // The newest DOWN would drop gadgets. Detect the changed middle DOWN
+        // before any SQL from the planned range is dispatched.
+        let mut edited = defs.clone();
+        edited[1].down.push_str("; SELECT 1");
+        assert!(matches!(MigrationRunner::new(edited).rollback_to(&cx, &conn, &first).await, Outcome::Err(_)));
+        let partial = MigrationRunner::new(vec![defs[0].clone(), defs[2].clone()]);
+        assert!(matches!(partial.rollback_to(&cx, &conn, &first).await, Outcome::Err(_)));
+        assert!(table_exists(&cx, &conn, "gadgets").await);
+        assert_eq!(recorded_ids(&cx, &conn, "_sqlmodel_migrations").await.len(), 3);
+
+        assert_eq!(unwrap_outcome(runner.rollback_to(&cx, &conn, &first).await), [third.clone(), second.clone()]);
+        assert!(!table_exists(&cx, &conn, "gadgets").await);
+        assert!(unwrap_outcome(conn.query(&cx, "SELECT id FROM widgets", &[]).await).is_empty());
+        assert!(unwrap_outcome(runner.rollback_to(&cx, &conn, &first).await).is_empty());
+        assert_eq!(unwrap_outcome(runner.migrate_through(&cx, &conn, &third).await), [second, third]);
+    });
+}
+
 fn migrations() -> Vec<Migration> {
     vec![
         Migration::new(

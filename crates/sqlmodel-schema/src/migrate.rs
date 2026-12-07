@@ -1953,6 +1953,43 @@ impl MigrationRunner {
         Ok(Some(migration))
     }
 
+    #[allow(clippy::result_large_err)]
+    fn rollback_plan_to(
+        &self, history: &MigrationHistory, id: &str, dialect: Dialect,
+    ) -> Result<Vec<&Migration>, Error> {
+        let target = history.get(id).ok_or_else(|| Error::Custom(format!(
+            "cannot roll back to `{id}`: target is not applied"
+        )))?;
+        let mut ordered: Vec<_> = self.migrations.iter().enumerate().filter_map(|(ordinal, migration)| {
+            let record = history.get(&migration.id)?;
+            (record.at >= target.at).then_some((record.at, ordinal, migration, record))
+        }).collect();
+        // An unknown record tied with the target may be newer. Its DOWN script
+        // and its declaration-order tie breaker are both unavailable.
+        if ordered.len() != history.values().filter(|record| record.at >= target.at).count() {
+            return Err(Error::Custom(format!(
+                "cannot roll back to `{id}`: missing definition for a potentially newer applied migration"
+            )));
+        }
+        ordered.sort_unstable_by_key(|(at, ordinal, _, _)| std::cmp::Reverse((*at, *ordinal)));
+        let mut plan = Vec::new();
+        for (_, _, migration, record) in ordered {
+            if !migration.matches_history(&record.checksum) {
+                return Err(Error::Custom(format!("migration `{}` was modified after it was applied", migration.id)));
+            }
+            if migration.id == id {
+                return Ok(plan);
+            }
+            if split_statements_with_dialect(&migration.down, dialect).iter().any(|sql| {
+                without_leading_comments(sql, dialect).trim() == IRREVERSIBLE_DOWN
+            }) {
+                return Err(Error::Custom(format!("migration `{}` has no automatic inverse", migration.id)));
+            }
+            plan.push(migration);
+        }
+        Err(Error::Custom(format!("unknown migration target `{id}`")))
+    }
+
     /// Run one migration script (its statements one at a time) and then the
     /// tracking-table statement, in one transaction where the dialect has
     /// transactional DDL.
@@ -2469,6 +2506,24 @@ impl MigrationRunner {
     /// Refuses to run while any applied migration is
     /// [`MigrationStatus::Drifted`].
     pub async fn migrate<C: Connection>(&self, cx: &Cx, conn: &C) -> Outcome<Vec<String>, Error> {
+        self.apply_prefix(cx, conn, self.migrations.len()).await
+    }
+
+    /// Apply pending migrations through the specified ID, in declaration order.
+    /// Later migrations are left alone, including any already applied. Drift
+    /// checks still cover every supplied definition. Returns the IDs applied.
+    pub async fn migrate_through<C: Connection>(
+        &self, cx: &Cx, conn: &C, id: &str,
+    ) -> Outcome<Vec<String>, Error> {
+        let Some(position) = self.migrations.iter().position(|m| m.id == id) else {
+            return Outcome::Err(Error::Custom(format!("unknown migration target `{id}`")));
+        };
+        self.apply_prefix(cx, conn, position + 1).await
+    }
+
+    async fn apply_prefix<C: Connection>(
+        &self, cx: &Cx, conn: &C, count: usize,
+    ) -> Outcome<Vec<String>, Error> {
         if let Err(error) = self.validate_definitions() {
             return Outcome::Err(error);
         }
@@ -2478,7 +2533,7 @@ impl MigrationRunner {
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-        let result = self.migrate_locked(cx, conn, &history).await;
+        let result = self.migrate_locked(cx, conn, &history, count).await;
         let release = Self::release_lock(cx, conn, lease, &history).await;
         finish_migration_lock(result, release)
     }
@@ -2489,6 +2544,7 @@ impl MigrationRunner {
         cx: &Cx,
         conn: &C,
         history: &HistoryTable,
+        count: usize,
     ) -> Outcome<Vec<String>, Error> {
         let status = match self.history(cx, conn, history).await {
             Outcome::Ok(applied) => self.status_from_history(&applied),
@@ -2516,12 +2572,8 @@ impl MigrationRunner {
 
         let mut applied = Vec::new();
 
-        for (id, s) in status {
+        for (migration, (id, s)) in self.migrations.iter().zip(status).take(count) {
             if s == MigrationStatus::Pending {
-                let Some(migration) = self.migrations.iter().find(|m| m.id == id) else {
-                    // Migration not found in our list - skip it
-                    continue;
-                };
 
                 // The tracking row. Placeholders must follow the connection's
                 // dialect: MySQL rejects `$1`, and SQLite only accepted it by treating
@@ -2581,6 +2633,27 @@ impl MigrationRunner {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Option<String>, Error> {
+        self.rollback_range(cx, conn, None).await.map(|mut ids| ids.pop())
+    }
+
+    /// Undo all migrations applied after `id`, keeping the target applied.
+    /// Returns the IDs actually undone, newest first. Known drift, an absent
+    /// definition in the rollback range, and generated irreversible migrations
+    /// are rejected before the first DOWN script. Each successful migration
+    /// keeps the same commit boundary as a single rollback and can be resumed
+    /// after a later script fails.
+    pub async fn rollback_to<C: Connection>(
+        &self, cx: &Cx, conn: &C, id: &str,
+    ) -> Outcome<Vec<String>, Error> {
+        if !self.migrations.iter().any(|m| m.id == id) {
+            return Outcome::Err(Error::Custom(format!("unknown migration target `{id}`")));
+        }
+        self.rollback_range(cx, conn, Some(id)).await
+    }
+
+    async fn rollback_range<C: Connection>(
+        &self, cx: &Cx, conn: &C, stop: Option<&str>,
+    ) -> Outcome<Vec<String>, Error> {
         if let Err(error) = self.validate_definitions() {
             return Outcome::Err(error);
         }
@@ -2590,7 +2663,7 @@ impl MigrationRunner {
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-        let result = self.rollback_locked(cx, conn, &history).await;
+        let result = self.rollback_locked(cx, conn, &history, stop).await;
         let release = Self::release_lock(cx, conn, lease, &history).await;
         finish_migration_lock(result, release)
     }
@@ -2601,7 +2674,8 @@ impl MigrationRunner {
         cx: &Cx,
         conn: &C,
         history_table: &HistoryTable,
-    ) -> Outcome<Option<String>, Error> {
+        stop: Option<&str>,
+    ) -> Outcome<Vec<String>, Error> {
         let history = match self.history(cx, conn, history_table).await {
             Outcome::Ok(history) => history,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -2609,40 +2683,33 @@ impl MigrationRunner {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let migration = match self.rollback_target(&history) {
-            Ok(Some(migration)) => migration,
-            Ok(None) => return Outcome::Ok(None),
+        let plan = match stop {
+            Some(id) => self.rollback_plan_to(&history, id, conn.dialect()),
+            None => self.rollback_target(&history).map(|one| one.into_iter().collect()),
+        };
+        let plan = match plan {
+            Ok(plan) => plan,
             Err(error) => return Outcome::Err(error),
         };
-        let id = migration.id.clone();
-
-        // The down script and the removal of the tracking row, with the same
-        // statement splitting and transaction rules as `migrate`.
         let delete_sql = format!(
             "DELETE FROM {} WHERE id = {}",
             history_table.sql,
             conn.dialect().placeholder(1)
         );
-        match self
-            .run_script(
-                cx,
-                conn,
-                migration,
-                ScriptDirection::Down,
-                history_table,
-                (&delete_sql, &[Value::Text(id.clone())]),
-            )
-            .await
-        {
-            Outcome::Ok(true) => {}
-            // Another runner rolled it back first.
-            Outcome::Ok(false) => return Outcome::Ok(None),
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        let mut undone = Vec::new();
+        for migration in plan {
+            match self.run_script(
+                cx, conn, migration, ScriptDirection::Down, history_table,
+                (&delete_sql, &[Value::Text(migration.id.clone())]),
+            ).await {
+                Outcome::Ok(true) => undone.push(migration.id.clone()),
+                Outcome::Ok(false) => {}
+                Outcome::Err(e) => return Outcome::Err(e),
+                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+                Outcome::Panicked(p) => return Outcome::Panicked(p),
+            }
         }
-
-        Outcome::Ok(Some(id))
+        Outcome::Ok(undone)
     }
 }
 
@@ -2653,6 +2720,27 @@ impl MigrationRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_rollback_checks_irreversible_scripts_and_actual_application_order() {
+        let definitions: Vec<_> = ["a", "b", "c", "d"].iter().map(|id| {
+            Migration::new(*id, *id, "SELECT 1", if *id == "b" { IRREVERSIBLE_DOWN } else { "SELECT 2" })
+        }).collect();
+        // The database applied b before a. When a and c tie, their declaration
+        // order determines which one a single rollback would select first.
+        let history: MigrationHistory = definitions.iter().zip([20, 10, 20, 40]).map(|(m, at)| {
+            (m.id.clone(), AppliedMigration { at, checksum: m.checksum() })
+        }).collect();
+        let mut runner = MigrationRunner::new(definitions);
+        let plan = runner.rollback_plan_to(&history, "a", Dialect::Sqlite).unwrap();
+        assert_eq!(plan.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["d", "c"]);
+        // A generated irreversible operation inside the range rejects the
+        // whole plan, even though d has a valid inverse.
+        runner.migrations[2].down = IRREVERSIBLE_DOWN.into();
+        let mut history = history;
+        history.get_mut("c").unwrap().checksum = runner.migrations[2].checksum();
+        assert!(runner.rollback_plan_to(&history, "a", Dialect::Sqlite).is_err());
+    }
 
     #[test]
     fn test_new_version_format() {
