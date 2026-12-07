@@ -1,5 +1,6 @@
 //! SELECT query builder.
 
+use crate::builder::DmlExecutor;
 use crate::clause::{Limit, Offset, OrderBy, Where, append_pagination};
 use crate::eager::{
     EagerJoinAliases, EagerJoinBase, EagerLoader, IncludePath, build_aliased_column_parts,
@@ -13,7 +14,104 @@ use sqlmodel_core::{
     Connection, EagerRelation, Model, RelationshipInfo, Row, Value, hydrate_eager_rows,
 };
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::marker::PhantomData;
+
+/// The read operations used by typed SELECTs. Connections implement this
+/// directly. Use [`TransactionReader`] for a transaction owned by the caller.
+pub trait SelectExecutor {
+    /// Dialect of the connection on which the SELECT will run.
+    fn select_dialect(&self) -> Dialect;
+
+    /// Query all rows through this executor.
+    fn select_rows(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Vec<Row>, sqlmodel_core::Error>> + Send;
+
+    /// Query the first row through this executor.
+    fn select_row(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Option<Row>, sqlmodel_core::Error>> + Send;
+}
+
+impl<C: Connection> SelectExecutor for C {
+    fn select_dialect(&self) -> Dialect {
+        self.dialect()
+    }
+
+    fn select_rows(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Vec<Row>, sqlmodel_core::Error>> + Send {
+        self.query(cx, sql, params)
+    }
+
+    fn select_row(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Option<Row>, sqlmodel_core::Error>> + Send {
+        self.query_one(cx, sql, params)
+    }
+}
+
+/// Runs typed SELECTs on a borrowed transaction, including eager loads,
+/// projections, cardinality checks, counts, and existence queries.
+///
+/// ```ignore
+/// let dialect = conn.dialect();
+/// let tx = conn.begin(cx).await?;
+/// let reader = TransactionReader::new(&tx, dialect);
+/// let heroes = select!(Hero).all(cx, &reader).await?;
+/// tx.commit(cx).await?;
+/// ```
+pub struct TransactionReader<'a, E> {
+    transaction: &'a E,
+    dialect: Dialect,
+}
+
+impl<'a, E: DmlExecutor> TransactionReader<'a, E> {
+    /// Borrow an active transaction and supply the dialect of its connection.
+    pub const fn new(transaction: &'a E, dialect: Dialect) -> Self {
+        Self {
+            transaction,
+            dialect,
+        }
+    }
+}
+
+impl<E: DmlExecutor> SelectExecutor for TransactionReader<'_, E> {
+    fn select_dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    fn select_rows(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Vec<Row>, sqlmodel_core::Error>> + Send {
+        self.transaction.query_dml(cx, sql, params)
+    }
+
+    fn select_row(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Option<Row>, sqlmodel_core::Error>> + Send {
+        self.transaction.query_one_dml(cx, sql, params)
+    }
+}
 
 type ParentFieldsFn = fn() -> &'static [sqlmodel_core::FieldInfo];
 
@@ -1290,7 +1388,7 @@ impl<M: Model> Select<M> {
     ///     .await?;
     /// ```
     #[tracing::instrument(level = "debug", skip(self, cx, conn))]
-    pub async fn all_eager<C: Connection>(
+    pub async fn all_eager<C: SelectExecutor>(
         self,
         cx: &Cx,
         conn: &C,
@@ -1298,12 +1396,12 @@ impl<M: Model> Select<M> {
         self.all(cx, conn).await
     }
 
-    async fn fetch_eager<C: Connection>(
+    async fn fetch_eager<C: SelectExecutor>(
         self,
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Vec<M>, sqlmodel_core::Error> {
-        let (sql, params, join_info) = match self.build_eager_with_dialect(conn.dialect()) {
+        let (sql, params, join_info) = match self.build_eager_with_dialect(conn.select_dialect()) {
             Ok(query) => query,
             Err(error) => return Outcome::Err(error),
         };
@@ -1315,7 +1413,7 @@ impl<M: Model> Select<M> {
         );
         tracing::trace!(sql = %sql, "Eager SQL");
 
-        let rows = match conn.query(cx, &sql, &params).await {
+        let rows = match conn.select_rows(cx, &sql, &params).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -1632,7 +1730,7 @@ impl<M: Model> Select<M> {
     }
 
     /// Execute the query and return all matching rows as models.
-    pub async fn all<C: Connection>(
+    pub async fn all<C: SelectExecutor>(
         self,
         cx: &Cx,
         conn: &C,
@@ -1640,8 +1738,8 @@ impl<M: Model> Select<M> {
         if self.has_eager_includes() {
             return self.fetch_eager(cx, conn).await;
         }
-        let (sql, params) = self.build_with_dialect(conn.dialect());
-        let rows = conn.query(cx, &sql, &params).await;
+        let (sql, params) = self.build_with_dialect(conn.select_dialect());
+        let rows = conn.select_rows(cx, &sql, &params).await;
 
         rows.and_then(|rows| {
             let mut models = Vec::with_capacity(rows.len());
@@ -1656,7 +1754,7 @@ impl<M: Model> Select<M> {
     }
 
     /// Execute the query and return the first matching row.
-    pub async fn first<C: Connection>(
+    pub async fn first<C: SelectExecutor>(
         self,
         cx: &Cx,
         conn: &C,
@@ -1668,8 +1766,8 @@ impl<M: Model> Select<M> {
                 .await
                 .map(|models| models.into_iter().next());
         }
-        let (sql, params) = query.build_with_dialect(conn.dialect());
-        let row = conn.query_one(cx, &sql, &params).await;
+        let (sql, params) = query.build_with_dialect(conn.select_dialect());
+        let row = conn.select_row(cx, &sql, &params).await;
 
         row.and_then(|opt_row| match opt_row {
             Some(row) => match M::from_row(&row) {
@@ -1681,7 +1779,11 @@ impl<M: Model> Select<M> {
     }
 
     /// Execute the query and return exactly one row, or error.
-    pub async fn one<C: Connection>(self, cx: &Cx, conn: &C) -> Outcome<M, sqlmodel_core::Error> {
+    pub async fn one<C: SelectExecutor>(
+        self,
+        cx: &Cx,
+        conn: &C,
+    ) -> Outcome<M, sqlmodel_core::Error> {
         match self.one_or_none(cx, conn).await {
             Outcome::Ok(Some(model)) => Outcome::Ok(model),
             Outcome::Ok(None) => Outcome::Err(sqlmodel_core::Error::Custom(
@@ -1694,7 +1796,7 @@ impl<M: Model> Select<M> {
     }
 
     /// Execute the query and return zero or one row, or error on multiple rows.
-    pub async fn one_or_none<C: Connection>(
+    pub async fn one_or_none<C: SelectExecutor>(
         self,
         cx: &Cx,
         conn: &C,
@@ -1713,8 +1815,8 @@ impl<M: Model> Select<M> {
                     ))),
                 });
         }
-        let (sql, params) = query.build_with_dialect(conn.dialect());
-        let rows = conn.query(cx, &sql, &params).await;
+        let (sql, params) = query.build_with_dialect(conn.select_dialect());
+        let rows = conn.select_rows(cx, &sql, &params).await;
 
         rows.and_then(|rows| match rows.len() {
             0 => Outcome::Ok(None),
@@ -1793,7 +1895,7 @@ impl<M: Model> Select<M> {
     /// Count result rows before LIMIT and OFFSET, including the effects of
     /// DISTINCT, grouping, and aggregate projections. With eager includes,
     /// counts distinct parent models matching the relationship joins and filters.
-    pub async fn count<C: Connection>(
+    pub async fn count<C: SelectExecutor>(
         mut self,
         cx: &Cx,
         conn: &C,
@@ -1805,21 +1907,21 @@ impl<M: Model> Select<M> {
     }
 
     /// Count the rows returned by this SELECT, including LIMIT and OFFSET.
-    pub async fn count_page<C: Connection>(
+    pub async fn count_page<C: SelectExecutor>(
         self,
         cx: &Cx,
         conn: &C,
     ) -> Outcome<u64, sqlmodel_core::Error> {
         let (select, params) = if self.has_eager_includes() {
-            match self.eager_identity_select(conn.dialect()) {
+            match self.eager_identity_select(conn.select_dialect()) {
                 Ok(query) => query,
                 Err(error) => return Outcome::Err(error),
             }
         } else {
-            self.build_with_dialect(conn.dialect())
+            self.build_with_dialect(conn.select_dialect())
         };
         let sql = format!("SELECT COUNT(*) FROM ({select}) AS counted_rows");
-        let row = conn.query_one(cx, &sql, &params).await;
+        let row = conn.select_row(cx, &sql, &params).await;
         row.and_then(|row| match row {
             Some(row) => match row.get_as::<u64>(0) {
                 Ok(count) => Outcome::Ok(count),
@@ -1852,17 +1954,17 @@ impl<M: Model> Select<M> {
     }
 
     /// Check whether this SELECT returns a row, including LIMIT and OFFSET.
-    pub async fn exists<C: Connection>(
+    pub async fn exists<C: SelectExecutor>(
         self,
         cx: &Cx,
         conn: &C,
     ) -> Outcome<bool, sqlmodel_core::Error> {
-        let (select, params) = match self.exists_sql(conn.dialect()) {
+        let (select, params) = match self.exists_sql(conn.select_dialect()) {
             Ok(query) => query,
             Err(error) => return Outcome::Err(error),
         };
         let sql = format!("SELECT EXISTS ({select})");
-        let row = conn.query_one(cx, &sql, &params).await;
+        let row = conn.select_row(cx, &sql, &params).await;
         row.and_then(|row| match row {
             Some(row) => match row.get_as::<bool>(0) {
                 Ok(exists) => Outcome::Ok(exists),
@@ -1932,10 +2034,10 @@ impl<M: Model> ProjectedSelect<M> {
     pub async fn all(
         self,
         cx: &Cx,
-        conn: &impl Connection,
+        conn: &impl SelectExecutor,
     ) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
-        match self.build_with_dialect(conn.dialect()) {
-            Ok((sql, params)) => conn.query(cx, &sql, &params).await,
+        match self.build_with_dialect(conn.select_dialect()) {
+            Ok((sql, params)) => conn.select_rows(cx, &sql, &params).await,
             Err(error) => Outcome::Err(error),
         }
     }
@@ -1945,7 +2047,7 @@ impl<M: Model> ProjectedSelect<M> {
     pub async fn values<T: sqlmodel_core::row::FromValue>(
         self,
         cx: &Cx,
-        conn: &impl Connection,
+        conn: &impl SelectExecutor,
     ) -> Outcome<Vec<T>, sqlmodel_core::Error> {
         if self.items.len() != 1 {
             return Outcome::Err(sqlmodel_core::Error::Custom(
@@ -2131,7 +2233,7 @@ macro_rules! define_polymorphic_joined {
             /// per row: exactly one non-NULL child prefix selects the child,
             /// all-NULL selects the base, and more than one is an error.
             #[tracing::instrument(level = "debug", skip(self, cx, conn))]
-            pub async fn all<C: Connection>(
+            pub async fn all<C: SelectExecutor>(
                 self,
                 cx: &Cx,
                 conn: &C,
@@ -2153,7 +2255,7 @@ macro_rules! define_polymorphic_joined {
                     )));
                 }
 
-                let (sql, params) = self.build_with_dialect(conn.dialect());
+                let (sql, params) = self.build_with_dialect(conn.select_dialect());
                 tracing::debug!(
                     sql = %sql,
                     base = Base::TABLE_NAME,
@@ -2161,7 +2263,7 @@ macro_rules! define_polymorphic_joined {
                     "Executing polymorphic joined SELECT"
                 );
 
-                let rows = conn.query(cx, &sql, &params).await;
+                let rows = conn.select_rows(cx, &sql, &params).await;
                 rows.and_then(|rows| {
                     let mut out = Vec::with_capacity(rows.len());
                     for row in rows {
@@ -2500,7 +2602,7 @@ impl<Base: Model, Child: Model> PolymorphicConcreteSelect<Base, Child> {
 
     /// Execute the query and hydrate every row as `Child`.
     #[tracing::instrument(level = "debug", skip(self, cx, conn))]
-    pub async fn all<C: Connection>(
+    pub async fn all<C: SelectExecutor>(
         self,
         cx: &Cx,
         conn: &C,
@@ -2514,8 +2616,8 @@ impl<Base: Model, Child: Model> PolymorphicConcreteSelect<Base, Child> {
             return Outcome::Err(e);
         }
 
-        let (sql, params) = self.build_with_dialect(conn.dialect());
-        let rows = conn.query(cx, &sql, &params).await;
+        let (sql, params) = self.build_with_dialect(conn.select_dialect());
+        let rows = conn.select_rows(cx, &sql, &params).await;
         rows.and_then(|rows| {
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
@@ -2609,7 +2711,7 @@ impl<Base: Model, C1: Model, C2: Model> PolymorphicConcreteSelect2<Base, C1, C2>
 
     /// Execute the query and hydrate `C1` or `C2` per row via the variant tag.
     #[tracing::instrument(level = "debug", skip(self, cx, conn))]
-    pub async fn all<C: Connection>(
+    pub async fn all<C: SelectExecutor>(
         self,
         cx: &Cx,
         conn: &C,
@@ -2627,8 +2729,8 @@ impl<Base: Model, C1: Model, C2: Model> PolymorphicConcreteSelect2<Base, C1, C2>
             return Outcome::Err(e);
         }
 
-        let (sql, params) = self.build_with_dialect(conn.dialect());
-        let rows = conn.query(cx, &sql, &params).await;
+        let (sql, params) = self.build_with_dialect(conn.select_dialect());
+        let rows = conn.select_rows(cx, &sql, &params).await;
         rows.and_then(|rows| {
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
@@ -2728,7 +2830,7 @@ impl<Base: Model, C1: Model, C2: Model, C3: Model> PolymorphicConcreteSelect3<Ba
 
     /// Execute the query and hydrate `C1`/`C2`/`C3` per row via the variant tag.
     #[tracing::instrument(level = "debug", skip(self, cx, conn))]
-    pub async fn all<C: Connection>(
+    pub async fn all<C: SelectExecutor>(
         self,
         cx: &Cx,
         conn: &C,
@@ -2749,8 +2851,8 @@ impl<Base: Model, C1: Model, C2: Model, C3: Model> PolymorphicConcreteSelect3<Ba
             return Outcome::Err(e);
         }
 
-        let (sql, params) = self.build_with_dialect(conn.dialect());
-        let rows = conn.query(cx, &sql, &params).await;
+        let (sql, params) = self.build_with_dialect(conn.select_dialect());
+        let rows = conn.select_rows(cx, &sql, &params).await;
         rows.and_then(|rows| {
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {

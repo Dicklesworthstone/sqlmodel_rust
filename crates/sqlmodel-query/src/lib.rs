@@ -42,7 +42,7 @@ pub use select::{
     PolymorphicJoined7, PolymorphicJoined8, PolymorphicJoinedSelect, PolymorphicJoinedSelect2,
     PolymorphicJoinedSelect3, PolymorphicJoinedSelect4, PolymorphicJoinedSelect5,
     PolymorphicJoinedSelect6, PolymorphicJoinedSelect7, PolymorphicJoinedSelect8, ProjectedSelect,
-    Select,
+    Select, SelectExecutor, TransactionReader,
 };
 pub use set_ops::{
     SetOpType, SetOperation, except, except_all, intersect, intersect_all, union, union_all,

@@ -25,6 +25,91 @@ struct User {
 }
 
 #[test]
+fn typed_reads_share_the_callers_transaction_and_savepoints() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "reader_notes")]
+    struct Note {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        user_id: i64,
+        #[sqlmodel(relationship(model = "User", foreign_key = "user_id"))]
+        user: Lazy<User>,
+    }
+
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for statement in [
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE reader_notes (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, statement, &[]).await).unwrap();
+        }
+        let dialect = conn.dialect();
+        let tx = unwrap_outcome(conn.begin(&cx).await).unwrap();
+        let reader = TransactionReader::new(&tx, dialect);
+        unwrap_outcome(
+            tx.execute(&cx, "INSERT INTO users VALUES (1,'Ada')", &[])
+                .await,
+        )
+        .unwrap();
+        unwrap_outcome(
+            tx.execute(&cx, "INSERT INTO reader_notes VALUES (1,1)", &[])
+                .await,
+        )
+        .unwrap();
+        let notes = || select!(Note).eager(EagerLoader::new().include("user"));
+        let note = unwrap_outcome(notes().one(&cx, &reader).await).unwrap();
+        assert_eq!(note.user.get().unwrap().name, "Ada");
+        unwrap_outcome(tx.savepoint(&cx, "more").await).unwrap();
+        unwrap_outcome(
+            tx.execute(&cx, "INSERT INTO reader_notes VALUES (2,1)", &[])
+                .await,
+        )
+        .unwrap();
+        assert!(matches!(
+            notes().one_or_none(&cx, &reader).await,
+            Outcome::Err(_)
+        ));
+        assert_eq!(
+            unwrap_outcome(notes().count(&cx, &reader).await).unwrap(),
+            2
+        );
+        assert_eq!(
+            unwrap_outcome(notes().offset(1).count_page(&cx, &reader).await).unwrap(),
+            1
+        );
+        let page = notes()
+            .order_by(Expr::table_column(Note::TABLE_NAME, "id").asc())
+            .offset(1);
+        let second = unwrap_outcome(page.first(&cx, &reader).await)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.id, 2);
+        assert_eq!(second.user.get().unwrap().name, "Ada");
+        let scores = select!(Note)
+            .order_by(Expr::col("id").asc())
+            .project("value", Expr::col("id").add(10_i64));
+        assert_eq!(
+            unwrap_outcome(scores.values::<i64>(&cx, &reader).await).unwrap(),
+            [11, 12]
+        );
+        unwrap_outcome(tx.rollback_to(&cx, "more").await).unwrap();
+        assert!(!unwrap_outcome(notes().offset(1).exists(&cx, &reader).await).unwrap());
+        assert_eq!(
+            unwrap_outcome(notes().all_eager(&cx, &reader).await)
+                .unwrap()
+                .len(),
+            1
+        );
+        unwrap_outcome(tx.rollback(&cx).await).unwrap();
+        assert!(!unwrap_outcome(select!(User).exists(&cx, &conn).await).unwrap());
+        assert!(!unwrap_outcome(select!(Note).exists(&cx, &conn).await).unwrap());
+    });
+}
+
+#[test]
 fn inferred_primary_keys_keep_metadata_and_key_hooks_consistent() {
     #[derive(sqlmodel::Model, Debug, Clone)]
     struct GeneratedIdentity {
