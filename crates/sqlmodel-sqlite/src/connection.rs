@@ -559,7 +559,8 @@ impl SqliteConnection {
         &self.path
     }
 
-    /// Execute SQL directly without preparing (for DDL, etc.)
+    /// Execute an unbound SQL script in order. Inside an explicit transaction,
+    /// the caller is responsible for rolling it back if a statement fails.
     pub fn execute_raw(&self, sql: &str) -> Result<(), Error> {
         self.execute_raw_with_owner(sql, None)
     }
@@ -1816,6 +1817,84 @@ fn backup_step_error(db: *mut ffi::sqlite3, result: c_int) -> Error {
     })
 }
 
+// Skip SQLite trivia and consume one token. Only PRAGMA preflight needs to
+// walk quoted arguments. SQLite itself finds the boundary of ordinary SQL,
+// including trigger programs and extended parameter names.
+fn sqlite_token<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let mut bytes = *input;
+    loop {
+        match bytes {
+            [b' ' | b'\t' | b'\n' | b'\r' | 0x0c, rest @ ..] => bytes = rest,
+            [0xef, 0xbb, 0xbf, rest @ ..] => bytes = rest,
+            [b'-', b'-', rest @ ..] => {
+                bytes = rest.iter().position(|b| *b == b'\n')
+                    .map_or(&[][..], |i| &rest[i + 1..]);
+            }
+            [b'/', b'*', rest @ ..] if !rest.is_empty() => {
+                bytes = rest.windows(2).position(|pair| pair == b"*/")
+                    .map_or(&[][..], |i| &rest[i + 2..]);
+            }
+            _ => break,
+        }
+    }
+    let &first = bytes.first()?;
+    let len = match first {
+        b'\'' | b'"' | b'`' | b'[' => {
+            let close = if first == b'[' { b']' } else { first };
+            let mut i = 1;
+            while i < bytes.len() {
+                i += 1;
+                if bytes[i - 1] == close {
+                    if first == b'[' || bytes.get(i) != Some(&close) {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            i
+        }
+        b'a'..=b'z' | b'A'..=b'Z' => bytes.iter().take_while(|b| b.is_ascii_alphabetic()).count(),
+        _ => 1,
+    };
+    let (token, tail) = bytes.split_at(len);
+    *input = tail;
+    Some(token)
+}
+
+fn pragma_has_statement_tail(sql: &[u8]) -> bool {
+    if !sql.contains(&b';') {
+        return false;
+    }
+    let mut bytes = sql;
+    let mut tokens = std::iter::from_fn(|| sqlite_token(&mut bytes));
+    let mut keyword = tokens.find(|token| *token != b";").unwrap_or_default();
+    if keyword.eq_ignore_ascii_case(b"EXPLAIN") {
+        keyword = tokens.next().unwrap_or_default();
+        if keyword.eq_ignore_ascii_case(b"QUERY") {
+            if !tokens.next().unwrap_or_default().eq_ignore_ascii_case(b"PLAN") {
+                return false;
+            }
+            keyword = tokens.next().unwrap_or_default();
+        }
+    }
+    keyword.eq_ignore_ascii_case(b"PRAGMA")
+        && tokens.any(|token| token == b";")
+        && tokens.any(|token| token != b";")
+}
+
+fn multiple_statement_error(sql: &str) -> Error {
+    Error::Query(QueryError {
+        kind: QueryErrorKind::Syntax,
+        sql: Some(sql.to_string()),
+        sqlstate: None,
+        message: "Expected one SQLite statement; use execute_raw for an unbound SQL script".into(),
+        detail: None,
+        hint: None,
+        position: None,
+        source: None,
+    })
+}
+
 fn prepare_stmt(db: *mut ffi::sqlite3, sql: &str) -> Result<*mut ffi::sqlite3_stmt, Error> {
     let sql_len = c_int::try_from(sql.len()).map_err(|_| {
         Error::Query(QueryError {
@@ -1842,7 +1921,13 @@ fn prepare_stmt(db: *mut ffi::sqlite3, sql: &str) -> Result<*mut ffi::sqlite3_st
         })
     })?;
 
+    // Some PRAGMAs change connection settings during prepare, even under
+    // EXPLAIN. Reject a script before SQLite sees that directive.
+    if pragma_has_statement_tail(c_sql.as_bytes()) {
+        return Err(multiple_statement_error(sql));
+    }
     let mut stmt: *mut ffi::sqlite3_stmt = ptr::null_mut();
+    let mut tail = ptr::null();
 
     // SAFETY: All pointers are valid
     let rc = unsafe {
@@ -1851,7 +1936,7 @@ fn prepare_stmt(db: *mut ffi::sqlite3, sql: &str) -> Result<*mut ffi::sqlite3_st
             c_sql.as_ptr(),
             sql_len,
             &mut stmt,
-            ptr::null_mut(),
+            &mut tail,
         )
     };
 
@@ -1872,6 +1957,14 @@ fn prepare_stmt(db: *mut ffi::sqlite3, sql: &str) -> Result<*mut ffi::sqlite3_st
         }));
     }
 
+    // SAFETY: prepare_v2 points tail into c_sql, which remains NUL terminated
+    // and alive here. The first statement has been prepared but never stepped.
+    let mut rest = unsafe { CStr::from_ptr(tail) }.to_bytes();
+    if std::iter::from_fn(|| sqlite_token(&mut rest)).any(|token| token != b";") {
+        // SAFETY: this function exclusively owns the successfully prepared statement.
+        unsafe { ffi::sqlite3_finalize(stmt) };
+        return Err(multiple_statement_error(sql));
+    }
     Ok(stmt)
 }
 
@@ -2544,6 +2637,46 @@ mod tests {
                 .into_result()
                 .unwrap();
             conn.ping(&cx).await.into_result().unwrap();
+        });
+    }
+
+    #[test]
+    fn scoped_statements_reject_scripts_before_writes_or_pragma_changes() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY); CREATE TABLE events (id INTEGER)")
+            .unwrap();
+        let trigger = "CREATE TRIGGER record_insert AFTER INSERT ON t BEGIN
+            INSERT INTO events VALUES (new.id);
+            INSERT INTO events VALUES (CASE WHEN new.id > 0 THEN -new.id ELSE 0 END);
+            END; /* only trivia remains */ ; -- ;";
+        conn.execute_sync(trigger, &[]).unwrap();
+        rt.block_on(async {
+            let script = "INSERT INTO t VALUES (?1); INSERT INTO t VALUES (2)";
+            assert!(matches!(conn.prepare(&cx, script).await, Outcome::Err(_)));
+            assert!(conn.execute_sync(script, &[Value::Int(1)]).is_err());
+            assert!(conn.query_sync("INSERT INTO t VALUES (3) RETURNING id; invalid", &[]).is_err());
+            conn.execute_raw("PRAGMA foreign_keys=ON").unwrap();
+            for directive in ["PRAGMA", "EXPLAIN PRAGMA", "EXPLAIN QUERY PLAN PRAGMA"] {
+                let sql = format!("; /* leading */ {directive} foreign_keys=OFF; SELECT 1");
+                assert!(conn.execute_sync(&sql, &[]).is_err());
+                let rows = conn.query_sync("PRAGMA foreign_keys", &[]).unwrap();
+                assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 1);
+            }
+            let tx = conn.begin(&cx).await.into_result().unwrap();
+            assert!(matches!(tx.execute(&cx, "COMMIT; INSERT INTO t VALUES (4)", &[]).await, Outcome::Err(_)));
+            assert!(matches!(tx.query(&cx, script, &[Value::Int(5)]).await, Outcome::Err(_)));
+            tx.execute(&cx, "INSERT INTO t VALUES (6); ; /* ; */ -- trailing", &[])
+                .await.into_result().unwrap();
+            tx.rollback(&cx).await.into_result().unwrap();
+            assert!(conn.query_sync("SELECT * FROM t", &[]).unwrap().is_empty());
+            assert!(conn.query_sync("SELECT * FROM events", &[]).unwrap().is_empty());
+            conn.execute_sync("INSERT INTO t VALUES (7)", &[]).unwrap();
+            assert_eq!(conn.query_sync("SELECT * FROM events", &[]).unwrap().len(), 2);
+            assert!(conn.query_sync("SELECT 'a;''b'; ; -- ;\n /* ; */", &[]).is_ok());
         });
     }
 
