@@ -29,7 +29,7 @@ pub use builder::{
 };
 pub use cache::{StatementCache, cache_key};
 pub use clause::{Limit, Offset, OrderBy, Where};
-pub use cte::{Cte, CteRef, WithQuery};
+pub use cte::{Cte, CteDefinition, CteRef, TypedCte, WithQuery};
 pub use eager::{EagerLoader, IncludePath};
 pub use expr::{
     BinaryOp, Dialect, Expr, UnaryOp, WindowBuilder, WindowFrame, WindowFrameBound, WindowFrameType,

@@ -5,31 +5,20 @@
 //! # Example
 //!
 //! ```ignore
-//! use sqlmodel_query::{Cte, CteRef, select};
+//! use sqlmodel::prelude::*;
 //!
-//! // Basic CTE
-//! let active_users = Cte::new("active_users")
-//!     .query(select!(User).filter(Expr::col("active").eq(true)));
-//!
-//! // Query using the CTE
-//! let query = select_from_cte(&active_users)
-//!     .columns(&["name", "email"]);
-//!
-//! // Recursive CTE for hierarchical data
-//! let hierarchy = Cte::recursive("hierarchy")
-//!     .columns(&["id", "name", "manager_id", "level"])
-//!     .initial(
-//!         select!(Employee)
-//!             .filter(Expr::col("manager_id").is_null())
-//!     )
-//!     .recursive_term(|cte| {
-//!         select!(Employee)
-//!             .join_on("hierarchy", Expr::col("manager_id").eq(cte.col("id")))
-//!     });
+//! let active = select!(User).filter(Expr::col("active").eq(true))
+//!     .project("id", Expr::col("id")).cte("active_users");
+//! let accounts = select!(Account).join(Join::inner(
+//!     active.name(), Expr::col("owner_id").eq(active.col("id")),
+//! )).with_cte(active);
+//! let rows = accounts.all(cx, &reader).await?;
 //! ```
 
 use crate::expr::{Dialect, Expr, adjust_placeholder_indices};
-use sqlmodel_core::Value;
+use crate::set_ops::{CompoundSelect, SetQuery};
+use sqlmodel_core::{Row, Value};
+use std::sync::Arc;
 
 /// A Common Table Expression (WITH clause).
 #[derive(Debug, Clone)]
@@ -48,6 +37,7 @@ pub struct Cte {
     union_sql: Option<String>,
     /// Parameters for the UNION part
     union_params: Vec<Value>,
+    union_distinct: bool,
 }
 
 impl Cte {
@@ -72,6 +62,7 @@ impl Cte {
             query_params: Vec::new(),
             union_sql: None,
             union_params: Vec::new(),
+            union_distinct: false,
         }
     }
 
@@ -98,6 +89,7 @@ impl Cte {
             query_params: Vec::new(),
             union_sql: None,
             union_params: Vec::new(),
+            union_distinct: false,
         }
     }
 
@@ -144,6 +136,7 @@ impl Cte {
     ///
     /// * `sql` - The recursive term SQL
     pub fn union_all(mut self, sql: impl Into<String>) -> Self {
+        self.union_distinct = false;
         self.union_sql = Some(sql.into());
         self.union_params.clear();
         self
@@ -151,6 +144,7 @@ impl Cte {
 
     /// Add a UNION ALL clause with parameters numbered starting at one.
     pub fn union_all_with_params(mut self, sql: impl Into<String>, params: Vec<Value>) -> Self {
+        self.union_distinct = false;
         self.union_sql = Some(sql.into());
         self.union_params = params;
         self
@@ -212,7 +206,11 @@ impl Cte {
 
         // UNION ALL for recursive CTEs
         if let Some(union) = &self.union_sql {
-            sql.push_str(" UNION ALL ");
+            sql.push_str(if self.union_distinct {
+                " UNION "
+            } else {
+                " UNION ALL "
+            });
             sql.push_str(&adjust_placeholder_indices(union, params.len(), dialect));
             params.extend(self.union_params.clone());
         }
@@ -220,6 +218,129 @@ impl Cte {
         sql.push(')');
 
         (sql, params)
+    }
+}
+
+/// A CTE definition that can be attached to a typed SELECT. Both raw
+/// [`Cte`] definitions and [`TypedCte`] definitions implement this trait.
+pub trait CteDefinition: Send + Sync {
+    /// Render the definition's operands in the enclosing statement's dialect.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    fn render_definition(&self, dialect: Dialect) -> sqlmodel_core::Result<Cte>;
+}
+
+impl CteDefinition for Cte {
+    fn render_definition(&self, _: Dialect) -> sqlmodel_core::Result<Cte> {
+        Ok(self.clone())
+    }
+}
+
+/// A named CTE built from a model query, named projection, or compound SELECT.
+/// Its anchor and optional recursive member keep independent parameter lists.
+pub struct TypedCte<T: 'static> {
+    name: String,
+    anchor: Arc<dyn SetQuery<Output = T>>,
+    aliases: Vec<String>,
+    recursive: Option<(bool, Arc<dyn SetQuery<Output = T>>)>,
+}
+
+impl<T: 'static> TypedCte<T> {
+    pub(crate) fn new(name: impl Into<String>, query: impl SetQuery<Output = T>) -> Self {
+        Self {
+            name: name.into(),
+            anchor: Arc::new(query),
+            aliases: Vec::new(),
+            recursive: None,
+        }
+    }
+
+    /// Return the CTE's name for a JOIN source.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Reference a CTE column in a SELECT expression or join predicate.
+    pub fn col(&self, column: impl Into<String>) -> Expr {
+        Expr::qualified(&self.name, column)
+    }
+
+    /// Add a recursive member using UNION ALL, preserving repeated rows.
+    pub fn recursive_union_all(mut self, term: impl SetQuery<Output = T>) -> Self {
+        self.recursive = Some((true, Arc::new(term)));
+        self
+    }
+
+    /// Add a recursive member using UNION, eliminating repeated rows.
+    pub fn recursive_union(mut self, term: impl SetQuery<Output = T>) -> Self {
+        self.recursive = Some((false, Arc::new(term)));
+        self
+    }
+
+    /// Select all columns from this definition and use the anchor's row decoder.
+    pub fn select(self) -> CompoundSelect<T> {
+        self.into_compound()
+    }
+}
+
+impl TypedCte<Row> {
+    /// Set the output labels of a row projection in positional order.
+    pub fn columns(mut self, aliases: &[&str]) -> Self {
+        self.aliases = aliases.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+}
+
+impl<T: 'static> CteDefinition for TypedCte<T> {
+    fn render_definition(&self, dialect: Dialect) -> sqlmodel_core::Result<Cte> {
+        let width = self.anchor.projection_width();
+        if !self.aliases.is_empty() && width.is_some_and(|n| n != self.aliases.len()) {
+            return Err(sqlmodel_core::Error::Custom(format!(
+                "CTE {} column aliases must match its projection width",
+                self.name
+            )));
+        }
+        let (sql, params) = self.anchor.render_operand(dialect)?;
+        let mut cte = Cte::new(&self.name).as_select_with_params(sql, params);
+        cte.columns.clone_from(&self.aliases);
+        if let Some((all, term)) = &self.recursive {
+            if let (Some(anchor), Some(member)) = (width, term.projection_width())
+                && anchor != member
+            {
+                return Err(sqlmodel_core::Error::Custom(format!(
+                    "recursive CTE {} requires matching projection widths, got {anchor} and {member}",
+                    self.name
+                )));
+            }
+            let (sql, params) = term.render_operand(dialect)?;
+            cte = cte.union_all_with_params(sql, params);
+            cte.recursive = true;
+            cte.union_distinct = !all;
+        }
+        Ok(cte)
+    }
+}
+
+impl<T: 'static> SetQuery for TypedCte<T> {
+    type Output = T;
+
+    fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        let cte = self.render_definition(dialect)?;
+        Ok(WithQuery::new()
+            .with_cte(cte)
+            .select(format!(
+                "SELECT * FROM {}",
+                dialect.quote_identifier(&self.name)
+            ))
+            .build_with_dialect(dialect))
+    }
+
+    fn decode_operand_row(&self, row: Row) -> sqlmodel_core::Result<T> {
+        self.anchor.decode_operand_row(row)
+    }
+
+    fn projection_width(&self) -> Option<usize> {
+        self.anchor.projection_width()
     }
 }
 

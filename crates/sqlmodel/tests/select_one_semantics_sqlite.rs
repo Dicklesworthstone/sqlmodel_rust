@@ -110,6 +110,110 @@ fn typed_reads_share_the_callers_transaction_and_savepoints() {
 }
 
 #[test]
+fn typed_ctes_compose_recursive_projections_and_compound_reads_in_transactions() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "edges")]
+    struct Edge {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        src: i64,
+        dst: i64,
+    }
+
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE TABLE edges(id INTEGER PRIMARY KEY, src INTEGER, dst INTEGER)",
+            "INSERT INTO users VALUES(1,'Ada'), (2,'Bea'), (3,'Cy'), (4,'Dee')",
+            "INSERT INTO edges VALUES(1,0,1), (2,1,2), (3,2,1), (4,3,4)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await).unwrap();
+        }
+        let dialect = conn.dialect();
+        let tx = unwrap_outcome(conn.begin(&cx).await).unwrap();
+        let reader = TransactionReader::new(&tx, dialect);
+        unwrap_outcome(
+            tx.execute(&cx, "INSERT INTO edges VALUES(5,2,3)", &[])
+                .await,
+        )
+        .unwrap();
+
+        let anchor = || {
+            select!(Edge)
+                .filter(Expr::col("src").eq(0_i64))
+                .project("node", Expr::col("dst"))
+        };
+        let reach = anchor().cte("reach").columns(&["node id"]);
+        let step = select!(Edge)
+            .join(sqlmodel::Join::inner(
+                reach.name(),
+                Expr::table_column("edges", "src").eq(reach.col("node id")),
+            ))
+            .filter(Expr::col("dst").le(3_i64))
+            .project("id", Expr::col("dst"));
+        // The 1 -> 2 -> 1 cycle terminates because the recursive member uses UNION.
+        let reach = reach.recursive_union(step);
+        let names = select!(User)
+            .join(sqlmodel::Join::inner(
+                reach.name(),
+                Expr::table_column("users", "id").eq(reach.col("node id")),
+            ))
+            .filter(Expr::col("id").ge(2_i64))
+            .project("name", Expr::col("name"))
+            .cte("names")
+            .columns(&["eligible name"]);
+        let main = select!(User)
+            .join(sqlmodel::Join::inner(
+                names.name(),
+                Expr::table_column("users", "name").eq(names.col("eligible name")),
+            ))
+            .filter(Expr::col("id").le(8_i64));
+        let query = main
+            .union_all(select!(User).filter(Expr::col("id").eq(99_i64)))
+            .with_cte(reach)
+            .with_cte(names)
+            .order_by(Expr::col("id").asc());
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let (sql, params) = query.build_with_dialect(dialect).unwrap();
+            assert!(sql.starts_with("WITH RECURSIVE "));
+            assert!(sql.contains(&dialect.quote_identifier("eligible name")));
+            assert_eq!(params, [0_i64, 3, 2, 8, 99].map(Value::BigInt));
+            if dialect != Dialect::Mysql {
+                assert!(sql.contains(&dialect.placeholder(5)), "{sql}");
+            }
+        }
+        let rows = unwrap_outcome(query.all(&cx, &reader).await).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["Bea", "Cy"]
+        );
+
+        let rows = unwrap_outcome(
+            anchor()
+                .cte("first.step")
+                .columns(&["renamed"])
+                .select()
+                .all(&cx, &reader)
+                .await,
+        )
+        .unwrap();
+        assert_eq!(rows[0].get_named::<i64>("renamed").unwrap(), 1);
+        let invalid = anchor().cte("bad").columns(&["a", "b"]).select();
+        assert!(matches!(invalid.all(&cx, &reader).await, Outcome::Err(_)));
+
+        unwrap_outcome(tx.rollback(&cx).await).unwrap();
+        let rows = unwrap_outcome(query.all(&cx, &conn).await).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["Bea"]
+        );
+    });
+}
+
+#[test]
 fn typed_compounds_keep_scope_bindings_multiplicity_and_transaction_visibility() {
     #[derive(sqlmodel::Model, Debug, Clone)]
     #[sqlmodel(table = "aliases")]

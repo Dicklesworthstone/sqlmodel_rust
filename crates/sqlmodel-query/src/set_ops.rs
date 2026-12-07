@@ -24,6 +24,7 @@
 //! ```
 
 use crate::clause::{Limit, Offset, OrderBy, append_pagination};
+use crate::cte::{CteDefinition, TypedCte, WithQuery};
 use crate::expr::{Dialect, adjust_placeholder_indices};
 use crate::select::SelectExecutor;
 use asupersync::{Cx, Outcome};
@@ -301,6 +302,22 @@ pub trait SetQuery: Send + Sync + 'static {
         None
     }
 
+    /// Give this query a name for use in a WITH clause.
+    fn cte(self, name: impl Into<String>) -> TypedCte<Self::Output>
+    where
+        Self: Sized,
+    {
+        TypedCte::new(name, self)
+    }
+
+    /// Attach a raw or typed CTE to this SELECT. Attach dependencies first.
+    fn with_cte(self, definition: impl CteDefinition + 'static) -> CompoundSelect<Self::Output>
+    where
+        Self: Sized,
+    {
+        self.into_compound().with_cte(definition)
+    }
+
     /// Start a compound SELECT with this operand.
     fn into_compound(self) -> CompoundSelect<Self::Output>
     where
@@ -380,6 +397,7 @@ pub trait SetQuery: Send + Sync + 'static {
 /// to that operand. A compound right operand always keeps its grouping.
 pub struct CompoundSelect<T: 'static> {
     first: Arc<dyn SetQuery<Output = T>>,
+    ctes: Vec<Arc<dyn CteDefinition>>,
     rest: Vec<(SetOpType, Arc<dyn SetQuery<Output = T>>)>,
     order_by: Vec<OrderBy>,
     limit: Option<u64>,
@@ -390,6 +408,7 @@ impl<T: 'static> Clone for CompoundSelect<T> {
     fn clone(&self) -> Self {
         Self {
             first: self.first.clone(),
+            ctes: self.ctes.clone(),
             rest: self.rest.clone(),
             order_by: self.order_by.clone(),
             limit: self.limit,
@@ -402,11 +421,18 @@ impl<T: 'static> CompoundSelect<T> {
     fn from_operand(first: impl SetQuery<Output = T>) -> Self {
         Self {
             first: Arc::new(first),
+            ctes: Vec::new(),
             rest: Vec::new(),
             order_by: Vec::new(),
             limit: None,
             offset: None,
         }
+    }
+
+    /// Attach a definition to the completed query in WITH-clause order.
+    pub fn with_cte(mut self, definition: impl CteDefinition + 'static) -> Self {
+        self.ctes.push(Arc::new(definition));
+        self
     }
 
     /// Order the completed result using its output columns.
@@ -433,7 +459,29 @@ impl<T: 'static> CompoundSelect<T> {
         &self,
         dialect: Dialect,
     ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        let (sql, params) = self.build_body(dialect)?;
+        if self.ctes.is_empty() {
+            return Ok((sql, params));
+        }
+        let mut with = WithQuery::new();
+        for definition in &self.ctes {
+            with = with.with_cte(definition.render_definition(dialect)?);
+        }
+        Ok(with
+            .select_with_params(sql, params)
+            .build_with_dialect(dialect))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn build_body(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
         let (sql, params) = self.first.render_operand(dialect)?;
+        if self.rest.is_empty()
+            && self.order_by.is_empty()
+            && self.limit.is_none()
+            && self.offset.is_none()
+        {
+            return Ok((sql, params));
+        }
         let mut compound = SetOperation::new(sql, params);
         let width = self.first.projection_width();
         for (op, rhs) in &self.rest {
@@ -519,6 +567,10 @@ impl<T: 'static> SetQuery for CompoundSelect<T> {
 
     fn projection_width(&self) -> Option<usize> {
         self.first.projection_width()
+    }
+
+    fn with_cte(self, definition: impl CteDefinition + 'static) -> Self {
+        CompoundSelect::with_cte(self, definition)
     }
 
     fn into_compound(self) -> Self {

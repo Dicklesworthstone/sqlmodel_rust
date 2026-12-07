@@ -181,17 +181,18 @@ pub struct ReadmeDoctests;
 pub mod guide;
 
 pub use sqlmodel_query::{
-    BinaryOp, CompoundSelect, Cte, CteRef, DeleteBuilder, EagerLoader, Expr, IncludePath,
-    InsertBuilder, InsertManyBuilder, Join, JoinType, Limit, Offset, OnConflict, OrderBy,
-    PolymorphicConcrete, PolymorphicConcrete2, PolymorphicConcrete3, PolymorphicConcreteSelect,
-    PolymorphicConcreteSelect2, PolymorphicConcreteSelect3, PolymorphicJoined, PolymorphicJoined2,
-    PolymorphicJoined3, PolymorphicJoined4, PolymorphicJoined5, PolymorphicJoined6,
-    PolymorphicJoined7, PolymorphicJoined8, PolymorphicJoinedSelect, PolymorphicJoinedSelect2,
-    PolymorphicJoinedSelect3, PolymorphicJoinedSelect4, PolymorphicJoinedSelect5,
-    PolymorphicJoinedSelect6, PolymorphicJoinedSelect7, PolymorphicJoinedSelect8, ProjectedSelect,
-    QueryBuilder, Select, SelectExecutor, SelectQuery, SetOpType, SetOperation, SetQuery,
-    TransactionReader, UnaryOp, UpdateBuilder, Where, WithQuery, delete, insert, insert_many,
-    raw_execute, raw_query, select, update,
+    BinaryOp, CompoundSelect, Cte, CteDefinition, CteRef, DeleteBuilder, EagerLoader, Expr,
+    IncludePath, InsertBuilder, InsertManyBuilder, Join, JoinType, Limit, Offset, OnConflict,
+    OrderBy, PolymorphicConcrete, PolymorphicConcrete2, PolymorphicConcrete3,
+    PolymorphicConcreteSelect, PolymorphicConcreteSelect2, PolymorphicConcreteSelect3,
+    PolymorphicJoined, PolymorphicJoined2, PolymorphicJoined3, PolymorphicJoined4,
+    PolymorphicJoined5, PolymorphicJoined6, PolymorphicJoined7, PolymorphicJoined8,
+    PolymorphicJoinedSelect, PolymorphicJoinedSelect2, PolymorphicJoinedSelect3,
+    PolymorphicJoinedSelect4, PolymorphicJoinedSelect5, PolymorphicJoinedSelect6,
+    PolymorphicJoinedSelect7, PolymorphicJoinedSelect8, ProjectedSelect, QueryBuilder, Select,
+    SelectExecutor, SelectQuery, SetOpType, SetOperation, SetQuery, TransactionReader, TypedCte,
+    UnaryOp, UpdateBuilder, Where, WithQuery, delete, insert, insert_many, raw_execute, raw_query,
+    select, update,
 };
 
 pub use sqlmodel_schema::{
@@ -686,6 +687,7 @@ pub mod prelude {
         AttributeChange,
         // asupersync
         Budget,
+        CompoundSelect,
         // Core traits and types (Model is the trait)
         Connection,
         // Connection session (connection + optional console)
@@ -752,6 +754,7 @@ pub mod prelude {
         // ORM Session (unit of work / identity map)
         Session,
         SessionConfig,
+        SetQuery,
         SqlModelDump,
         // Partial updates (sqlmodel_update family)
         SqlModelUpdate,
@@ -764,6 +767,7 @@ pub mod prelude {
         TransactionOps,
         TransactionOptions,
         TransactionReader,
+        TypedCte,
         UpdateInput,
         UpdateOptions,
         ValidateInput,
