@@ -3859,6 +3859,8 @@ impl<C: Connection> Session<C> {
     /// SQLite does not support SELECT FOR UPDATE. NOWAIT and SKIP LOCKED
     /// require a locking read and are mutually exclusive.
     /// Pending deletions return `None`, including when row locking is requested.
+    /// A missing stored row retires its clean tracked identity. With SKIP LOCKED,
+    /// an empty result preserves that identity because the row may still exist.
     ///
     /// # Example
     ///
@@ -3983,16 +3985,18 @@ impl<C: Connection> Session<C> {
         };
 
         if rows.is_empty() {
-            // A base-model update can change the discriminator of an existing
-            // identity. Keep a queued edit until flush can report the conflict.
-            // SKIP LOCKED also returns an empty result for a surviving row.
+            // An authoritative primary-key miss invalidates a clean baseline,
+            // including an ordinary row removed by another writer. A skipped
+            // lock says nothing about existence. Keep unsaved work for flush.
             if !refresh
                 && !options.skip_locked
                 && !self.pending_dirty.contains(&key)
-                && self
-                    .identity_map
-                    .get(&key)
-                    .is_some_and(|row| row.shared_row_stale)
+                && self.identity_map.get(&key).is_some_and(|row| {
+                    matches!(
+                        row.state,
+                        ObjectState::Persistent | ObjectState::Expired | ObjectState::Detached
+                    )
+                })
             {
                 self.forget_deleted_object(&key);
             }
@@ -10448,15 +10452,13 @@ impl<C: Connection> Session<C> {
     ///
     /// # Behavior
     ///
-    /// 1. **If object with same PK exists in session**: Updates the tracked object
-    ///    with values from the provided object and returns a clone of the tracked version.
-    ///
-    /// 2. **If `load` is true and object not in session**: Queries the database for
-    ///    an existing row, merges the provided values onto it, and tracks it under
-    ///    the stored primary key. A key matched by database collation is an alias
-    ///    of that identity, not a request to change the row's primary key.
-    ///
-    /// 3. **If object not in session or DB**: Treats it as new (will INSERT on flush).
+    /// 1. A current tracked instance or pending write accepts the supplied values
+    ///    against its existing baseline.
+    /// 2. With `load = true`, an absent, detached, or clean expired identity with a
+    ///    complete key is looked up first. A match tracks the supplied values
+    ///    under the stored primary key, including database-collated aliases.
+    /// 3. A confirmed miss queues an INSERT on flush. With `load = false`,
+    ///    an untracked instance is queued without querying the database.
     ///
     /// Pending deletions must be rolled back or explicitly re-added before merge.
     /// Non-database fields and loaded relationships from the supplied model survive
@@ -10479,7 +10481,7 @@ impl<C: Connection> Session<C> {
     ///
     /// - `cx`: The async context for database operations.
     /// - `model`: The detached model instance to merge.
-    /// - `load`: If true, load from database when not in identity map.
+    /// - `load`: Resolve missing, detached, or clean stale identities from the database.
     ///
     /// # Returns
     ///
@@ -10515,7 +10517,13 @@ impl<C: Connection> Session<C> {
             if tracked.state == ObjectState::Deleted {
                 return LookupPurpose::Merge.deleted::<M>().map(|_| model);
             }
-            if tracked.state != ObjectState::Detached {
+            // A clean expired snapshot is no longer evidence that the row
+            // exists. A checked merge must resolve it before selecting UPDATE
+            // or INSERT. A queued local edit still owns its baseline.
+            let needs_reload = load
+                && (tracked.state == ObjectState::Expired || tracked.shared_row_stale)
+                && !self.pending_dirty.contains(&key);
+            if tracked.state != ObjectState::Detached && !needs_reload {
                 self.add(&model);
                 return Outcome::Ok(model);
             }
@@ -10568,17 +10576,6 @@ impl<C: Connection> Session<C> {
                     }
                     Outcome::Ok(None) => {
                         tracing::debug!("Object not found in database, treating as new");
-                        // A detached baseline describes the old database row. Reusing
-                        // it in add() would turn this confirmed INSERT into an UPDATE
-                        // or even a no-op. Honor the delete journal when this lookup
-                        // observes a removal inside the current transaction.
-                        if self
-                            .identity_map
-                            .get(&key)
-                            .is_some_and(|tracked| tracked.state == ObjectState::Detached)
-                        {
-                            self.forget_deleted_object(&key);
-                        }
                     }
                     Outcome::Err(e) => return Outcome::Err(e),
                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -14004,6 +14001,36 @@ mod tests {
                 .unwrap();
             assert_eq!(params, &[Value::Text("Pending".into()), Value::BigInt(1)]);
         });
+    }
+
+    #[test]
+    fn definitive_locking_miss_retires_a_clean_baseline_and_preserves_pending_edits() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        for dirty in [false, true] {
+            let state = Arc::new(Mutex::new(MockState::default()));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                let mut team = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+                if dirty {
+                    team.name = "pending".into();
+                    session.mark_dirty(&team);
+                }
+                let lock = GetOptions::new().with_for_update(true);
+                let pk = [Value::BigInt(1)];
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(Vec::new()));
+                let found = unwrap_outcome(session.get_with_options::<Team>(&cx, &pk, &lock).await);
+                assert!(found.is_none());
+                assert_eq!(session.contains(&team), dirty);
+                assert_eq!(session.pending_dirty_count(), usize::from(dirty));
+                if !dirty {
+                    state.lock().unwrap().query_outcome = Some(Outcome::Ok(Vec::new()));
+                    assert!(unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).is_none());
+                }
+                unwrap_outcome(session.rollback(&cx).await);
+                assert_eq!(session.object_state(&team), Some(ObjectState::Expired));
+            });
+        }
     }
 
     #[test]

@@ -18,6 +18,15 @@ struct Measurement {
 
 #[test]
 fn merge_reinserts_a_detached_row_after_a_confirmed_database_miss() {
+    check_merge_after_removal(true);
+}
+
+#[test]
+fn merge_rechecks_an_expired_identity_before_choosing_update_or_insert() {
+    check_merge_after_removal(false);
+}
+
+fn check_merge_after_removal(detach: bool) {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();
     runtime.block_on(async {
@@ -30,8 +39,12 @@ fn merge_reinserts_a_detached_row_after_a_confirmed_database_miss() {
                 ok(connection.execute(&cx, sql, &[]).await);
             }
             let mut session = Session::new(connection);
-            let mut detached = ok(session.get::<Measurement>(&cx, 1_i64).await).unwrap();
-            session.expunge(&detached);
+            let mut candidate = ok(session.get::<Measurement>(&cx, 1_i64).await).unwrap();
+            if detach {
+                session.expunge(&candidate);
+            } else {
+                session.expire(&candidate, None);
+            }
             if rollback {
                 ok(session.begin(&cx).await);
             }
@@ -40,9 +53,9 @@ fn merge_reinserts_a_detached_row_after_a_confirmed_database_miss() {
                 .execute(&cx, "DELETE FROM measurements WHERE id = 1", &[])
                 .await);
             if change_label {
-                detached.label = "replacement".into();
+                candidate.label = "replacement".into();
             }
-            ok(session.merge(&cx, detached.clone(), true).await);
+            ok(session.merge(&cx, candidate.clone(), true).await);
             assert_eq!(session.pending_new_count(), 1);
             assert_eq!(session.pending_dirty_count(), 0);
             if rollback {
@@ -50,13 +63,13 @@ fn merge_reinserts_a_detached_row_after_a_confirmed_database_miss() {
                 ok(session.rollback(&cx).await);
                 let original = ok(session.get::<Measurement>(&cx, 1_i64).await).unwrap();
                 assert_eq!(original.label, "initial");
-                ok(session.merge(&cx, detached.clone(), true).await);
+                ok(session.merge(&cx, candidate.clone(), true).await);
                 assert_eq!(session.pending_new_count(), 0);
                 assert_eq!(session.pending_dirty_count(), 1);
             }
             ok(session.commit(&cx).await);
             let stored = ok(session.get::<Measurement>(&cx, 1_i64).await).unwrap();
-            assert_eq!(stored.label, detached.label);
+            assert_eq!(stored.label, candidate.label);
             assert_eq!(stored.reading, 2.5);
             assert_eq!(stored.note, "original");
         }
