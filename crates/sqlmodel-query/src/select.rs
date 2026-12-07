@@ -438,6 +438,15 @@ pub struct Select<M: Model> {
     _marker: PhantomData<M>,
 }
 
+/// A page of complete models in database primary-key order.
+#[derive(Debug, Clone)]
+pub struct KeysetPage<M> {
+    /// Models in the requested scan direction.
+    pub items: Vec<M>,
+    /// Stored primary key of the last returned model when another page exists.
+    pub next_key: Option<Vec<Value>>,
+}
+
 /// A typed statement compiled for one dialect. Its hydration metadata stays
 /// with the SQL so callers can validate a query before acquiring a row lock
 /// or flushing pending writes.
@@ -445,6 +454,7 @@ pub struct ModelSelectPlan<M: Model> {
     sql: String,
     params: Vec<Value>,
     includes: Vec<EagerRelation>,
+    prefixed_roots: bool,
     for_update: bool,
     _marker: PhantomData<M>,
 }
@@ -468,12 +478,72 @@ impl<M: Model> ModelSelectPlan<M> {
     /// Decode the complete result, preserving the builder's eager grouping.
     #[allow(clippy::result_large_err)]
     pub fn decode(&self, rows: &[Row]) -> sqlmodel_core::Result<Vec<M>> {
-        if self.loads_relationships() {
+        if self.prefixed_roots {
             let rows: Vec<_> = rows.iter().collect();
             hydrate_eager_rows::<M>(&rows, M::TABLE_NAME, &self.includes)
         } else {
             rows.iter().map(M::from_row).collect()
         }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn decode_keyset_page(
+        &self,
+        rows: &[Row],
+        size: usize,
+    ) -> sqlmodel_core::Result<KeysetPage<M>> {
+        // Read cursor values before model conversion. An application decoder
+        // can normalize a stored key (e.g. decimal or timestamp text).
+        let qualified = self.prefixed_roots || joined_inheritance_parent::<M>().is_some();
+        let names: Vec<_> = M::PRIMARY_KEY
+            .iter()
+            .map(|&name| {
+                if qualified {
+                    format!("{}__{name}", M::TABLE_NAME)
+                } else {
+                    name.to_owned()
+                }
+            })
+            .collect();
+        let mut previous: Vec<&Value> = Vec::new();
+        let mut roots = 0;
+        let mut end = rows.len();
+        let mut next_key = None;
+        for (index, row) in rows.iter().enumerate() {
+            let key: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    row.get_by_name(name)
+                        .filter(|v| !matches!(v, Value::Null | Value::Default))
+                        .ok_or_else(|| {
+                            sqlmodel_core::Error::Custom(format!(
+                                "missing stored primary-key value for {name}"
+                            ))
+                        })
+                })
+                .collect::<sqlmodel_core::Result<_>>()?;
+            // Hydration joins repeat the same root for each related row.
+            if previous.len() == key.len() && previous.iter().zip(&key).all(|(&a, &b)| {
+                a == b || matches!((a, b), (Value::Float(x), Value::Float(y)) if x.is_nan() && y.is_nan())
+                    || matches!((a, b), (Value::Double(x), Value::Double(y)) if x.is_nan() && y.is_nan())
+            }) {
+                continue;
+            }
+            if roots == size {
+                end = index;
+                next_key = Some(previous.into_iter().cloned().collect());
+                break;
+            }
+            previous = key;
+            roots += 1;
+        }
+        let items = self.decode(&rows[..end])?;
+        if items.len() != roots {
+            return Err(sqlmodel_core::Error::Custom(
+                "model hydration changed the number of distinct page identities".into(),
+            ));
+        }
+        Ok(KeysetPage { items, next_key })
     }
 }
 
@@ -574,7 +644,10 @@ impl<M: Model> Select<M> {
     /// Managed rows require a primary key and the complete mapped projection.
     /// A custom projection on a plain model must name every mapped column.
     #[allow(clippy::result_large_err)]
-    pub fn prepare_for_tracking(&self, dialect: Dialect) -> sqlmodel_core::Result<ModelSelectPlan<M>> {
+    pub fn prepare_for_tracking(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<ModelSelectPlan<M>> {
         if M::PRIMARY_KEY.is_empty() {
             return Err(sqlmodel_core::Error::Custom(
                 "a tracked SELECT requires a model primary key".into(),
@@ -598,12 +671,16 @@ impl<M: Model> Select<M> {
                 ));
             }
         }
-        self.prepare_model_select(dialect)
+        self.prepare_model_select(dialect, self.has_eager_includes())
     }
 
     #[allow(clippy::result_large_err)]
-    fn prepare_model_select(&self, dialect: Dialect) -> sqlmodel_core::Result<ModelSelectPlan<M>> {
-        let (sql, params, includes) = if self.has_eager_includes() {
+    fn prepare_model_select(
+        &self,
+        dialect: Dialect,
+        prefixed_roots: bool,
+    ) -> sqlmodel_core::Result<ModelSelectPlan<M>> {
+        let (sql, params, includes) = if prefixed_roots {
             let (sql, params, joins) = self.build_eager_with_dialect(dialect)?;
             (sql, params, EagerJoinInfo::hydration_tree(&joins, None))
         } else {
@@ -614,6 +691,7 @@ impl<M: Model> Select<M> {
             sql,
             params,
             includes,
+            prefixed_roots,
             for_update: self.for_update,
             _marker: PhantomData,
         })
@@ -1802,18 +1880,142 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Vec<M>, sqlmodel_core::Error> {
-        let plan = match self.prepare_model_select(conn.select_dialect()) {
+        let plan = match self.prepare_model_select(conn.select_dialect(), self.has_eager_includes())
+        {
             Ok(plan) => plan,
             Err(error) => return Outcome::Err(error),
         };
         let (sql, params) = plan.statement();
         tracing::trace!(sql, "Executing model SELECT");
-        conn.select_rows(cx, sql, params).await.and_then(|rows| {
-            match plan.decode(&rows) {
+        conn.select_rows(cx, sql, params)
+            .await
+            .and_then(|rows| match plan.decode(&rows) {
                 Ok(models) => Outcome::Ok(models),
                 Err(error) => Outcome::Err(error),
-            }
-        })
+            })
+    }
+
+    /// Read at most `size` root models in complete primary-key order.
+    /// Pass the previous page's `next_key.as_deref()` to resume the same
+    /// query and direction. Deleting the cursor row does not affect resumption.
+    /// Use a transaction with snapshot isolation for a stable multi-page view.
+    /// SQLite compares text keys in binary order so distinct stored spellings
+    /// remain reachable even when the column declares a different collation.
+    ///
+    /// Filters, joins, inheritance and eager collections are supported. This
+    /// scan supplies its own ordering and limit and requires complete, non-NULL
+    /// stored identities. Grouping, projections and row locks change the unit
+    /// being paged or locked.
+    pub async fn page_by_primary_key(
+        self,
+        cx: &Cx,
+        conn: &impl SelectExecutor,
+        size: usize,
+        after: Option<&[Value]>,
+        direction: crate::clause::OrderDirection,
+    ) -> Outcome<KeysetPage<M>, sqlmodel_core::Error> {
+        let dialect = conn.select_dialect();
+        let query = match self.primary_key_page_query(size, after, direction, dialect) {
+            Ok(query) => query,
+            Err(error) => return Outcome::Err(error),
+        };
+        let plan = match query.prepare_model_select(
+            dialect,
+            query.has_eager_includes() || !query.joins.is_empty(),
+        ) {
+            Ok(plan) => plan,
+            Err(error) => return Outcome::Err(error),
+        };
+        let (sql, params) = plan.statement();
+        conn.select_rows(cx, sql, params)
+            .await
+            .and_then(|rows| Outcome::from(plan.decode_keyset_page(&rows, size)))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn primary_key_page_query(
+        mut self,
+        size: usize,
+        after: Option<&[Value]>,
+        direction: crate::clause::OrderDirection,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<Self> {
+        use crate::clause::OrderDirection;
+        use sqlmodel_core::Error;
+
+        let lookahead = u64::try_from(size).ok().and_then(|n| n.checked_add(1));
+        let Some(limit) = lookahead.filter(|&n| n > 1 && i64::try_from(n).is_ok()) else {
+            return Err(Error::Custom(
+                "primary-key page size must be positive and allow one lookahead row".into(),
+            ));
+        };
+        if M::PRIMARY_KEY.is_empty() {
+            return Err(Error::Custom(
+                "a primary-key scan requires a model primary key".into(),
+            ));
+        }
+        if !self.order_by.is_empty()
+            || self.limit.is_some()
+            || self.offset.is_some()
+            || !self.group_by.is_empty()
+            || self.having.is_some()
+            || !self.columns.is_empty()
+            || self.for_update
+        {
+            return Err(Error::Custom(
+                "primary-key paging requires an unpaged, unordered, full-model SELECT without grouping or row locks".into(),
+            ));
+        }
+        if let Some(key) = after
+            && (key.len() != M::PRIMARY_KEY.len()
+                || key
+                    .iter()
+                    .any(|v| matches!(v, Value::Null | Value::Default)))
+        {
+            return Err(Error::Custom(
+                "a page cursor must contain every non-NULL primary-key component".into(),
+            ));
+        }
+
+        let columns = || {
+            M::PRIMARY_KEY
+                .iter()
+                .map(|&name| stored_identity_column(dialect, M::TABLE_NAME, name))
+        };
+        if let Some(cursor) = after {
+            let key = if M::PRIMARY_KEY.len() == 1 {
+                stored_identity_column(dialect, M::TABLE_NAME, M::PRIMARY_KEY[0])
+            } else {
+                Expr::tuple(columns())
+            };
+            let bound = if cursor.len() == 1 {
+                Expr::lit(cursor[0].clone())
+            } else {
+                Expr::tuple(cursor.iter().cloned().map(Expr::lit))
+            };
+            let seek = match direction {
+                OrderDirection::Asc => key.gt(bound),
+                OrderDirection::Desc => key.lt(bound),
+            };
+            self.where_clause = Some(match self.where_clause {
+                Some(filter) => filter.and_guard(seek),
+                None => Where::new(seek),
+            });
+        }
+        self.order_by = columns()
+            .map(|column| {
+                let order = match direction {
+                    OrderDirection::Asc => column.asc(),
+                    OrderDirection::Desc => column.desc(),
+                };
+                if dialect == Dialect::Sqlite {
+                    order.nulls_first()
+                } else {
+                    order
+                }
+            })
+            .collect();
+        Ok(self.limit(limit))
     }
 
     /// Execute the query and return the first matching row.

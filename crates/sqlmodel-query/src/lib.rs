@@ -29,7 +29,7 @@ pub use builder::{
     UpdateBuilder,
 };
 pub use cache::{StatementCache, cache_key};
-pub use clause::{Limit, Offset, OrderBy, Where};
+pub use clause::{Limit, Offset, OrderBy, OrderDirection, Where};
 pub use cte::{Cte, CteDefinition, CteRef, TypedCte, WithQuery};
 pub use eager::{EagerLoader, IncludePath};
 pub use expr::{
@@ -38,13 +38,14 @@ pub use expr::{
 pub use insert_select::InsertSelect;
 pub use join::{Join, JoinType};
 pub use select::{
-    PolymorphicConcrete, PolymorphicConcrete2, PolymorphicConcrete3, PolymorphicConcreteSelect,
-    PolymorphicConcreteSelect2, PolymorphicConcreteSelect3, PolymorphicJoined, PolymorphicJoined2,
-    PolymorphicJoined3, PolymorphicJoined4, PolymorphicJoined5, PolymorphicJoined6,
-    PolymorphicJoined7, PolymorphicJoined8, PolymorphicJoinedSelect, PolymorphicJoinedSelect2,
-    PolymorphicJoinedSelect3, PolymorphicJoinedSelect4, PolymorphicJoinedSelect5,
-    PolymorphicJoinedSelect6, PolymorphicJoinedSelect7, PolymorphicJoinedSelect8, ProjectedSelect,
-    Select, SelectExecutor, TransactionReader,
+    KeysetPage, PolymorphicConcrete, PolymorphicConcrete2, PolymorphicConcrete3,
+    PolymorphicConcreteSelect, PolymorphicConcreteSelect2, PolymorphicConcreteSelect3,
+    PolymorphicJoined, PolymorphicJoined2, PolymorphicJoined3, PolymorphicJoined4,
+    PolymorphicJoined5, PolymorphicJoined6, PolymorphicJoined7, PolymorphicJoined8,
+    PolymorphicJoinedSelect, PolymorphicJoinedSelect2, PolymorphicJoinedSelect3,
+    PolymorphicJoinedSelect4, PolymorphicJoinedSelect5, PolymorphicJoinedSelect6,
+    PolymorphicJoinedSelect7, PolymorphicJoinedSelect8, ProjectedSelect, Select, SelectExecutor,
+    TransactionReader,
 };
 pub use set_ops::{
     CompoundSelect, SetOpType, SetOperation, SetQuery, except, except_all, intersect,
