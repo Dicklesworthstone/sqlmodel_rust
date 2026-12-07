@@ -273,6 +273,20 @@ fn merge_eager_includes(target: &mut Vec<IncludePath>, source: &[IncludePath]) {
     }
 }
 
+/// SQLite can enforce a primary key with a different collation from its
+/// column. Compare stored keys exactly when identifying a returned model.
+fn stored_identity_column(dialect: Dialect, table: &str, column: &str) -> Expr {
+    if dialect == Dialect::Sqlite {
+        Expr::raw(format!(
+            "{}.{} COLLATE BINARY",
+            dialect.quote_table(table),
+            dialect.quote_identifier(column)
+        ))
+    } else {
+        Expr::table_column(table, column)
+    }
+}
+
 fn eager_namespace_name(table: &str) -> String {
     table
         .rsplit('.')
@@ -1186,9 +1200,9 @@ impl<M: Model> Select<M> {
             .zip(&key_aliases)
             .map(|(column, alias)| {
                 format!(
-                    "{}.{} AS {}",
-                    dialect.quote_table(M::TABLE_NAME),
-                    dialect.quote_identifier(column),
+                    "{} AS {}",
+                    stored_identity_column(dialect, M::TABLE_NAME, column)
+                        .build_with_dialect(dialect, params, 0),
                     dialect.quote_identifier(alias)
                 )
             })
@@ -1246,7 +1260,7 @@ impl<M: Model> Select<M> {
             .iter()
             .zip(&key_aliases)
             .map(|(column, key)| {
-                Expr::table_column(M::TABLE_NAME, *column)
+                stored_identity_column(dialect, M::TABLE_NAME, column)
                     .is_not_distinct_from(Expr::qualified(page_alias, key))
                     .build_with_dialect(dialect, &mut Vec::new(), 0)
             })
@@ -1928,10 +1942,12 @@ impl<M: Model> Select<M> {
         let plan = self.plan_eager_joins()?;
         let (joins, filter) = self.model_joins_and_filter();
         let mut params = Vec::new();
-        let table = dialect.quote_table(M::TABLE_NAME);
         let columns = M::PRIMARY_KEY
             .iter()
-            .map(|key| format!("{table}.{}", dialect.quote_identifier(key)))
+            .map(|key| {
+                stored_identity_column(dialect, M::TABLE_NAME, key)
+                    .build_with_dialect(dialect, &mut params, 0)
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let scope =
@@ -3932,7 +3948,8 @@ mod tests {
             )));
             assert!(sql.contains(&format!("WHERE {hero}.{id} > {}", dialect.placeholder(3))));
             assert!(sql.contains(&format!("HAVING COUNT(*) > {}", dialect.placeholder(4))));
-            assert!(sql.contains(&format!("SELECT DISTINCT {hero}.{id} AS")));
+            let collation = if dialect == Dialect::Sqlite { " COLLATE BINARY" } else { "" };
+            assert!(sql.contains(&format!("SELECT DISTINCT {hero}.{id}{collation} AS")));
             assert!(sql.contains(&format!("GROUP BY {hero}.{id}, {hero}.{name}")));
             assert_eq!(sql.matches(&format!("INNER JOIN {scores}")).count(), 1);
             assert_eq!(sql.matches(&format!("LEFT JOIN {team}")).count(), 2);
@@ -3999,10 +4016,10 @@ mod tests {
             assert!(sql.contains("LIMIT 0) AS"));
             for (column, key) in [("tenant", &key0), ("local_id", &key1)] {
                 let column = dialect.quote_identifier(column);
-                let comparison = if dialect == Dialect::Mysql {
-                    format!("(({table}.{column}) <=> ({alias}.{key}))")
-                } else {
-                    format!("{table}.{column} IS NOT DISTINCT FROM {alias}.{key}")
+                let comparison = match dialect {
+                    Dialect::Mysql => format!("(({table}.{column}) <=> ({alias}.{key}))"),
+                    Dialect::Postgres => format!("{table}.{column} IS NOT DISTINCT FROM {alias}.{key}"),
+                    Dialect::Sqlite => format!("{table}.{column} COLLATE BINARY IS NOT DISTINCT FROM {alias}.{key}"),
                 };
                 assert!(sql.contains(&comparison), "{sql}");
             }

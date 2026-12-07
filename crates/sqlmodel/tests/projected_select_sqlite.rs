@@ -33,6 +33,60 @@ fn ok<T>(outcome: Outcome<T, Error>) -> T {
 }
 
 #[test]
+fn eager_pages_keep_distinct_stored_keys_under_a_case_insensitive_column() {
+    #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+    #[sqlmodel(table = "entries")]
+    struct Entry {
+        #[sqlmodel(primary_key)]
+        code: String,
+        bucket: i64,
+        #[sqlmodel(relationship(model = "Score", local_keys = ["bucket"], remote_keys = ["team_id"]))]
+        scores: RelatedMany<Score>,
+    }
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let conn = SqliteConnection::open_memory().unwrap();
+            conn.execute_raw(
+                "CREATE TABLE entries(code TEXT NOT NULL COLLATE NOCASE, bucket INTEGER NOT NULL,
+                 PRIMARY KEY(code COLLATE BINARY));
+             CREATE TABLE scores(id INTEGER PRIMARY KEY, team_id INTEGER, points INTEGER);
+             INSERT INTO entries VALUES ('a', 1), ('A', 2), ('B', 3);
+             INSERT INTO scores VALUES (1, 1, 10), (2, 1, 11), (3, 2, 12);",
+            )
+            .unwrap();
+            let entries = || select!(Entry).eager(EagerLoader::new().include("scores"));
+            let codes = |entries: Vec<Entry>| {
+                entries
+                    .into_iter()
+                    .map(|entry| entry.code)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ok(entries().count(&cx, &conn).await), 3);
+            // Ordinary ordering uses the declared NOCASE collation; stored keys
+            // break ties between roots, even when collection rows duplicate them.
+            let ordered = || entries().order_by(Expr::table_column("entries", "code").asc());
+            assert_eq!(codes(ok(ordered().limit(1).all(&cx, &conn).await)), ["A"]);
+            assert_eq!(
+                codes(ok(ordered().offset(1).limit(2).all(&cx, &conn).await)),
+                ["a", "B"]
+            );
+            // With no page or ordering the eager filter uses SELECT DISTINCT
+            // instead of window ranking. Only the qualifying root may rejoin.
+            let matched = entries();
+            let scores = matched.eager_alias("scores").unwrap();
+            let matched = matched.filter(Expr::qualified(scores, "points").eq(10_i64));
+            let result = ok(matched.all(&cx, &conn).await);
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].code, "a");
+            assert_eq!(result[0].scores.get().unwrap().len(), 2);
+        });
+}
+
+#[test]
 fn expression_projections_retain_joins_groups_and_parameter_order() {
     let query = || {
         let q = select!(Team).eager(EagerLoader::new().include("scores"));
