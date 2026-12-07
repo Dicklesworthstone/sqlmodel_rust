@@ -302,6 +302,21 @@ pub trait SetQuery: Send + Sync + 'static {
         None
     }
 
+    /// Insert this projection directly into another model's table.
+    ///
+    /// ```ignore
+    /// let count = select!(User).filter(Expr::col("active").eq(true))
+    ///     .project("name", Expr::col("name"))
+    ///     .insert_into::<DirectoryEntry>(&["display_name"])
+    ///     .execute(cx, &conn).await?;
+    /// ```
+    fn insert_into<M: sqlmodel_core::Model>(self, columns: &[&str]) -> crate::InsertSelect<M, Self>
+    where
+        Self: Sized + SetQuery<Output = Row>,
+    {
+        crate::InsertSelect::new(columns, self)
+    }
+
     /// Give this query a name for use in a WITH clause.
     fn cte(self, name: impl Into<String>) -> TypedCte<Self::Output>
     where

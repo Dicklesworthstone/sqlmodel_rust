@@ -18,6 +18,7 @@ pub mod clause;
 pub mod cte;
 pub mod eager;
 pub mod expr;
+pub mod insert_select;
 pub mod join;
 pub mod select;
 pub mod set_ops;
@@ -34,6 +35,7 @@ pub use eager::{EagerLoader, IncludePath};
 pub use expr::{
     BinaryOp, Dialect, Expr, UnaryOp, WindowBuilder, WindowFrame, WindowFrameBound, WindowFrameType,
 };
+pub use insert_select::InsertSelect;
 pub use join::{Join, JoinType};
 pub use select::{
     PolymorphicConcrete, PolymorphicConcrete2, PolymorphicConcrete3, PolymorphicConcreteSelect,
