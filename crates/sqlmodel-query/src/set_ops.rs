@@ -310,6 +310,116 @@ pub trait SetQuery: Send + Sync + 'static {
         None
     }
 
+    /// Render a limit on this result, retaining any tighter application limit.
+    /// Built-in query types apply the cap in their own ORDER BY scope. The
+    /// default keeps a custom operand intact inside a derived table.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    fn render_row_cap(
+        &mut self,
+        dialect: Dialect,
+        cap: u64,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        let (sql, params) = self.render_operand(dialect)?;
+        Ok((format!("SELECT * FROM ({sql}) AS limited_rows LIMIT {cap}"), params))
+    }
+
+    /// Return the first row of the completed result using its original decoder.
+    fn first(
+        mut self,
+        cx: &Cx,
+        reader: &(impl SelectExecutor + Sync),
+    ) -> impl std::future::Future<Output = Outcome<Option<Self::Output>, sqlmodel_core::Error>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            let (sql, params) = match self.render_row_cap(reader.select_dialect(), 1) {
+                Ok(query) => query,
+                Err(error) => return Outcome::Err(error),
+            };
+            reader.select_row(cx, &sql, &params).await.and_then(|row| {
+                match row.map(|row| self.decode_operand_row(row)).transpose() {
+                    Ok(value) => Outcome::Ok(value),
+                    Err(error) => Outcome::Err(error),
+                }
+            })
+        }
+    }
+
+    /// Return zero or one decoded row. Two matching rows are an error.
+    fn one_or_none(
+        mut self,
+        cx: &Cx,
+        reader: &(impl SelectExecutor + Sync),
+    ) -> impl std::future::Future<Output = Outcome<Option<Self::Output>, sqlmodel_core::Error>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            let (sql, params) = match self.render_row_cap(reader.select_dialect(), 2) {
+                Ok(query) => query,
+                Err(error) => return Outcome::Err(error),
+            };
+            reader
+                .select_rows(cx, &sql, &params)
+                .await
+                .and_then(|mut rows| match rows.len() {
+                    0 => Outcome::Ok(None),
+                    1 => match self.decode_operand_row(rows.pop().expect("one result row")) {
+                        Ok(value) => Outcome::Ok(Some(value)),
+                        Err(error) => Outcome::Err(error),
+                    },
+                    n => Outcome::Err(sqlmodel_core::Error::Custom(format!(
+                        "Expected zero or one row, found {n}"
+                    ))),
+                })
+        }
+    }
+
+    /// Return exactly one decoded row. Empty or multiple results are errors.
+    fn one(
+        self,
+        cx: &Cx,
+        reader: &(impl SelectExecutor + Sync),
+    ) -> impl std::future::Future<Output = Outcome<Self::Output, sqlmodel_core::Error>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            self.one_or_none(cx, reader).await.and_then(|row| match row {
+                Some(value) => Outcome::Ok(value),
+                None => Outcome::Err(sqlmodel_core::Error::Custom(
+                    "Expected one row, found none".into(),
+                )),
+            })
+        }
+    }
+
+    /// Count this result on the server, including its LIMIT and OFFSET.
+    fn count_page(
+        &self,
+        cx: &Cx,
+        reader: &(impl SelectExecutor + Sync),
+    ) -> impl std::future::Future<Output = Outcome<u64, sqlmodel_core::Error>> + Send
+    where
+        Self: Sized,
+    {
+        query_cardinality::<Self, u64>(self, cx, reader, false)
+    }
+
+    /// Check whether the completed query returns a row, including pagination.
+    fn exists(
+        &self,
+        cx: &Cx,
+        reader: &(impl SelectExecutor + Sync),
+    ) -> impl std::future::Future<Output = Outcome<bool, sqlmodel_core::Error>> + Send
+    where
+        Self: Sized,
+    {
+        query_cardinality::<Self, bool>(self, cx, reader, true)
+    }
+
     /// Select from this query in a new SQL scope, retaining its row decoder.
     ///
     /// This makes window results, grouped projections, compound queries and
@@ -437,6 +547,46 @@ pub trait SetQuery: Send + Sync + 'static {
     {
         self.combine(SetOpType::ExceptAll, other)
     }
+}
+
+// Both terminals need the completed result below an independent SELECT scope:
+// SQLite otherwise discards DISTINCT while applying OFFSET inside EXISTS.
+async fn query_cardinality<Q: SetQuery, V: sqlmodel_core::row::FromValue + Default>(
+    query: &Q,
+    cx: &Cx,
+    reader: &(impl SelectExecutor + Sync),
+    exists: bool,
+) -> Outcome<V, sqlmodel_core::Error> {
+    let dialect = reader.select_dialect();
+    let (sql, params) = match query.render_operand(dialect) {
+        Ok(statement) => statement,
+        Err(error) => return Outcome::Err(error),
+    };
+    let projection = if exists { "1" } else { "COUNT(*)" };
+    let mut sql = if dialect == Dialect::Mysql
+        && let Some(width) = query.projection_width()
+        && width > 0
+    {
+        // MySQL requires unique column names for derived tables. A CTE column
+        // list supplies internal names even for valid duplicate output labels.
+        let labels = (0..width)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("WITH cardinality_rows ({labels}) AS ({sql}) SELECT {projection} FROM cardinality_rows")
+    } else {
+        format!("SELECT {projection} FROM ({sql}) AS cardinality_rows")
+    };
+    if exists {
+        sql = format!("SELECT EXISTS ({sql})");
+    }
+    reader.select_row(cx, &sql, &params).await.and_then(|row| match row {
+        Some(row) => match row.get_as::<V>(0) {
+            Ok(value) => Outcome::Ok(value),
+            Err(error) => Outcome::Err(error),
+        },
+        None => Outcome::Ok(V::default()),
+    })
 }
 
 /// A dialect-independent compound SELECT. Operators accumulate from the left.
@@ -605,6 +755,15 @@ impl<T: 'static> SetQuery for CompoundSelect<T> {
     type Output = T;
 
     fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.build_with_dialect(dialect)
+    }
+
+    fn render_row_cap(
+        &mut self,
+        dialect: Dialect,
+        cap: u64,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.limit = Some(cap.min(self.limit.unwrap_or(cap)));
         self.build_with_dialect(dialect)
     }
 

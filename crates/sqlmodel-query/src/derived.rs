@@ -400,6 +400,15 @@ impl<T: 'static> SetQuery for DerivedSelect<T> {
         self.build_with_dialect(dialect)
     }
 
+    fn render_row_cap(
+        &mut self,
+        dialect: Dialect,
+        cap: u64,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.limit = Some(Limit(self.limit.map_or(cap, |n| n.0.min(cap))));
+        self.build_with_dialect(dialect)
+    }
+
     fn decode_operand_row(&self, row: Row) -> sqlmodel_core::Result<T> {
         self.source.decode_operand_row(row)
     }
@@ -555,6 +564,15 @@ impl<T: 'static> SetQuery for ProjectedDerivedSelect<T> {
     type Output = Row;
 
     fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.build_with_dialect(dialect)
+    }
+
+    fn render_row_cap(
+        &mut self,
+        dialect: Dialect,
+        cap: u64,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.select.limit = Some(Limit(self.select.limit.map_or(cap, |n| n.0.min(cap))));
         self.build_with_dialect(dialect)
     }
 

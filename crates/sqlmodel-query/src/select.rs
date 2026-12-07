@@ -2362,6 +2362,15 @@ impl<M: Model + 'static> crate::SetQuery for Select<M> {
         Ok(self.build_model_select(dialect, true))
     }
 
+    fn render_row_cap(
+        &mut self,
+        dialect: Dialect,
+        cap: u64,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.limit = Some(Limit(self.limit.map_or(cap, |n| n.0.min(cap))));
+        self.render_operand(dialect)
+    }
+
     fn decode_operand_row(&self, row: Row) -> sqlmodel_core::Result<M> {
         M::from_row(&row)
     }
@@ -2403,6 +2412,15 @@ impl<M: Model + 'static> crate::SetQuery for ProjectedSelect<M> {
 
     fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
         self.build_with_dialect(dialect)
+    }
+
+    fn render_row_cap(
+        &mut self,
+        dialect: Dialect,
+        cap: u64,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.select.limit = Some(Limit(self.select.limit.map_or(cap, |n| n.0.min(cap))));
+        self.render_operand(dialect)
     }
 
     fn decode_operand_row(&self, row: Row) -> sqlmodel_core::Result<Row> {

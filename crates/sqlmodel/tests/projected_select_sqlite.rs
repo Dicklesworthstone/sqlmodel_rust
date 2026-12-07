@@ -831,3 +831,77 @@ fn derived_select_filters_window_results_and_keeps_source_columns_on_join() {
             ));
         });
 }
+
+#[test]
+fn typed_cardinality_terminals_preserve_completed_results_and_decoders() {
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = SqliteConnection::open_memory().unwrap();
+            db.execute_raw(
+                "CREATE TABLE scores(id INTEGER PRIMARY KEY, team_id INTEGER, points INTEGER);
+                 INSERT INTO scores VALUES(1,1,10),(2,1,10),(3,2,30),(4,3,40);",
+            )
+            .unwrap();
+            let points = |id| {
+                select!(Score)
+                    .filter(Expr::col("id").eq(id))
+                    .project("points", Expr::col("points"))
+            };
+            let page = || {
+                points(1_i64)
+                    .union_all(points(3_i64))
+                    .union_all(points(4_i64))
+                    .order_by(Expr::col("points").desc())
+                    .offset(1)
+            };
+
+            // The global page is [30, 10]; scope and order both matter.
+            assert_eq!(ok(page().count_page(&cx, &db).await), 2);
+            assert!(ok(page().exists(&cx, &db).await));
+            let first = ok(page().first(&cx, &db).await).unwrap();
+            assert_eq!(first.get_named::<i64>("points").unwrap(), 30);
+            assert!(matches!(page().one_or_none(&cx, &db).await, Outcome::Err(_)));
+            let only = ok(page().limit(1).one(&cx, &db).await);
+            assert_eq!(only.get_as::<i64>(0).unwrap(), 30);
+            assert!(ok(page().limit(0).first(&cx, &db).await).is_none());
+            assert!(ok(page().limit(0).one_or_none(&cx, &db).await).is_none());
+            assert!(matches!(page().limit(0).one(&cx, &db).await, Outcome::Err(_)));
+
+            // Four underlying rows, three distinct values. Keep DISTINCT
+            // below EXISTS so OFFSET applies to the completed projection.
+            let exhausted = || {
+                select!(Score)
+                    .distinct()
+                    .offset(3)
+                    .project("points", Expr::col("points"))
+            };
+            assert!(!ok(exhausted().exists(&cx, &db).await));
+            assert_eq!(ok(exhausted().count_page(&cx, &db).await), 0);
+
+            let tx = ok(db.begin(&cx).await);
+            ok(tx.execute(&cx, "INSERT INTO scores VALUES(5,4,50)", &[]).await);
+            let reader = TransactionReader::new(&tx, Dialect::Sqlite);
+            let by_id = || {
+                select!(Score)
+                    .filter(Expr::col("id").eq(5_i64))
+                    .cte("new score")
+                    .derived("stored")
+            };
+            let stored = ok(by_id().one(&cx, &reader).await);
+            assert_eq!((stored.id, stored.points), (5, 50));
+            ok(tx.rollback(&cx).await);
+            assert!(ok(by_id().one_or_none(&cx, &db).await).is_none());
+
+            let empty_aggregate = select!(Score)
+                .filter(Expr::col("id").lt(0_i64))
+                .project("n", Expr::count_star());
+            assert_eq!(ok(empty_aggregate.count_page(&cx, &db).await), 1);
+            let row = ok(empty_aggregate.one(&cx, &db).await);
+            assert_eq!(row.get_as::<i64>(0).unwrap(), 0);
+            let invalid = points(1_i64).intersect_all(points(1_i64));
+            assert!(matches!(invalid.exists(&cx, &db).await, Outcome::Err(_)));
+        });
+}

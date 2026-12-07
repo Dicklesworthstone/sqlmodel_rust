@@ -335,6 +335,15 @@ impl<T: 'static> SetQuery for TypedCte<T> {
             .build_with_dialect(dialect))
     }
 
+    fn render_row_cap(
+        &mut self,
+        dialect: Dialect,
+        cap: u64,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        let (sql, params) = self.render_operand(dialect)?;
+        Ok((format!("{sql} LIMIT {cap}"), params))
+    }
+
     fn decode_operand_row(&self, row: Row) -> sqlmodel_core::Result<T> {
         self.anchor.decode_operand_row(row)
     }
