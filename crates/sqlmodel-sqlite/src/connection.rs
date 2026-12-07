@@ -619,19 +619,7 @@ impl SqliteConnection {
 
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_access(owner)?;
-        let stmt = prepare_stmt(inner.db, sql)?;
-
-        // Bind parameters
-        for (i, param) in params.iter().enumerate() {
-            // SAFETY: stmt is valid, index is 1-based
-            let rc = unsafe { types::bind_value(stmt, (i + 1) as c_int, param) };
-            if rc != ffi::SQLITE_OK {
-                let error = bind_error(inner.db, sql, i + 1, rc);
-                // SAFETY: stmt is valid
-                unsafe { ffi::sqlite3_finalize(stmt) };
-                return Err(error);
-            }
-        }
+        let stmt = prepare_bound_stmt(inner.db, sql, params)?;
 
         // Fetch column names
         // SAFETY: stmt is valid
@@ -705,19 +693,7 @@ impl SqliteConnection {
 
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_access(owner)?;
-        let stmt = prepare_stmt(inner.db, sql)?;
-
-        // Bind parameters
-        for (i, param) in params.iter().enumerate() {
-            // SAFETY: stmt is valid
-            let rc = unsafe { types::bind_value(stmt, (i + 1) as c_int, param) };
-            if rc != ffi::SQLITE_OK {
-                let error = bind_error(inner.db, sql, i + 1, rc);
-                // SAFETY: stmt is valid
-                unsafe { ffi::sqlite3_finalize(stmt) };
-                return Err(error);
-            }
-        }
+        let stmt = prepare_bound_stmt(inner.db, sql, params)?;
 
         // Execute through SQLITE_DONE. DML with RETURNING can yield one or
         // more SQLITE_ROW results before a later commit-time failure, so the
@@ -1720,6 +1696,47 @@ fn prepare_stmt(db: *mut ffi::sqlite3, sql: &str) -> Result<*mut ffi::sqlite3_st
     Ok(stmt)
 }
 
+fn prepare_bound_stmt(
+    db: *mut ffi::sqlite3,
+    sql: &str,
+    params: &[Value],
+) -> Result<*mut ffi::sqlite3_stmt, Error> {
+    let stmt = prepare_stmt(db, sql)?;
+    // SQLite treats unbound slots as NULL. Check its parsed parameter count
+    // before stepping: a missing filter can otherwise broaden a DELETE.
+    // Numbered parameters use their largest slot, and repeated names share one.
+    // SAFETY: prepare_stmt returned a live statement on the locked connection.
+    let expected = unsafe { ffi::sqlite3_bind_parameter_count(stmt) } as usize;
+    if params.len() < expected {
+        // SAFETY: this function owns the statement until it returns it.
+        unsafe { ffi::sqlite3_finalize(stmt) };
+        return Err(Error::Query(QueryError {
+            kind: QueryErrorKind::Database,
+            sql: Some(sql.to_owned()),
+            sqlstate: None,
+            message: format!(
+                "expected {expected} SQLite parameter slots, got {}",
+                params.len()
+            ),
+            detail: None,
+            hint: None,
+            position: None,
+            source: None,
+        }));
+    }
+    for (i, param) in params.iter().enumerate() {
+        // SAFETY: stmt is live. SQLite rejects excess slots with SQLITE_RANGE.
+        let rc = unsafe { types::bind_value(stmt, (i + 1) as c_int, param) };
+        if rc != ffi::SQLITE_OK {
+            let error = bind_error(db, sql, i + 1, rc);
+            // SAFETY: capture the native error before releasing the statement.
+            unsafe { ffi::sqlite3_finalize(stmt) };
+            return Err(error);
+        }
+    }
+    Ok(stmt)
+}
+
 fn prepare_error(db: *mut ffi::sqlite3, sql: &str, code: c_int) -> Error {
     // SAFETY: db is valid
     let msg = unsafe {
@@ -2685,6 +2702,40 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get_named::<String>("name").unwrap(), "Alice");
         assert_eq!(rows[0].get_named::<i32>("age").unwrap(), 30);
+    }
+
+    #[test]
+    fn missing_sqlite_bindings_cannot_broaden_a_delete() {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (1), (2)")
+            .unwrap();
+        let sql = "DELETE FROM items WHERE :id IS NULL OR id = :id";
+        let error = conn.execute_sync(sql, &[]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("expected 1 SQLite parameter slots")
+        );
+        assert_eq!(sqlite_error_code(&error), None);
+        assert!(
+            conn.query_sync(&format!("{sql} RETURNING id"), &[])
+                .is_err()
+        );
+        assert_eq!(
+            conn.query_sync("SELECT id FROM items", &[]).unwrap().len(),
+            2
+        );
+        assert_eq!(conn.execute_sync(sql, &[Value::Int(1)]).unwrap(), 1);
+        assert_eq!(conn.execute_sync(sql, &[Value::Null]).unwrap(), 1);
+
+        // Ignore placeholder-like text in comments and literals. ?3 is the
+        // third slot even when the first two are absent from the SQL.
+        let sparse = "SELECT ?3 AS v, '?9' AS literal /* :unused */";
+        assert!(conn.query_sync(sparse, &[Value::Int(3)]).is_err());
+        let rows = conn
+            .query_sync(sparse, &[Value::Null, Value::Null, Value::Int(42)])
+            .unwrap();
+        assert_eq!(rows[0].get_named::<i32>("v").unwrap(), 42);
     }
 
     #[test]
