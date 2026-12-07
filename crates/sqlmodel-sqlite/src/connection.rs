@@ -46,50 +46,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Exact SQLite result codes retained on errors produced by the native driver.
-///
-/// SQLite extended result codes preserve the primary result in their low byte.
-/// Callers that need a fail-closed contract can compare [`Self::primary`] with
-/// constants from [`crate::ffi`] while retaining [`Self::extended`] for more
-/// precise diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SqliteErrorCode {
-    primary: c_int,
-    extended: c_int,
-}
-
-impl SqliteErrorCode {
-    const fn from_result_codes(result: c_int, extended: c_int) -> Self {
-        Self {
-            primary: result & 0xff,
-            extended,
-        }
-    }
-
-    /// SQLite primary result code, such as `SQLITE_READONLY`.
-    #[must_use]
-    pub const fn primary(self) -> c_int {
-        self.primary
-    }
-
-    /// SQLite extended result code, such as `SQLITE_READONLY_CANTLOCK`.
-    #[must_use]
-    pub const fn extended(self) -> c_int {
-        self.extended
-    }
-}
-
-impl std::fmt::Display for SqliteErrorCode {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "SQLite result code {} (extended {})",
-            self.primary, self.extended
-        )
-    }
-}
-
-impl std::error::Error for SqliteErrorCode {}
+pub use sqlmodel_core::error::SqliteErrorCode;
 
 /// Return exact native SQLite result codes retained on a driver error.
 ///
@@ -1788,11 +1745,11 @@ fn sqlite_error_code_from_db(db: *mut ffi::sqlite3, result: c_int) -> SqliteErro
     } else {
         result
     };
-    SqliteErrorCode::from_result_codes(result, extended)
+    SqliteErrorCode::from_extended(extended)
 }
 
 fn direct_sqlite_error_code(result: c_int) -> SqliteErrorCode {
-    SqliteErrorCode::from_result_codes(result, result)
+    SqliteErrorCode::from_extended(result)
 }
 
 fn backup_step_error(db: *mut ffi::sqlite3, result: c_int) -> Error {
@@ -3286,6 +3243,31 @@ mod tests {
                 matches!(error, Error::Query(query) if query.kind == QueryErrorKind::Constraint),
                 "unique violations should map to the constraint error family: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn constraint_predicates_distinguish_real_sqlite_extended_codes() {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+             CREATE TABLE c(pid INTEGER REFERENCES p(id));
+             INSERT INTO p VALUES (1, 'existing')",
+        )
+        .unwrap();
+        for (sql, unique, foreign_key) in [
+            ("INSERT INTO p VALUES(1, 'other')", true, false),
+            ("INSERT INTO p VALUES(2, 'existing')", true, false),
+            ("INSERT INTO c VALUES(99)", false, true),
+            ("INSERT INTO p VALUES(2, NULL)", false, false),
+        ] {
+            let Error::Query(error) = conn.execute_sync(sql, &[]).unwrap_err() else {
+                panic!()
+            };
+            assert_eq!(error.is_unique_violation(), unique, "{error:?}");
+            assert_eq!(error.is_foreign_key_violation(), foreign_key, "{error:?}");
+            assert!(error.sqlstate.is_none());
         }
     }
 

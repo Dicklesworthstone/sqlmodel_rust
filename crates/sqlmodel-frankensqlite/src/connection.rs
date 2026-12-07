@@ -25,7 +25,9 @@ use fsqlite_types::value::SqliteValue;
 use sqlmodel_core::{
     Connection, Cx, IsolationLevel, Outcome, PreparedStatement, Row, TransactionMode,
     TransactionOps, TransactionOptions, Value,
-    error::{ConnectionError, ConnectionErrorKind, Error, QueryError, QueryErrorKind},
+    error::{
+        ConnectionError, ConnectionErrorKind, Error, QueryError, QueryErrorKind, SqliteErrorCode,
+    },
     row::ColumnInfo,
 };
 use std::future::Future;
@@ -1586,6 +1588,15 @@ fn franken_to_query_error(e: &fsqlite_error::FrankenError, sql: &str) -> Error {
         _ => QueryErrorKind::Database,
     };
 
+    // FrankenSQLite's typed violations distinguish these cases even when
+    // extended_error_code() returns the generic SQLITE_CONSTRAINT.
+    let constraint = match e {
+        FrankenError::UniqueViolation { .. } => Some(SqliteErrorCode::UNIQUE),
+        FrankenError::PrimaryKeyViolation { .. } => Some(SqliteErrorCode::PRIMARY_KEY),
+        FrankenError::RowidViolation { .. } => Some(SqliteErrorCode::ROWID),
+        FrankenError::ForeignKeyViolation => Some(SqliteErrorCode::FOREIGN_KEY),
+        _ => None,
+    };
     Error::Query(QueryError {
         kind,
         sql: Some(sql.to_string()),
@@ -1594,7 +1605,7 @@ fn franken_to_query_error(e: &fsqlite_error::FrankenError, sql: &str) -> Error {
         detail: None,
         hint: None,
         position: None,
-        source: None,
+        source: constraint.map(|code| Box::new(code) as _),
     })
 }
 
@@ -3332,6 +3343,46 @@ mod tests {
         match mapped {
             Error::Query(qe) => assert_eq!(qe.kind, QueryErrorKind::Deadlock),
             other => panic!("expected Deadlock error, got: {other}"),
+        }
+    }
+
+    #[test]
+    fn constraint_classification_preserves_only_the_matching_violation() {
+        use fsqlite_error::FrankenError;
+        for (error, unique, foreign_key) in [
+            (
+                FrankenError::UniqueViolation {
+                    columns: "t.name".into(),
+                },
+                true,
+                false,
+            ),
+            (
+                FrankenError::PrimaryKeyViolation {
+                    columns: "t.id".into(),
+                },
+                true,
+                false,
+            ),
+            (
+                FrankenError::RowidViolation { table: "t".into() },
+                true,
+                false,
+            ),
+            (FrankenError::ForeignKeyViolation, false, true),
+            (
+                FrankenError::NotNullViolation {
+                    column: "t.name".into(),
+                },
+                false,
+                false,
+            ),
+        ] {
+            let Error::Query(query) = franken_to_query_error(&error, "INSERT") else {
+                panic!()
+            };
+            assert_eq!(query.is_unique_violation(), unique);
+            assert_eq!(query.is_foreign_key_violation(), foreign_key);
         }
     }
 

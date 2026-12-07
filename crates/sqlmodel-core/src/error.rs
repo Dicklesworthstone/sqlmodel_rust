@@ -85,6 +85,54 @@ impl fmt::Display for MySqlServerErrorCode {
 
 impl std::error::Error for MySqlServerErrorCode {}
 
+/// SQLite result code retained by a driver. The low byte of every extended
+/// code is its primary result code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqliteErrorCode(i32);
+
+impl SqliteErrorCode {
+    /// SQLITE_CONSTRAINT_FOREIGNKEY.
+    pub const FOREIGN_KEY: Self = Self(787);
+    /// SQLITE_CONSTRAINT_PRIMARYKEY.
+    pub const PRIMARY_KEY: Self = Self(1555);
+    /// SQLITE_CONSTRAINT_UNIQUE.
+    pub const UNIQUE: Self = Self(2067);
+    /// SQLITE_CONSTRAINT_ROWID.
+    pub const ROWID: Self = Self(2579);
+
+    /// Retain a primary or extended result code from SQLite.
+    #[must_use]
+    pub const fn from_extended(code: i32) -> Self {
+        Self(code)
+    }
+
+    /// SQLite primary result code, such as SQLITE_READONLY.
+    #[must_use]
+    pub const fn primary(self) -> i32 {
+        self.0 & 0xff
+    }
+
+    /// SQLite extended result code, such as SQLITE_READONLY_CANTLOCK.
+    #[must_use]
+    pub const fn extended(self) -> i32 {
+        self.0
+    }
+}
+
+impl fmt::Display for SqliteErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "SQLite result code {} (extended {})",
+            self.primary(),
+            self.extended()
+        )
+    }
+}
+
+impl std::error::Error for SqliteErrorCode {}
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryErrorKind {
     /// Syntax error in SQL
@@ -544,7 +592,21 @@ impl Error {
 impl QueryError {
     /// Is this a unique constraint violation?
     pub fn is_unique_violation(&self) -> bool {
-        self.sqlstate.as_deref() == Some("23505") || self.mysql_server_code() == Some(1062)
+        self.sqlstate.as_deref() == Some("23505")
+            || self.mysql_server_code() == Some(1062)
+            || matches!(
+                self.sqlite_code(),
+                Some(
+                    SqliteErrorCode::UNIQUE | SqliteErrorCode::PRIMARY_KEY | SqliteErrorCode::ROWID
+                )
+            )
+    }
+
+    fn sqlite_code(&self) -> Option<SqliteErrorCode> {
+        self.source
+            .as_deref()?
+            .downcast_ref::<SqliteErrorCode>()
+            .copied()
     }
 
     fn mysql_server_code(&self) -> Option<u16> {
@@ -558,6 +620,7 @@ impl QueryError {
     pub fn is_foreign_key_violation(&self) -> bool {
         self.sqlstate.as_deref() == Some("23503")
             || matches!(self.mysql_server_code(), Some(1451 | 1452))
+            || self.sqlite_code() == Some(SqliteErrorCode::FOREIGN_KEY)
     }
 }
 
