@@ -155,6 +155,10 @@ unsafe extern "C" {
     ) -> c_int;
 
     pub fn sqlite3_finalize(pStmt: *mut sqlite3_stmt) -> c_int;
+    #[cfg(test)]
+    pub fn sqlite3_stmt_status(pStmt: *mut sqlite3_stmt, op: c_int, reset: c_int) -> c_int;
+    #[cfg(test)]
+    pub fn sqlite3_next_stmt(db: *mut sqlite3, previous: *mut sqlite3_stmt) -> *mut sqlite3_stmt;
     pub fn sqlite3_reset(pStmt: *mut sqlite3_stmt) -> c_int;
     pub fn sqlite3_clear_bindings(pStmt: *mut sqlite3_stmt) -> c_int;
 

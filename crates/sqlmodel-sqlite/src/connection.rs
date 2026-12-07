@@ -39,6 +39,7 @@ use sqlmodel_core::{
     },
     row::ColumnInfo,
 };
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_int};
 use std::future::Future;
 use std::ptr;
@@ -246,14 +247,92 @@ impl SqliteConfig {
     }
 }
 
+/// The owning connection mutex serializes every use and finalization.
+struct NativeStatement(*mut ffi::sqlite3_stmt);
+
+impl Drop for NativeStatement {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper uniquely owns a successful prepare_v2 result.
+        unsafe { ffi::sqlite3_finalize(self.0) };
+    }
+}
+
+enum StatementSource<'a> {
+    Sql(&'a str),
+    Prepared(&'a PreparedStatement),
+}
+
+impl<'a> StatementSource<'a> {
+    fn sql(&self) -> &'a str {
+        match self {
+            Self::Sql(sql) => sql,
+            Self::Prepared(handle) => handle.sql(),
+        }
+    }
+}
+
+enum StatementUse<'a> {
+    Transient(NativeStatement),
+    Reusable(&'a NativeStatement),
+}
+
+impl StatementUse<'_> {
+    fn raw(&self) -> *mut ffi::sqlite3_stmt {
+        match self {
+            Self::Transient(stmt) => stmt.0,
+            Self::Reusable(stmt) => stmt.0,
+        }
+    }
+}
+
+impl Drop for StatementUse<'_> {
+    fn drop(&mut self) {
+        if let Self::Reusable(stmt) = self {
+            // SAFETY: the live registry entry is borrowed under the connection
+            // lock. reset reports the preceding step's error, already captured.
+            unsafe {
+                ffi::sqlite3_reset(stmt.0);
+                ffi::sqlite3_clear_bindings(stmt.0);
+            }
+        }
+    }
+}
+
 /// Inner state of the SQLite connection, protected by a mutex for thread safety.
 struct SqliteInner {
     db: *mut ffi::sqlite3,
+    prepared: HashMap<u64, (PreparedStatement, NativeStatement)>,
+    next_statement_id: u64,
     transaction_owner: Option<Arc<()>>,
     cleanup_failed: bool,
 }
 
 impl SqliteInner {
+    fn prepared_vm(&self, handle: &PreparedStatement) -> Result<&NativeStatement, Error> {
+        self.prepared
+            .get(&handle.id())
+            .filter(|(registered, _)| registered.same_preparation(handle))
+            .map(|(_, vm)| vm)
+            .ok_or_else(|| {
+                Error::Custom(format!("unknown SQLite prepared statement {}", handle.id()))
+            })
+    }
+
+    fn bound_statement(
+        &self,
+        source: &StatementSource<'_>,
+        params: &[Value],
+    ) -> Result<StatementUse<'_>, Error> {
+        let statement = match source {
+            StatementSource::Sql(sql) => {
+                StatementUse::Transient(NativeStatement(prepare_stmt(self.db, sql)?))
+            }
+            StatementSource::Prepared(handle) => StatementUse::Reusable(self.prepared_vm(handle)?),
+        };
+        bind_stmt(self.db, source.sql(), statement.raw(), params)?;
+        Ok(statement)
+    }
+
     fn ensure_usable(&self) -> Result<(), Error> {
         if self.cleanup_failed {
             return Err(Error::Connection(ConnectionError {
@@ -449,6 +528,8 @@ impl SqliteConnection {
         Ok(Self {
             inner: Mutex::new(SqliteInner {
                 db,
+                prepared: HashMap::new(),
+                next_statement_id: 0,
                 transaction_owner: None,
                 cleanup_failed: false,
             }),
@@ -675,65 +756,58 @@ impl SqliteConnection {
         owner: Option<&Arc<()>>,
         cx: Option<&Cx>,
     ) -> Result<Vec<Row>, Error> {
+        self.query_statement(StatementSource::Sql(sql), params, owner, cx)
+    }
+
+    fn query_statement(
+        &self,
+        source: StatementSource<'_>,
+        params: &[Value],
+        owner: Option<&Arc<()>>,
+        cx: Option<&Cx>,
+    ) -> Result<Vec<Row>, Error> {
+        let sql = source.sql();
         #[cfg(feature = "console")]
         let start = std::time::Instant::now();
 
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_access(owner)?;
         let _progress = StatementProgress::install(&inner, cx)?;
-        let stmt = prepare_bound_stmt(inner.db, sql, params)?;
+        let bound = inner.bound_statement(&source, params)?;
+        let stmt = bound.raw();
 
-        // Fetch column names
-        // SAFETY: stmt is valid
-        let col_count = unsafe { ffi::sqlite3_column_count(stmt) };
-        let mut col_names = Vec::with_capacity(col_count as usize);
-        for i in 0..col_count {
-            // SAFETY: stmt is valid and i is within 0..col_count.
-            let name =
-                unsafe { types::column_name(stmt, i) }.unwrap_or_else(|| format!("col{}", i));
-            col_names.push(name);
+        // prepare_v2 can recompile SELECT * on the first step after a schema
+        // change. Read both names and values from that execution's result shape.
+        // SAFETY: bound keeps the VM live under the connection mutex.
+        let mut rc = unsafe { ffi::sqlite3_step(stmt) };
+        if !matches!(rc, ffi::SQLITE_ROW | ffi::SQLITE_DONE) {
+            return Err(step_error(inner.db, sql, rc));
         }
+        let col_names = statement_columns(stmt);
         let columns = Arc::new(ColumnInfo::new(col_names.clone()));
-
-        // Fetch rows
         let mut rows = Vec::new();
-        loop {
-            // SAFETY: stmt is valid
-            let rc = unsafe { ffi::sqlite3_step(stmt) };
-            match rc {
-                ffi::SQLITE_ROW => {
-                    let mut values = Vec::with_capacity(col_count as usize);
-                    for i in 0..col_count {
-                        // SAFETY: stmt is valid, we just got SQLITE_ROW
-                        let value = match unsafe { types::try_read_column(stmt, i) } {
-                            Ok(value) => value,
-                            Err(error) => {
-                                // SAFETY: this query owns the live statement.
-                                unsafe { ffi::sqlite3_finalize(stmt) };
-                                return Err(Error::Type(TypeError {
-                                    expected: "valid UTF-8 text",
-                                    actual: format!("SQLite TEXT: {}", error.utf8_error()),
-                                    column: Some(col_names[i as usize].clone()),
-                                    rust_type: Some("String"),
-                                }));
-                            }
-                        };
-                        values.push(value);
-                    }
-                    rows.push(Row::with_columns(Arc::clone(&columns), values));
-                }
-                ffi::SQLITE_DONE => break,
-                _ => {
-                    let error = step_error(inner.db, sql, rc);
-                    // SAFETY: stmt is valid
-                    unsafe { ffi::sqlite3_finalize(stmt) };
-                    return Err(error);
-                }
+        while rc == ffi::SQLITE_ROW {
+            let mut values = Vec::with_capacity(col_names.len());
+            for (index, name) in col_names.iter().enumerate() {
+                // SAFETY: we are on a row, within its current column count.
+                let value =
+                    unsafe { types::try_read_column(stmt, index as c_int) }.map_err(|error| {
+                        Error::Type(TypeError {
+                            expected: "valid UTF-8 text",
+                            actual: format!("SQLite TEXT: {}", error.utf8_error()),
+                            column: Some(name.clone()),
+                            rust_type: Some("String"),
+                        })
+                    })?;
+                values.push(value);
             }
+            rows.push(Row::with_columns(Arc::clone(&columns), values));
+            // SAFETY: the VM stays exclusively borrowed for the full iteration.
+            rc = unsafe { ffi::sqlite3_step(stmt) };
         }
-
-        // SAFETY: stmt is valid
-        unsafe { ffi::sqlite3_finalize(stmt) };
+        if rc != ffi::SQLITE_DONE {
+            return Err(step_error(inner.db, sql, rc));
+        }
 
         // Emit console output for PRAGMA queries and timing
         #[cfg(feature = "console")]
@@ -763,13 +837,25 @@ impl SqliteConnection {
         owner: Option<&Arc<()>>,
         cx: Option<&Cx>,
     ) -> Result<(u64, i64), Error> {
+        self.execute_statement(StatementSource::Sql(sql), params, owner, cx)
+    }
+
+    fn execute_statement(
+        &self,
+        source: StatementSource<'_>,
+        params: &[Value],
+        owner: Option<&Arc<()>>,
+        cx: Option<&Cx>,
+    ) -> Result<(u64, i64), Error> {
+        let sql = source.sql();
         #[cfg(feature = "console")]
         let start = std::time::Instant::now();
 
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_access(owner)?;
         let _progress = StatementProgress::install(&inner, cx)?;
-        let stmt = prepare_bound_stmt(inner.db, sql, params)?;
+        let bound = inner.bound_statement(&source, params)?;
+        let stmt = bound.raw();
 
         // Execute through SQLITE_DONE. DML with RETURNING can yield one or
         // more SQLITE_ROW results before a later commit-time failure, so the
@@ -783,9 +869,6 @@ impl SqliteConnection {
                 _ => break Some(step_error(inner.db, sql, rc)),
             }
         };
-
-        // SAFETY: stmt is valid
-        unsafe { ffi::sqlite3_finalize(stmt) };
 
         if let Some(error) = execution_error {
             return Err(error);
@@ -938,9 +1021,9 @@ impl SqliteConnection {
 
 impl Drop for SqliteConnection {
     fn drop(&mut self) {
-        if let Ok(inner) = self.inner.lock()
-            && !inner.db.is_null()
-        {
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        inner.prepared.clear();
+        if !inner.db.is_null() {
             // SAFETY: db is valid
             unsafe {
                 ffi::sqlite3_close_v2(inner.db);
@@ -1137,60 +1220,65 @@ impl Connection for SqliteConnection {
         async move { outcome }
     }
 
-    async fn prepare(
+    async fn prepare(&self, cx: &Cx, sql: &str) -> Outcome<PreparedStatement, Error> {
+        statement_outcome(cx, || {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.ensure_access(None)?;
+            // Reclaim handles abandoned without close_prepared on long-lived connections.
+            inner
+                .prepared
+                .retain(|_, (handle, _)| !handle.is_last_handle());
+            let vm = {
+                let _progress = StatementProgress::install(&inner, Some(cx))?;
+                NativeStatement(prepare_stmt(inner.db, sql)?)
+            };
+            // SAFETY: vm owns a successfully prepared statement.
+            let count = unsafe { ffi::sqlite3_bind_parameter_count(vm.0) } as usize;
+            let id = inner.next_statement_id;
+            inner.next_statement_id = id
+                .checked_add(1)
+                .ok_or_else(|| Error::Custom("SQLite prepared statement IDs exhausted".into()))?;
+            let handle =
+                PreparedStatement::with_columns(id, sql.to_owned(), count, statement_columns(vm.0));
+            inner.prepared.insert(id, (handle.clone(), vm));
+            Ok(handle)
+        })
+    }
+
+    async fn query_prepared(
         &self,
         cx: &Cx,
-        sql: &str,
-    ) -> Outcome<PreparedStatement, Error> {
-        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            return Outcome::Cancelled(reason);
-        }
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(error) = inner.ensure_access(None) {
-            return Outcome::Err(error);
-        }
-        let result = prepare_stmt(inner.db, sql).map(|stmt| {
-            // SAFETY: stmt is valid
-            let param_count = unsafe { ffi::sqlite3_bind_parameter_count(stmt) } as usize;
-            let col_count = unsafe { ffi::sqlite3_column_count(stmt) } as c_int;
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> Outcome<Vec<Row>, Error> {
+        statement_outcome(cx, || {
+            self.query_statement(StatementSource::Prepared(stmt), params, None, Some(cx))
+        })
+    }
 
-            let mut columns = Vec::with_capacity(col_count as usize);
-            for i in 0..col_count {
-                // SAFETY: stmt is valid and i is within 0..col_count.
-                if let Some(name) = unsafe { types::column_name(stmt, i) } {
-                    columns.push(name);
-                }
+    async fn execute_prepared(
+        &self,
+        cx: &Cx,
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> Outcome<u64, Error> {
+        statement_outcome(cx, || {
+            self.execute_statement(StatementSource::Prepared(stmt), params, None, Some(cx))
+                .map(|(changes, _)| changes)
+        })
+    }
+
+    async fn close_prepared(&self, cx: &Cx, stmt: &PreparedStatement) -> Outcome<(), Error> {
+        statement_outcome(cx, || {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.ensure_access(None)?;
+            if cx.is_cancel_requested() {
+                return Err(Error::Cancelled);
             }
-
-            // SAFETY: stmt is valid
-            unsafe { ffi::sqlite3_finalize(stmt) };
-
-            // Use address as pseudo-ID since we don't cache statements yet
-            let id = sql.as_ptr() as u64;
-            PreparedStatement::with_columns(id, sql.to_string(), param_count, columns)
-        });
-
-        result.map_or_else(Outcome::Err, Outcome::Ok)
-    }
-
-    fn query_prepared(
-        &self,
-        cx: &Cx,
-        stmt: &PreparedStatement,
-        params: &[Value],
-    ) -> impl Future<Output = Outcome<Vec<Row>, Error>> + Send {
-        // For now, just re-execute the SQL
-        // Future optimization: cache prepared statements
-        self.query(cx, stmt.sql(), params)
-    }
-
-    fn execute_prepared(
-        &self,
-        cx: &Cx,
-        stmt: &PreparedStatement,
-        params: &[Value],
-    ) -> impl Future<Output = Outcome<u64, Error>> + Send {
-        self.execute(cx, stmt.sql(), params)
+            inner.prepared_vm(stmt)?;
+            inner.prepared.remove(&stmt.id());
+            Ok(())
+        })
     }
 
     async fn ping(&self, cx: &Cx) -> Outcome<(), Error> {
@@ -1717,20 +1805,29 @@ fn prepare_stmt(db: *mut ffi::sqlite3, sql: &str) -> Result<*mut ffi::sqlite3_st
     Ok(stmt)
 }
 
-fn prepare_bound_stmt(
+fn statement_columns(stmt: *mut ffi::sqlite3_stmt) -> Vec<String> {
+    // SAFETY: callers borrow a live VM under the connection lock.
+    let count = unsafe { ffi::sqlite3_column_count(stmt) };
+    (0..count)
+        .map(|index| {
+            // SAFETY: index is within the current column count.
+            unsafe { types::column_name(stmt, index) }.unwrap_or_else(|| format!("col{index}"))
+        })
+        .collect()
+}
+
+fn bind_stmt(
     db: *mut ffi::sqlite3,
     sql: &str,
+    stmt: *mut ffi::sqlite3_stmt,
     params: &[Value],
-) -> Result<*mut ffi::sqlite3_stmt, Error> {
-    let stmt = prepare_stmt(db, sql)?;
+) -> Result<(), Error> {
     // SQLite treats unbound slots as NULL. Check its parsed parameter count
     // before stepping: a missing filter can otherwise broaden a DELETE.
     // Numbered parameters use their largest slot, and repeated names share one.
     // SAFETY: prepare_stmt returned a live statement on the locked connection.
     let expected = unsafe { ffi::sqlite3_bind_parameter_count(stmt) } as usize;
     if params.len() < expected {
-        // SAFETY: this function owns the statement until it returns it.
-        unsafe { ffi::sqlite3_finalize(stmt) };
         return Err(Error::Query(QueryError {
             kind: QueryErrorKind::Database,
             sql: Some(sql.to_owned()),
@@ -1750,12 +1847,10 @@ fn prepare_bound_stmt(
         let rc = unsafe { types::bind_value(stmt, (i + 1) as c_int, param) };
         if rc != ffi::SQLITE_OK {
             let error = bind_error(db, sql, i + 1, rc);
-            // SAFETY: capture the native error before releasing the statement.
-            unsafe { ffi::sqlite3_finalize(stmt) };
             return Err(error);
         }
     }
-    Ok(stmt)
+    Ok(())
 }
 
 fn prepare_error(db: *mut ffi::sqlite3, sql: &str, code: c_int) -> Error {
@@ -2841,6 +2936,56 @@ mod tests {
             .query_sync(sparse, &[Value::Null, Value::Null, Value::Int(42)])
             .unwrap();
         assert_eq!(rows[0].get_named::<i32>("v").unwrap(), 42);
+    }
+
+    #[test]
+    fn explicit_preparation_reuses_one_native_vm_and_reclaims_abandoned_handles() {
+        let connection = SqliteConnection::open_memory().unwrap();
+        let cx = Cx::for_testing();
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let handle = connection
+                .prepare(&cx, "SELECT ?1")
+                .await
+                .into_result()
+                .unwrap();
+            for number in [11, 22] {
+                let rows = connection
+                    .query_prepared(&cx, &handle, &[Value::Int(number)])
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(rows[0].get_as::<i32>(0).unwrap(), number);
+            }
+            {
+                let inner = connection.inner.lock().unwrap();
+                let vm = inner.prepared_vm(&handle).unwrap();
+                const SQLITE_STMTSTATUS_RUN: c_int = 6;
+                // SAFETY: vm is live and exclusively locked, and this counter
+                // increments once per execution of that particular VM.
+                assert_eq!(
+                    unsafe { ffi::sqlite3_stmt_status(vm.0, SQLITE_STMTSTATUS_RUN, 0) },
+                    2
+                );
+            }
+            drop(handle);
+            let next = connection
+                .prepare(&cx, "SELECT 1")
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(connection.inner.lock().unwrap().prepared.len(), 1);
+            connection
+                .close_prepared(&cx, &next)
+                .await
+                .into_result()
+                .unwrap();
+            let inner = connection.inner.lock().unwrap();
+            // SAFETY: null asks SQLite for its first remaining compiled statement.
+            assert!(unsafe { ffi::sqlite3_next_stmt(inner.db, ptr::null_mut()) }.is_null());
+        });
     }
 
     #[test]

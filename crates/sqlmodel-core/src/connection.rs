@@ -275,6 +275,13 @@ impl PreparedStatement {
         std::sync::Arc::ptr_eq(&self.metadata, &other.metadata)
     }
 
+    /// Whether this is the last handle for this preparation. A driver retaining
+    /// one registry handle may reclaim its VM when all caller handles are gone.
+    #[must_use]
+    pub fn is_last_handle(&self) -> bool {
+        std::sync::Arc::strong_count(&self.metadata) == 1
+    }
+
     /// Get the statement ID.
     #[must_use]
     pub const fn id(&self) -> u64 {
