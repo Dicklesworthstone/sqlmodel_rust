@@ -779,6 +779,12 @@ impl SchemaDiff {
                     continue;
                 }
                 SchemaOperation::RenameTable { from, to } => {
+                    let alias = HashMap::from([(
+                        crate::introspect::quote_table_reference(from, current.dialect), to.clone()
+                    )]);
+                    for table in state.values_mut() {
+                        follow_table_renames(table, &alias, current.dialect);
+                    }
                     if let Some(mut t) = state.remove(from) {
                         t.name.clone_from(to);
                         state.insert(to.clone(), t);
@@ -1352,10 +1358,18 @@ impl SchemaDiffer {
             );
         }
 
+        // Incoming references already follow their targets during a native rename.
+        let aliases: HashMap<_, _> = renames.iter().map(|(from, to)| {
+            (crate::introspect::quote_table_reference(from, expected.dialect), to.clone())
+        }).collect();
         // Compare existing tables
         for (name, expected_table) in &expected.tables {
             if let Some(current_table) = current.tables.get(name) {
-                diff_table(current_table, expected_table, expected.dialect, &mut diff);
+                let mut followed = std::borrow::Cow::Borrowed(current_table);
+                if !aliases.is_empty() && !current_table.foreign_keys.is_empty() {
+                    follow_table_renames(followed.to_mut(), &aliases, expected.dialect);
+                }
+                diff_table(&followed, expected_table, expected.dialect, &mut diff);
             }
         }
 
@@ -3495,7 +3509,7 @@ fn detect_column_renames(
     renames
 }
 
-fn table_signature(table: &TableInfo, dialect: Dialect) -> String {
+fn table_signature(table: &TableInfo, dialect: Dialect, renames: &HashMap<String, String>) -> String {
     let mut parts = Vec::new();
 
     let mut cols: Vec<String> = table
@@ -3523,14 +3537,17 @@ fn table_signature(table: &TableInfo, dialect: Dialect) -> String {
         .map(|fk| {
             let on_delete = fk.on_delete.as_deref().unwrap_or("");
             let on_update = fk.on_update.as_deref().unwrap_or("");
-            let target = crate::introspect::quote_table_reference(
-                &crate::introspect::resolve_table_reference(
-                    &fk.foreign_table,
-                    &table.name,
-                    dialect,
-                ),
-                dialect,
-            );
+            let source = crate::introspect::quote_table_reference(&table.name, dialect);
+            let previous = foreign_target_identity(&fk.foreign_table, &table.name, dialect);
+            // A self-reference moves with its owner. External names are always
+            // quoted and therefore cannot collide with this marker.
+            let target = if previous == source {
+                "<self>".to_owned()
+            } else if let Some(name) = renames.get(&previous) {
+                crate::introspect::quote_table_reference(name, dialect)
+            } else {
+                previous
+            };
             format!(
                 "{}->{}.{}:{}:{}:{:?}",
                 fk.column, target, fk.foreign_column, on_delete, on_update, fk.deferrability
@@ -3598,6 +3615,20 @@ fn table_signature(table: &TableInfo, dialect: Dialect) -> String {
     parts.join(";")
 }
 
+fn foreign_target_identity(target: &str, source: &str, dialect: Dialect) -> String {
+    let resolved = crate::introspect::resolve_table_reference(target, source, dialect);
+    crate::introspect::quote_table_reference(&resolved, dialect)
+}
+
+fn follow_table_renames(table: &mut TableInfo, renames: &HashMap<String, String>, dialect: Dialect) {
+    for fk in &mut table.foreign_keys {
+        let target = foreign_target_identity(&fk.foreign_table, &table.name, dialect);
+        if let Some(name) = renames.get(&target) {
+            fk.foreign_table.clone_from(name);
+        }
+    }
+}
+
 fn detect_table_renames(
     current: &DatabaseSchema,
     expected: &DatabaseSchema,
@@ -3614,38 +3645,35 @@ fn detect_table_renames(
         .filter(|t| !current.tables.contains_key(&t.name))
         .collect();
 
-    let mut current_by_sig: HashMap<String, Vec<&TableInfo>> = HashMap::new();
     let mut expected_by_sig: HashMap<String, Vec<&TableInfo>> = HashMap::new();
-
-    for table in current_only {
-        current_by_sig
-            .entry(table_signature(table, dialect))
-            .or_default()
-            .push(table);
-    }
+    let empty = HashMap::new();
     for table in expected_only {
-        expected_by_sig
-            .entry(table_signature(table, dialect))
-            .or_default()
-            .push(table);
+        expected_by_sig.entry(table_signature(table, dialect, &empty)).or_default().push(table);
     }
 
+    // Each confirmed rename can disambiguate its dependents on the next pass.
+    let mut remaining = current_only;
+    let mut aliases = HashMap::new();
     let mut renames = Vec::new();
-    for (sig, current_tables) in current_by_sig {
-        if current_tables.len() != 1 {
-            continue;
+    while !remaining.is_empty() && !expected_by_sig.is_empty() {
+        let mut candidates: HashMap<String, Vec<&TableInfo>> = HashMap::new();
+        for &table in &remaining {
+            candidates.entry(table_signature(table, dialect, &aliases)).or_default().push(table);
         }
-        let Some(expected_tables) = expected_by_sig.get(&sig) else {
-            continue;
-        };
-        if expected_tables.len() != 1 {
-            continue;
+        let count = renames.len();
+        for (signature, old) in candidates {
+            if let [before] = old.as_slice()
+                && let Some([after]) = expected_by_sig.get(&signature).map(Vec::as_slice)
+            {
+                aliases.insert(crate::introspect::quote_table_reference(&before.name, dialect), after.name.clone());
+                renames.push((before.name.clone(), after.name.clone()));
+                expected_by_sig.remove(&signature);
+            }
         }
-
-        renames.push((
-            current_tables[0].name.clone(),
-            expected_tables[0].name.clone(),
-        ));
+        if renames.len() == count {
+            break;
+        }
+        remaining.retain(|table| !aliases.contains_key(&crate::introspect::quote_table_reference(&table.name, dialect)));
     }
 
     renames.sort_by(|a, b| a.0.cmp(&b.0));
@@ -7530,6 +7558,31 @@ mod tests {
     }
 
     #[test]
+    fn self_references_match_only_their_owner_and_unique_candidates() {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let table = |name: &str, target: &str| {
+                let mut table = make_table(name, vec![make_column("parent", "INTEGER", true)]);
+                table.foreign_keys.push(ForeignKeyInfo {
+                    name: None, column: "parent".into(), foreign_table: target.into(),
+                    foreign_column: "parent".into(), on_delete: None, on_update: None,
+                    deferrability: Default::default(),
+                });
+                table
+            };
+            let mut before = DatabaseSchema::new(dialect);
+            let mut after = DatabaseSchema::new(dialect);
+            before.tables.insert("old".into(), table("old", "old"));
+            after.tables.insert("new".into(), table("new", "new"));
+            assert_eq!(detect_table_renames(&before, &after, dialect), [("old".to_owned(), "new".to_owned())]);
+            before.tables.insert("peer".into(), table("peer", "peer"));
+            assert!(detect_table_renames(&before, &after, dialect).is_empty());
+            before.tables.remove("peer");
+            after.tables.insert("new".into(), table("new", "<self>"));
+            assert!(detect_table_renames(&before, &after, dialect).is_empty());
+        }
+    }
+
+    #[test]
     fn test_schema_diff_rename_table() {
         let mut current = DatabaseSchema::new(Dialect::Sqlite);
         current.tables.insert(
@@ -8093,8 +8146,8 @@ mod tests {
         expected.tables.get_mut("places").unwrap().indexes[0].index_type = Some("SPATIAL".into());
         assert!(schema_diff(&current, &expected).is_empty());
         assert_eq!(
-            table_signature(&current.tables["places"], Dialect::Mysql),
-            table_signature(&expected.tables["places"], Dialect::Mysql)
+            table_signature(&current.tables["places"], Dialect::Mysql, &HashMap::new()),
+            table_signature(&expected.tables["places"], Dialect::Mysql, &HashMap::new())
         );
         let ddl = crate::generator_for_dialect(Dialect::Mysql);
         let sql = ddl.generate(&SchemaOperation::CreateIndex {

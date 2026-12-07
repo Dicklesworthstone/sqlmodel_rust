@@ -101,6 +101,63 @@ fn composite_model_index_round_trips_and_repairs_a_shortened_index() {
     });
 }
 
+#[test]
+fn related_table_renames_preserve_populated_rows_in_both_directions() {
+    use sqlmodel_schema::{Dialect, Introspector, SqliteDdlGenerator, diff::{SchemaOperation, schema_diff}};
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        let target = SqliteConnection::open_memory().unwrap();
+        for (db, node, edge, note) in [
+            (&conn, "nodes_old", "edges_old", "notes_old"),
+            (&target, "nodes", "edges", "notes"),
+        ] {
+            for sql in [
+                "PRAGMA foreign_keys = ON".to_owned(),
+                format!("CREATE TABLE {node}(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES {node}(id))"),
+                format!("CREATE TABLE {edge}(id INTEGER PRIMARY KEY, node_id INTEGER REFERENCES {node}(id))"),
+                format!("CREATE TABLE {note}(id INTEGER PRIMARY KEY, edge_id INTEGER REFERENCES {edge}(id))"),
+                format!("CREATE TABLE bookmarks(id INTEGER PRIMARY KEY, note_id INTEGER REFERENCES {note}(id))"),
+            ] {
+                unwrap_outcome(db.execute(&cx, &sql, &[]).await);
+            }
+        }
+        for sql in [
+            "INSERT INTO nodes_old VALUES(1,NULL),(2,1)",
+            "INSERT INTO edges_old VALUES(3,2)",
+            "INSERT INTO notes_old VALUES(4,3)",
+            "INSERT INTO bookmarks VALUES(5,4)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let inspector = Introspector::new(Dialect::Sqlite);
+        let before = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        let after = unwrap_outcome(inspector.introspect_all(&cx, &target).await);
+        let changes = schema_diff(&before, &after);
+        assert_eq!(changes.operations.len(), 3, "{:?}", changes.operations);
+        assert!(changes.operations.iter().all(|op| matches!(op, SchemaOperation::RenameTable { .. })));
+        let migration = Migration::from_operations(&changes.operations, &SqliteDdlGenerator, "rename graph");
+        let runner = MigrationRunner::new(vec![migration]);
+        for forward in [true, false] {
+            let suffix = if forward {
+                unwrap_outcome(runner.migrate(&cx, &conn).await);
+                ""
+            } else {
+                unwrap_outcome(runner.rollback(&cx, &conn).await);
+                "_old"
+            };
+            let sql = format!("SELECT n.parent_id FROM bookmarks b JOIN notes{suffix} t ON t.id=b.note_id JOIN edges{suffix} e ON e.id=t.edge_id JOIN nodes{suffix} n ON n.id=e.node_id WHERE b.id=5");
+            let rows = unwrap_outcome(conn.query(&cx, &sql, &[]).await);
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 1);
+            assert!(unwrap_outcome(conn.query(&cx, "PRAGMA foreign_key_check", &[]).await).is_empty());
+            let mut actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+            actual.tables.remove("_sqlmodel_migrations");
+            assert!(schema_diff(&actual, if forward { &after } else { &before }).is_empty());
+        }
+    });
+}
+
 fn migrations() -> Vec<Migration> {
     vec![
         Migration::new(
