@@ -46,11 +46,104 @@ struct FrankenInner {
     transaction_owner: Option<Arc<()>>,
     /// Failed transaction cleanup makes the connection unsafe to reuse.
     cleanup_failed: bool,
-    /// The last inserted rowid (tracked manually since frankensqlite stubs it).
+    /// Last observed successful insert. A failed engine write can reserve a
+    /// rowid even though it did not insert a row (bd-8rti).
     last_insert_rowid: i64,
 }
 
 impl FrankenInner {
+    fn record_insert(
+        &mut self,
+        sql: &str,
+        is_insert: bool,
+        affected: Option<usize>,
+    ) -> Result<(), Error> {
+        if !is_insert || affected == Some(0) {
+            return Ok(());
+        }
+        // A query without RETURNING can insert rows despite returning none.
+        if affected.is_none()
+            && self
+                .conn
+                .query_sync("SELECT changes()")
+                .map_err(|error| franken_to_query_error(&error, sql))?
+                .first()
+                .is_some_and(|row| row.get(0) == Some(&SqliteValue::Integer(0)))
+        {
+            return Ok(());
+        }
+        self.last_insert_rowid = self
+            .conn
+            .last_insert_rowid_sync()
+            .map_err(|error| franken_to_query_error(&error, sql))?;
+        Ok(())
+    }
+
+    fn execute_raw(&mut self, sql: &str) -> Result<(), Error> {
+        let (last, is_insert) = self.execute_script_prefix(sql, true)?;
+        self.execute_unbound(last, is_insert).map(|_| ())
+    }
+
+    fn execute_unbound(&mut self, sql: &str, is_insert: bool) -> Result<usize, Error> {
+        let count = self
+            .conn
+            .execute_sync(sql)
+            .map_err(|e| franken_to_query_error(&e, sql))?;
+        self.record_insert(sql, is_insert, Some(count))?;
+        Ok(count)
+    }
+
+    /// Execute each prefix once and return the last statement to the caller,
+    /// whose query or execute result follows the engine's last-statement rule.
+    fn execute_script_prefix<'s>(
+        &mut self,
+        sql: &'s str,
+        unbound: bool,
+    ) -> Result<(&'s str, bool), Error> {
+        let body = sql.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
+        if !body.contains(';') {
+            use fsqlite_parser::TokenKind;
+            match fsqlite_parser::Lexer::new(body).next_token().kind {
+                TokenKind::KwInsert | TokenKind::KwReplace => return Ok((sql, true)),
+                TokenKind::KwWith => {}
+                _ => return Ok((sql, false)),
+            }
+        }
+        // Pre-parse the entire input before any writes. The parser's byte
+        // offsets preserve comments, quoted semicolons, and trigger bodies.
+        let mut parser = fsqlite_parser::Parser::from_sql(sql);
+        let mut start = 0;
+        let mut statements = Vec::new();
+        loop {
+            match parser.parse_next_statement_with_tail() {
+                Ok(Some((statement, end))) => {
+                    statements.push((
+                        &sql[start..end],
+                        matches!(statement, fsqlite_ast::Statement::Insert(_)),
+                    ));
+                    start = end;
+                }
+                Ok(None) => break,
+                // Let the worker return its native parse diagnostic.
+                Err(_) => return Ok((sql, false)),
+            }
+        }
+        let Some((&last, prefix)) = statements.split_last() else {
+            return Ok((sql, false));
+        };
+        if prefix.is_empty() {
+            return Ok((sql, last.1));
+        }
+        if !unbound || !statements.iter().any(|(_, insert)| *insert) {
+            // The parameterized engine entry point rejects multiple statements.
+            return Ok((sql, false));
+        }
+        for &(part, insert) in prefix {
+            self.execute_unbound(part, insert)?;
+        }
+        Ok(last)
+    }
+
     fn ensure_usable(&self) -> Result<(), Error> {
         if self.cleanup_failed {
             return Err(Error::Connection(ConnectionError {
@@ -474,13 +567,9 @@ impl FrankenConnection {
 
     fn execute_raw_with_owner(&self, sql: &str, owner: Option<&Arc<()>>) -> Result<(), Error> {
         enforce_profile_sql(self.profile, sql)?;
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_access(owner)?;
-        inner
-            .conn
-            .execute_sync(sql)
-            .map_err(|e| franken_to_query_error(&e, sql))?;
-        Ok(())
+        inner.execute_raw(sql)
     }
 
     /// Prepare and execute a query synchronously, returning all rows.
@@ -498,10 +587,18 @@ impl FrankenConnection {
             enforce_transaction_sql(sql, true)?;
         }
         enforce_profile_sql(self.profile, sql)?;
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_access(owner)?;
-        let sqlite_params = bind_params(sql, params)?;
+        Self::query_locked(&mut inner, sql, params)
+    }
 
+    fn query_locked(
+        inner: &mut FrankenInner,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Vec<Row>, Error> {
+        let sqlite_params = bind_params(sql, params)?;
+        let (sql, is_insert) = inner.execute_script_prefix(sql, sqlite_params.is_empty())?;
         let franken_rows = if sqlite_params.is_empty() {
             inner.conn.query_sync(sql)
         } else {
@@ -509,7 +606,12 @@ impl FrankenConnection {
         }
         .map_err(|e| franken_to_query_error(&e, sql))?;
 
-        Ok(convert_rows(&franken_rows, sql, &inner))
+        inner.record_insert(
+            sql,
+            is_insert,
+            (!franken_rows.is_empty()).then_some(franken_rows.len()),
+        )?;
+        Ok(convert_rows(&franken_rows, sql, inner))
     }
 
     /// Prepare and execute a statement synchronously, returning rows affected.
@@ -536,22 +638,17 @@ impl FrankenConnection {
     /// retrieval cannot observe another thread's statement.
     fn execute_locked(inner: &mut FrankenInner, sql: &str, params: &[Value]) -> Result<u64, Error> {
         let sqlite_params = bind_params(sql, params)?;
-
-        let count = if sqlite_params.is_empty() {
-            inner.conn.execute_sync(sql)
-        } else {
-            inner.conn.execute_with_params_sync(sql, &sqlite_params)
+        let (sql, is_insert) = inner.execute_script_prefix(sql, sqlite_params.is_empty())?;
+        if sqlite_params.is_empty() {
+            return inner
+                .execute_unbound(sql, is_insert)
+                .map(|count| count as u64);
         }
-        .map_err(|e| franken_to_query_error(&e, sql))?;
-
-        // Track last_insert_rowid for INSERT statements
-        if is_insert_sql(sql) {
-            // After an INSERT, query last_insert_rowid()
-            if let Ok(id) = inner.conn.last_insert_rowid_sync() {
-                inner.last_insert_rowid = id;
-            }
-        }
-
+        let count = inner
+            .conn
+            .execute_with_params_sync(sql, &sqlite_params)
+            .map_err(|e| franken_to_query_error(&e, sql))?;
+        inner.record_insert(sql, is_insert, Some(count))?;
         Ok(count as u64)
     }
 
@@ -886,11 +983,7 @@ impl FrankenExclusiveTransaction<'_> {
         self.inner.ensure_active()?;
         enforce_transaction_sql(sql, false)?;
         enforce_profile_sql(self.profile, sql)?;
-        self.inner
-            .conn
-            .execute_sync(sql)
-            .map_err(|error| franken_to_query_error(&error, sql))?;
-        Ok(())
+        self.inner.execute_raw(sql)
     }
 
     /// Execute a query inside the transaction and return converted SQLModel rows.
@@ -898,15 +991,7 @@ impl FrankenExclusiveTransaction<'_> {
         self.inner.ensure_active()?;
         enforce_transaction_sql(sql, false)?;
         enforce_profile_sql(self.profile, sql)?;
-        let sqlite_params = bind_params(sql, params)?;
-        let inner = &*self.inner;
-        let rows = if sqlite_params.is_empty() {
-            inner.conn.query_sync(sql)
-        } else {
-            inner.conn.query_with_params_sync(sql, &sqlite_params)
-        }
-        .map_err(|error| franken_to_query_error(&error, sql))?;
-        Ok(convert_rows(&rows, sql, inner))
+        FrankenConnection::query_locked(self.inner, sql, params)
     }
 
     /// Execute a parameterized statement inside the transaction.
@@ -914,15 +999,7 @@ impl FrankenExclusiveTransaction<'_> {
         self.inner.ensure_active()?;
         enforce_transaction_sql(sql, false)?;
         enforce_profile_sql(self.profile, sql)?;
-        let sqlite_params = bind_params(sql, params)?;
-        let inner = &*self.inner;
-        let count = if sqlite_params.is_empty() {
-            inner.conn.execute_sync(sql)
-        } else {
-            inner.conn.execute_with_params_sync(sql, &sqlite_params)
-        }
-        .map_err(|error| franken_to_query_error(&error, sql))?;
-        Ok(count as u64)
+        FrankenConnection::execute_locked(self.inner, sql, params)
     }
 
     fn commit(&mut self) -> Result<(), Error> {
@@ -1526,14 +1603,6 @@ fn bind_params(sql: &str, params: &[Value]) -> Result<Vec<SqliteValue>, Error> {
     Ok(params.iter().map(value_to_sqlite).collect())
 }
 
-/// Check if SQL is an INSERT statement (case-insensitive).
-fn is_insert_sql(sql: &str) -> bool {
-    let trimmed = sql.trim().to_ascii_uppercase();
-    trimmed.starts_with("INSERT")
-        || trimmed.starts_with("REPLACE")
-        || trimmed.starts_with("INSERT OR")
-}
-
 // ── Error conversion ──────────────────────────────────────────────────────
 
 fn franken_to_conn_error(e: &fsqlite_error::FrankenError) -> Error {
@@ -1589,6 +1658,46 @@ fn franken_to_query_error(e: &fsqlite_error::FrankenError, sql: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_scripts_keep_completed_keys_and_preflight_all_syntax() {
+        let conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT UNIQUE)")
+            .unwrap();
+        conn.execute_raw("INSERT INTO t VALUES (7, 'first')")
+            .unwrap();
+        assert!(
+            conn.execute_raw("INSERT INTO t VALUES (8, 'first')")
+                .is_err()
+        );
+        conn.execute_raw("INSERT OR IGNORE INTO t VALUES (8, 'first'); SELECT ';'")
+            .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 7);
+
+        let failed = "INSERT INTO t VALUES (9, 'prefix'); INSERT INTO t VALUES (10, 'first')";
+        assert!(conn.query_sync(failed, &[]).is_err());
+        assert_eq!(conn.last_insert_rowid(), 9);
+        assert!(
+            conn.execute_sync("INSERT INTO t VALUES (11, 'syntax'); SELEC broken", &[])
+                .is_err()
+        );
+        assert_eq!(conn.last_insert_rowid(), 9);
+        let rows = conn
+            .query_sync("SELECT id FROM t ORDER BY id", &[])
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].get(0), Some(&Value::BigInt(9)));
+
+        conn.execute_raw("BEGIN; INSERT INTO t VALUES (12, 'rolled back'); ROLLBACK")
+            .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 12);
+        assert_eq!(
+            conn.query_sync("SELECT id FROM t WHERE id = 12", &[])
+                .unwrap()
+                .len(),
+            0
+        );
+    }
 
     #[test]
     fn typed_transaction_excludes_other_users_until_finalization() {
@@ -3446,18 +3555,47 @@ mod tests {
     }
 
     #[test]
-    fn last_insert_rowid_accessible() {
-        // frankensqlite may not update last_insert_rowid() the same way as C SQLite;
-        // verify the method is callable and returns a consistent value
+    fn generated_keys_follow_raw_queries_and_transaction_writes() {
         let conn = FrankenConnection::open_memory().unwrap();
-        conn.execute_raw("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)")
+        conn.execute_raw(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (40); SELECT 1",
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 40);
+        let key = conn.insert_sync(
+            "-- insert the next key\nWITH next_id(n) AS (SELECT ?1) INSERT INTO t SELECT n FROM next_id",
+            &[Value::Int(41)],
+        ).unwrap();
+        assert_eq!(key, 41);
+        assert_eq!(
+            conn.query_sync("INSERT INTO t VALUES (42) RETURNING id", &[])
+                .unwrap()[0]
+                .get(0),
+            Some(&Value::BigInt(42))
+        );
+        assert_eq!(conn.last_insert_rowid(), 42);
+        conn.query_sync("INSERT INTO t VALUES (43)", &[]).unwrap();
+        assert_eq!(conn.last_insert_rowid(), 43);
+
+        conn.with_exclusive_transaction(|tx| {
+            tx.execute_raw("/* raw */ INSERT INTO t VALUES (44)")?;
+            tx.execute_sync("REPLACE INTO t VALUES (?1)", &[Value::Int(45)])?;
+            tx.query_sync("INSERT INTO t VALUES (46) RETURNING id", &[])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 46);
+
+        assert!(conn.execute_sync("INSERT INTO t VALUES (40)", &[]).is_err());
+        conn.execute_sync("INSERT OR IGNORE INTO t VALUES (40)", &[])
             .unwrap();
-        conn.execute_sync("INSERT INTO t (val) VALUES ('a')", &[])
+        conn.query_sync("INSERT INTO t SELECT 47 WHERE 0 RETURNING id", &[])
             .unwrap();
-        let rowid = conn.last_insert_rowid();
-        // At minimum, should not panic; value may be 0 if frankensqlite
-        // doesn't support last_insert_rowid() via SELECT
-        assert!(rowid >= 0, "last_insert_rowid should be >= 0, got {rowid}");
+        assert_eq!(conn.last_insert_rowid(), 46);
+        assert_eq!(
+            conn.query_sync("SELECT COUNT(*) FROM t", &[]).unwrap()[0].get(0),
+            Some(&Value::BigInt(7))
+        );
     }
 
     // ── Transaction + Connection trait async bridge ──────────────────────
