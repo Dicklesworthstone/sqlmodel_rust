@@ -16,7 +16,7 @@
 use asupersync::Cx;
 use sqlmodel::prelude::*;
 use sqlmodel::{DeleteBuilder, SchemaBuilder, UpdateBuilder};
-use sqlmodel_e2e::{remove_db_family, temp_db_path};
+use sqlmodel_e2e::{expect_outcome, remove_db_family, temp_db_path};
 use sqlmodel_frankensqlite::FrankenConnection;
 use sqlmodel_schema::Introspector;
 use sqlmodel_sqlite::SqliteConnection;
@@ -161,6 +161,59 @@ fn id(outcome: Outcome<i64, Error>) -> Observed {
         Outcome::Cancelled(_) => Observed::Failed("cancelled".into()),
         Outcome::Panicked(_) => Observed::Failed("panicked".into()),
     }
+}
+
+/// Both drivers keep the connection reserved until the finalizer is polled or
+/// dropped, including when a schema change temporarily disables foreign keys.
+async fn check_finalizer_ownership<C: Connection>(conn: &C) {
+    let cx = Cx::for_testing();
+    expect_outcome(conn.execute(&cx, "PRAGMA foreign_keys = ON", &[]).await, "enable FK");
+    expect_outcome(
+        conn.execute(&cx, "CREATE TABLE pending (id INTEGER PRIMARY KEY)", &[]).await,
+        "create table",
+    );
+    for schema_change in [false, true] {
+        for action in ["discard commit", "cancel commit", "discard rollback", "commit"] {
+            let begin = if schema_change {
+                conn.begin_schema_change(&cx).await
+            } else {
+                conn.begin(&cx).await
+            };
+            let tx = expect_outcome(begin, "begin transaction");
+            expect_outcome(tx.execute(&cx, "INSERT INTO pending VALUES (1)", &[]).await, "insert");
+            let finalizer_cx = Cx::for_testing();
+            if action == "discard rollback" {
+                let rollback = tx.rollback(&finalizer_cx);
+                assert!(matches!(conn.query(&cx, "SELECT 1", &[]).await, Outcome::Err(_)));
+                drop(rollback);
+            } else {
+                let commit = tx.commit(&finalizer_cx);
+                assert!(matches!(conn.query(&cx, "SELECT 1", &[]).await, Outcome::Err(_)));
+                match action {
+                    "commit" => expect_outcome(commit.await, "commit"),
+                    "cancel commit" => {
+                        finalizer_cx.set_cancel_requested(true);
+                        assert!(matches!(commit.await, Outcome::Cancelled(_)));
+                    }
+                    _ => drop(commit),
+                }
+            }
+            let persisted = expect_outcome(conn.query(&cx, "SELECT id FROM pending", &[]).await, "read rows");
+            assert_eq!(persisted.len(), usize::from(action == "commit"), "{action}");
+            let fk = expect_outcome(conn.query(&cx, "PRAGMA foreign_keys", &[]).await, "check FK");
+            assert_eq!(fk[0].get(0).and_then(Value::as_i64), Some(1));
+            expect_outcome(conn.execute(&cx, "DELETE FROM pending", &[]).await, "clear rows");
+        }
+    }
+}
+
+#[test]
+fn sqlite_transaction_finalizers_wait_for_poll_or_drop() {
+    let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(check_finalizer_ownership(&SqliteConnection::open_memory().unwrap()));
+    rt.block_on(check_finalizer_ownership(&FrankenConnection::open_memory().unwrap()));
 }
 
 /// Raw rows of a `SELECT` built by the query builder.

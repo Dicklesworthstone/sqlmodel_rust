@@ -1437,25 +1437,20 @@ impl TransactionOps for FrankenTransaction<'_> {
         async move { result }
     }
 
-    fn commit(mut self, cx: &Cx) -> impl Future<Output = Outcome<(), Error>> + Send {
-        // A cancelled commit leaves the transaction uncommitted, so the drop
-        // path still rolls it back: cancellation can never turn into a
-        // partial commit.
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            self.finish(true).map_or_else(Outcome::Err, Outcome::Ok)
-        };
-        std::future::ready(result)
+    async fn commit(mut self, cx: &Cx) -> Outcome<(), Error> {
+        // Keep the transaction in the future until it is polled. Dropping an
+        // unpolled commit must take the transaction's ordinary rollback path.
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        self.finish(true).map_or_else(Outcome::Err, Outcome::Ok)
     }
 
-    fn rollback(mut self, cx: &Cx) -> impl Future<Output = Outcome<(), Error>> + Send {
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            self.finish(false).map_or_else(Outcome::Err, Outcome::Ok)
-        };
-        std::future::ready(result)
+    async fn rollback(mut self, cx: &Cx) -> Outcome<(), Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        self.finish(false).map_or_else(Outcome::Err, Outcome::Ok)
     }
 }
 
