@@ -961,3 +961,41 @@ fn malformed_history_never_replays_a_migration_or_authorizes_rollback() {
         assert!(matches!(&result, Outcome::Err(error) if error.to_string().contains("duplicate migration")), "{result:?}");
     });
 }
+
+#[test]
+fn generated_sql_directory_runs_in_id_order_and_rolls_back_from_disk() {
+    use sqlmodel_schema::MigrationWriter;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = std::env::temp_dir().join(format!(
+        "sqlmodel-migrations-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let writer = MigrationWriter::new(&dir);
+    let second = Migration::new("02", "insert", "INSERT INTO disk_items VALUES (7);\n", "DELETE FROM disk_items;\n");
+    let first = Migration::new("01", "create", "CREATE TABLE disk_items(id INTEGER);", "DROP TABLE disk_items;");
+    let file = writer.write(&second).unwrap();
+    writer.write(&first).unwrap();
+    assert_eq!(Migration::from_sql_file(&file).unwrap().checksum(), second.checksum());
+
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        let runner = MigrationRunner::from_sql_dir(&dir).unwrap();
+        assert_eq!(unwrap_outcome(runner.migrate(&cx, &conn).await), ["01", "02"]);
+        let rows = unwrap_outcome(conn.query(&cx, "SELECT id FROM disk_items", &[]).await);
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 7);
+        let reloaded = MigrationRunner::from_sql_dir(&dir).unwrap();
+        assert!(unwrap_outcome(reloaded.migrate(&cx, &conn).await).is_empty());
+        assert_eq!(unwrap_outcome(reloaded.rollback(&cx, &conn).await).as_deref(), Some("02"));
+        assert!(unwrap_outcome(conn.query(&cx, "SELECT id FROM disk_items", &[]).await).is_empty());
+        assert_eq!(unwrap_outcome(reloaded.rollback(&cx, &conn).await).as_deref(), Some("01"));
+        assert!(!table_exists(&cx, &conn, "disk_items").await);
+    });
+    std::fs::copy(file, dir.join("copy.sql")).unwrap();
+    assert!(matches!(MigrationRunner::from_sql_dir(&dir), Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
+    std::fs::remove_dir_all(dir).unwrap();
+}

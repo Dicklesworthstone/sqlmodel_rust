@@ -77,6 +77,47 @@ impl Migration {
         }
     }
 
+    /// Load a SQL document emitted by MigrationWriter, preserving both scripts.
+    pub fn from_sql_file(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let path = path.as_ref();
+        let sql = std::fs::read_to_string(path)?;
+        Self::from_sql_document(&sql).map_err(|reason| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {reason}", path.display()))
+        })
+    }
+
+    fn from_sql_document(sql: &str) -> Result<Self, &'static str> {
+        // Normalize a CRLF checkout only when its envelope also uses CRLF.
+        let normalized;
+        let sql = if sql.split_once('\n').is_some_and(|(line, _)| line.ends_with('\r')) {
+            normalized = sql.replace("\r\n", "\n");
+            normalized.as_str()
+        } else {
+            sql
+        };
+        let (header, body) = sql.split_once(SQL_UP).ok_or("missing UP section")?;
+        let header = header.strip_prefix("-- Migration: ").ok_or("missing migration description")?;
+        let (header, generated) = header.rsplit_once("\n-- Generated: ").ok_or("missing generation header")?;
+        if generated.parse::<u64>().is_err() {
+            return Err("invalid generation timestamp");
+        }
+        let (description, id) = header.rsplit_once("\n-- Version: ").ok_or("missing migration ID")?;
+        if id.trim().is_empty() || id.contains(['\n', '\r', '\0']) || id.chars().count() > 255 {
+            return Err("invalid migration ID");
+        }
+        let (up, down) = body.rsplit_once(SQL_DOWN).ok_or("missing DOWN section")?;
+        let mut rollback = String::new();
+        // Older writers emitted an empty section for an empty rollback.
+        if !down.is_empty() {
+            let down = down.strip_suffix('\n').unwrap_or(down);
+            for part in down.split_inclusive(['\n', '\r']) {
+                rollback.push_str(part.strip_prefix("-- ").ok_or("uncommented SQL in DOWN section")?);
+            }
+        }
+        let description = description.replace("\n--   ", "\n").replace("\r--   ", "\r");
+        Ok(Self::new(id, description, up, rollback))
+    }
+
     /// Generate a new migration version from the current timestamp.
     ///
     /// Format: YYYYMMDDHHMMSS
@@ -1100,6 +1141,9 @@ async fn execute_migration_group<T: TransactionOps>(
 // Migration Writer
 // ============================================================================
 
+const SQL_UP: &str = "\n\n-- ========== UP ==========\n\n";
+const SQL_DOWN: &str = "\n\n-- ========== DOWN ==========\n-- Uncomment to enable rollback:\n\n";
+
 /// Format for migration files.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MigrationFormat {
@@ -1158,6 +1202,11 @@ impl MigrationWriter {
             "Writing migration file"
         );
 
+        if migration.id.trim().is_empty() || migration.id.chars().count() > 255
+            || migration.id.contains(['/', '\\', ':', '\0', '\r', '\n'])
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "migration ID must be a valid filename component"));
+        }
         std::fs::create_dir_all(&self.migrations_dir)?;
 
         let filename = self.filename(migration);
@@ -1191,11 +1240,7 @@ impl MigrationWriter {
             .join("_");
 
         // Truncate to reasonable length
-        let desc = if sanitized_desc.len() > 50 {
-            &sanitized_desc[..50]
-        } else {
-            &sanitized_desc
-        };
+        let desc: String = sanitized_desc.chars().take(50).collect();
 
         match self.format {
             MigrationFormat::Sql => format!("{}_{}.sql", m.id, desc),
@@ -1216,28 +1261,25 @@ impl MigrationWriter {
         let mut content = String::new();
 
         // Header
-        content.push_str(&format!("-- Migration: {}\n", m.description));
+        let description = m.description.replace('\r', "\r--   ").replace('\n', "\n--   ");
+        content.push_str(&format!("-- Migration: {description}\n"));
         content.push_str(&format!("-- Version: {}\n", m.id));
         content.push_str(&format!(
-            "-- Generated: {}\n\n",
+            "-- Generated: {}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs())
         ));
 
         // UP migration
-        content.push_str("-- ========== UP ==========\n\n");
+        content.push_str(SQL_UP);
         content.push_str(&m.up);
-        content.push_str("\n\n");
-
-        // DOWN migration (commented out by default for safety)
-        content.push_str("-- ========== DOWN ==========\n");
-        content.push_str("-- Uncomment to enable rollback:\n\n");
-        for line in m.down.lines() {
-            content.push_str("-- ");
-            content.push_str(line);
-            content.push('\n');
-        }
+        content.push_str(SQL_DOWN);
+        // Include the empty final line so reading the file preserves the
+        // checksum even for rollback scripts ending in a newline.
+        content.push_str("-- ");
+        content.push_str(&m.down.replace('\r', "\r-- ").replace('\n', "\n-- "));
+        content.push('\n');
 
         content
     }
@@ -1248,7 +1290,7 @@ impl MigrationWriter {
 
         // Module header
         content.push_str("//! Auto-generated migration.\n");
-        content.push_str(&format!("//! Description: {}\n", m.description));
+        content.push_str(&format!("//! Description: {}\n", m.description.replace(['\r', '\n'], " ")));
         content.push_str(&format!("//! Version: {}\n\n", m.id));
 
         content.push_str("use sqlmodel_schema::Migration;\n\n");
@@ -1260,15 +1302,8 @@ impl MigrationWriter {
         content.push_str(&format!("        {:?},\n", m.id));
         content.push_str(&format!("        {:?},\n", m.description));
 
-        // UP SQL as raw string
-        content.push_str("        r#\"\n");
-        content.push_str(&m.up);
-        content.push_str("\n\"#,\n");
-
-        // DOWN SQL as raw string
-        content.push_str("        r#\"\n");
-        content.push_str(&m.down);
-        content.push_str("\n\"#,\n");
+        // Rust literals preserve exact SQL bytes, including raw-string delimiters.
+        content.push_str(&format!("        {:?},\n        {:?},\n", m.up, m.down));
 
         content.push_str("    )\n");
         content.push_str("}\n");
@@ -1408,6 +1443,24 @@ fn finish_migration_lock<T>(
 }
 
 impl MigrationRunner {
+    /// Load MigrationWriter SQL files in lexicographic version-ID order.
+    /// A malformed SQL file or duplicate ID rejects the directory before
+    /// any database operation.
+    pub fn from_sql_dir(dir: impl AsRef<Path>) -> std::io::Result<Self> {
+        let mut migrations = BTreeMap::new();
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "sql") && path.metadata()?.is_file() {
+                let migration = Migration::from_sql_file(&path)?;
+                if migrations.insert(migration.id.clone(), migration).is_some() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                        format!("duplicate migration ID in {}", path.display())));
+                }
+            }
+        }
+        Ok(Self::new(migrations.into_values().collect()))
+    }
+
     /// Create a new migration runner with the given migrations.
     pub fn new(migrations: Vec<Migration>) -> Self {
         Self {
@@ -2453,6 +2506,25 @@ mod tests {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
         );
+    }
+
+    #[test]
+    fn sql_documents_preserve_script_bytes_and_read_existing_writer_files() {
+        let writer = MigrationWriter::new(".");
+        let up = format!("SELECT 'quoted{}section';\n", SQL_DOWN);
+        let m = Migration::new("0001", "新表\nsecond line", up, "-- comment\r\nDROP TABLE t;\r");
+        let loaded = Migration::from_sql_document(&writer.format_sql(&m)).unwrap();
+        assert_eq!((&loaded.id, &loaded.description), (&m.id, &m.description));
+        assert_eq!((&loaded.up, &loaded.down), (&m.up, &m.down));
+        assert_eq!(loaded.checksum(), m.checksum());
+
+        let legacy = format!("-- Migration: old\n-- Version: 01\n-- Generated: 1{SQL_UP}CREATE TABLE old(id){SQL_DOWN}-- DROP TABLE old\n");
+        for document in [legacy.clone(), legacy.replace('\n', "\r\n")] {
+            let loaded = Migration::from_sql_document(&document).unwrap();
+            assert_eq!(loaded.down, "DROP TABLE old");
+            assert_eq!(loaded.up, "CREATE TABLE old(id)");
+        }
+        assert!(Migration::from_sql_document(&legacy.replace("-- DROP", "DROP")).is_err());
     }
 
     #[test]
