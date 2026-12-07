@@ -4783,10 +4783,40 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
         } else {
             Vec::new()
         };
-        write_joined_rows::<_, M>(
+        let count = match write_joined_rows::<_, M>(
             executor, cx, dialect, &keys,
             [(M::TABLE_NAME, JoinedWrite::Delete), (parent_table, JoinedWrite::Delete)],
-        ).await.map(|count| (count, rows))
+        ).await {
+            Outcome::Ok(count) => count,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        };
+        // An AFTER DELETE trigger can restore an identity even when the driver
+        // reports the expected count. Check both physical tables separately:
+        // a joined read would hide a restored parent whose child is gone.
+        let size = match keys_per_statement(dialect, M::PRIMARY_KEY.len(), 0) {
+            Ok(size) => size,
+            Err(error) => return Outcome::Err(error),
+        };
+        let lock = if dialect == Dialect::Mysql { " FOR UPDATE" } else { "" };
+        for (table, identities) in [(M::TABLE_NAME, &keys.child), (parent_table, &keys.parent)] {
+            let table_q = dialect.quote_table(table);
+            for batch in identities.chunks(size) {
+                let (predicate, params) = build_pk_in_where(dialect, M::PRIMARY_KEY, batch, 0);
+                let sql = format!("SELECT 1 FROM {table_q} WHERE {predicate} LIMIT 1{lock}");
+                match executor.query_one_dml(cx, &sql, &params).await {
+                    Outcome::Ok(None) => {}
+                    Outcome::Ok(Some(_)) => return Outcome::Err(sqlmodel_core::Error::Custom(
+                        format!("joined delete left a selected identity in {table}"),
+                    )),
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(info) => return Outcome::Panicked(info),
+                }
+            }
+        }
+        Outcome::Ok((count, rows))
     }
 
     /// Delete matching rows in the caller's active transaction. For joined

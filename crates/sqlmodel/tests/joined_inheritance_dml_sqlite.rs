@@ -109,6 +109,23 @@ fn caller_owned_delete_returns_joined_preimages_and_leaves_rollback_to_the_calle
         unwrap_outcome(tx.commit(&cx).await);
         assert_joined_counts(&cx, &conn, 2, 2).await;
         assert!(unwrap_outcome(conn.query(&cx, "SELECT body FROM notes", &[]).await).is_empty());
+
+        // SQLite reports one affected row even though this AFTER trigger
+        // recreates the parent. A joined read alone would miss that orphan.
+        let restore = format!("CREATE TRIGGER restore_three AFTER DELETE ON {parent} WHEN OLD.id=3 BEGIN INSERT INTO {parent}(id,name) VALUES(OLD.id,'restored'); END");
+        unwrap_outcome(conn.execute(&cx, &restore, &[]).await);
+        for returning in [false, true] {
+            let result = if returning {
+                target(3_i64).execute_returning(&cx, &conn).await.map(|_| ())
+            } else {
+                target(3_i64).execute(&cx, &conn).await.map(|_| ())
+            };
+            assert!(matches!(result, Outcome::Err(ref error) if error.to_string().contains("left a selected identity")), "{result:?}");
+            assert_joined_counts(&cx, &conn, 2, 2).await;
+            let original = unwrap_outcome(select!(Student).filter(Expr::table_column(Person::TABLE_NAME, "id").eq(3_i64)).one(&cx, &conn).await);
+            assert_eq!(original.person.name, "three");
+            assert_eq!(original.grade, "C");
+        }
     });
 }
 
