@@ -791,6 +791,100 @@ struct ChildView {
 }
 
 #[test]
+fn ordinary_delete_invalidates_alternate_views_and_rollback_restores_their_identity() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL)",
+            "INSERT INTO children VALUES (10, 1), (20, 2)",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::with_config(
+            connection,
+            SessionConfig {
+                expire_on_commit: false,
+                ..SessionConfig::default()
+            },
+        );
+        let victim = ok(session.get::<Child>(&cx, 10_i64).await).unwrap();
+        let alias = ok(session.get::<ChildView>(&cx, 10_i64).await).unwrap();
+        let mut other = ok(session.get::<ChildView>(&cx, 20_i64).await).unwrap();
+        other.parent_id = 3;
+        session.mark_dirty(&other);
+        session.delete(&victim);
+        ok(session.flush(&cx).await);
+        assert!(ok(session.get::<ChildView>(&cx, 10_i64).await).is_none());
+        assert!(!session.contains(&alias));
+        assert!(!session.is_expired(&other));
+        assert_eq!(
+            ok(session.get::<ChildView>(&cx, 20_i64).await)
+                .unwrap()
+                .parent_id,
+            3
+        );
+        ok(session.rollback(&cx).await);
+        assert!(session.contains(&alias));
+        assert_eq!(
+            ok(session.get::<ChildView>(&cx, 10_i64).await)
+                .unwrap()
+                .parent_id,
+            1
+        );
+        assert_eq!(
+            ok(session.get::<ChildView>(&cx, 20_i64).await)
+                .unwrap()
+                .parent_id,
+            2
+        );
+
+        session.delete(&victim);
+        ok(session.commit(&cx).await);
+        assert!(ok(session.get::<ChildView>(&cx, 10_i64).await).is_none());
+    });
+}
+
+// This view tracks the same rows by another unique, collated column. Its
+// Session key cannot be compared with CollatedRecord's id to infer removal.
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.collated_records")]
+struct RecordByName {
+    id: String,
+    #[sqlmodel(primary_key)]
+    name: String,
+}
+
+#[test]
+fn ordinary_delete_rechecks_collated_aliases_with_their_own_lookup_keys() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE main.collated_records (id TEXT PRIMARY KEY COLLATE NOCASE, name TEXT UNIQUE COLLATE NOCASE)",
+            "INSERT INTO main.collated_records VALUES ('Alpha','First'), ('Beta','Second')",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        let source = ok(session.get::<CollatedRecord>(&cx, "alpha").await).unwrap();
+        let alias = ok(session.get::<RecordByName>(&cx, "FIRST").await).unwrap();
+        let survivor = ok(session.get::<RecordByName>(&cx, "SECOND").await).unwrap();
+        session.delete(&source);
+        ok(session.flush(&cx).await);
+        // Use the stored spelling so a stale clean cache would mask deletion.
+        assert!(ok(session.get::<RecordByName>(&cx, "First").await).is_none());
+        assert!(!session.contains(&alias));
+        assert_eq!(ok(session.get::<RecordByName>(&cx, "Second").await).unwrap().id, survivor.id);
+        ok(session.rollback(&cx).await);
+        assert!(session.contains(&alias));
+        assert_eq!(ok(session.get::<RecordByName>(&cx, "first").await).unwrap().id, "Alpha");
+    });
+}
+
+#[test]
 fn plain_model_views_share_reference_invalidation_before_a_parent_delete() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();

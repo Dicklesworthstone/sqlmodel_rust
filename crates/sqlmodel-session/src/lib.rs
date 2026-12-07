@@ -1819,9 +1819,16 @@ fn relationship_lookup_has_exact_integer_identity<M: Model>(
         })
 }
 
-fn relationship_columns_are_integer<M: Model>(columns: &[&str]) -> bool {
+fn is_plain_integer_field(field: &sqlmodel_core::FieldInfo) -> bool {
     use sqlmodel_core::SqlType;
+    field.sql_type_override.is_none()
+        && matches!(
+            field.sql_type,
+            SqlType::TinyInt | SqlType::SmallInt | SqlType::Integer | SqlType::BigInt
+        )
+}
 
+fn relationship_columns_are_integer<M: Model>(columns: &[&str]) -> bool {
     let parent = M::inheritance()
         .parent_fields_fn
         .map_or(&[][..], |fields| fields());
@@ -1831,16 +1838,7 @@ fn relationship_columns_are_integer<M: Model>(columns: &[&str]) -> bool {
                 .iter()
                 .chain(parent)
                 .find(|field| field.column_name == *column)
-                .is_some_and(|field| {
-                    field.sql_type_override.is_none()
-                        && matches!(
-                            field.sql_type,
-                            SqlType::TinyInt
-                                | SqlType::SmallInt
-                                | SqlType::Integer
-                                | SqlType::BigInt
-                        )
-                })
+                .is_some_and(is_plain_integer_field)
         })
 }
 
@@ -2417,6 +2415,25 @@ impl TrackedObject {
                         .is_some_and(|i| {
                             CollectionBatchKeys::equivalent(value, &other.pk_values[i])
                         })
+                })
+    }
+
+    fn has_integer_identity(&self) -> bool {
+        !self.pk_columns.is_empty()
+            && self.pk_columns.len() == self.pk_values.len()
+            && self
+                .pk_columns
+                .iter()
+                .zip(&self.pk_values)
+                .all(|(column, value)| {
+                    matches!(
+                        value,
+                        Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
+                    ) && self
+                        .fields
+                        .iter()
+                        .find(|field| field.column_name == *column)
+                        .is_some_and(is_plain_integer_field)
                 })
     }
 
@@ -4476,6 +4493,84 @@ impl<C: Connection> Session<C> {
             && tracked.original_state.is_some()
         {
             self.deleted_in_transaction.entry(*key).or_insert(tracked);
+        }
+    }
+
+    /// Expire other model views before dispatch. The native lookup on their
+    /// next read decides whether the row still exists. This also preserves
+    /// pending edits' original snapshots and journals an observed absence
+    /// through the normal stale-row read path for rollback.
+    fn expire_ordinary_delete_views(&mut self, source_key: &ObjectKey) {
+        let Some(source) = self.identity_map.get(source_key) else {
+            return;
+        };
+        if source.state != ObjectState::Deleted
+            || (source.inheritance.strategy.requires_join() && source.inheritance.parent.is_some())
+        {
+            return;
+        }
+        let dialect = self.connection.dialect();
+        let same = |left: &str, right: &str| {
+            if dialect == sqlmodel_core::Dialect::Postgres {
+                left == right
+            } else {
+                left.eq_ignore_ascii_case(right)
+            }
+        };
+        let may_share_table = |table: &str| match (
+            flush_table_parts(source.table_name),
+            flush_table_parts(table),
+        ) {
+            (Some((left_schema, left)), Some((right_schema, right))) => {
+                same(left, right)
+                    && left_schema
+                        .zip(right_schema)
+                        .is_none_or(|(a, b)| same(a, b))
+            }
+            // Quoting or a search path can make a Rust string comparison
+            // inconclusive. Expiration is safe even if the two tables differ.
+            _ => true,
+        };
+        let integer_key = source.has_integer_identity();
+        let stale: Vec<_> = self
+            .identity_map
+            .iter()
+            .filter_map(|(key, row)| {
+                if !matches!(row.state, ObjectState::Persistent | ObjectState::Expired) {
+                    return None;
+                }
+                let parent = row
+                    .inheritance
+                    .parent
+                    .filter(|_| row.inheritance.strategy.requires_join());
+                if !std::iter::once(row.table_name)
+                    .chain(parent)
+                    .any(may_share_table)
+                {
+                    return None;
+                }
+                // Native collations and alternate model-side key mappings make
+                // a Rust key mismatch inconclusive outside exact integer domains.
+                if integer_key
+                    && row.has_integer_identity()
+                    && row.pk_columns.len() == source.pk_columns.len()
+                    && source
+                        .pk_columns
+                        .iter()
+                        .all(|column| row.pk_columns.contains(column))
+                    && !source.same_primary_key(row)
+                {
+                    return None;
+                }
+                Some(*key)
+            })
+            .collect();
+        for key in stale {
+            if let Some(row) = self.identity_map.get_mut(&key) {
+                row.shared_row_stale = true;
+                row.state = ObjectState::Expired;
+                row.expired_attributes = None;
+            }
         }
     }
 
@@ -7545,6 +7640,7 @@ impl<C: Connection> Session<C> {
         }
 
         for key in &deletes {
+            self.expire_ordinary_delete_views(key);
             if let Some(tracked) = self.identity_map.get_mut(key) {
                 // Skip if object was un-deleted (state changed from Deleted)
                 if tracked.state != ObjectState::Deleted {
