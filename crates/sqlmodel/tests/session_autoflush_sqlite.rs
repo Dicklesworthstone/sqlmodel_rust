@@ -291,6 +291,22 @@ fn batch_get_aligns_native_composite_aliases_and_preserves_tracked_edits() {
         let restored = ok(session.get_many_by_pk::<BatchRecord>(&cx, &keys).await);
         assert_eq!(restored[0].as_ref().unwrap().label, "other tenant");
         assert_eq!(restored[2].as_ref().unwrap().label, "stored");
+
+        let removed = restored[0].as_ref().unwrap();
+        session.expire(removed, None);
+        ok(session.begin(&cx).await);
+        ok(session.connection().execute(
+            &cx, "DELETE FROM batch_records WHERE tenant = 8", &[],
+        ).await);
+        let requested = vec![key(8, "ALPHA"), key(8, "ALPHA"), key(7, "ALPHA")];
+        let absent = ok(session.get_many_by_pk::<BatchRecord>(&cx, &requested).await);
+        assert!(absent[..2].iter().all(Option::is_none));
+        assert_eq!(absent[2].as_ref().unwrap().label, "stored");
+        assert!(!session.contains(removed));
+        ok(session.rollback(&cx).await);
+        assert!(session.contains(removed));
+        let restored = ok(session.get_many_by_pk::<BatchRecord>(&cx, &requested).await);
+        assert_eq!(restored[0].as_ref().unwrap().label, "other tenant");
     });
 }
 
@@ -390,6 +406,73 @@ struct AssignmentLookupProbe {
         remote_keys = ["code", "tenant"]
     ))]
     lazy: Lazy<AssignmentDbParent>,
+}
+
+#[test]
+fn primary_key_batch_misses_retire_only_missing_clean_relationship_targets() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for include_alternate_lookup in [false, true] {
+            let connection = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE assignment_db_parents (id INTEGER PRIMARY KEY, tenant INTEGER UNIQUE, code TEXT)",
+                "INSERT INTO assignment_db_parents VALUES (1, 10, 'removed'), (2, 20, 'survives'), (3, 30, 'edited'), (4, 40, NULL)",
+            ] {
+                ok(connection.execute(&cx, sql, &[]).await);
+            }
+            let mut session = Session::new(connection);
+            let removed = ok(session.get::<AssignmentDbParent>(&cx, 1_i64).await).unwrap();
+            let survivor = ok(session.get::<AssignmentDbParent>(&cx, 2_i64).await).unwrap();
+            let mut edited = ok(session.get::<AssignmentDbParent>(&cx, 3_i64).await).unwrap();
+            ok(session.begin(&cx).await);
+            ok(session.connection().execute(
+                &cx, "DELETE FROM assignment_db_parents WHERE id IN (1, 3)", &[],
+            ).await);
+            edited.code = "pending".into();
+            session.mark_dirty(&edited);
+
+            let owner = |id, lazy| AssignmentLookupProbe {
+                id,
+                owner_tenant: None,
+                owner_code: None,
+                related: Related::empty(),
+                lazy,
+            };
+            let mut owners = vec![owner(10, Lazy::from_fk(1_i64)), owner(11, Lazy::from_fk(3_i64))];
+            if include_alternate_lookup {
+                // No row has tenant 2, but a different row still has primary key 2.
+                owners.push(owner(12, Lazy::from_fk_columns(2_i64, &["tenant"])));
+            }
+            // A malformed suffix prevents publication of earlier absences too.
+            owners.push(owner(13, Lazy::from_fk(4_i64)));
+            assert!(matches!(
+                session.load_many(&cx, &owners, |p| &p.lazy).await,
+                Outcome::Err(_)
+            ));
+            assert!(owners.iter().all(|p| !p.lazy.is_loaded()));
+            assert!(session.contains(&removed));
+            owners.pop().unwrap();
+            assert_eq!(ok(session.load_many(&cx, &owners, |p| &p.lazy).await), 1);
+            assert!(owners[0].lazy.is_loaded() && owners[0].lazy.get().is_none());
+            assert_eq!(owners[1].lazy.get().unwrap().code, "pending");
+            if include_alternate_lookup {
+                assert!(owners[2].lazy.is_loaded() && owners[2].lazy.get().is_none());
+            }
+            assert!(!session.contains(&removed));
+            assert!(ok(session.get::<AssignmentDbParent>(&cx, 1_i64).await).is_none());
+            assert!(session.contains(&survivor));
+            assert!(session.contains(&edited));
+            assert_eq!(session.pending_dirty_count(), 1);
+
+            ok(session.rollback(&cx).await);
+            assert!(session.contains(&removed));
+            let restored = ok(session.get::<AssignmentDbParent>(&cx, 1_i64).await).unwrap();
+            assert_eq!(restored.code, "removed");
+            let restored = ok(session.get::<AssignmentDbParent>(&cx, 3_i64).await).unwrap();
+            assert_eq!(restored.code, "edited");
+        }
+    });
 }
 
 #[test]

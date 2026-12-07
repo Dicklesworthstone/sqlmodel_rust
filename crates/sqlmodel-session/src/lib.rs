@@ -4001,16 +4001,22 @@ impl<C: Connection> Session<C> {
             Ok(selected) => selected,
             Err(error) => return Outcome::Err(error),
         };
+        let mut absent = HashSet::new();
         for (index, request) in positions {
             if let Some(position) = matches[request] {
                 results[index] = selected[position].clone();
-            } else {
-                let key = &identities[index];
-                if !self.pending_dirty.contains(key)
-                    && self.identity_map.get(key).is_some_and(|tracked| tracked.shared_row_stale)
-                {
-                    self.forget_deleted_object(key);
-                }
+            } else if self.identity_map.contains_key(&identities[index]) {
+                absent.insert(identities[index]);
+            }
+        }
+        if !absent.is_empty() {
+            // Different statements may see different database versions. Keep
+            // identities that another request found through a native alias.
+            for model in selected.iter().flatten() {
+                absent.remove(&ObjectKey::from_model(model));
+            }
+            for key in absent {
+                self.forget_missing_clean_object(&key);
             }
         }
         Outcome::Ok(results)
@@ -4169,17 +4175,8 @@ impl<C: Connection> Session<C> {
             // An authoritative primary-key miss invalidates a clean baseline,
             // including an ordinary row removed by another writer. A skipped
             // lock says nothing about existence. Keep unsaved work for flush.
-            if !refresh
-                && !options.skip_locked
-                && !self.pending_dirty.contains(&key)
-                && self.identity_map.get(&key).is_some_and(|row| {
-                    matches!(
-                        row.state,
-                        ObjectState::Persistent | ObjectState::Expired | ObjectState::Detached
-                    )
-                })
-            {
-                self.forget_deleted_object(&key);
+            if !refresh && !options.skip_locked {
+                self.forget_missing_clean_object(&key);
             }
             return Outcome::Ok(None);
         }
@@ -4741,6 +4738,20 @@ impl<C: Connection> Session<C> {
             }
         }
         Ok(())
+    }
+
+    /// A complete primary-key lookup that found no row can retire a clean
+    /// baseline. Keep unsaved work until flush or an explicit refresh.
+    fn forget_missing_clean_object(&mut self, key: &ObjectKey) {
+        if self.identity_map.get(key).is_some_and(|row| {
+            matches!(
+                row.state,
+                ObjectState::Persistent | ObjectState::Expired | ObjectState::Detached
+            )
+        }) && !self.pending_dirty.contains(key)
+        {
+            self.forget_deleted_object(key);
+        }
     }
 
     /// Hide an acknowledged deletion without throwing away the row's identity
@@ -8519,6 +8530,8 @@ impl<C: Connection> Session<C> {
     /// Composite foreign keys match complete tuples; a partial NULL tuple is
     /// an empty relationship. Alternate-key mappings use the declared related
     /// columns and reject ambiguous matches before publishing any result.
+    /// A complete primary-key miss retires a clean cached target once every
+    /// batch succeeds. An alternate-key miss leaves tracked identities intact.
     ///
     /// # Example
     ///
@@ -8709,39 +8722,16 @@ impl<C: Connection> Session<C> {
                 }
             }
 
-            // Extract column data from the model while we have the concrete type
-            let row_data = obj.to_row();
-            let column_names: Vec<&'static str> = row_data.iter().map(|(name, _)| *name).collect();
-            let values: Vec<Value> = row_data.into_iter().map(|(_, v)| v).collect();
-
-            // Preserve the loaded values for changed-column updates.
-            let snapshot = snapshot_values(&values, obj.joined_parent_row().as_deref());
-
-            let tracked = TrackedObject {
-                object: Box::new(obj.clone()),
-                insert_tracking: self.identity_map.get(&key).and_then(|t| t.insert_tracking),
-                original_state: Some(snapshot),
-                parent_row: tracked_parent_row::<T>,
-                snapshot_row: snapshot_model_row::<T>,
-                snapshot_query: model_lookup_query::<T>,
-                normalize_key: normalize_tracked_key::<T>,
-                inheritance: T::inheritance(),
-                shared_row_stale: false,
-                state: ObjectState::Persistent,
-                table_name: T::TABLE_NAME,
-                column_names,
-                values,
-                pk_columns: T::PRIMARY_KEY.to_vec(),
-                pk_values: pk_values.clone(),
-                relationships: T::RELATIONSHIPS,
-                fields: T::fields(),
-                expired_attributes: None,
-            };
-            self.remember_rollback_snapshot(&key);
-            self.identity_map.insert(key, tracked);
-            self.rollback_expired_snapshots.remove(&key);
-
+            self.track_loaded_model(&obj, key, pk_values);
             lookup.insert(pk_hash, obj);
+        }
+
+        // Only complete primary keys reach this path. A missing target
+        // cannot remain readable as a clean cached object after this batch.
+        for key in load_keys.iter().filter_map(|(_, key)| key.as_ref()) {
+            if !lookup.contains_key(&key.pk_hash()) {
+                self.forget_missing_clean_object(key);
+            }
         }
 
         // Populate each Lazy field
@@ -9153,6 +9143,26 @@ impl<C: Connection> Session<C> {
             }
         }
 
+        // Only a missing primary-key request establishes that an identity
+        // has disappeared. An alternate-key miss can mean its value changed.
+        // Another statement in this batch may have observed the same identity
+        // under a different spelling or group; preserve that positive evidence.
+        let mut missing = HashSet::new();
+        for (lookup, &(group, index)) in lookups.iter().zip(&requests) {
+            if lookup.is_primary_key() && database_matches[group][index].is_empty() {
+                // RelationshipLookup has already validated and ordered this tuple.
+                let key = ObjectKey::from_pk::<T>(lookup.values());
+                if self.identity_map.contains_key(&key) {
+                    missing.insert(key);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            for key in database_matches.iter().flatten().flatten() {
+                missing.remove(key);
+            }
+        }
+
         let results = requests
             .into_iter()
             .map(|(group, index)| {
@@ -9165,6 +9175,9 @@ impl<C: Connection> Session<C> {
             if refresh {
                 self.track_loaded_model(&model, key, pk_values);
             }
+        }
+        for key in missing {
+            self.forget_missing_clean_object(&key);
         }
         Outcome::Ok(results)
     }
@@ -14169,6 +14182,38 @@ mod tests {
                 .find(|(sql, _)| sql.starts_with("UPDATE"))
                 .unwrap();
             assert_eq!(params, &[Value::Text("Pending".into()), Value::BigInt(1)]);
+        });
+    }
+
+    #[test]
+    fn later_batch_alias_match_preserves_the_identity_missing_from_an_earlier_statement() {
+        let rt = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection {
+            state: Arc::clone(&state),
+            dialect: sqlmodel_core::Dialect::Sqlite,
+        });
+        rt.block_on(async {
+            let team = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+            session.expire(&team, None);
+            let mut keys: Vec<_> = (1_i64..=500).map(|id| vec![Value::BigInt(id)]).collect();
+            keys.push(vec![Value::from("01")]);
+            {
+                let mut state = state.lock().unwrap();
+                state.query_outcomes.push_back(Outcome::Ok(Vec::new()));
+                state.query_outcomes.push_back(Outcome::Ok(vec![Row::new(
+                    vec!["id".into(), "name".into(), "__sqlmodel_lookup_index".into()],
+                    vec![Value::BigInt(1), Value::from("returned through alias"), Value::BigInt(500)],
+                )]));
+            }
+            let rows = unwrap_outcome(session.get_many_by_pk::<Team>(&cx, &keys).await);
+            assert!(rows[..500].iter().all(Option::is_none));
+            assert_eq!(rows[500].as_ref().unwrap().name, "returned through alias");
+            assert_eq!(session.object_state(&team), Some(ObjectState::Persistent));
+            let cached = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+            assert_eq!(cached.name, "returned through alias");
+            assert_eq!(state.lock().unwrap().query_calls, 3);
         });
     }
 
