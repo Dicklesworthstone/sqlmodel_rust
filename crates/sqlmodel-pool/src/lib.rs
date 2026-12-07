@@ -88,7 +88,10 @@ use asupersync::{
     time::TimerDriverHandle,
 };
 use sqlmodel_core::error::{PoolError, PoolErrorKind};
-use sqlmodel_core::{Connection, Error};
+use sqlmodel_core::{
+    Connection, Dialect, Error, IsolationLevel, MigrationLease, PreparedStatement, Row,
+    TransactionMode, TransactionOptions, Value,
+};
 
 /// Connection pool configuration.
 #[derive(Debug, Clone)]
@@ -1643,7 +1646,9 @@ enum AcquirePublish<C: Connection> {
 ///
 /// When dropped, the connection is automatically returned to the pool, also
 /// while a panic unwinds the holder. The connection can be used via `Deref`
-/// and `DerefMut`.
+/// and `DerefMut`. It also implements [`Connection`] directly, so a Session
+/// can own the lease for its entire unit of work. Dropping the Session returns
+/// the lease. Explicitly closing the lease retires the physical connection.
 /// Retirement after closure or maximum age uses the pool's configured
 /// acquisition timeout as its graceful-close bound, even if the pool is gone.
 pub struct PooledConnection<C: Connection> {
@@ -1715,6 +1720,183 @@ impl<C: Connection> std::ops::DerefMut for PooledConnection<C> {
             .as_mut()
             .expect("connection already returned to pool")
             .conn
+    }
+}
+
+impl<C: Connection> Connection for PooledConnection<C> {
+    type Tx<'conn>
+        = C::Tx<'conn>
+    where
+        Self: 'conn;
+
+    fn dialect(&self) -> Dialect {
+        (**self).dialect()
+    }
+
+    fn acquire_migration_lease(
+        &self,
+        cx: &Cx,
+    ) -> impl Future<Output = Outcome<MigrationLease, Error>> + Send {
+        (**self).acquire_migration_lease(cx)
+    }
+
+    fn query(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Vec<Row>, Error>> + Send {
+        (**self).query(cx, sql, params)
+    }
+
+    fn query_one(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Option<Row>, Error>> + Send {
+        (**self).query_one(cx, sql, params)
+    }
+
+    fn execute(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<u64, Error>> + Send {
+        (**self).execute(cx, sql, params)
+    }
+
+    fn insert(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<i64, Error>> + Send {
+        (**self).insert(cx, sql, params)
+    }
+
+    fn batch(
+        &self,
+        cx: &Cx,
+        statements: &[(String, Vec<Value>)],
+    ) -> impl Future<Output = Outcome<Vec<u64>, Error>> + Send {
+        (**self).batch(cx, statements)
+    }
+
+    fn begin(&self, cx: &Cx) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
+        (**self).begin(cx)
+    }
+
+    fn begin_schema_change(
+        &self,
+        cx: &Cx,
+    ) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
+        (**self).begin_schema_change(cx)
+    }
+
+    fn begin_with(
+        &self,
+        cx: &Cx,
+        isolation: IsolationLevel,
+    ) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
+        (**self).begin_with(cx, isolation)
+    }
+
+    fn supports_transaction_mode(&self, mode: TransactionMode) -> bool {
+        (**self).supports_transaction_mode(mode)
+    }
+
+    fn begin_with_options(
+        &self,
+        cx: &Cx,
+        options: TransactionOptions,
+    ) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
+        (**self).begin_with_options(cx, options)
+    }
+
+    fn commit_transaction(&self, cx: &Cx) -> impl Future<Output = Outcome<(), Error>> + Send {
+        (**self).commit_transaction(cx)
+    }
+
+    fn rollback_transaction(&self, cx: &Cx) -> impl Future<Output = Outcome<(), Error>> + Send {
+        (**self).rollback_transaction(cx)
+    }
+
+    fn prepare(
+        &self,
+        cx: &Cx,
+        sql: &str,
+    ) -> impl Future<Output = Outcome<PreparedStatement, Error>> + Send {
+        (**self).prepare(cx, sql)
+    }
+
+    fn query_prepared(
+        &self,
+        cx: &Cx,
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<Vec<Row>, Error>> + Send {
+        (**self).query_prepared(cx, stmt, params)
+    }
+
+    fn execute_prepared(
+        &self,
+        cx: &Cx,
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> impl Future<Output = Outcome<u64, Error>> + Send {
+        (**self).execute_prepared(cx, stmt, params)
+    }
+
+    fn close_prepared(
+        &self,
+        cx: &Cx,
+        stmt: &PreparedStatement,
+    ) -> impl Future<Output = Outcome<(), Error>> + Send {
+        (**self).close_prepared(cx, stmt)
+    }
+
+    fn ping(&self, cx: &Cx) -> impl Future<Output = Outcome<(), Error>> + Send {
+        (**self).ping(cx)
+    }
+
+    fn validate_for_pool(
+        &self,
+        cx: &Cx,
+        check_connection: bool,
+    ) -> impl Future<Output = Outcome<(), Error>> + Send {
+        (**self).validate_for_pool(cx, check_connection)
+    }
+
+    fn is_valid(&self, cx: &Cx) -> impl Future<Output = bool> + Send {
+        (**self).is_valid(cx)
+    }
+
+    fn close(mut self, cx: &Cx) -> impl Future<Output = Result<(), Error>> + Send {
+        let meta = self
+            .meta
+            .take()
+            .expect("connection already returned to pool");
+        // Arm retirement before returning the future. Dropping it, even
+        // before its first poll, must discard the physical connection before
+        // releasing its active slot.
+        let retirement = match self.pool.upgrade() {
+            Some(pool) => Either::Left(ActiveConnectionGuard::new(pool, meta)),
+            None => Either::Right(meta.conn),
+        };
+        async move {
+            match retirement {
+                Either::Left(guard) => {
+                    match guard.close(cx, "explicit pooled connection close").await {
+                        RetirementOutcome::Closed => Ok(()),
+                        RetirementOutcome::Cancelled(_) => Err(Error::Cancelled),
+                        RetirementOutcome::Failed(error) => Err(error),
+                    }
+                }
+                Either::Right(conn) => conn.close_for_pool(cx).await,
+            }
+        }
     }
 }
 

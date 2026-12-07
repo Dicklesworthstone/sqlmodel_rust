@@ -36,7 +36,7 @@ use sqlmodel_sqlite::SqliteConnection;
 const MAX: usize = 3;
 const ACQUIRE_TIMEOUT_MS: u64 = 250;
 
-#[derive(sqlmodel::Model, Debug, Clone)]
+#[derive(sqlmodel::Model, Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[sqlmodel(table = "routed_items", shard_key = "tenant_id")]
 struct RoutedItem {
     #[sqlmodel(primary_key)]
@@ -76,6 +76,62 @@ async fn database_route(cx: &Cx, conn: &impl Connection) -> String {
     .expect("database marker")
     .get_named("name")
     .expect("text marker")
+}
+
+#[test]
+fn session_owns_a_sqlite_lease_until_commit_or_abandonment() {
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let pool = Pool::new(PoolConfig::new(1).test_on_checkout(false));
+        let factory = || open_routed_database(&cx, "primary".into());
+        let lease = expect_outcome(pool.acquire(&cx, &factory).await, "lease");
+        let mut session = Session::new(lease);
+        session.add(&RoutedItem {
+            id: 11,
+            tenant_id: 22,
+        });
+        expect_outcome(session.commit(&cx).await, "commit tracked item");
+        assert_eq!(pool.active_count(), 1);
+        drop(session);
+        assert_eq!(pool.idle_count(), 1);
+
+        let lease = expect_outcome(pool.acquire(&cx, &factory).await, "reuse lease");
+        let rows = expect_outcome(
+            sqlmodel::select!(RoutedItem).all(&cx, &lease).await,
+            "typed read",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tenant_id, 22);
+        assert_eq!(pool.stats().connections_created, 1);
+        let tx = expect_outcome(lease.begin_schema_change(&cx).await, "native schema guard");
+        expect_outcome(tx.rollback(&cx).await, "restore schema settings");
+        let mut abandoned = Session::new(lease);
+        expect_outcome(abandoned.begin(&cx).await, "start abandoned transaction");
+        drop(abandoned);
+
+        // Driver validation rejects the abandoned transaction even with the
+        // optional health probe disabled. The new in-memory database is empty.
+        let lease = expect_outcome(pool.acquire(&cx, &factory).await, "replace abandoned lease");
+        assert!(
+            expect_outcome(
+                sqlmodel::select!(RoutedItem).all(&cx, &lease).await,
+                "fresh database"
+            )
+            .is_empty()
+        );
+        assert_eq!(pool.stats().connections_closed, 1);
+        Connection::close(lease, &cx)
+            .await
+            .expect("retire physical connection");
+        assert_eq!(pool.total_count(), 0);
+        let lease = expect_outcome(pool.acquire(&cx, &factory).await, "final lease");
+        let closing = Connection::close(lease, &cx);
+        assert_eq!(pool.active_count(), 1);
+        drop(closing);
+        assert_eq!(pool.total_count(), 0);
+        assert_eq!(pool.stats().connections_closed, 3);
+    });
 }
 
 #[test]
