@@ -1044,97 +1044,77 @@ impl Connection for FrankenConnection {
         sqlmodel_core::Dialect::Sqlite
     }
 
-    // FrankenSQLite is driven synchronously (block_on bridge), so every
-    // operation runs to completion before its future is returned. Cancellation
-    // is honoured at one point: an already-cancelled `Cx` never reaches the
-    // engine and the operation returns `Outcome::Cancelled` instead.
+    // Statements run synchronously on their first poll. Check cancellation
+    // there, immediately before dispatching to the engine.
 
-    fn query(
+    async fn query(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<Vec<Row>, Error>> + Send {
-        let outcome = match sqlmodel_core::cancel_requested(cx) {
-            Some(reason) => Outcome::Cancelled(reason),
-            None => self
-                .query_sync(sql, params)
-                .map_or_else(Outcome::Err, Outcome::Ok),
-        };
-        async move { outcome }
+    ) -> Outcome<Vec<Row>, Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        self.query_sync(sql, params)
+            .map_or_else(Outcome::Err, Outcome::Ok)
     }
 
-    fn query_one(
+    async fn query_one(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<Option<Row>, Error>> + Send {
-        let outcome = match sqlmodel_core::cancel_requested(cx) {
-            Some(reason) => Outcome::Cancelled(reason),
-            None => self
-                .query_sync(sql, params)
-                .map(|rows| rows.into_iter().next())
-                .map_or_else(Outcome::Err, Outcome::Ok),
-        };
-        async move { outcome }
+    ) -> Outcome<Option<Row>, Error> {
+        self.query(cx, sql, params)
+            .await
+            .map(|rows| rows.into_iter().next())
     }
 
-    fn execute(
+    async fn execute(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<u64, Error>> + Send {
-        let outcome = match sqlmodel_core::cancel_requested(cx) {
-            Some(reason) => Outcome::Cancelled(reason),
-            None => self
-                .execute_sync(sql, params)
-                .map_or_else(Outcome::Err, Outcome::Ok),
-        };
-        async move { outcome }
+    ) -> Outcome<u64, Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        self.execute_sync(sql, params)
+            .map_or_else(Outcome::Err, Outcome::Ok)
     }
 
-    fn insert(
+    async fn insert(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<i64, Error>> + Send {
-        let outcome = match sqlmodel_core::cancel_requested(cx) {
-            Some(reason) => Outcome::Cancelled(reason),
-            None => self
-                .insert_sync(sql, params)
-                .map_or_else(Outcome::Err, Outcome::Ok),
-        };
-        async move { outcome }
+    ) -> Outcome<i64, Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        self.insert_sync(sql, params)
+            .map_or_else(Outcome::Err, Outcome::Ok)
     }
 
-    fn batch(
+    async fn batch(
         &self,
         cx: &Cx,
         statements: &[(String, Vec<Value>)],
-    ) -> impl Future<Output = Outcome<Vec<u64>, Error>> + Send {
-        let outcome = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            let mut results = Vec::with_capacity(statements.len());
-            let mut error = None;
-            for (sql, params) in statements {
-                match self.execute_sync(sql, params) {
-                    Ok(n) => results.push(n),
-                    Err(e) => {
-                        error = Some(e);
-                        break;
-                    }
-                }
+    ) -> Outcome<Vec<u64>, Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        let mut counts = Vec::with_capacity(statements.len());
+        for (sql, params) in statements {
+            match self.execute(cx, sql, params).await {
+                Outcome::Ok(count) => counts.push(count),
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
             }
-            match error {
-                Some(e) => Outcome::Err(e),
-                None => Outcome::Ok(results),
-            }
-        };
-        async move { outcome }
+        }
+        Outcome::Ok(counts)
     }
 
     fn begin(&self, cx: &Cx) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
@@ -1194,34 +1174,31 @@ impl Connection for FrankenConnection {
         async move { outcome }
     }
 
-    fn prepare(
+    async fn prepare(
         &self,
         cx: &Cx,
         sql: &str,
-    ) -> impl Future<Output = Outcome<PreparedStatement, Error>> + Send {
-        let outcome = match sqlmodel_core::cancel_requested(cx) {
-            Some(reason) => Outcome::Cancelled(reason),
-            None => {
-                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let prepared = inner.ensure_access(None).and_then(|()| {
-                    enforce_profile_sql(self.profile, sql)?;
-                    inner
-                        .conn
-                        .prepare_sync(sql)
-                        .map_err(|error| franken_to_query_error(&error, sql))?;
-                    let param_count = fsqlite_parser::bind_parameter_slots(sql).count;
-                    let columns = projection_columns(sql, &inner);
-                    let id = sql.as_ptr() as u64;
-                    Ok(if columns.is_empty() {
-                        PreparedStatement::new(id, sql.to_owned(), param_count)
-                    } else {
-                        PreparedStatement::with_columns(id, sql.to_owned(), param_count, columns)
-                    })
-                });
-                prepared.map_or_else(Outcome::Err, Outcome::Ok)
-            }
-        };
-        async move { outcome }
+    ) -> Outcome<PreparedStatement, Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prepared = inner.ensure_access(None).and_then(|()| {
+            enforce_profile_sql(self.profile, sql)?;
+            inner
+                .conn
+                .prepare_sync(sql)
+                .map_err(|error| franken_to_query_error(&error, sql))?;
+            let param_count = fsqlite_parser::bind_parameter_slots(sql).count;
+            let columns = projection_columns(sql, &inner);
+            let id = sql.as_ptr() as u64;
+            Ok(if columns.is_empty() {
+                PreparedStatement::new(id, sql.to_owned(), param_count)
+            } else {
+                PreparedStatement::with_columns(id, sql.to_owned(), param_count, columns)
+            })
+        });
+        prepared.map_or_else(Outcome::Err, Outcome::Ok)
     }
 
     fn query_prepared(
@@ -1242,24 +1219,17 @@ impl Connection for FrankenConnection {
         self.execute(cx, stmt.sql(), params)
     }
 
-    fn ping(&self, cx: &Cx) -> impl Future<Output = Outcome<(), Error>> + Send {
-        let outcome = match sqlmodel_core::cancel_requested(cx) {
-            Some(reason) => Outcome::Cancelled(reason),
-            None => self
-                .query_sync("SELECT 1", &[])
-                .map(|_| ())
-                .map_or_else(Outcome::Err, Outcome::Ok),
-        };
-        async move { outcome }
+    async fn ping(&self, cx: &Cx) -> Outcome<(), Error> {
+        self.query(cx, "SELECT 1", &[]).await.map(|_| ())
     }
 
-    fn validate_for_pool(
+    async fn validate_for_pool(
         &self,
         cx: &Cx,
         check_connection: bool,
-    ) -> impl Future<Output = Outcome<(), Error>> + Send {
+    ) -> Outcome<(), Error> {
         if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            return std::future::ready(Outcome::Cancelled(reason));
+            return Outcome::Cancelled(reason);
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let result = inner.ensure_access(None).and_then(|()| {
@@ -1279,7 +1249,7 @@ impl Connection for FrankenConnection {
                 Ok(())
             }
         });
-        std::future::ready(result.map_or_else(Outcome::Err, Outcome::Ok))
+        result.map_or_else(Outcome::Err, Outcome::Ok)
     }
 
     fn close(self, _cx: &Cx) -> impl Future<Output = sqlmodel_core::Result<()>> + Send {
@@ -1346,95 +1316,73 @@ impl Drop for FrankenTransaction<'_> {
 }
 
 impl TransactionOps for FrankenTransaction<'_> {
-    fn query(
+    async fn query(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<Vec<Row>, Error>> + Send {
-        // Every operation, including transaction-scoped ones, returns
-        // Cancelled for an already-cancelled context before touching the
-        // database (mirrors the postgres driver and `Connection` methods).
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            self.conn
-                .query_with_owner(sql, params, Some(&self.owner))
-                .map_or_else(Outcome::Err, Outcome::Ok)
-        };
-        async move { result }
+    ) -> Outcome<Vec<Row>, Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        self.conn
+            .query_with_owner(sql, params, Some(&self.owner))
+            .map_or_else(Outcome::Err, Outcome::Ok)
     }
 
-    fn query_one(
+    async fn query_one(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<Option<Row>, Error>> + Send {
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            self.conn
-                .query_with_owner(sql, params, Some(&self.owner))
-                .map(|rows| rows.into_iter().next())
-                .map_or_else(Outcome::Err, Outcome::Ok)
-        };
-        async move { result }
+    ) -> Outcome<Option<Row>, Error> {
+        self.query(cx, sql, params)
+            .await
+            .map(|rows| rows.into_iter().next())
     }
 
-    fn execute(
+    async fn execute(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<u64, Error>> + Send {
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            self.conn
-                .execute_with_owner(sql, params, Some(&self.owner))
-                .map_or_else(Outcome::Err, Outcome::Ok)
-        };
-        async move { result }
+    ) -> Outcome<u64, Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        self.conn
+            .execute_with_owner(sql, params, Some(&self.owner))
+            .map_or_else(Outcome::Err, Outcome::Ok)
     }
 
-    fn savepoint(&self, cx: &Cx, name: &str) -> impl Future<Output = Outcome<(), Error>> + Send {
+    async fn savepoint(&self, cx: &Cx, name: &str) -> Outcome<(), Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         let quoted = format!("\"{}\"", name.replace('"', "\"\""));
-        let sql = format!("SAVEPOINT {quoted}");
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            self.conn
-                .execute_raw_with_owner(&sql, Some(&self.owner))
-                .map_or_else(Outcome::Err, Outcome::Ok)
-        };
-        async move { result }
+        self.conn
+            .execute_raw_with_owner(&format!("SAVEPOINT {quoted}"), Some(&self.owner))
+            .map_or_else(Outcome::Err, Outcome::Ok)
     }
 
-    fn rollback_to(&self, cx: &Cx, name: &str) -> impl Future<Output = Outcome<(), Error>> + Send {
+    async fn rollback_to(&self, cx: &Cx, name: &str) -> Outcome<(), Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         let quoted = format!("\"{}\"", name.replace('"', "\"\""));
-        let sql = format!("ROLLBACK TO {quoted}");
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            self.conn
-                .execute_raw_with_owner(&sql, Some(&self.owner))
-                .map_or_else(Outcome::Err, Outcome::Ok)
-        };
-        async move { result }
+        self.conn
+            .execute_raw_with_owner(&format!("ROLLBACK TO {quoted}"), Some(&self.owner))
+            .map_or_else(Outcome::Err, Outcome::Ok)
     }
 
-    fn release(&self, cx: &Cx, name: &str) -> impl Future<Output = Outcome<(), Error>> + Send {
+    async fn release(&self, cx: &Cx, name: &str) -> Outcome<(), Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         let quoted = format!("\"{}\"", name.replace('"', "\"\""));
-        let sql = format!("RELEASE {quoted}");
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            self.conn
-                .execute_raw_with_owner(&sql, Some(&self.owner))
-                .map_or_else(Outcome::Err, Outcome::Ok)
-        };
-        async move { result }
+        self.conn
+            .execute_raw_with_owner(&format!("RELEASE {quoted}"), Some(&self.owner))
+            .map_or_else(Outcome::Err, Outcome::Ok)
     }
 
     async fn commit(mut self, cx: &Cx) -> Outcome<(), Error> {

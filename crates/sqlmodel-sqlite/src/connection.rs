@@ -1017,68 +1017,68 @@ impl Connection for SqliteConnection {
     // Native calls are synchronous. A scoped progress handler lets a context
     // cancelled on another thread interrupt a running SQLite statement.
 
-    fn query(
+    async fn query(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<Vec<Row>, Error>> + Send {
-        let outcome = statement_outcome(cx, || self.query_with_owner(sql, params, None, Some(cx)));
-        async move { outcome }
+    ) -> Outcome<Vec<Row>, Error> {
+        statement_outcome(cx, || self.query_with_owner(sql, params, None, Some(cx)))
     }
 
-    fn query_one(
+    async fn query_one(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<Option<Row>, Error>> + Send {
-        let outcome = statement_outcome(cx, || self.query_with_owner(sql, params, None, Some(cx)))
-            .map(|rows| rows.into_iter().next());
-        async move { outcome }
+    ) -> Outcome<Option<Row>, Error> {
+        self.query(cx, sql, params)
+            .await
+            .map(|rows| rows.into_iter().next())
     }
 
-    fn execute(
+    async fn execute(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<u64, Error>> + Send {
-        let outcome = statement_outcome(cx, || {
+    ) -> Outcome<u64, Error> {
+        statement_outcome(cx, || {
             self.execute_with_rowid_sync(sql, params, None, Some(cx))
         })
-        .map(|(changes, _)| changes);
-        async move { outcome }
+        .map(|(changes, _)| changes)
     }
 
-    fn insert(
+    async fn insert(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<i64, Error>> + Send {
-        let outcome = statement_outcome(cx, || {
+    ) -> Outcome<i64, Error> {
+        statement_outcome(cx, || {
             self.execute_with_rowid_sync(sql, params, None, Some(cx))
         })
-        .map(|(_, rowid)| rowid);
-        async move { outcome }
+        .map(|(_, rowid)| rowid)
     }
 
-    fn batch(
+    async fn batch(
         &self,
         cx: &Cx,
         statements: &[(String, Vec<Value>)],
-    ) -> impl Future<Output = Outcome<Vec<u64>, Error>> + Send {
-        let outcome = statement_outcome(cx, || {
-            statements
-                .iter()
-                .map(|(sql, params)| {
-                    self.execute_with_rowid_sync(sql, params, None, Some(cx))
-                        .map(|(changes, _)| changes)
-                })
-                .collect()
-        });
-        async move { outcome }
+    ) -> Outcome<Vec<u64>, Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        let mut counts = Vec::with_capacity(statements.len());
+        for (sql, params) in statements {
+            match self.execute(cx, sql, params).await {
+                Outcome::Ok(count) => counts.push(count),
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            }
+        }
+        Outcome::Ok(counts)
     }
 
     fn begin(&self, cx: &Cx) -> impl Future<Output = Outcome<Self::Tx<'_>, Error>> + Send {
@@ -1137,17 +1137,17 @@ impl Connection for SqliteConnection {
         async move { outcome }
     }
 
-    fn prepare(
+    async fn prepare(
         &self,
         cx: &Cx,
         sql: &str,
-    ) -> impl Future<Output = Outcome<PreparedStatement, Error>> + Send {
+    ) -> Outcome<PreparedStatement, Error> {
         if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            return std::future::ready(Outcome::Cancelled(reason));
+            return Outcome::Cancelled(reason);
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(error) = inner.ensure_access(None) {
-            return std::future::ready(Outcome::Err(error));
+            return Outcome::Err(error);
         }
         let result = prepare_stmt(inner.db, sql).map(|stmt| {
             // SAFETY: stmt is valid
@@ -1170,7 +1170,7 @@ impl Connection for SqliteConnection {
             PreparedStatement::with_columns(id, sql.to_string(), param_count, columns)
         });
 
-        std::future::ready(result.map_or_else(Outcome::Err, Outcome::Ok))
+        result.map_or_else(Outcome::Err, Outcome::Ok)
     }
 
     fn query_prepared(
@@ -1193,25 +1193,17 @@ impl Connection for SqliteConnection {
         self.execute(cx, stmt.sql(), params)
     }
 
-    fn ping(&self, cx: &Cx) -> impl Future<Output = Outcome<(), Error>> + Send {
-        // Simple ping: execute a trivial query
-        let outcome = match sqlmodel_core::cancel_requested(cx) {
-            Some(reason) => Outcome::Cancelled(reason),
-            None => self
-                .query_sync("SELECT 1", &[])
-                .map(|_| ())
-                .map_or_else(Outcome::Err, Outcome::Ok),
-        };
-        async move { outcome }
+    async fn ping(&self, cx: &Cx) -> Outcome<(), Error> {
+        self.query(cx, "SELECT 1", &[]).await.map(|_| ())
     }
 
-    fn validate_for_pool(
+    async fn validate_for_pool(
         &self,
         cx: &Cx,
         check_connection: bool,
-    ) -> impl Future<Output = Outcome<(), Error>> + Send {
+    ) -> Outcome<(), Error> {
         if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            return std::future::ready(Outcome::Cancelled(reason));
+            return Outcome::Cancelled(reason);
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let result = inner.ensure_access(None).and_then(|()| {
@@ -1227,7 +1219,7 @@ impl Connection for SqliteConnection {
                 Ok(())
             }
         });
-        std::future::ready(result.map_or_else(Outcome::Err, Outcome::Ok))
+        result.map_or_else(Outcome::Err, Outcome::Ok)
     }
 
     fn close(self, _cx: &Cx) -> impl Future<Output = sqlmodel_core::Result<()>> + Send {
@@ -1238,87 +1230,70 @@ impl Connection for SqliteConnection {
 
 // Implement TransactionOps for SqliteTransaction
 impl TransactionOps for SqliteTransaction<'_> {
-    fn query(
+    async fn query(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<Vec<Row>, Error>> + Send {
-        let result = statement_outcome(cx, || {
-            self.conn
-                .query_with_owner(sql, params, Some(&self.owner), Some(cx))
-        });
-        async move { result }
-    }
-
-    fn query_one(
-        &self,
-        cx: &Cx,
-        sql: &str,
-        params: &[Value],
-    ) -> impl Future<Output = Outcome<Option<Row>, Error>> + Send {
-        let result = statement_outcome(cx, || {
+    ) -> Outcome<Vec<Row>, Error> {
+        statement_outcome(cx, || {
             self.conn
                 .query_with_owner(sql, params, Some(&self.owner), Some(cx))
         })
-        .map(|rows| rows.into_iter().next());
-        async move { result }
     }
 
-    fn execute(
+    async fn query_one(
         &self,
         cx: &Cx,
         sql: &str,
         params: &[Value],
-    ) -> impl Future<Output = Outcome<u64, Error>> + Send {
-        let result = statement_outcome(cx, || {
+    ) -> Outcome<Option<Row>, Error> {
+        self.query(cx, sql, params)
+            .await
+            .map(|rows| rows.into_iter().next())
+    }
+
+    async fn execute(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> Outcome<u64, Error> {
+        statement_outcome(cx, || {
             self.conn
                 .execute_with_rowid_sync(sql, params, Some(&self.owner), Some(cx))
                 .map(|(changes, _)| changes)
-        });
-        async move { result }
+        })
     }
 
-    fn savepoint(&self, cx: &Cx, name: &str) -> impl Future<Output = Outcome<(), Error>> + Send {
-        // Quote identifier to prevent SQL injection
-        let quoted_name = format!("\"{}\"", name.replace('"', "\"\""));
-        let sql = format!("SAVEPOINT {quoted_name}");
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            self.conn
-                .execute_raw_with_owner(&sql, Some(&self.owner))
-                .map_or_else(Outcome::Err, Outcome::Ok)
-        };
-        async move { result }
+    async fn savepoint(&self, cx: &Cx, name: &str) -> Outcome<(), Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+        self.conn
+            .execute_raw_with_owner(&format!("SAVEPOINT {quoted}"), Some(&self.owner))
+            .map_or_else(Outcome::Err, Outcome::Ok)
     }
 
-    fn rollback_to(&self, cx: &Cx, name: &str) -> impl Future<Output = Outcome<(), Error>> + Send {
-        // Quote identifier to prevent SQL injection
-        let quoted_name = format!("\"{}\"", name.replace('"', "\"\""));
-        let sql = format!("ROLLBACK TO {quoted_name}");
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            self.conn
-                .execute_raw_with_owner(&sql, Some(&self.owner))
-                .map_or_else(Outcome::Err, Outcome::Ok)
-        };
-        async move { result }
+    async fn rollback_to(&self, cx: &Cx, name: &str) -> Outcome<(), Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+        self.conn
+            .execute_raw_with_owner(&format!("ROLLBACK TO {quoted}"), Some(&self.owner))
+            .map_or_else(Outcome::Err, Outcome::Ok)
     }
 
-    fn release(&self, cx: &Cx, name: &str) -> impl Future<Output = Outcome<(), Error>> + Send {
-        // Quote identifier to prevent SQL injection
-        let quoted_name = format!("\"{}\"", name.replace('"', "\"\""));
-        let sql = format!("RELEASE {quoted_name}");
-        let result = if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-            Outcome::Cancelled(reason)
-        } else {
-            self.conn
-                .execute_raw_with_owner(&sql, Some(&self.owner))
-                .map_or_else(Outcome::Err, Outcome::Ok)
-        };
-        async move { result }
+    async fn release(&self, cx: &Cx, name: &str) -> Outcome<(), Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
+        let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+        self.conn
+            .execute_raw_with_owner(&format!("RELEASE {quoted}"), Some(&self.owner))
+            .map_or_else(Outcome::Err, Outcome::Ok)
     }
 
     async fn commit(mut self, cx: &Cx) -> Outcome<(), Error> {

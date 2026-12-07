@@ -216,6 +216,74 @@ fn sqlite_transaction_finalizers_wait_for_poll_or_drop() {
     rt.block_on(check_finalizer_ownership(&FrankenConnection::open_memory().unwrap()));
 }
 
+async fn check_statement_dispatch<C: Connection>(conn: &C) {
+    const WRITE: &str = "INSERT INTO dispatch_log (n) VALUES (7)";
+    const RETURNING: &str = "INSERT INTO dispatch_log (n) VALUES (7) RETURNING n";
+    const READ: &str = "SELECT n FROM dispatch_log ORDER BY n";
+    let cx = Cx::for_testing();
+    expect_outcome(
+        conn.execute(&cx, "CREATE TABLE dispatch_log (n INTEGER)", &[]).await,
+        "create dispatch log",
+    );
+    let batch = [(WRITE.to_owned(), vec![])];
+    let stmt = expect_outcome(conn.prepare(&cx, RETURNING).await, "prepare INSERT");
+    drop(conn.execute(&cx, WRITE, &[]));
+    drop(conn.insert(&cx, WRITE, &[]));
+    drop(conn.query(&cx, RETURNING, &[]));
+    drop(conn.query_one(&cx, RETURNING, &[]));
+    drop(conn.execute_prepared(&cx, &stmt, &[]));
+    drop(conn.query_prepared(&cx, &stmt, &[]));
+    drop(conn.batch(&cx, &batch));
+
+    let late = Cx::for_testing();
+    let insert = conn.insert(&late, WRITE, &[]);
+    let write_batch = conn.batch(&late, &batch);
+    let prepare = conn.prepare(&late, "not a statement");
+    late.set_cancel_requested(true);
+    assert!(matches!(insert.await, Outcome::Cancelled(_)));
+    assert!(matches!(write_batch.await, Outcome::Cancelled(_)));
+    assert!(matches!(prepare.await, Outcome::Cancelled(_)));
+    assert!(expect_outcome(conn.query(&cx, READ, &[]).await, "check discarded writes").is_empty());
+
+    // A retained read observes the database when polled.
+    let first = conn.query_one(&cx, READ, &[]);
+    expect_outcome(conn.execute(&cx, "INSERT INTO dispatch_log VALUES (1)", &[]).await, "seed");
+    let row = expect_outcome(first.await, "read inserted value").unwrap();
+    assert_eq!(row.get(0).and_then(Value::as_i64), Some(1));
+
+    let tx = expect_outcome(conn.begin(&cx).await, "begin");
+    drop(tx.execute(&cx, WRITE, &[]));
+    drop(tx.query(&cx, RETURNING, &[]));
+    drop(tx.query_one(&cx, RETURNING, &[]));
+    drop(tx.savepoint(&cx, "discarded"));
+    assert!(matches!(tx.release(&cx, "discarded").await, Outcome::Err(_)));
+
+    expect_outcome(tx.savepoint(&cx, "retained").await, "savepoint");
+    expect_outcome(tx.execute(&cx, WRITE, &[]).await, "write after savepoint");
+    drop(tx.rollback_to(&cx, "retained"));
+    let late = Cx::for_testing();
+    let rollback_to = tx.rollback_to(&late, "retained");
+    late.set_cancel_requested(true);
+    assert!(matches!(rollback_to.await, Outcome::Cancelled(_)));
+    assert_eq!(expect_outcome(tx.query(&cx, READ, &[]).await, "inside savepoint").len(), 2);
+    drop(tx.release(&cx, "retained"));
+    expect_outcome(tx.rollback_to(&cx, "retained").await, "restore savepoint");
+    expect_outcome(tx.release(&cx, "retained").await, "release savepoint");
+    expect_outcome(tx.commit(&cx).await, "commit");
+    let rows = expect_outcome(conn.query(&cx, READ, &[]).await, "persisted writes");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get(0).and_then(Value::as_i64), Some(1));
+}
+
+#[test]
+fn sqlite_statements_execute_only_when_polled() {
+    let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(check_statement_dispatch(&SqliteConnection::open_memory().unwrap()));
+    rt.block_on(check_statement_dispatch(&FrankenConnection::open_memory().unwrap()));
+}
+
 /// Raw rows of a `SELECT` built by the query builder.
 async fn raw<C: Connection, M: Model>(cx: &Cx, conn: &C, query: sqlmodel::Select<M>) -> Observed {
     let (sql, params) = query.build_with_dialect(Dialect::Sqlite);
