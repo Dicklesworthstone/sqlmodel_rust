@@ -91,6 +91,9 @@ impl DdlGenerator for PostgresDdlGenerator {
                 members,
                 Dialect::Postgres,
             ),
+            SchemaOperation::UnsupportedUniqueDefinition { .. } => {
+                vec![super::UNSUPPORTED_UNIQUE_DEFINITION.to_owned()]
+            }
             SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
                 vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
             }

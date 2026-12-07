@@ -566,7 +566,7 @@ fn statement_controls_transaction(statement: &str, dialect: Dialect) -> bool {
 /// Remove leading comments for statement classification, without changing the
 /// SQL sent to the driver. In particular, a comment before BEGIN must not make
 /// a deliberately self-managed script acquire another transaction.
-fn without_leading_comments(mut statement: &str, dialect: Dialect) -> &str {
+pub(crate) fn without_leading_comments(mut statement: &str, dialect: Dialect) -> &str {
     loop {
         statement = statement.trim_start();
         let mut prefix = statement.chars();

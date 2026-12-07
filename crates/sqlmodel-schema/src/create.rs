@@ -96,7 +96,7 @@ impl<M: Model> CreateTable<M> {
                         })
                     })
                     .collect::<Vec<_>>(),
-                Err(_) => return crate::ddl::UNSUPPORTED_UNIQUE.into(),
+                Err(_) => return crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION.into(),
             };
 
         let mut sql = String::from("CREATE TABLE ");
@@ -392,10 +392,10 @@ fn unsupported_model_unique_policy<M: Model>(dialect: Dialect) -> Option<&'stati
     let constraints =
         match crate::expected::model_unique_constraints(dialect, physical_table, M::fields()) {
             Ok(constraints) => constraints,
-            Err(_) => return Some(crate::ddl::UNSUPPORTED_UNIQUE),
+            Err(_) => return Some(crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION),
         };
     if crate::expected::validate_inherited_unique_groups::<M>(dialect).is_err() {
-        return Some(crate::ddl::UNSUPPORTED_UNIQUE);
+        return Some(crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION);
     }
     if inheritance.strategy == InheritanceStrategy::Joined
         && inheritance.parent.is_some()
@@ -405,11 +405,11 @@ fn unsupported_model_unique_policy<M: Model>(dialect: Dialect) -> Option<&'stati
             })
         })
     {
-        return Some(crate::ddl::UNSUPPORTED_UNIQUE);
+        return Some(crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION);
     }
     if CreateTable::<M>::should_skip_table_creation() && sti_unique_additions::<M>(dialect).is_err()
     {
-        return Some(crate::ddl::UNSUPPORTED_UNIQUE);
+        return Some(crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION);
     }
     None
 }
@@ -1038,7 +1038,7 @@ mod tests {
             unique,
             index = "virtual_label_index",
             foreign_key = "labels.id",
-            check = "virtual_label <> ''",
+            column_constraints = ["CHECK (virtual_label <> '')"],
             column_comment = "serialization only"
         )]
         label: String,
@@ -1148,7 +1148,7 @@ mod tests {
     #[test]
     fn named_unique_groups_reach_direct_and_generated_ddl_without_scalarizing() {
         for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
-            let q = |name| dialect.quote_identifier(name);
+            let q = |name: &str| dialect.quote_identifier(name);
             let group = format!(
                 "CONSTRAINT {} UNIQUE ({}, {})",
                 q("uq_tenant_code"),
@@ -1173,7 +1173,22 @@ mod tests {
                 .create_table::<GroupedUniqueMember>()
                 .build();
             assert_eq!(batch.len(), 1);
-            for sql in [&direct, &generated, &batch[0]] {
+            let mut inline = vec![&direct, &batch[0]];
+            if dialect == Dialect::Sqlite {
+                // The SQLite migration generator installs named UNIQUE indexes
+                // separately so the inverse can drop each one by name.
+                let index = |name, columns: &[&str]| format!(
+                    "CREATE UNIQUE INDEX main.{} ON {}({})",
+                    q(name), q("unique_members"),
+                    columns.iter().map(|name| q(name)).collect::<Vec<_>>().join(", ")
+                );
+                assert_eq!(generated.matches("CREATE UNIQUE INDEX").count(), 2);
+                assert!(generated.contains(&index("uq_tenant_code", &["tenant_ref", "member_code"])), "{generated}");
+                assert!(generated.contains(&index("uk_unique_members_member_code", &["member_code"])), "{generated}");
+            } else {
+                inline.push(&generated);
+            }
+            for sql in inline {
                 assert_eq!(sql.matches(&group).count(), 1, "{sql}");
                 assert_eq!(sql.matches(&scalar).count(), 1, "{sql}");
                 assert_eq!(sql.matches(" UNIQUE (").count(), 2, "{sql}");
@@ -1302,7 +1317,7 @@ mod tests {
                     .dialect(dialect)
                     .build(),
             ] {
-                assert_eq!(refusal, crate::ddl::UNSUPPORTED_UNIQUE);
+                assert_eq!(refusal, crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION);
             }
             assert!(crate::try_table_schema_from_model::<UniqueInheritance<2>>(dialect).is_err());
             assert!(crate::try_table_schema_from_model::<UniqueInheritance<3>>(dialect).is_err());
@@ -1313,7 +1328,7 @@ mod tests {
                     .raw("CREATE TABLE earlier (id INTEGER)")
                     .create_table::<UniqueInheritance<2>>()
                     .build(),
-                [crate::ddl::UNSUPPORTED_UNIQUE]
+                [crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION]
             );
         }
         assert_eq!(
@@ -1321,7 +1336,7 @@ mod tests {
                 .raw("CREATE TABLE earlier (id INTEGER)")
                 .create_table::<UniqueInheritance<1>>()
                 .build(),
-            [crate::ddl::UNSUPPORTED_UNIQUE]
+            [crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION]
         );
         // A subtype-only expected schema must not silently remove the base's
         // original UNIQUE group when adding a differently named group.
@@ -1395,7 +1410,7 @@ mod tests {
                 .raw("CREATE TABLE earlier (id INTEGER)")
                 .create_table::<UniqueInheritance<6>>()
                 .build(),
-            [crate::ddl::UNSUPPORTED_UNIQUE]
+            [crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION]
         );
 
         // A generated scalar name must not reuse the name of a different
@@ -1407,7 +1422,7 @@ mod tests {
                     .raw("CREATE TABLE earlier (id INTEGER)")
                     .create_table::<UniqueInheritance<8>>()
                     .build(),
-                [crate::ddl::UNSUPPORTED_UNIQUE]
+                [crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION]
             );
         }
     }
@@ -1456,13 +1471,14 @@ mod tests {
         const TABLE_NAME: &'static str = "invalid_grouped_schema";
         const PRIMARY_KEY: &'static [&'static str] = &["id"];
         fn fields() -> &'static [FieldInfo] {
-            &[
+            static FIELDS: &[FieldInfo] = &[
                 FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
                 FieldInfo::new("a", "a", SqlType::BigInt)
                     .foreign_key("parents.a")
                     .foreign_key_group("grouped"),
                 FieldInfo::new("b", "b", SqlType::BigInt).foreign_key_group("grouped"),
-            ]
+            ];
+            FIELDS
         }
         fn to_row(&self) -> Vec<(&'static str, Value)> {
             Vec::new()
@@ -2485,7 +2501,7 @@ impl SchemaBuilder {
             let unique_additions = match sti_unique_additions::<M>(self.dialect) {
                 Ok(additions) => additions,
                 Err(()) => {
-                    self.statements.push(crate::ddl::UNSUPPORTED_UNIQUE.into());
+                    self.statements.push(crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION.into());
                     return self;
                 }
             };
@@ -2627,7 +2643,7 @@ impl SchemaBuilder {
                 crate::ddl::UNSUPPORTED_FK_DEFERRABILITY
                     | crate::ddl::UNSUPPORTED_INHERITED_FK_DEFERRABILITY
                     | crate::ddl::UNSUPPORTED_COMPOSITE_FK
-                    | crate::ddl::UNSUPPORTED_UNIQUE
+                    | crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION
                     | crate::ddl::UNSUPPORTED_INDEX_DEFINITION
             )
         }) {

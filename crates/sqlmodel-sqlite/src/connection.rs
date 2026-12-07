@@ -2617,7 +2617,7 @@ mod tests {
                 .into_result()
                 .unwrap()
                 .unwrap();
-            assert_eq!(first.get(0), Some(&Value::BigInt(1)));
+            assert_eq!(first.get_as::<i64>(0).unwrap(), 1);
             tx.commit(&cx).await.into_result().unwrap();
 
             let first = conn
@@ -2626,12 +2626,12 @@ mod tests {
                 .into_result()
                 .unwrap()
                 .unwrap();
-            assert_eq!(first.get(0), Some(&Value::BigInt(1)));
+            assert_eq!(first.get_as::<i64>(0).unwrap(), 1);
             let rows = conn
                 .query_sync("SELECT id FROM owned ORDER BY id", &[])
                 .unwrap();
             assert_eq!(rows.len(), 2);
-            assert_eq!(rows[1].get(0), Some(&Value::BigInt(3)));
+            assert_eq!(rows[1].get_as::<i64>(0).unwrap(), 3);
             conn.execute_prepared(&cx, &prepared, &[Value::Int(2)])
                 .await
                 .into_result()
@@ -2721,7 +2721,7 @@ mod tests {
                 }
                 let rows = conn.query_sync("SELECT id FROM t", &[]).unwrap();
                 assert_eq!(rows.len(), 1, "{completion}");
-                assert_eq!(rows[0].get(0), Some(&Value::BigInt(1)));
+                assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 1);
                 let next = conn.begin(&cx).await.into_result().unwrap();
                 next.execute(&cx, "INSERT INTO t VALUES (5)", &[])
                     .await
@@ -2801,6 +2801,12 @@ mod tests {
         assert_eq!(conn.query_sync("SELECT * FROM t", &[]).unwrap().len(), 1);
     }
 
+    fn foreign_key_setting(conn: &SqliteConnection) -> i64 {
+        conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0]
+            .get_as(0)
+            .unwrap()
+    }
+
     #[test]
     fn schema_change_commit_restores_original_foreign_keys() {
         let rt = asupersync::runtime::RuntimeBuilder::current_thread()
@@ -2828,8 +2834,9 @@ mod tests {
                         .await
                         .into_result()
                         .unwrap()[0]
-                        .get(0),
-                    Some(&Value::BigInt(0))
+                        .get_as::<i64>(0)
+                        .unwrap(),
+                    0
                 );
                 tx.execute(&cx, "INSERT INTO child VALUES (1, 1)", &[])
                     .await
@@ -2837,10 +2844,7 @@ mod tests {
                     .unwrap();
                 tx.commit(&cx).await.into_result().unwrap();
             });
-            assert_eq!(
-                conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
-                Some(&Value::BigInt(i64::from(enabled)))
-            );
+            assert_eq!(foreign_key_setting(&conn), i64::from(enabled));
             assert_eq!(
                 conn.query_sync("SELECT * FROM child", &[]).unwrap().len(),
                 1
@@ -2896,8 +2900,8 @@ mod tests {
                     }
                 });
                 assert_eq!(
-                    conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
-                    Some(&Value::BigInt(i64::from(enabled))),
+                    foreign_key_setting(&conn),
+                    i64::from(enabled),
                     "{completion}"
                 );
                 assert!(
@@ -2924,10 +2928,7 @@ mod tests {
         let pending = conn.begin_schema_change(&cx);
         assert!(conn.query_sync("PRAGMA foreign_keys", &[]).is_err());
         drop(pending);
-        assert_eq!(
-            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
-            Some(&Value::BigInt(1))
-        );
+        assert_eq!(foreign_key_setting(&conn), 1);
         cx.set_cancel_requested(true);
         let rt = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -2936,10 +2937,7 @@ mod tests {
             rt.block_on(conn.begin_schema_change(&cx)),
             Outcome::Cancelled(_)
         ));
-        assert_eq!(
-            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
-            Some(&Value::BigInt(1))
-        );
+        assert_eq!(foreign_key_setting(&conn), 1);
         conn.begin_sync(IsolationLevel::ReadCommitted, None)
             .unwrap();
         conn.finish_transaction_sync(false, None).unwrap();
@@ -2960,10 +2958,7 @@ mod tests {
             Outcome::Err(_)
         ));
         assert_eq!(conn.query_sync("SELECT * FROM t", &[]).unwrap().len(), 1);
-        assert_eq!(
-            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
-            Some(&Value::BigInt(1))
-        );
+        assert_eq!(foreign_key_setting(&conn), 1);
         conn.execute_raw("ROLLBACK").unwrap();
         rt.block_on(async {
             let tx = conn.begin(&cx).await.into_result().unwrap();
@@ -2979,7 +2974,7 @@ mod tests {
         });
         let rows = conn.query_sync("SELECT id FROM t", &[]).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].get(0), Some(&Value::BigInt(2)));
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 2);
     }
 
     #[test]
@@ -2995,10 +2990,7 @@ mod tests {
             rt.block_on(conn.begin_schema_change(&cx)),
             Outcome::Err(_)
         ));
-        assert_eq!(
-            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
-            Some(&Value::BigInt(1))
-        );
+        assert_eq!(foreign_key_setting(&conn), 1);
         conn.execute_raw("PRAGMA query_only = OFF").unwrap();
         conn.begin_sync(IsolationLevel::ReadCommitted, None)
             .unwrap();
@@ -3028,10 +3020,7 @@ mod tests {
             ));
             assert!(matches!(tx.commit(&cx).await, Outcome::Err(_)));
         });
-        assert_eq!(
-            conn.query_sync("PRAGMA foreign_keys", &[]).unwrap()[0].get(0),
-            Some(&Value::BigInt(1))
-        );
+        assert_eq!(foreign_key_setting(&conn), 1);
         assert_eq!(conn.query_sync("SELECT * FROM t", &[]).unwrap().len(), 1);
         conn.begin_sync(IsolationLevel::ReadCommitted, None)
             .unwrap();

@@ -130,6 +130,9 @@ impl DdlGenerator for SqliteDdlGenerator {
                 );
                 sqlite_recreate_with_cast(table_info, &updated, &replacement, None)
             }
+            SchemaOperation::UnsupportedUniqueDefinition { .. } => {
+                vec![super::UNSUPPORTED_UNIQUE_DEFINITION.to_owned()]
+            }
             SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
                 vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
             }
@@ -401,21 +404,22 @@ impl DdlGenerator for SqliteDdlGenerator {
                         format!("__sqlmodel_new_{}_add_unique", sanitize_temp_ident(table));
                     sqlite_recreate_table(snapshot, &restored, &replacement, &cols, &cols)
                 } else {
-                    vec![format!(
-                        "SELECT __sqlmodel_error__('SQLite ADD UNIQUE native constraint requires table_info: {}')",
-                        sanitize_temp_ident(table)
-                    )]
+                    vec![super::UNSUPPORTED_UNIQUE_DEFINITION.to_owned()]
                 }
             }
             SchemaOperation::AddUnique {
-                table, constraint, ..
+                table, constraint, table_info,
             } => {
-                // SQLite: Create a unique index instead
-                let cols = super::format_key_columns(
-                    &constraint.columns,
-                    &constraint.sqlite_key_collations,
-                    Dialect::Sqlite,
-                );
+                // With no snapshot SQLite must check the key names. Its
+                // legacy double-quoted string fallback can silently index a
+                // constant for an unknown name; backticks are identifiers only.
+                let cols = if table_info.is_none() {
+                    constraint.columns.iter()
+                        .map(|name| format!("`{}`", name.replace('`', "``")))
+                        .collect::<Vec<_>>().join(", ")
+                } else {
+                    super::format_key_columns(&constraint.columns, &[], Dialect::Sqlite)
+                };
                 let name = constraint
                     .name
                     .clone()
@@ -445,11 +449,7 @@ impl DdlGenerator for SqliteDdlGenerator {
                     if let Some(table_info) = table_info {
                         sqlite_drop_unique_recreate(table_info, name)
                     } else {
-                        vec![format!(
-                            "SELECT __sqlmodel_error__('SQLite DROP UNIQUE autoindex requires table_info: {}.{}')",
-                            sanitize_temp_ident(table),
-                            sanitize_temp_ident(name)
-                        )]
+                        vec![super::UNSUPPORTED_UNIQUE_DEFINITION.to_owned()]
                     }
                 } else {
                     vec![generate_drop_index(table, name, Dialect::Sqlite)]
@@ -488,7 +488,7 @@ fn sanitize_temp_ident(s: &str) -> String {
     out
 }
 
-fn is_inline_unique(constraint: &UniqueConstraintInfo) -> bool {
+pub(super) fn is_inline_unique(constraint: &UniqueConstraintInfo) -> bool {
     !constraint.sqlite_key_collations.is_empty()
         || constraint
             .name

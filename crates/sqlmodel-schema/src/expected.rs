@@ -925,12 +925,12 @@ mod tests {
             ] if constraint.columns == ["tenant_ref", "member_code"]));
             let ddl = crate::generator_for_dialect(dialect);
             let q = |name| dialect.quote_identifier(name);
-            let clause = format!(
-                "CONSTRAINT {} UNIQUE ({}, {})",
-                q("uq_tenant_code"),
-                q("tenant_ref"),
-                q("member_code")
-            );
+            let name = q("uq_tenant_code");
+            let columns = format!("{}, {}", q("tenant_ref"), q("member_code"));
+            let clause = match dialect {
+                Dialect::Sqlite => format!("CREATE UNIQUE INDEX main.{name} ON {}({columns})", q("members")),
+                _ => format!("CONSTRAINT {name} UNIQUE ({columns})"),
+            };
             let up = ddl.generate_all(&changes.operations).join("\n");
             assert!(up.contains(&clause), "{up}");
             let removals = crate::diff::schema_diff(&desired, &current);

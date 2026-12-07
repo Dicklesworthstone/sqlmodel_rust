@@ -29,8 +29,7 @@ fn unique_effective_name(table: &str, constraint: &UniqueConstraintInfo) -> Stri
 
 /// A single schema modification operation.
 #[derive(Debug, Clone)]
-pub enum SchemaOperation {
-    // Tables
+pub enum SchemaOperation {    // Tables
     /// Namespace metadata is missing, duplicated or malformed; automatic
     /// migration must stop before exposing potentially destructive SQL.
     UnsupportedTableIdentity { name: String },
@@ -172,6 +171,8 @@ pub enum SchemaOperation {
     },
 
     // Unique Constraints
+    /// A UNIQUE definition cannot be represented on the target database.
+    UnsupportedUniqueDefinition { table: String },
     /// Add a unique constraint.
     AddUnique {
         table: String,
@@ -312,6 +313,7 @@ impl SchemaOperation {
             | SchemaOperation::UnsupportedSqliteColumn { .. }
             | SchemaOperation::UnsupportedPostgresColumn { .. }
             | SchemaOperation::UnsupportedMysqlColumn { .. }
+            | SchemaOperation::UnsupportedUniqueDefinition { .. }
             | SchemaOperation::UnsupportedTableIdentity { .. }
             | SchemaOperation::UnsupportedCompositeForeignKey { .. } => None,
             SchemaOperation::RenameTable { from, to } => {
@@ -590,7 +592,8 @@ impl SchemaOperation {
             SchemaOperation::UnsupportedMysqlColumn { table, .. } => Some(table),
             SchemaOperation::DropTable(name) => Some(name),
             SchemaOperation::RenameTable { from, .. } => Some(from),
-            SchemaOperation::UnsupportedCompositeForeignKey { table, .. }
+            SchemaOperation::UnsupportedUniqueDefinition { table }
+            | SchemaOperation::UnsupportedCompositeForeignKey { table, .. }
             | SchemaOperation::AddColumn { table, .. }
             | SchemaOperation::DropColumn { table, .. }
             | SchemaOperation::AlterColumnType { table, .. }
@@ -625,7 +628,8 @@ impl SchemaOperation {
         // 12. Add foreign keys
         // 13. Drop tables (last, after FK removal)
         match self {
-            SchemaOperation::UnsupportedCompositeForeignKey { .. }
+            SchemaOperation::UnsupportedUniqueDefinition { .. }
+            | SchemaOperation::UnsupportedCompositeForeignKey { .. }
             | SchemaOperation::UnsupportedTableIdentity { .. }
             | SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => 0,
             SchemaOperation::UnsupportedPostgresColumn { .. }
@@ -1215,6 +1219,32 @@ impl SchemaDiffer {
             }
         }
         let current = snapshot.as_ref();
+        // Validate before rename or equality matching can hide an invalid
+        // definition and let unrelated destructive operations proceed.
+        if let Some(table) = current
+            .tables
+            .values()
+            .chain(expected.tables.values())
+            .find(|table| {
+                table
+                    .unique_constraints
+                    .iter()
+                    .any(|key| !key.supported_on(expected.dialect, Some(table)))
+            })
+        {
+            let index = diff.add_op(SchemaOperation::UnsupportedUniqueDefinition {
+                table: table.name.clone(),
+            });
+            diff.warn(
+                WarningSeverity::Warning,
+                format!(
+                    "Table '{}' has an invalid or unsupported UNIQUE constraint definition",
+                    table.name
+                ),
+                Some(index),
+            );
+            return diff;
+        }
         // Detect table renames (identical structure, different name).
         let renames = detect_table_renames(current, expected, expected.dialect);
         let mut renamed_from: HashSet<&str> = HashSet::new();
@@ -1812,6 +1842,7 @@ fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
         | SchemaOperation::UnsupportedSqliteColumn { .. }
         | SchemaOperation::UnsupportedPostgresColumn { .. }
         | SchemaOperation::UnsupportedMysqlColumn { .. }
+        | SchemaOperation::UnsupportedUniqueDefinition { .. }
         | SchemaOperation::UnsupportedTableIdentity { .. }
         | SchemaOperation::UnsupportedCompositeForeignKey { .. } => {}
     }

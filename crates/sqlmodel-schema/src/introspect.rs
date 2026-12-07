@@ -213,6 +213,42 @@ pub struct UniqueConstraintInfo {
     pub sqlite_key_collations: Vec<Option<String>>,
 }
 
+impl UniqueConstraintInfo {
+    /// A missing quoted column can become a constant expression in SQLite's
+    /// CREATE INDEX. Resolve every key (and PostgreSQL INCLUDE column) when
+    /// a table snapshot is available, before generating any batch statements.
+    pub(crate) fn supported_on(&self, dialect: Dialect, table: Option<&TableInfo>) -> bool {
+        let valid_name = |name: &str| !name.is_empty() && !name.contains('\0');
+        let valid_column = |name: &str| {
+            valid_name(name)
+                && table.is_none_or(|table| {
+                    table.columns.iter().any(|column| match dialect {
+                        Dialect::Postgres => column.name == name,
+                        Dialect::Mysql | Dialect::Sqlite => column.name.eq_ignore_ascii_case(name),
+                    })
+                })
+        };
+        !self.columns.is_empty()
+            && self.name.as_deref().is_none_or(valid_name)
+            && self.columns.iter().all(|name| valid_column(name))
+            && (self.sqlite_key_collations.is_empty()
+                || (self.sqlite_key_collations.len() == self.columns.len()
+                    && self
+                        .sqlite_key_collations
+                        .iter()
+                        .flatten()
+                        .all(|name| dialect == Dialect::Sqlite && valid_name(name))))
+            && self.postgres.as_ref().is_none_or(|options| {
+                options.valid_for_columns(&self.columns)
+                    && (dialect == Dialect::Postgres || options.is_default())
+                    && options
+                        .included_columns
+                        .iter()
+                        .all(|name| valid_column(name))
+            })
+    }
+}
+
 /// PostgreSQL-specific UNIQUE constraint attributes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PostgresUniqueInfo {

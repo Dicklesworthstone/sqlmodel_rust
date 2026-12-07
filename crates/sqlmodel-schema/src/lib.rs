@@ -67,51 +67,34 @@ pub fn create_table<M: Model>() -> CreateTable<M> {
 ///
 /// This is a convenience function for creating multiple tables
 /// in the correct order based on foreign key dependencies.
-/// Invalid grouped foreign keys and unsupported foreign-key checking policies
-/// are rejected before executing any statement in the batch.
+/// Generated UNIQUE, index and foreign-key refusals are reported before
+/// executing any statement in the batch.
 pub async fn create_all<C: Connection>(
     cx: &Cx,
     conn: &C,
     schemas: &[&str],
 ) -> Outcome<(), sqlmodel_core::Error> {
-    if schemas
-        .iter()
-        .any(|sql| sql.trim().trim_end_matches(';').trim() == ddl::UNSUPPORTED_INDEX_DEFINITION)
-    {
-        return Outcome::Err(sqlmodel_core::Error::Custom(
-            "CREATE TABLE batch contains an incompatible model index definition".into(),
-        ));
-    }
-    if schemas
-        .iter()
-        .any(|sql| sql.trim().trim_end_matches(';').trim() == ddl::UNSUPPORTED_UNIQUE)
-    {
-        return Outcome::Err(sqlmodel_core::Error::Custom(
-            "CREATE TABLE batch contains invalid grouped UNIQUE metadata or an unsupported inherited constraint change".into(),
-        ));
-    }
-    if schemas
-        .iter()
-        .any(|sql| sql.trim().trim_end_matches(';').trim() == ddl::UNSUPPORTED_COMPOSITE_FK)
-    {
-        return Outcome::Err(sqlmodel_core::Error::Custom(
-            "CREATE TABLE batch contains invalid grouped foreign-key metadata or an unsupported inherited constraint change".into(),
-        ));
-    }
-    if schemas.iter().any(|sql| {
-        sql.trim().trim_end_matches(';').trim() == ddl::UNSUPPORTED_INHERITED_FK_DEFERRABILITY
-    }) {
-        return Outcome::Err(sqlmodel_core::Error::Custom(
-            "CREATE TABLE batch contains a foreign-key checking policy incompatible with its inheritance mapping".into(),
-        ));
-    }
-    if schemas
-        .iter()
-        .any(|sql| sql.trim().trim_end_matches(';').trim() == ddl::UNSUPPORTED_FK_DEFERRABILITY)
-    {
-        return Outcome::Err(sqlmodel_core::Error::Custom(
-            "CREATE TABLE batch contains a foreign-key checking policy unsupported by this database".into(),
-        ));
+    for sql in schemas {
+        let statement = migrate::without_leading_comments(sql, conn.dialect()).trim_end();
+        let error = match statement.trim_end_matches(';').trim_end() {
+            ddl::UNSUPPORTED_UNIQUE_DEFINITION => {
+                "CREATE TABLE batch contains an invalid or unsupported UNIQUE constraint definition"
+            }
+            ddl::UNSUPPORTED_INDEX_DEFINITION => {
+                "CREATE TABLE batch contains an incompatible model index definition"
+            }
+            ddl::UNSUPPORTED_COMPOSITE_FK => {
+                "CREATE TABLE batch contains invalid grouped foreign-key metadata or an unsupported inherited constraint change"
+            }
+            ddl::UNSUPPORTED_INHERITED_FK_DEFERRABILITY => {
+                "CREATE TABLE batch contains a foreign-key checking policy incompatible with its inheritance mapping"
+            }
+            ddl::UNSUPPORTED_FK_DEFERRABILITY => {
+                "CREATE TABLE batch contains a foreign-key checking policy unsupported by this database"
+            }
+            _ => continue,
+        };
+        return Outcome::Err(sqlmodel_core::Error::Custom(error.into()));
     }
     for sql in schemas {
         match conn.execute(cx, sql, &[]).await {

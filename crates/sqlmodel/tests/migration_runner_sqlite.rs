@@ -453,8 +453,8 @@ fn temp_history_cannot_redirect_status_apply_or_rollback() {
     rt.block_on(async {
         let conn = SqliteConnection::open_memory().unwrap();
         for sql in [
-            "CREATE TEMP TABLE customhistory (id TEXT PRIMARY KEY, description TEXT, applied_at INTEGER, checksum TEXT)",
-            "INSERT INTO temp.customhistory VALUES ('001', 'temporary record', 1, 'different checksum')",
+            r#"CREATE TEMP TABLE "custom-history" (id TEXT PRIMARY KEY, description TEXT, applied_at INTEGER, checksum TEXT)"#,
+            r#"INSERT INTO temp."custom-history" VALUES ('001', 'temporary record', 1, 'different checksum')"#,
         ] {
             unwrap_outcome(conn.execute(&cx, sql, &[]).await);
         }
@@ -465,21 +465,22 @@ fn temp_history_cannot_redirect_status_apply_or_rollback() {
             "DROP TABLE main.widgets",
         );
         let runner = MigrationRunner::new(vec![migration]).table_name("custom-history");
+        let durable_history = r#"main."custom-history""#;
         unwrap_outcome(runner.init(&cx, &conn).await);
-        assert!(recorded_ids(&cx, &conn, "main.customhistory").await.is_empty());
+        assert!(recorded_ids(&cx, &conn, durable_history).await.is_empty());
         assert_eq!(
             unwrap_outcome(runner.status(&cx, &conn).await),
             vec![("001".into(), MigrationStatus::Pending)]
         );
         assert_eq!(unwrap_outcome(runner.migrate(&cx, &conn).await), ["001"]);
         assert!(table_exists(&cx, &conn, "widgets").await);
-        assert_eq!(recorded_ids(&cx, &conn, "main.customhistory").await, ["001"]);
+        assert_eq!(recorded_ids(&cx, &conn, durable_history).await, ["001"]);
         assert!(unwrap_outcome(runner.migrate(&cx, &conn).await).is_empty());
         assert_eq!(unwrap_outcome(runner.rollback(&cx, &conn).await).as_deref(), Some("001"));
         assert!(!table_exists(&cx, &conn, "widgets").await);
-        assert!(recorded_ids(&cx, &conn, "main.customhistory").await.is_empty());
+        assert!(recorded_ids(&cx, &conn, durable_history).await.is_empty());
         let rows = unwrap_outcome(conn.query(&cx,
-            "SELECT checksum FROM temp.customhistory WHERE id='001'", &[],
+            r#"SELECT checksum FROM temp."custom-history" WHERE id='001'"#, &[],
         ).await);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get_as::<String>(0).unwrap(), "different checksum");
@@ -495,14 +496,14 @@ fn migration_runner_applies_records_is_idempotent_and_rolls_back_on_sqlite() {
 
     rt.block_on(async {
         let conn = SqliteConnection::open_memory().expect("open sqlite memory db");
-        // Table name goes through sanitization: the dash must be stripped.
-        let runner = MigrationRunner::new(migrations()).table_name("schema-history");
-        let tracking = "schemahistory";
+        let tracking_name = "schema-history";
+        let tracking = r#"main."schema-history""#;
+        let runner = MigrationRunner::new(migrations()).table_name(tracking_name);
 
         // init creates the tracking table.
         unwrap_outcome(runner.init(&cx, &conn).await);
         assert!(
-            table_exists(&cx, &conn, tracking).await,
+            table_exists(&cx, &conn, tracking_name).await,
             "tracking table created"
         );
 
@@ -645,7 +646,7 @@ fn rollback_on_a_fresh_database_is_a_no_op() {
 fn named_composite_unique_constraints_survive_sqlite_rebuild_and_rollback() {
     use sqlmodel_schema::diff::schema_diff;
     use sqlmodel_schema::{
-        DatabaseSchema, Introspector, generator_for_dialect, table_schema_from_model,
+        DatabaseSchema, Introspector, SchemaBuilder, generator_for_dialect, table_schema_from_model,
     };
 
     #[derive(Model)]
@@ -1015,6 +1016,59 @@ fn sqlite_rebuild_and_policy_changes_preserve_deferred_foreign_keys_on_rollback(
         assert_eq!(rows[1].get_as::<String>(1).unwrap(), "after");
         assert_eq!(rows[2].get_as::<String>(1).unwrap(), "before");
         assert_eq!(rows[3].get_as::<String>(1).unwrap(), "before");
+    });
+}
+
+#[test]
+fn invalid_unique_blueprints_refuse_schema_creation_and_migrations_before_writes() {
+    use sqlmodel_schema::diff::{SchemaOperation, schema_diff};
+    use sqlmodel_schema::{
+        DdlGenerator, Introspector, SqliteDdlGenerator, UniqueConstraintInfo, create_all,
+        table_schema_from_model,
+    };
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE protected (id INTEGER PRIMARY KEY); INSERT INTO protected VALUES (7)").unwrap();
+        let source = unwrap_outcome(Introspector::new(Dialect::Sqlite).introspect_all(&cx, &conn).await);
+        let mut desired = source.clone();
+        desired.tables.remove("protected");
+        let mut tickets = table_schema_from_model::<IndexedTicket>(Dialect::Sqlite);
+        let unique = UniqueConstraintInfo {
+            name: Some("uq_queue".into()), columns: vec!["misspelled_queue".into()],
+            sqlite_key_collations: vec![], postgres: None,
+        };
+        tickets.unique_constraints.push(unique.clone());
+        desired.tables.insert(tickets.name.clone(), tickets.clone());
+
+        let refusal = SqliteDdlGenerator.generate(&SchemaOperation::CreateTable(tickets));
+        assert_eq!(refusal.len(), 1);
+        let annotated = format!("/* generated definition */ {};", refusal[0]);
+        let create = create_all(&cx, &conn, &["CREATE TABLE partial (id INTEGER)", &annotated]).await;
+        assert!(matches!(create, Outcome::Err(ref error) if error.to_string().contains("UNIQUE")), "{create:?}");
+        assert!(!table_exists(&cx, &conn, "partial").await);
+
+        let changes = schema_diff(&source, &desired);
+        assert!(matches!(changes.operations.as_slice(), [SchemaOperation::UnsupportedUniqueDefinition { table }] if table == "tickets"));
+        let migration = Migration::from_operations(&changes.operations, &SqliteDdlGenerator, "invalid ticket constraint");
+        assert_eq!(migration.up, migration.down);
+        let runner = MigrationRunner::new(vec![migration]);
+        let result = runner.migrate(&cx, &conn).await;
+        assert!(matches!(result, Outcome::Err(ref error) if error.to_string().contains("UNIQUE")), "{result:?}");
+        let rows = unwrap_outcome(conn.query(&cx, "SELECT id FROM protected", &[]).await);
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 7);
+        assert!(!table_exists(&cx, &conn, "tickets").await);
+        assert!(recorded_ids(&cx, &conn, "_sqlmodel_migrations").await.is_empty());
+
+        // An explicitly authored ADD without a snapshot still delegates name
+        // resolution to SQLite. A misspelling must not create a constant key.
+        let sql = SqliteDdlGenerator.generate(&SchemaOperation::AddUnique {
+            table: "protected".into(), constraint: unique, table_info: None,
+        });
+        assert!(matches!(conn.execute(&cx, &sql[0], &[]).await, Outcome::Err(_)));
+        unwrap_outcome(conn.execute(&cx, "INSERT INTO protected VALUES (8)", &[]).await);
+        unwrap_outcome(conn.execute(&cx, "INSERT INTO protected VALUES (9)", &[]).await);
     });
 }
 

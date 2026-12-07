@@ -144,6 +144,17 @@ pub trait DdlGenerator {
     /// If an operation lacks an inverse, emit a single refusal instead of a
     /// partial down script that would leave the schema ahead of its history.
     fn generate_rollback(&self, ops: &[SchemaOperation]) -> Vec<String> {
+        let dialect = match self.dialect() {
+            "postgres" => Dialect::Postgres,
+            "mysql" => Dialect::Mysql,
+            _ => Dialect::Sqlite,
+        };
+        if ops
+            .iter()
+            .any(|op| !unique_operation_is_supported(op, dialect))
+        {
+            return vec![UNSUPPORTED_UNIQUE_DEFINITION.to_owned()];
+        }
         let mut inverses = Vec::new();
         for op in ops.iter().rev() {
             let inverse = match self.dialect() {
@@ -1046,28 +1057,22 @@ fn format_unique_constraint(unique: &UniqueConstraintInfo, dialect: Dialect) -> 
     clause
 }
 
-fn unique_is_supported(unique: &UniqueConstraintInfo, dialect: Dialect) -> bool {
-    unique.postgres.as_ref().is_none_or(|options| {
-        options.valid_for_columns(&unique.columns)
-            && (dialect == Dialect::Postgres || options.is_default())
-    })
-}
-
 fn unique_operation_is_supported(op: &SchemaOperation, dialect: Dialect) -> bool {
-    if let SchemaOperation::AddUnique { constraint, .. } = op
-        && !unique_is_supported(constraint, dialect)
-    {
-        return false;
-    }
     let table = match op {
+        SchemaOperation::UnsupportedUniqueDefinition { .. } => return false,
         SchemaOperation::CreateTable(table) => Some(table),
         _ => op.table_info_before(),
     };
+    if let SchemaOperation::AddUnique { constraint, .. } = op
+        && (!constraint.supported_on(dialect, table)
+            || (dialect == Dialect::Sqlite
+                && table.is_none()
+                && sqlite::is_inline_unique(constraint)))
+    {
+        return false;
+    }
     table.is_none_or(|table| {
-        table
-            .unique_constraints
-            .iter()
-            .all(|unique| unique_is_supported(unique, dialect))
+        table.unique_constraints.iter().all(|unique| unique.supported_on(dialect, Some(table)))
     })
 }
 
@@ -1109,7 +1114,7 @@ fn generate_create_table_with_if_not_exists(
     if table
         .unique_constraints
         .iter()
-        .any(|unique| !unique_is_supported(unique, dialect))
+        .any(|unique| !unique.supported_on(dialect, Some(table)))
     {
         return UNSUPPORTED_UNIQUE_DEFINITION.to_owned();
     }
@@ -1586,6 +1591,78 @@ fn generate_drop_index(table: &str, index_name: &str, dialect: Dialect) -> Strin
 mod tests {
     use super::*;
     use crate::introspect::ParsedSqlType;
+
+    #[test]
+    fn unique_blueprints_preflight_complete_batches_and_rollback() {
+        let key = UniqueConstraintInfo {
+            name: Some("uq_pair".into()),
+            columns: vec!["a".into(), "b".into()],
+            sqlite_key_collations: vec![],
+            postgres: None,
+        };
+        let table = make_table(
+            "pairs",
+            vec![
+                make_column("a", "TEXT", false),
+                make_column("b", "TEXT", false),
+            ],
+            vec![],
+        );
+        for dialect in [Dialect::Sqlite, Dialect::Mysql, Dialect::Postgres] {
+            let ddl = generator_for_dialect(dialect);
+            let bad = [
+                UniqueConstraintInfo {
+                    columns: vec![],
+                    ..key.clone()
+                },
+                UniqueConstraintInfo {
+                    columns: vec!["missing".into()],
+                    ..key.clone()
+                },
+                UniqueConstraintInfo {
+                    sqlite_key_collations: vec![None],
+                    ..key.clone()
+                },
+                UniqueConstraintInfo {
+                    sqlite_key_collations: vec![None, Some(String::new())],
+                    ..key.clone()
+                },
+            ];
+            for constraint in bad {
+                let mut source = table.clone();
+                source.unique_constraints.push(constraint.clone());
+                let create = SchemaOperation::CreateTable(source);
+                let add = SchemaOperation::AddUnique {
+                    table: "pairs".into(),
+                    constraint,
+                    table_info: Some(table.clone()),
+                };
+                for op in [create, add] {
+                    let ops = [
+                        SchemaOperation::RenameTable {
+                            from: "old".into(),
+                            to: "new".into(),
+                        },
+                        op,
+                    ];
+                    assert_eq!(ddl.generate(&ops[1]), [UNSUPPORTED_UNIQUE_DEFINITION]);
+                    assert_eq!(ddl.generate_all(&ops), [UNSUPPORTED_UNIQUE_DEFINITION]);
+                    assert_eq!(ddl.generate_rollback(&ops), [UNSUPPORTED_UNIQUE_DEFINITION]);
+                }
+            }
+            let mut source = table.clone();
+            source.unique_constraints.push(UniqueConstraintInfo {
+                sqlite_key_collations: vec![None, Some("NOCASE".into())],
+                ..key.clone()
+            });
+            let sql = ddl.generate(&SchemaOperation::CreateTable(source));
+            if dialect == Dialect::Sqlite {
+                assert!(sql[0].contains(r#""a", "b" COLLATE "NOCASE""#), "{sql:?}");
+            } else {
+                assert_eq!(sql, [UNSUPPORTED_UNIQUE_DEFINITION]);
+            }
+        }
+    }
 
     #[test]
     fn postgres_unique_ddl_retains_native_semantics_and_refuses_other_dialects() {

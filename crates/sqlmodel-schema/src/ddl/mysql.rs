@@ -69,6 +69,9 @@ impl DdlGenerator for MysqlDdlGenerator {
                     members,
                     Dialect::Mysql,
                 ),
+                SchemaOperation::UnsupportedUniqueDefinition { .. } => {
+                    vec![super::UNSUPPORTED_UNIQUE_DEFINITION.to_owned()]
+                }
                 SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
                     vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
                 }
