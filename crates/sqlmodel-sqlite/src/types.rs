@@ -89,16 +89,33 @@ pub unsafe fn bind_value(stmt: *mut ffi::sqlite3_stmt, index: c_int, value: &Val
 
 /// Read a column value from a result row.
 ///
+/// This infallible FFI helper replaces invalid UTF-8 in SQLite TEXT. Database
+/// queries use the checked decoder so distinct stored keys cannot collapse
+/// into the same Rust string.
+///
 /// # Safety
 /// - `stmt` must be a valid prepared statement that has just returned SQLITE_ROW
 /// - `index` must be a valid 0-based column index
 // SAFETY: Caller guarantees `stmt` is a valid prepared statement on SQLITE_ROW and `index` is in range.
 pub unsafe fn read_column(stmt: *mut ffi::sqlite3_stmt, index: c_int) -> Value {
+    // SAFETY: the caller supplies a live row and a valid column index.
+    unsafe { try_read_column(stmt, index) }
+        .unwrap_or_else(|error| Value::Text(String::from_utf8_lossy(error.as_bytes()).into_owned()))
+}
+
+/// Read SQLite TEXT exactly, including embedded NULs, or report invalid UTF-8.
+///
+/// # Safety
+/// The statement must be on a live SQLITE_ROW and the column index in range.
+pub(crate) unsafe fn try_read_column(
+    stmt: *mut ffi::sqlite3_stmt,
+    index: c_int,
+) -> Result<Value, std::string::FromUtf8Error> {
     // SAFETY: All FFI calls require unsafe in Rust 2024
     unsafe {
         let col_type = ffi::sqlite3_column_type(stmt, index);
 
-        match col_type {
+        Ok(match col_type {
             ffi::SQLITE_NULL => Value::Null,
 
             ffi::SQLITE_INTEGER => {
@@ -123,8 +140,7 @@ pub unsafe fn read_column(stmt: *mut ffi::sqlite3_stmt, index: c_int) -> Value {
                     Value::Null
                 } else {
                     let slice = std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize);
-                    let s = String::from_utf8_lossy(slice).into_owned();
-                    Value::Text(s)
+                    Value::Text(String::from_utf8(slice.to_vec())?)
                 }
             }
 
@@ -140,7 +156,7 @@ pub unsafe fn read_column(stmt: *mut ffi::sqlite3_stmt, index: c_int) -> Value {
             }
 
             _ => Value::Null,
-        }
+        })
     }
 }
 

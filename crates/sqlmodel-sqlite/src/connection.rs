@@ -34,7 +34,9 @@ use crate::types;
 use sqlmodel_core::{
     Connection, Cx, Dialect, Error, IsolationLevel, Outcome, PreparedStatement, Row,
     TransactionMode, TransactionOps, TransactionOptions, Value,
-    error::{ConfigError, ConnectionError, ConnectionErrorKind, QueryError, QueryErrorKind},
+    error::{
+        ConfigError, ConnectionError, ConnectionErrorKind, QueryError, QueryErrorKind, TypeError,
+    },
     row::ColumnInfo,
 };
 use std::ffi::{CStr, CString, c_int};
@@ -643,7 +645,19 @@ impl SqliteConnection {
                     let mut values = Vec::with_capacity(col_count as usize);
                     for i in 0..col_count {
                         // SAFETY: stmt is valid, we just got SQLITE_ROW
-                        let value = unsafe { types::read_column(stmt, i) };
+                        let value = match unsafe { types::try_read_column(stmt, i) } {
+                            Ok(value) => value,
+                            Err(error) => {
+                                // SAFETY: this query owns the live statement.
+                                unsafe { ffi::sqlite3_finalize(stmt) };
+                                return Err(Error::Type(TypeError {
+                                    expected: "valid UTF-8 text",
+                                    actual: format!("SQLite TEXT: {}", error.utf8_error()),
+                                    column: Some(col_names[i as usize].clone()),
+                                    rust_type: Some("String"),
+                                }));
+                            }
+                        };
                         values.push(value);
                     }
                     rows.push(Row::with_columns(Arc::clone(&columns), values));
@@ -2816,6 +2830,35 @@ mod tests {
                 assert_eq!(sqlite_error_code(&error), None);
             }
         }
+    }
+
+    #[test]
+    fn invalid_text_keys_never_alias_a_valid_replacement_character_key() {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw(
+            "CREATE TABLE records (id TEXT PRIMARY KEY);
+             INSERT INTO records VALUES ('�'), (CAST(X'FF' AS TEXT));",
+        )
+        .unwrap();
+
+        // The second stored key used to hydrate as the first, even when both
+        // occurred in the same result. A subsequent edit would target '�'.
+        let error = conn
+            .query_sync("SELECT id FROM records ORDER BY rowid", &[])
+            .unwrap_err();
+        assert!(matches!(error, Error::Type(ref e) if e.column.as_deref() == Some("id")));
+        let keys = conn
+            .query_sync("SELECT CAST(id AS BLOB) FROM records ORDER BY rowid", &[])
+            .unwrap();
+        assert_eq!(keys[0].get_as::<Vec<u8>>(0).unwrap(), "�".as_bytes());
+        assert_eq!(keys[1].get_as::<Vec<u8>>(0).unwrap(), [0xff]);
+
+        let rows = conn
+            .query_sync("SELECT '�' || char(0) || '雪', ''", &[])
+            .unwrap();
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), "�\0雪");
+        assert_eq!(rows[0].get_as::<String>(1).unwrap(), "");
+        conn.execute_raw("DROP TABLE records").unwrap();
     }
 
     #[test]
