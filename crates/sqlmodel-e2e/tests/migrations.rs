@@ -27,6 +27,9 @@ impl Scenario for Migrations {
         let d = driver.name();
         let q = |name: &str| driver.dialect().quote_identifier(name);
         check_native_migration_lexing(cx, conn, driver).await;
+        if driver.dialect() == Dialect::Mysql {
+            check_mysql_clock_default_rename(cx, conn).await;
+        }
         if driver.dialect() == Dialect::Sqlite {
             check_sqlite_composite_rebuild(cx, conn).await;
         } else {
@@ -591,6 +594,48 @@ async fn check_native_cyclic_foreign_keys<C: Connection>(
         .await,
         d,
     );
+}
+
+async fn check_mysql_clock_default_rename<C: Connection>(cx: &Cx, conn: &C) {
+    use sqlmodel_schema::{DatabaseSchema, diff::schema_diff};
+
+    let name = unique_table("e2e_clock_rename");
+    let table = Dialect::Mysql.quote_identifier(&name);
+    let history = unique_table("e2e_clock_history");
+    for sql in [
+        format!("CREATE TABLE {table} (recorded DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6))"),
+        format!("INSERT INTO {table} VALUES ('2001-02-03 04:05:06.123456')"),
+    ] {
+        expect_outcome(conn.execute(cx, &sql, &[]).await, "seed clock rename");
+    }
+
+    let inspector = Introspector::new(Dialect::Mysql);
+    let source = expect_outcome(inspector.table_info(cx, conn, &name).await, "read native default");
+    let mut before = DatabaseSchema::new(Dialect::Mysql);
+    before.tables.insert(name.clone(), source);
+    let mut after = before.clone();
+    let column = &mut after.tables.get_mut(&name).unwrap().columns[0];
+    column.name = "created".into();
+    column.default = Some("((current_timestamp(6)))".into());
+
+    let changes = schema_diff(&before, &after);
+    assert!(matches!(changes.operations.as_slice(), [SchemaOperation::RenameColumn { .. }]));
+    let ddl = generator_for_dialect(Dialect::Mysql);
+    let migration = Migration::from_operations(&changes.operations, &*ddl, "rename event timestamp");
+    let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+    expect_outcome(runner.migrate(cx, conn).await, "rename populated column");
+    for col in ["created", "recorded"] {
+        if col == "recorded" {
+            expect_outcome(runner.rollback(cx, conn).await, "restore original column");
+        }
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE {col} = '2001-02-03 04:05:06.123456'");
+        let rows = expect_outcome(conn.query(cx, &sql, &[]).await, "retain original value");
+        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 1);
+    }
+    for table in [name, history] {
+        let sql = format!("DROP TABLE {}", Dialect::Mysql.quote_identifier(&table));
+        expect_outcome(conn.execute(cx, &sql, &[]).await, "clean up clock rename");
+    }
 }
 
 async fn check_native_linked_type_changes<C: Connection>(

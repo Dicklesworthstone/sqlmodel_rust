@@ -2966,7 +2966,7 @@ fn diff_indexes(
 
 fn column_signature(col: &ColumnInfo, dialect: Dialect) -> String {
     let ty = normalize_type(&col.sql_type, dialect);
-    let default = default_for_comparison(col.default.as_deref(), dialect).unwrap_or("");
+    let default = default_for_comparison(col.default.as_deref(), dialect).unwrap_or_default();
     format!(
         "type={};nullable={};default={};pk={};ai={};generated={:?}",
         ty, col.nullable, default, col.primary_key, col.auto_increment, col.sqlite_generated
@@ -3020,7 +3020,7 @@ fn table_signature(table: &TableInfo, dialect: Dialect) -> String {
         .iter()
         .map(|c| {
             let ty = normalize_type(&c.sql_type, dialect);
-            let default = default_for_comparison(c.default.as_deref(), dialect).unwrap_or("");
+            let default = default_for_comparison(c.default.as_deref(), dialect).unwrap_or_default();
             format!(
                 "{}:{}:{}:{}:{}:{}",
                 c.name, ty, c.nullable, default, c.primary_key, c.auto_increment
@@ -3212,31 +3212,29 @@ pub(crate) fn default_body(mut value: &str, dialect: Dialect) -> &str {
 
 // A catalog/default wrapper must compare the same both for in-place edits
 // and for rename detection, where a missed match produces a destructive DROP.
-fn default_for_comparison(value: Option<&str>, dialect: Dialect) -> Option<&str> {
-    if dialect == Dialect::Sqlite {
-        value.map(|sql| default_body(sql, dialect))
-    } else {
-        value
+fn default_for_comparison(
+    value: Option<&str>,
+    dialect: Dialect,
+) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    match dialect {
+        Dialect::Mysql => {
+            let body = default_body(value.unwrap_or("NULL"), dialect);
+            if body.eq_ignore_ascii_case("NULL") {
+                None
+            } else {
+                Some(crate::introspect::mysql_current_timestamp(body)
+                    .map_or(Cow::Borrowed(body), Cow::Owned))
+            }
+        }
+        Dialect::Sqlite => value.map(|sql| Cow::Borrowed(default_body(sql, dialect))),
+        Dialect::Postgres => value.map(Cow::Borrowed),
     }
 }
 
 fn column_defaults_equal(current: Option<&str>, expected: Option<&str>, dialect: Dialect) -> bool {
-    if current == expected {
-        return true;
-    }
-    if dialect == Dialect::Sqlite {
-        return default_for_comparison(current, dialect) == default_for_comparison(expected, dialect);
-    }
-    if dialect != Dialect::Mysql {
-        return false;
-    }
-    let current = default_body(current.unwrap_or("NULL"), dialect);
-    let expected = default_body(expected.unwrap_or("NULL"), dialect);
     current == expected
-        || (current.eq_ignore_ascii_case("NULL") && expected.eq_ignore_ascii_case("NULL"))
-        || crate::introspect::mysql_current_timestamp(current).is_some_and(|value| {
-            crate::introspect::mysql_current_timestamp(expected).as_ref() == Some(&value)
-        })
+        || default_for_comparison(current, dialect) == default_for_comparison(expected, dialect)
 }
 
 fn normalize_mysql_type(sql_type: &str) -> String {
@@ -5993,6 +5991,45 @@ mod tests {
                     SchemaOperation::RenameTable { .. } | SchemaOperation::RenameColumn { .. }
                 )
             }));
+        }
+    }
+
+    #[test]
+    fn mysql_renames_use_the_same_default_equivalence_as_in_place_changes() {
+        let cases = [
+            (None, Some("((null))"), true),
+            (Some("CURRENT_TIMESTAMP"), Some("current_timestamp(0)"), true),
+            (Some("current_timestamp(6)"), Some("((CURRENT_TIMESTAMP(6)))"), true),
+            (Some("(1 + 2)"), Some("((1 + 2))"), true),
+            (Some("CURRENT_TIMESTAMP(3)"), Some("CURRENT_TIMESTAMP(6)"), false),
+            (Some("'NULL'"), None, false),
+            (Some("'CURRENT_TIMESTAMP'"), Some("CURRENT_TIMESTAMP"), false),
+            (Some("'a'"), Some("'A'"), false),
+        ];
+        for (stored, desired, equivalent) in cases {
+            let mut column = make_column("original", "TIMESTAMP", true);
+            column.default = stored.map(str::to_owned);
+            let source = make_table("events", vec![column]);
+            let mut before = DatabaseSchema::new(Dialect::Mysql);
+            before.tables.insert(source.name.clone(), source.clone());
+            for table_rename in [false, true] {
+                let mut target = source.clone();
+                target.columns[0].default = desired.map(str::to_owned);
+                if table_rename {
+                    target.name = "archived_events".into();
+                } else {
+                    target.columns[0].name = "renamed".into();
+                }
+                let mut after = DatabaseSchema::new(Dialect::Mysql);
+                after.tables.insert(target.name.clone(), target);
+                let changes = schema_diff(&before, &after);
+                let rename_only = matches!(
+                    (table_rename, changes.operations.as_slice()),
+                    (true, [SchemaOperation::RenameTable { .. }])
+                        | (false, [SchemaOperation::RenameColumn { .. }])
+                );
+                assert_eq!(rename_only, equivalent, "{stored:?} -> {desired:?}: {:?}", changes.operations);
+            }
         }
     }
 
