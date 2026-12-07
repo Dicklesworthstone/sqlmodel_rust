@@ -141,7 +141,7 @@ impl DdlGenerator for SqliteDdlGenerator {
                         .clone()
                         .unwrap_or_else(|| format!("uk_{}_{}", table.name, uk.columns.join("_")));
                     stmts.push(format!(
-                        "CREATE UNIQUE INDEX {} ON {}({})",
+                        "CREATE UNIQUE INDEX main.{} ON {}({})",
                         quote_identifier(&name, Dialect::Sqlite),
                         quote_identifier(&table.name, Dialect::Sqlite),
                         cols
@@ -179,7 +179,7 @@ impl DdlGenerator for SqliteDdlGenerator {
                     vec![
                         "-- SQLite: DROP COLUMN without table_info; using ALTER TABLE DROP COLUMN (requires SQLite >= 3.35.0)".to_string(),
                         format!(
-                            "ALTER TABLE {} DROP COLUMN {}",
+                            "ALTER TABLE main.{} DROP COLUMN {}",
                             quote_identifier(table, Dialect::Sqlite),
                             quote_identifier(column, Dialect::Sqlite)
                         ),
@@ -343,7 +343,7 @@ impl DdlGenerator for SqliteDdlGenerator {
                     .clone()
                     .unwrap_or_else(|| format!("uk_{}_{}", table, constraint.columns.join("_")));
                 vec![format!(
-                    "CREATE UNIQUE INDEX {} ON {}({})",
+                    "CREATE UNIQUE INDEX main.{} ON {}({})",
                     quote_identifier(&name, Dialect::Sqlite),
                     quote_identifier(table, Dialect::Sqlite),
                     cols
@@ -524,7 +524,7 @@ fn sqlite_recreate_table(
             .clone()
             .unwrap_or_else(|| format!("uk_{}_{}", table_name, uk.columns.join("_")));
         stmts.push(format!(
-            "CREATE UNIQUE INDEX {} ON {}({})",
+            "CREATE UNIQUE INDEX main.{} ON {}({})",
             quote_identifier(&name, Dialect::Sqlite),
             quote_identifier(table_name, Dialect::Sqlite),
             cols
@@ -928,7 +928,7 @@ mod tests {
         let stmts = ddl.generate(&op);
 
         assert_eq!(stmts.len(), 1);
-        assert_eq!(stmts[0], "DROP TABLE IF EXISTS \"heroes\"");
+        assert_eq!(stmts[0], "DROP TABLE IF EXISTS main.\"heroes\"");
     }
 
     #[test]
@@ -1306,7 +1306,7 @@ mod tests {
             "{down}"
         );
         assert!(
-            !down.contains("CREATE UNIQUE INDEX \"sqlite_autoindex_"),
+            !down.contains("CREATE UNIQUE INDEX main.\"sqlite_autoindex_"),
             "{down}"
         );
     }

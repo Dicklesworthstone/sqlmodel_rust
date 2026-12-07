@@ -58,6 +58,37 @@ fn full_schema_uses_main_even_when_temp_objects_shadow_its_tables() {
         let visible = unwrap_outcome(inspector.table_info(&cx, &conn, "sqliteXitems").await).unwrap();
         assert!(visible.column("marker").is_some());
         assert!(visible.foreign_keys.is_empty());
+
+        let mut desired = actual.clone();
+        desired.tables.get_mut("sqliteXitems").unwrap().indexes.clear();
+        let mut operations = sqlmodel_schema::diff::schema_diff(&actual, &desired).operations;
+        assert_eq!(operations.len(), 1);
+        operations.push(sqlmodel_schema::diff::SchemaOperation::RenameColumn {
+            table: "sqliteXitems".into(),
+            from: "qty".into(),
+            to: "quantity".into(),
+        });
+        let migration = sqlmodel_schema::Migration::from_operations(
+            &operations, &sqlmodel_schema::SqliteDdlGenerator, "rename quantity and remove its index",
+        );
+        let runner = sqlmodel_schema::MigrationRunner::new(vec![migration]);
+        for up in [true, false] {
+            if up {
+                unwrap_outcome(runner.migrate(&cx, &conn).await).unwrap();
+            } else {
+                unwrap_outcome(runner.rollback(&cx, &conn).await).unwrap();
+            }
+            let catalog = unwrap_outcome(inspector.introspect_all(&cx, &conn).await).unwrap();
+            let main = &catalog.tables["sqliteXitems"];
+            assert!(main.column(if up { "quantity" } else { "qty" }).is_some());
+            assert_eq!(main.indexes.is_empty(), up);
+            if !up {
+                assert_eq!(main.indexes[0].sqlite_terms, table.indexes[0].sqlite_terms);
+            }
+            let temp = unwrap_outcome(inspector.table_info(&cx, &conn, "sqliteXitems").await).unwrap();
+            assert_eq!(temp.indexes[0].columns, ["marker"]);
+            assert!(temp.column("marker").is_some());
+        }
     });
 }
 

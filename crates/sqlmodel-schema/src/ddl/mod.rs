@@ -1103,12 +1103,22 @@ fn generate_create_table(table: &TableInfo, dialect: Dialect) -> String {
     generate_create_table_with_if_not_exists(table, dialect, true)
 }
 
+/// Migration snapshots describe main on SQLite. Unlike CREATE TABLE,
+/// unqualified ALTER and DROP resolve a TEMP shadow before a main object.
+fn migration_target(name: &str, dialect: Dialect) -> String {
+    if dialect == Dialect::Sqlite {
+        format!("main.{}", quote_identifier(name, dialect))
+    } else {
+        quote_table_reference(name, dialect)
+    }
+}
+
 /// Generate DROP TABLE SQL.
 fn generate_drop_table(table_name: &str, dialect: Dialect) -> String {
     tracing::debug!(table = %table_name, "Generating DROP TABLE DDL");
     format!(
         "DROP TABLE IF EXISTS {}",
-        quote_table_reference(table_name, dialect)
+        migration_target(table_name, dialect)
     )
 }
 
@@ -1117,7 +1127,7 @@ fn generate_rename_table(from: &str, to: &str, dialect: Dialect) -> String {
     tracing::debug!(from = %from, to = %to, "Generating RENAME TABLE DDL");
     match dialect {
         Dialect::Sqlite => format!(
-            "ALTER TABLE {} RENAME TO {}",
+            "ALTER TABLE main.{} RENAME TO {}",
             quote_identifier(from, dialect),
             quote_identifier(to, dialect)
         ),
@@ -1139,7 +1149,7 @@ fn generate_add_column(table: &str, column: &ColumnInfo, dialect: Dialect) -> St
     tracing::debug!(table = %table, column = %column.name, "Generating ADD COLUMN DDL");
     format!(
         "ALTER TABLE {} ADD COLUMN {}",
-        quote_table_reference(table, dialect),
+        migration_target(table, dialect),
         format_column_def(column, dialect)
     )
 }
@@ -1151,7 +1161,7 @@ fn generate_rename_column(table: &str, from: &str, to: &str, dialect: Dialect) -
         Dialect::Sqlite => {
             // SQLite 3.25.0+ supports RENAME COLUMN
             format!(
-                "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                "ALTER TABLE main.{} RENAME COLUMN {} TO {}",
                 quote_identifier(table, dialect),
                 quote_identifier(from, dialect),
                 quote_identifier(to, dialect)
@@ -1213,7 +1223,7 @@ fn generate_create_index(table: &str, index: &IndexInfo, dialect: Dialect) -> St
     {
         return format!(
             // A caller-supplied expression may end with a SQL line comment.
-            "CREATE {unique}INDEX {} ON {}{terms}\n",
+            "CREATE {unique}INDEX main.{} ON {}{terms}\n",
             quote_identifier(&index.name, dialect),
             quote_identifier(table, dialect),
         );
@@ -1245,8 +1255,15 @@ fn generate_create_index(table: &str, index: &IndexInfo, dialect: Dialect) -> St
         );
     }
 
+    // In SQLite's CREATE INDEX syntax the schema belongs on the index
+    // name. SQLite then resolves the table in that same schema.
+    let schema = if dialect == Dialect::Sqlite {
+        "main."
+    } else {
+        ""
+    };
     format!(
-        "CREATE {}INDEX {} ON {}{}({})",
+        "CREATE {}INDEX {schema}{} ON {}{}({})",
         unique,
         quote_identifier(&index.name, dialect),
         quote_table_reference(table, dialect),
@@ -1421,7 +1438,7 @@ fn generate_drop_index(table: &str, index_name: &str, dialect: Dialect) -> Strin
     tracing::debug!(table = %table, index = %index_name, "Generating DROP INDEX DDL");
     match dialect {
         Dialect::Sqlite => format!(
-            "DROP INDEX IF EXISTS {}",
+            "DROP INDEX IF EXISTS main.{}",
             quote_identifier(index_name, dialect)
         ),
         Dialect::Mysql => format!(
@@ -1848,7 +1865,7 @@ mod tests {
     #[test]
     fn test_generate_drop_table() {
         let sql = generate_drop_table("heroes", Dialect::Sqlite);
-        assert_eq!(sql, "DROP TABLE IF EXISTS \"heroes\"");
+        assert_eq!(sql, "DROP TABLE IF EXISTS main.\"heroes\"");
     }
 
     #[test]
@@ -2309,7 +2326,7 @@ mod tests {
     #[test]
     fn test_generate_drop_index_sqlite() {
         let sql = generate_drop_index("heroes", "idx_heroes_name", Dialect::Sqlite);
-        assert_eq!(sql, "DROP INDEX IF EXISTS \"idx_heroes_name\"");
+        assert_eq!(sql, "DROP INDEX IF EXISTS main.\"idx_heroes_name\"");
     }
 
     #[test]
