@@ -3062,6 +3062,23 @@ impl JoinedCascadeDelete {
     }
 
     #[allow(clippy::result_large_err)]
+    fn keyed_source(
+        dialect: sqlmodel_core::Dialect,
+        table: &str,
+        columns: &[&str],
+        tuples: &[Vec<Value>],
+    ) -> Result<(String, Vec<Value>), Error> {
+        let table_sql = dialect.quote_table(table);
+        let columns = columns
+            .iter()
+            .map(|column| format!("{table_sql}.{}", dialect.quote_identifier(column)))
+            .collect::<Vec<_>>();
+        let (predicate, params) =
+            relationship_batch_predicate(dialect, table, &columns, &Self::keys(tuples), 0)?;
+        Ok((format!("FROM {table_sql} WHERE {predicate}"), params))
+    }
+
+    #[allow(clippy::result_large_err)]
     fn capture_sql(&self, dialect: sqlmodel_core::Dialect) -> Result<(String, Vec<Value>), Error> {
         relationship_batch_capacity(dialect, self.source_params.len(), 0, 1)?;
         let child_table = dialect.quote_table(self.child_table);
@@ -4799,31 +4816,22 @@ impl<C: Connection> Session<C> {
         };
         // All child chunks must finish before any base can cascade to them.
         // Each side uses its own actual stored key spelling and bind values.
-        for (table, columns, values) in [
+        let tables = [
             (cascade.child_table, &cascade.primary_key, &keys.child),
             (
                 cascade.parent_table,
                 &cascade.parent_primary_key,
                 &keys.parent,
             ),
-        ] {
+        ];
+        for (table, columns, values) in tables {
             for chunk in values.chunks(capacity) {
-                let table_sql = dialect.quote_table(table);
-                let columns = columns
-                    .iter()
-                    .map(|column| format!("{table_sql}.{}", dialect.quote_identifier(column)))
-                    .collect::<Vec<_>>();
-                let (predicate, params) = match relationship_batch_predicate(
-                    dialect,
-                    table,
-                    &columns,
-                    &JoinedCascadeDelete::keys(chunk),
-                    0,
-                ) {
-                    Ok(statement) => statement,
-                    Err(error) => return Outcome::Err(error),
-                };
-                let sql = format!("DELETE FROM {table_sql} WHERE {predicate}");
+                let (source, params) =
+                    match JoinedCascadeDelete::keyed_source(dialect, table, columns, chunk) {
+                        Ok(statement) => statement,
+                        Err(error) => return Outcome::Err(error),
+                    };
+                let sql = format!("DELETE {source}");
                 if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                     return outcome;
                 }
@@ -4843,6 +4851,36 @@ impl<C: Connection> Session<C> {
                     Outcome::Err(error) => return Outcome::Err(error),
                     Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                     Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                }
+            }
+        }
+        // A trigger on any of these batches can restore a row from an earlier
+        // batch or the other table. Verify the full captured set before any
+        // cascade callbacks or cache changes acknowledge these deletions.
+        let lock = if dialect == sqlmodel_core::Dialect::Sqlite {
+            ""
+        } else {
+            " FOR UPDATE"
+        };
+        for (table, columns, values) in tables {
+            for chunk in values.chunks(capacity) {
+                if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                    return outcome;
+                }
+                let (source, params) =
+                    match JoinedCascadeDelete::keyed_source(dialect, table, columns, chunk) {
+                        Ok(statement) => statement,
+                        Err(error) => return Outcome::Err(error),
+                    };
+                let sql = format!("SELECT 1 {source} LIMIT 1{lock}");
+                match self.connection.query_one(cx, &sql, &params).await {
+                    Outcome::Ok(None) => {}
+                    Outcome::Ok(Some(_)) => {
+                        return Outcome::Err(Error::Custom(format!(
+                            "joined cascade DELETE left a captured primary key in {table}"
+                        )));
+                    }
+                    failure => return failure.map(|_| ()),
                 }
             }
         }

@@ -1229,6 +1229,36 @@ fn dropped_joined_cascade_acknowledgement_keeps_recovery_and_cached_objects() {
 }
 
 #[test]
+fn joined_cascade_rejects_resurrected_dependents_before_retiring_cached_aliases() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for (table, restore_child) in [("main.cascade_bases", false), ("main.cascade_staff", true)] {
+            let (mut session, owner, child, base) = loaded_cascade(&cx).await;
+            let child_sql = if restore_child {
+                "INSERT INTO cascade_staff VALUES (OLD.id,OLD.tenant,'replacement',1);"
+            } else {
+                ""
+            };
+            // Detach the replacement from its former owner so even an enforcing
+            // database would let the owner's subsequent DELETE commit.
+            let trigger = format!("CREATE TRIGGER main.restore_dependent AFTER DELETE ON cascade_bases WHEN OLD.tenant=1 AND OLD.id=10 BEGIN INSERT INTO cascade_bases VALUES (OLD.tenant,OLD.id,NULL,NULL,'replacement'); {child_sql} END");
+            ok(session.connection().execute(&cx, &trigger, &[]).await);
+            session.delete(&owner);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message))
+                if message.contains("left a captured primary key") && message.contains(table)));
+            assert!(session.contains(&child));
+            assert!(session.contains(&base));
+            assert_eq!(session.pending_delete_count(), 1);
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            ok(session.rollback(&cx).await);
+            assert_cascade_rollback_restored(&cx, &mut session, &child, &base).await;
+        }
+    });
+}
+
+#[test]
 fn rejected_joined_base_delete_cannot_commit_the_child_delete() {
     let rt = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();
