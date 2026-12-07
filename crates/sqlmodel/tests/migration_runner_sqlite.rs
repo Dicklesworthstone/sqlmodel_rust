@@ -241,6 +241,62 @@ async fn recorded_ids(cx: &Cx, conn: &SqliteConnection, table: &str) -> Vec<Stri
 }
 
 #[test]
+fn ordinary_migrations_preserve_searchable_fts5_tables_and_their_storage() {
+    use sqlmodel_schema::{Dialect, Introspector, SqliteDdlGenerator, SqliteModuleTable, diff::{schema_diff, SchemaOperation}};
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        let desired = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw(
+            "CREATE TABLE articles(id INTEGER PRIMARY KEY);
+             CREATE TABLE search_archive_data(id INTEGER);
+             CREATE VIRTUAL TABLE search USING fts5(content);
+             INSERT INTO search(rowid,content) VALUES(9,'archived article'),(21,'new article');
+             INSERT INTO articles VALUES(9);",
+        ).unwrap();
+        desired.execute_raw(
+            "CREATE TABLE articles(id INTEGER PRIMARY KEY, created TEXT DEFAULT CURRENT_TIMESTAMP);
+             CREATE TABLE search_archive_data(id INTEGER);",
+        ).unwrap();
+        let inspector = Introspector::new(Dialect::Sqlite);
+        let before = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        let expected = unwrap_outcome(inspector.introspect_all(&cx, &desired).await);
+        assert!(before.tables.contains_key("search_archive_data"));
+        assert_eq!(before.sqlite_module_tables["search"], SqliteModuleTable::Virtual);
+        assert_eq!(before.sqlite_module_tables["search_data"], SqliteModuleTable::Shadow);
+        let discovered = unwrap_outcome(inspector.table_names(&cx, &conn).await);
+        for name in before.sqlite_module_tables.keys() {
+            assert!(discovered.contains(name));
+            assert!(!before.tables.contains_key(name));
+        }
+        for name in ["SEARCH", "SEARCH_DATA"] {
+            let mut conflicting = expected.clone();
+            let mut ordinary = expected.tables["search_archive_data"].clone();
+            ordinary.name = name.into();
+            conflicting.tables.insert(name.into(), ordinary);
+            assert!(matches!(schema_diff(&before, &conflicting).operations.as_slice(),
+                [SchemaOperation::UnsupportedTableIdentity { .. }]));
+        }
+        let ops = schema_diff(&before, &expected).operations;
+        assert_eq!(ops.len(), 1);
+        let runner = MigrationRunner::new(vec![Migration::from_operations(&ops, &SqliteDdlGenerator, "date articles")]);
+        unwrap_outcome(runner.migrate(&cx, &conn).await);
+        let query = "SELECT rowid FROM search WHERE search MATCH 'archived' ORDER BY rowid";
+        let hits = unwrap_outcome(conn.query(&cx, query, &[]).await);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].get_as::<i64>(0).unwrap(), 9);
+        conn.execute_raw("INSERT INTO search(rowid, content) VALUES(35,'another archived article')").unwrap();
+        unwrap_outcome(runner.rollback(&cx, &conn).await);
+        let hits = unwrap_outcome(conn.query(&cx, query, &[]).await);
+        assert_eq!(hits.iter().map(|row| row.get_as::<i64>(0).unwrap()).collect::<Vec<_>>(), [9, 35]);
+        let after = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        assert_eq!(after.sqlite_module_tables, before.sqlite_module_tables);
+        assert!(schema_diff(&after, &before).is_empty());
+    });
+}
+
+#[test]
 fn second_live_schema_diff_preserves_existing_migration_history() {
     use sqlmodel_schema::{
         Dialect, Introspector, SqliteDdlGenerator,

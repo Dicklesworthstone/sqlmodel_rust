@@ -15,11 +15,23 @@ use sqlmodel_core::sanitize_identifier;
 // Schema Types
 // ============================================================================
 
+/// A SQLite virtual table or one of its module's private storage tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqliteModuleTable {
+    /// The public table provided by a virtual-table module.
+    Virtual,
+    /// Private storage maintained by a virtual-table module.
+    Shadow,
+}
+
 /// Complete representation of a database schema.
 #[derive(Debug, Clone, Default)]
 pub struct DatabaseSchema {
-    /// All tables in the schema, keyed by table name
+    /// Tables managed by ordinary CREATE/ALTER/DROP migrations, keyed by name.
     pub tables: HashMap<String, TableInfo>,
+    /// SQLite module-owned objects in `main`. SQLite manages their layout
+    /// through the virtual-table module, including any backing storage.
+    pub sqlite_module_tables: HashMap<String, SqliteModuleTable>,
     /// Database dialect
     pub dialect: Dialect,
     /// Namespace in which unqualified native table names were resolved.
@@ -33,6 +45,7 @@ impl DatabaseSchema {
     pub fn new(dialect: Dialect) -> Self {
         Self {
             tables: HashMap::new(),
+            sqlite_module_tables: HashMap::new(),
             dialect,
             default_namespace: None,
         }
@@ -974,6 +987,9 @@ impl Introspector {
     }
 
     /// Introspect the current native namespace, or SQLite's durable `main` schema.
+    /// SQLite virtual and shadow tables appear in [`DatabaseSchema::sqlite_module_tables`].
+    /// When a virtual table exists, the engine must report authoritative
+    /// object kinds through `PRAGMA table_list` for migration planning.
     ///
     /// Native catalog reads are pinned to the captured default namespace while
     /// the returned table names retain their unqualified form. Use
@@ -1007,7 +1023,15 @@ impl Introspector {
             };
         }
         let names = if self.dialect == Dialect::Sqlite {
-            self.table_names(cx, conn).await
+            match sqlite_migration_tables(cx, conn).await {
+                Outcome::Ok((ordinary, module_tables)) => {
+                    schema.sqlite_module_tables = module_tables;
+                    Outcome::Ok(ordinary)
+                }
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            }
         } else if let Some(namespace) = &schema.default_namespace {
             self.table_names_in(
                 cx,
@@ -4328,6 +4352,110 @@ struct SqliteTableCatalog {
     index_sql: HashMap<String, String>,
 }
 
+type SqliteMigrationTables = (Vec<String>, HashMap<String, SqliteModuleTable>);
+
+async fn sqlite_migration_tables<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+) -> Outcome<SqliteMigrationTables, Error> {
+    let sql =
+        "SELECT name, sql FROM main.sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'";
+    let rows = match conn.query(cx, sql, &[]).await {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let mut declared = HashMap::new();
+    for row in &rows {
+        let (name, definition) = match (
+            row.get_named::<String>("name"),
+            row.get_named::<String>("sql"),
+        ) {
+            (Ok(name), Ok(definition)) => (name, definition),
+            (Err(error), _) | (_, Err(error)) => return Outcome::Err(error),
+        };
+        let mut tokens = sqlite_tokens(&definition).map(|(_, token)| token);
+        let create = tokens
+            .next()
+            .is_some_and(|token| token.eq_ignore_ascii_case("CREATE"));
+        let virtual_table = match (create, tokens.next()) {
+            (true, Some(kind)) if kind.eq_ignore_ascii_case("TABLE") => false,
+            (true, Some(kind))
+                if kind.eq_ignore_ascii_case("VIRTUAL")
+                    && tokens
+                        .next()
+                        .is_some_and(|token| token.eq_ignore_ascii_case("TABLE")) =>
+            {
+                true
+            }
+            _ => {
+                return Outcome::Err(Error::Custom(format!(
+                    "Unrecognized SQLite table definition for {name:?}"
+                )));
+            }
+        };
+        declared.insert(name, virtual_table);
+    }
+    // Engines preceding SQLite 3.37 (and compatible drivers with partial
+    // PRAGMA support) can still safely plan ordinary schemas. Only a module
+    // can own shadows; their names alone never identify them.
+    if !declared.values().any(|virtual_table| *virtual_table) {
+        return Outcome::Ok((declared.into_keys().collect(), HashMap::new()));
+    }
+    let rows = match conn.query(cx, "PRAGMA main.table_list", &[]).await {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    match sqlite_migration_table_kinds(declared, &rows) {
+        Ok(tables) => Outcome::Ok(tables),
+        Err(error) => Outcome::Err(error),
+    }
+}
+
+fn sqlite_migration_table_kinds(
+    mut declared: HashMap<String, bool>,
+    rows: &[sqlmodel_core::Row],
+) -> Result<SqliteMigrationTables, Error> {
+    let mut tables = Vec::new();
+    let mut module_tables = HashMap::new();
+    for row in rows {
+        if !row
+            .get_named::<String>("schema")?
+            .eq_ignore_ascii_case("main")
+        {
+            continue;
+        }
+        let kind = row.get_named::<String>("type")?;
+        let name = row.get_named::<String>("name")?;
+        if name.starts_with("sqlite_") || kind == "view" {
+            continue;
+        }
+        match (declared.remove(&name), kind.as_str()) {
+            (Some(false), "table") => tables.push(name),
+            (Some(true), "virtual") => {
+                module_tables.insert(name, SqliteModuleTable::Virtual);
+            }
+            (Some(false), "shadow") => {
+                module_tables.insert(name, SqliteModuleTable::Shadow);
+            }
+            _ => {
+                return Err(Error::Custom(format!(
+                    "SQLite table_list disagrees with sqlite_master for {name:?} ({kind})"
+                )));
+            }
+        }
+    }
+    if !declared.is_empty() {
+        return Err(Error::Custom(
+            "Migration introspection of virtual tables requires complete PRAGMA main.table_list metadata".into()
+        ));
+    }
+    Ok((tables, module_tables))
+}
+
 /// Resolve the same unqualified table as PRAGMA table_info. The catalog and
 /// subsequent index_info reads must come from that database: different schemas
 /// can contain identically named indexes with different definitions.
@@ -4464,6 +4592,43 @@ pub(crate) fn sqlite_constraint_name(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_table_inventory_requires_consistent_catalog_kinds() {
+        let definitions = HashMap::from([
+            ("docs".to_owned(), true),
+            ("opaque".to_owned(), false),
+            ("docs_backup_data".to_owned(), false),
+        ]);
+        let row = |name: &str, kind: &str| {
+            sqlmodel_core::Row::new(
+                vec!["schema".into(), "name".into(), "type".into()],
+                vec!["main".into(), name.into(), kind.into()],
+            )
+        };
+        for incomplete in [
+            vec![],
+            vec![row("docs", "virtual")],
+            vec![
+                row("docs", "table"),
+                row("opaque", "shadow"),
+                row("docs_backup_data", "table"),
+            ],
+        ] {
+            assert!(sqlite_migration_table_kinds(definitions.clone(), &incomplete).is_err());
+        }
+        let (ordinary, modules) = sqlite_migration_table_kinds(
+            definitions,
+            &[
+                row("docs", "virtual"),
+                row("opaque", "shadow"),
+                row("docs_backup_data", "table"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ordinary, ["docs_backup_data"]);
+        assert_eq!(modules["opaque"], SqliteModuleTable::Shadow);
+    }
 
     #[test]
     fn explicit_namespace_identifiers_preserve_quoted_components() {

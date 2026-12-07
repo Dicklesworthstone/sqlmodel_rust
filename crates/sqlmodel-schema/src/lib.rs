@@ -32,7 +32,7 @@ pub use expected::{
 pub use introspect::{
     CheckConstraintInfo, ColumnInfo, DatabaseSchema, Dialect, ForeignKeyDeferrability,
     ForeignKeyInfo, IndexInfo, Introspector, MysqlColumnInfo, NativeIndexTerms, ParsedSqlType,
-    PostgresColumnInfo, PostgresGeneratedColumn, PostgresIdentityInfo, PostgresUniqueInfo,
+    PostgresColumnInfo, PostgresGeneratedColumn, PostgresIdentityInfo, PostgresUniqueInfo, SqliteModuleTable,
     TableInfo, UniqueConstraintInfo,
 };
 pub use migrate::{

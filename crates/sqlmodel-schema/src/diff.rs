@@ -1062,6 +1062,35 @@ impl SchemaDiffer {
         history_table: &str,
     ) -> SchemaDiff {
         let mut diff = SchemaDiff::new(self.destructive_policy);
+        if expected.dialect == Dialect::Sqlite
+            && !(current.sqlite_module_tables.is_empty()
+                && expected.sqlite_module_tables.is_empty())
+        {
+            let module_names: HashSet<_> = current
+                .sqlite_module_tables
+                .keys()
+                .chain(expected.sqlite_module_tables.keys())
+                .map(|name| name.to_ascii_lowercase())
+                .collect();
+            if let Some(name) = current
+                .tables
+                .iter()
+                .chain(&expected.tables)
+                .flat_map(|(key, table)| [key, &table.name])
+                .find(|name| module_names.contains(&name.to_ascii_lowercase()))
+            {
+                let index =
+                    diff.add_op(SchemaOperation::UnsupportedTableIdentity { name: name.clone() });
+                diff.warn(
+                    WarningSeverity::Warning,
+                    format!(
+                        "Ordinary table '{name}' conflicts with a SQLite virtual or shadow table"
+                    ),
+                    Some(index),
+                );
+                return diff;
+            }
+        }
         let native = if expected.dialect == Dialect::Sqlite {
             None
         } else {
