@@ -336,6 +336,27 @@ impl Scenario for Operations {
             &format!("{d}: bulk insert"),
         );
         assert_eq!(inserted, 100, "{d}: bulk insert affected rows");
+
+        if dialect == Dialect::Postgres {
+            // Value::Null carries no parameter OID. PostgreSQL must infer
+            // BIGINT from the destination's nullable team_id column.
+            let transfer = select!(Player)
+                .filter(Expr::col("id").eq(1_i64))
+                .project("id", Expr::col("id"))
+                .project("name", Expr::col("name"))
+                .project("score", Expr::col("score"))
+                .project("team_id", Expr::null())
+                .insert_into::<Player>(&["id", "name", "score", "team_id"])
+                .on_conflict_do_update(&["team_id"]);
+            let tx = expect_outcome(conn.begin(cx).await, "begin nullable integer import");
+            let rows = expect_outcome(
+                transfer.execute_returning_in_transaction(cx, &tx, dialect).await,
+                "infer nullable integer type during INSERT SELECT upsert",
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_by_name("team_id"), Some(&Value::Null));
+            expect_outcome(tx.rollback(cx).await, "roll back nullable integer import");
+        }
         assert_eq!(
             count(cx, conn, select!(Player), "count players").await,
             100,

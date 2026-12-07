@@ -227,13 +227,17 @@ impl<M: Model, Q: SetQuery<Output = Row>> InsertSelect<M, Q> {
         let mut destination = dialect.quote_table(M::TABLE_NAME);
         let select = if let Some(conflict) = &self.conflict {
             let clause = self.conflict_clause(dialect, conflict)?;
-            // SQLite can parse ON as a SELECT join constraint. An outer WHERE
-            // disambiguates it without rewriting the source's CTE, compound,
-            // ORDER BY, or LIMIT.
             // PostgreSQL reserves EXCLUDED for the incoming row. Alias the
             // destination so a physical table named "excluded" also works.
             destination.push_str(" AS insert_target");
-            format!("SELECT * FROM ({select}) AS insert_source WHERE 1 = 1{clause}")
+            if dialect == Dialect::Sqlite {
+                // Disambiguate UPSERT from a SELECT join constraint.
+                format!("SELECT * FROM ({select}) AS insert_source WHERE 1 = 1{clause}")
+            } else {
+                // An intervening subquery makes PostgreSQL resolve unknown
+                // NULLs to TEXT before the destination can supply their type.
+                format!("{select}{clause}")
+            }
         } else {
             select
         };
