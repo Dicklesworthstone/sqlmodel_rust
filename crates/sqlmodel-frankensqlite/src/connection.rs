@@ -500,7 +500,7 @@ impl FrankenConnection {
         enforce_profile_sql(self.profile, sql)?;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_access(owner)?;
-        let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
+        let sqlite_params = bind_params(sql, params)?;
 
         let franken_rows = if sqlite_params.is_empty() {
             inner.conn.query_sync(sql)
@@ -535,7 +535,7 @@ impl FrankenConnection {
     /// Execute while retaining the caller's connection lock so generated-key
     /// retrieval cannot observe another thread's statement.
     fn execute_locked(inner: &mut FrankenInner, sql: &str, params: &[Value]) -> Result<u64, Error> {
-        let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
+        let sqlite_params = bind_params(sql, params)?;
 
         let count = if sqlite_params.is_empty() {
             inner.conn.execute_sync(sql)
@@ -898,7 +898,7 @@ impl FrankenExclusiveTransaction<'_> {
         self.inner.ensure_active()?;
         enforce_transaction_sql(sql, false)?;
         enforce_profile_sql(self.profile, sql)?;
-        let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
+        let sqlite_params = bind_params(sql, params)?;
         let inner = &*self.inner;
         let rows = if sqlite_params.is_empty() {
             inner.conn.query_sync(sql)
@@ -914,7 +914,7 @@ impl FrankenExclusiveTransaction<'_> {
         self.inner.ensure_active()?;
         enforce_transaction_sql(sql, false)?;
         enforce_profile_sql(self.profile, sql)?;
-        let sqlite_params: Vec<SqliteValue> = params.iter().map(value_to_sqlite).collect();
+        let sqlite_params = bind_params(sql, params)?;
         let inner = &*self.inner;
         let count = if sqlite_params.is_empty() {
             inner.conn.execute_sync(sql)
@@ -1499,6 +1499,31 @@ fn convert_rows(
 #[cfg(test)]
 fn infer_column_names(sql: &str) -> Vec<String> {
     result_columns(sql, |_| Some(vec!["*".to_owned()]))
+}
+
+/// Check the same SQLite slots reported by prepare before the worker can run a
+/// statement. In particular an omitted filter must never become a SQL NULL.
+fn bind_params(sql: &str, params: &[Value]) -> Result<Vec<SqliteValue>, Error> {
+    if params.is_empty() && !sql.contains(['?', ':', '@', '$']) {
+        return Ok(Vec::new());
+    }
+    let expected = fsqlite_parser::bind_parameter_slots(sql).count;
+    if params.len() != expected {
+        return Err(Error::Query(QueryError {
+            kind: QueryErrorKind::Database,
+            sql: Some(sql.to_owned()),
+            sqlstate: None,
+            message: format!(
+                "expected {expected} SQLite parameter slots, got {}",
+                params.len()
+            ),
+            detail: None,
+            hint: None,
+            position: None,
+            source: None,
+        }));
+    }
+    Ok(params.iter().map(value_to_sqlite).collect())
 }
 
 /// Check if SQL is an INSERT statement (case-insensitive).
@@ -3377,6 +3402,48 @@ mod tests {
     }
 
     // ── last_insert_rowid tracking ───────────────────────────────────────
+
+    #[test]
+    fn bound_operations_reject_missing_and_surplus_slots_before_writing() {
+        let conn = FrankenConnection::open_memory().unwrap();
+        conn.execute_raw(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1), (2)",
+        )
+        .unwrap();
+        let delete = "DELETE FROM items WHERE :id IS NULL OR id = :id";
+        assert!(conn.execute_sync(delete, &[]).is_err());
+        assert!(
+            conn.query_sync(&format!("{delete} RETURNING id"), &[])
+                .is_err()
+        );
+        assert!(
+            conn.insert_sync("INSERT INTO items VALUES (3)", &[Value::Null])
+                .is_err()
+        );
+        assert!(conn.query_sync("SELECT ?3", &[Value::Null]).is_err());
+        conn.with_exclusive_transaction(|tx| {
+            assert!(tx.execute_sync(delete, &[]).is_err());
+            assert!(
+                tx.query_sync(&format!("{delete} RETURNING id"), &[])
+                    .is_err()
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            conn.query_sync("SELECT id FROM items", &[]).unwrap().len(),
+            2
+        );
+        assert_eq!(conn.execute_sync(delete, &[Value::Int(1)]).unwrap(), 1);
+        assert_eq!(conn.execute_sync(delete, &[Value::Null]).unwrap(), 1);
+        let rows = conn
+            .query_sync(
+                "SELECT ?3, ':ignored ?4' /* @ignored */",
+                &[Value::Null, Value::Null, Value::Int(17)],
+            )
+            .unwrap();
+        assert_eq!(rows[0].get(0), Some(&Value::BigInt(17)));
+    }
 
     #[test]
     fn last_insert_rowid_accessible() {
