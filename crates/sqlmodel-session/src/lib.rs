@@ -10566,6 +10566,17 @@ impl<C: Connection> Session<C> {
                     }
                     Outcome::Ok(None) => {
                         tracing::debug!("Object not found in database, treating as new");
+                        // A detached baseline describes the old database row. Reusing
+                        // it in add() would turn this confirmed INSERT into an UPDATE
+                        // or even a no-op. Honor the delete journal when this lookup
+                        // observes a removal inside the current transaction.
+                        if self
+                            .identity_map
+                            .get(&key)
+                            .is_some_and(|tracked| tracked.state == ObjectState::Detached)
+                        {
+                            self.forget_deleted_object(&key);
+                        }
                     }
                     Outcome::Err(e) => return Outcome::Err(e),
                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),

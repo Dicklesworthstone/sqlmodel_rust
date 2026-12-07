@@ -17,6 +17,53 @@ struct Measurement {
 }
 
 #[test]
+fn merge_reinserts_a_detached_row_after_a_confirmed_database_miss() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for (change_label, rollback) in [(false, false), (true, false), (true, true)] {
+            let connection = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE measurements (id INTEGER PRIMARY KEY, reading REAL, label TEXT, note TEXT)",
+                "INSERT INTO measurements VALUES (1, 2.5, 'initial', 'original')",
+            ] {
+                ok(connection.execute(&cx, sql, &[]).await);
+            }
+            let mut session = Session::new(connection);
+            let mut detached = ok(session.get::<Measurement>(&cx, 1_i64).await).unwrap();
+            session.expunge(&detached);
+            if rollback {
+                ok(session.begin(&cx).await);
+            }
+            ok(session
+                .connection()
+                .execute(&cx, "DELETE FROM measurements WHERE id = 1", &[])
+                .await);
+            if change_label {
+                detached.label = "replacement".into();
+            }
+            ok(session.merge(&cx, detached.clone(), true).await);
+            assert_eq!(session.pending_new_count(), 1);
+            assert_eq!(session.pending_dirty_count(), 0);
+            if rollback {
+                ok(session.flush(&cx).await);
+                ok(session.rollback(&cx).await);
+                let original = ok(session.get::<Measurement>(&cx, 1_i64).await).unwrap();
+                assert_eq!(original.label, "initial");
+                ok(session.merge(&cx, detached.clone(), true).await);
+                assert_eq!(session.pending_new_count(), 0);
+                assert_eq!(session.pending_dirty_count(), 1);
+            }
+            ok(session.commit(&cx).await);
+            let stored = ok(session.get::<Measurement>(&cx, 1_i64).await).unwrap();
+            assert_eq!(stored.label, detached.label);
+            assert_eq!(stored.reading, 2.5);
+            assert_eq!(stored.note, "original");
+        }
+    });
+}
+
+#[test]
 fn nonfinite_readings_preserve_sparse_updates_and_rollback() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();
