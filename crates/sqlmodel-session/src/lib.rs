@@ -3985,7 +3985,9 @@ impl<C: Connection> Session<C> {
         if rows.is_empty() {
             // A base-model update can change the discriminator of an existing
             // identity. Keep a queued edit until flush can report the conflict.
+            // SKIP LOCKED also returns an empty result for a surviving row.
             if !refresh
+                && !options.skip_locked
                 && !self.pending_dirty.contains(&key)
                 && self
                     .identity_map
@@ -14057,6 +14059,19 @@ mod tests {
                             "FOR UPDATE SKIP LOCKED"
                         }));
                     }
+
+                    let team = unwrap_outcome(session.get::<Team>(&cx, 1_i64).await).unwrap();
+                    session.expire_bulk_update_views(std::slice::from_ref(&team));
+                    let key = ObjectKey::from_model(&team);
+                    state.lock().unwrap().query_outcome = Some(Outcome::Ok(Vec::new()));
+                    let skipped = unwrap_outcome(
+                        session
+                            .get_with_options::<Team>(&cx, &pk, &lock.clone().skip_locked(true))
+                            .await,
+                    );
+                    assert!(skipped.is_none());
+                    assert!(session.identity_map[&key].shared_row_stale);
+                    assert!(!session.deleted_in_transaction.contains_key(&key));
 
                     state.lock().unwrap().stall_query = true;
                     {

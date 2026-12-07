@@ -4765,12 +4765,12 @@ fn postgres_session_locking_get_holds_row_until_rollback_or_commit() {
         );
         let observer = expect_outcome(SharedPgConnection::connect(&cx, cfg).await, "lock observer");
         let schema = sqlmodel_e2e::unique_table("session_row_lock");
-        let table = format!("{schema}.{}", OrderedRoot::TABLE_NAME);
+        let table = format!("{schema}.{}", Tag::TABLE_NAME);
         for sql in [
             format!("CREATE SCHEMA {schema}"),
             format!("SET search_path TO {schema}"),
-            format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY)"),
-            format!("INSERT INTO {table} VALUES (1)"),
+            format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, label TEXT NOT NULL)"),
+            format!("INSERT INTO {table} VALUES (1, 'initial')"),
         ] {
             expect_outcome(writer.execute(&cx, &sql, &[]).await, "seed lock witness");
         }
@@ -4781,7 +4781,7 @@ fn postgres_session_locking_get_holds_row_until_rollback_or_commit() {
         for commit in [false, true] {
             let locked = expect_outcome(
                 session
-                    .get_with_options::<OrderedRoot>(&cx, &[Value::BigInt(1)], &options)
+                    .get_with_options::<Tag>(&cx, &[Value::BigInt(1)], &options)
                     .await,
                 "get and lock row without explicit BEGIN",
             )
@@ -4805,6 +4805,36 @@ fn postgres_session_locking_get_holds_row_until_rollback_or_commit() {
                 1
             );
         }
+        // A bulk update expires compatible model views. A different transaction
+        // can lock that still-present row before the Session next checks it.
+        let mut tag = Tag::new(1, "updated");
+        expect_outcome(
+            session.bulk_update(&cx, std::slice::from_ref(&tag)).await,
+            "invalidate the tracked Tag",
+        );
+        expect_outcome(session.commit(&cx).await, "publish bulk change");
+        expect_outcome(observer.execute(&cx, "BEGIN", &[]).await, "start observer");
+        assert_eq!(
+            expect_outcome(observer.query(&cx, &probe, &[]).await, "lock as observer").len(),
+            1
+        );
+        let skip = options.skip_locked(true);
+        let result = expect_outcome(
+            session
+                .get_with_options::<Tag>(&cx, &[Value::BigInt(1)], &skip)
+                .await,
+            "skip the observer's locked row",
+        );
+        assert!(result.is_none());
+        assert!(session.contains(&tag));
+        expect_outcome(observer.rollback_transaction(&cx).await, "unlock Tag");
+        tag.label = "edited after skip".into();
+        session.mark_dirty(&tag);
+        assert_eq!(session.pending_dirty_count(), 1);
+        expect_outcome(session.commit(&cx).await, "commit the tracked edit");
+        let sql = format!("SELECT label FROM {table} WHERE id = 1");
+        let rows = expect_outcome(observer.query(&cx, &sql, &[]).await, "verify tracked edit");
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), tag.label);
         expect_outcome(
             observer
                 .execute(&cx, &format!("DROP SCHEMA {schema} CASCADE"), &[])
