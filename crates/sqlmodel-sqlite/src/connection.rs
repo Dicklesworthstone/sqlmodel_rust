@@ -441,6 +441,10 @@ fn statement_outcome<T>(cx: &Cx, run: impl FnOnce() -> Result<T, Error>) -> Outc
 /// drop. Other operations on this same connection fail before dispatch instead
 /// of silently joining the transaction. Use the transaction handle for its
 /// queries, or a separate connection for independent work.
+///
+/// Explicitly prepared statements retain a native SQLite VM. Use
+/// [`Connection::close_prepared`] for deterministic release. The next explicit
+/// preparation also reclaims VMs whose callers have dropped every handle.
 pub struct SqliteConnection {
     inner: Mutex<SqliteInner>,
     path: String,
@@ -725,6 +729,54 @@ impl SqliteConnection {
         }
 
         Ok(())
+    }
+
+    fn prepare_statement(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        owner: Option<&Arc<()>>,
+    ) -> Outcome<PreparedStatement, Error> {
+        statement_outcome(cx, || {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.ensure_access(owner)?;
+            // Reclaim handles abandoned without close_prepared on long-lived connections.
+            inner
+                .prepared
+                .retain(|_, (handle, _)| !handle.is_last_handle());
+            let vm = {
+                let _progress = StatementProgress::install(&inner, Some(cx))?;
+                NativeStatement(prepare_stmt(inner.db, sql)?)
+            };
+            // SAFETY: vm owns a successfully prepared statement.
+            let count = unsafe { ffi::sqlite3_bind_parameter_count(vm.0) } as usize;
+            let id = inner.next_statement_id;
+            inner.next_statement_id = id
+                .checked_add(1)
+                .ok_or_else(|| Error::Custom("SQLite prepared statement IDs exhausted".into()))?;
+            let handle =
+                PreparedStatement::with_columns(id, sql.to_owned(), count, statement_columns(vm.0));
+            inner.prepared.insert(id, (handle.clone(), vm));
+            Ok(handle)
+        })
+    }
+
+    fn close_statement(
+        &self,
+        cx: &Cx,
+        stmt: &PreparedStatement,
+        owner: Option<&Arc<()>>,
+    ) -> Outcome<(), Error> {
+        statement_outcome(cx, || {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.ensure_access(owner)?;
+            if cx.is_cancel_requested() {
+                return Err(Error::Cancelled);
+            }
+            inner.prepared_vm(stmt)?;
+            inner.prepared.remove(&stmt.id());
+            Ok(())
+        })
     }
 
     /// Get the last insert rowid.
@@ -1064,6 +1116,54 @@ impl<'conn> SqliteTransaction<'conn> {
         }
     }
 
+    /// Prepare a native statement on this transaction's connection. The handle
+    /// belongs to the connection and can also be used after finalization.
+    pub async fn prepare(&self, cx: &Cx, sql: &str) -> Outcome<PreparedStatement, Error> {
+        self.conn.prepare_statement(cx, sql, Some(&self.owner))
+    }
+
+    /// Query a statement prepared on this connection under the transaction's ownership.
+    pub async fn query_prepared(
+        &self,
+        cx: &Cx,
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> Outcome<Vec<Row>, Error> {
+        statement_outcome(cx, || {
+            self.conn.query_statement(
+                StatementSource::Prepared(stmt),
+                params,
+                Some(&self.owner),
+                Some(cx),
+            )
+        })
+    }
+
+    /// Execute prepared DML in the current transaction.
+    pub async fn execute_prepared(
+        &self,
+        cx: &Cx,
+        stmt: &PreparedStatement,
+        params: &[Value],
+    ) -> Outcome<u64, Error> {
+        statement_outcome(cx, || {
+            self.conn
+                .execute_statement(
+                    StatementSource::Prepared(stmt),
+                    params,
+                    Some(&self.owner),
+                    Some(cx),
+                )
+                .map(|(changes, _)| changes)
+        })
+    }
+
+    /// Release a connection-local VM while the transaction owns the connection.
+    /// All clones are invalidated, including if the transaction later rolls back.
+    pub async fn close_prepared(&self, cx: &Cx, stmt: &PreparedStatement) -> Outcome<(), Error> {
+        self.conn.close_statement(cx, stmt, Some(&self.owner))
+    }
+
     fn finish(&mut self, commit: bool) -> Result<(), Error> {
         let result = if let Some(foreign_keys) = self.schema_foreign_keys {
             self.conn
@@ -1221,28 +1321,7 @@ impl Connection for SqliteConnection {
     }
 
     async fn prepare(&self, cx: &Cx, sql: &str) -> Outcome<PreparedStatement, Error> {
-        statement_outcome(cx, || {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.ensure_access(None)?;
-            // Reclaim handles abandoned without close_prepared on long-lived connections.
-            inner
-                .prepared
-                .retain(|_, (handle, _)| !handle.is_last_handle());
-            let vm = {
-                let _progress = StatementProgress::install(&inner, Some(cx))?;
-                NativeStatement(prepare_stmt(inner.db, sql)?)
-            };
-            // SAFETY: vm owns a successfully prepared statement.
-            let count = unsafe { ffi::sqlite3_bind_parameter_count(vm.0) } as usize;
-            let id = inner.next_statement_id;
-            inner.next_statement_id = id
-                .checked_add(1)
-                .ok_or_else(|| Error::Custom("SQLite prepared statement IDs exhausted".into()))?;
-            let handle =
-                PreparedStatement::with_columns(id, sql.to_owned(), count, statement_columns(vm.0));
-            inner.prepared.insert(id, (handle.clone(), vm));
-            Ok(handle)
-        })
+        self.prepare_statement(cx, sql, None)
     }
 
     async fn query_prepared(
@@ -1269,16 +1348,7 @@ impl Connection for SqliteConnection {
     }
 
     async fn close_prepared(&self, cx: &Cx, stmt: &PreparedStatement) -> Outcome<(), Error> {
-        statement_outcome(cx, || {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.ensure_access(None)?;
-            if cx.is_cancel_requested() {
-                return Err(Error::Cancelled);
-            }
-            inner.prepared_vm(stmt)?;
-            inner.prepared.remove(&stmt.id());
-            Ok(())
-        })
+        self.close_statement(cx, stmt, None)
     }
 
     async fn ping(&self, cx: &Cx) -> Outcome<(), Error> {
@@ -2936,6 +3006,68 @@ mod tests {
             .query_sync(sparse, &[Value::Null, Value::Null, Value::Int(42)])
             .unwrap();
         assert_eq!(rows[0].get_named::<i32>("v").unwrap(), 42);
+    }
+
+    #[test]
+    fn prepared_writes_participate_in_the_owning_transaction() {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_sync("CREATE TABLE items(id INTEGER PRIMARY KEY)", &[])
+            .unwrap();
+        let cx = Cx::for_testing();
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let insert = conn
+                .prepare(&cx, "INSERT INTO items VALUES(?1)")
+                .await
+                .into_result()
+                .unwrap();
+            let tx = conn.begin(&cx).await.into_result().unwrap();
+            let select = tx
+                .prepare(&cx, "SELECT id FROM items")
+                .await
+                .into_result()
+                .unwrap();
+            assert_transaction_owned(conn.close_prepared(&cx, &select).await);
+            tx.execute_prepared(&cx, &insert, &[Value::Int(11)])
+                .await
+                .into_result()
+                .unwrap();
+            let rows = tx
+                .query_prepared(&cx, &select, &[])
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 11);
+            tx.rollback(&cx).await.into_result().unwrap();
+            assert!(
+                conn.query_prepared(&cx, &select, &[])
+                    .await
+                    .into_result()
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let tx = conn.begin(&cx).await.into_result().unwrap();
+            tx.execute_prepared(&cx, &insert, &[Value::Int(22)])
+                .await
+                .into_result()
+                .unwrap();
+            tx.close_prepared(&cx, &insert).await.into_result().unwrap();
+            tx.commit(&cx).await.into_result().unwrap();
+            let rows = conn
+                .query_prepared(&cx, &select, &[])
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 22);
+            assert!(matches!(
+                conn.execute_prepared(&cx, &insert, &[Value::Int(33)]).await,
+                Outcome::Err(_)
+            ));
+        });
     }
 
     #[test]
