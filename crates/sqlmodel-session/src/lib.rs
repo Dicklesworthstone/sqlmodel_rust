@@ -3639,6 +3639,39 @@ impl<C: Connection> Session<C> {
         self.delete_tracked(&ObjectKey::from_model(obj));
     }
 
+    /// Schedule deletion by complete primary key, including rows that have
+    /// never been loaded into this Session. Returns the number of distinct
+    /// identities newly scheduled or withdrawn. Missing and already-deleted
+    /// rows contribute zero. Several spellings of one stored key count once.
+    ///
+    /// All keys resolve through [`Self::get_many_by_pk`] before the first
+    /// deletion is scheduled. The next [`Self::flush`] executes normal tracked
+    /// deletes with relationship cascades and enabled model events, within the
+    /// Session transaction. [`Self::rollback`] can undo those database writes.
+    /// As with [`Self::delete`], selecting a still-pending insert withdraws it.
+    /// Autoflush, when enabled, can flush earlier work to resolve a cache miss.
+    pub async fn delete_by_pks<M>(
+        &mut self,
+        cx: &Cx,
+        keys: &[Vec<Value>],
+    ) -> Outcome<usize, Error>
+    where
+        M: Model + Clone + Send + Sync + 'static,
+    {
+        let targets = match self.get_many_by_pk::<M>(cx, keys).await {
+            Outcome::Ok(targets) => targets,
+            failure => return failure.map(|_| 0),
+        };
+        let mut seen = HashSet::new();
+        for target in targets.into_iter().flatten() {
+            let key = ObjectKey::from_model(&target);
+            if seen.insert(key) {
+                self.delete_tracked(&key);
+            }
+        }
+        Outcome::Ok(seen.len())
+    }
+
     /// Delete the exact tracked object identified by an insertion token.
     ///
     /// Before insertion this withdraws only that queued clone. After insertion

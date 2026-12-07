@@ -998,6 +998,74 @@ struct MovingItem {
 }
 
 #[test]
+fn delete_by_primary_keys_keeps_cascades_pending_until_flush_and_restores_rollback() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE parents (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE moving_owners (id INTEGER PRIMARY KEY, region_id INTEGER REFERENCES parents(id), tenant INTEGER, code TEXT, UNIQUE(tenant,code))",
+            "CREATE TABLE moving_items (id INTEGER PRIMARY KEY, owner_tenant INTEGER, owner_code TEXT, detail TEXT, FOREIGN KEY(owner_tenant,owner_code) REFERENCES moving_owners(tenant,code))",
+            "INSERT INTO parents VALUES (1)",
+            "INSERT INTO moving_owners VALUES (1,1,10,'A'),(2,1,10,'B'),(3,1,20,'A')",
+            "INSERT INTO moving_items VALUES (11,10,'A','delete'),(12,10,'B','delete'),(13,20,'A','keep')",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        ok(session.begin(&cx).await);
+        let mut surviving = ok(session.get::<MovingItem>(&cx, 13_i64).await).unwrap();
+        surviving.detail = "unrelated edit".into();
+        session.mark_dirty(&surviving);
+        let keys = vec![vec![Value::from("01")], vec![2_i64.into()], vec![1_i64.into()], vec![99_i64.into()]];
+        assert_eq!(ok(session.delete_by_pks::<MovingOwner>(&cx, &keys).await), 2);
+        assert_eq!(ok(session.delete_by_pks::<MovingOwner>(&cx, &keys).await), 0);
+        assert_eq!(session.pending_delete_count(), 2);
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(ok(session.connection().query(&cx, "SELECT id FROM moving_owners", &[]).await).len(), 3);
+        ok(session.flush(&cx).await);
+        let items = ok(session.connection().query(&cx, "SELECT id,detail FROM moving_items", &[]).await);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].get_named::<i64>("id").unwrap(), 13);
+        assert_eq!(items[0].get_named::<String>("detail").unwrap(), "unrelated edit");
+        ok(session.rollback(&cx).await);
+        assert_eq!(ok(session.connection().query(&cx, "SELECT id FROM moving_items", &[]).await).len(), 3);
+        assert!(ok(session.get::<MovingOwner>(&cx, 1_i64).await).is_some());
+        assert_eq!(ok(session.get::<MovingItem>(&cx, 13_i64).await).unwrap().detail, "keep");
+        assert_eq!(ok(session.delete_by_pks::<MovingOwner>(&cx, &keys).await), 2);
+        ok(session.commit(&cx).await);
+        assert_eq!(ok(session.connection().query(&cx, "SELECT id FROM moving_owners", &[]).await).len(), 1);
+    });
+}
+
+#[test]
+fn batch_delete_rejects_invalid_suffix_and_withdraws_only_selected_new_rows() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        ok(conn.execute(&cx, "CREATE TABLE managed_records (id TEXT PRIMARY KEY, name TEXT)", &[]).await);
+        let mut session = Session::new(conn);
+        for id in ["keep", "withdraw"] {
+            session.add(&ManagedRecord { id: id.into(), name: id.into() });
+        }
+        let target = vec![Value::from("withdraw")];
+        assert!(matches!(session.delete_by_pks::<ManagedRecord>(&cx, &[target.clone(), vec![]]).await, Outcome::Err(_)));
+        assert_eq!(session.pending_new_count(), 2);
+        assert_eq!(session.pending_delete_count(), 0);
+        assert_eq!(ok(session.delete_by_pks::<ManagedRecord>(&cx, &[target.clone(), target]).await), 1);
+        assert_eq!(session.pending_new_count(), 1);
+        assert_eq!(session.pending_delete_count(), 0);
+        ok(session.commit(&cx).await);
+        let rows = ok(session.connection().query(&cx, "SELECT id FROM managed_records", &[]).await);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<String>("id").unwrap(), "keep");
+    });
+}
+
+#[test]
 fn composite_cascade_moves_insert_prerequisites_and_recover_after_a_later_write_fails() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();
