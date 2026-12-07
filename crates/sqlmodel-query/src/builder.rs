@@ -2188,6 +2188,11 @@ fn joined_mutation_filter<M: Model>(
     ))
 }
 
+struct JoinedInsertIdentity {
+    parent: Vec<Value>,
+    child: Vec<Value>,
+}
+
 async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     tx: &Tx,
     cx: &Cx,
@@ -2196,7 +2201,7 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     parent_table: &'static str,
     parent_fields: &'static [FieldInfo],
     conflict: &OnConflict,
-) -> Outcome<(u64, Option<Vec<Value>>), sqlmodel_core::Error> {
+) -> Outcome<(u64, Option<JoinedInsertIdentity>), sqlmodel_core::Error> {
     let keys = M::PRIMARY_KEY;
     let (parent, _) = match joined_write_input(model, true) {
         Ok(input) => input,
@@ -2361,8 +2366,30 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
         }
     };
 
+    // Parent equality identifies the relationship. The child can have a
+    // different stored key under its own collation or affinity.
+    let existing_child = if matches!(conflict, OnConflict::DoUpdate { .. }) {
+        let filter = Where::new(model_key_predicate(
+            keys,
+            parent_key.clone(),
+            Some((parent_table, dialect)),
+        ));
+        match select_joined_pk_values_in_tx::<_, M>(tx, cx, dialect, Some(&filter)).await {
+            Outcome::Ok(mut matched) => matched.child.pop(),
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
+    } else {
+        None
+    };
+    let insert_only = existing_child.is_none();
+    let identity = JoinedInsertIdentity {
+        child: existing_child.unwrap_or_else(|| parent_key.clone()),
+        parent: parent_key,
+    };
     let mut child = model.to_row();
-    for (&key, stored) in keys.iter().zip(&parent_key) {
+    for (&key, stored) in keys.iter().zip(&identity.child) {
         if let Some((_, value)) = child.iter_mut().find(|(name, _)| *name == key) {
             *value = stored.clone();
         } else {
@@ -2381,28 +2408,32 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
                 M::TABLE_NAME,
                 M::fields(),
                 keys,
-                &parent_key,
+                &identity.child,
                 &child,
                 &selected,
-                false,
+                insert_only,
                 None,
             )
             .await
-            .map(|_| (1, Some(parent_key)));
+            .map(|_| (1, Some(identity)));
         }
-        preserve_existing_child = selected.is_empty();
-        append_joined_update(&mut child_sql, dialect, keys, &[], &selected, None);
+        // An unrelated parent's child can have a conflicting child-table PK.
+        // Only update the child that the FK join identified.
+        if !insert_only {
+            preserve_existing_child = selected.is_empty();
+            append_joined_update(&mut child_sql, dialect, keys, &[], &selected, None);
+        }
     }
     // A conflict on an unrelated child UNIQUE constraint must fail the
     // transaction rather than leave a newly inserted parent without its child.
     match tx.execute_dml(cx, &child_sql, &child_params).await {
-        Outcome::Ok(1) => Outcome::Ok((1, Some(parent_key))),
+        Outcome::Ok(1) => Outcome::Ok((1, Some(identity))),
         Outcome::Ok(0) if preserve_existing_child => {
             // A parent-only update emits DO NOTHING on the child's key.
             // Distinguish that legitimate no-op from a trigger suppressing
             // the insertion of a child that does not yet exist.
             let (predicate, params) =
-                Where::new(model_key_predicate(keys, parent_key.clone(), None))
+                Where::new(model_key_predicate(keys, identity.child.clone(), None))
                     .build_with_dialect(dialect, 0);
             let table = dialect.quote_table(M::TABLE_NAME);
             let lock = if dialect == Dialect::Postgres {
@@ -2412,7 +2443,7 @@ async fn upsert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
             };
             let sql = format!("SELECT 1 FROM {table} WHERE {predicate}{lock}");
             match tx.query_one_dml(cx, &sql, &params).await {
-                Outcome::Ok(Some(_)) => Outcome::Ok((1, Some(parent_key))),
+                Outcome::Ok(Some(_)) => Outcome::Ok((1, Some(identity))),
                 Outcome::Ok(None) => Outcome::Err(sqlmodel_core::Error::Custom(
                     "joined upsert did not write the expected child".into(),
                 )),
@@ -2438,7 +2469,7 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     parent_table: &'static str,
     parent_fields: &'static [FieldInfo],
     conflict: Option<&OnConflict>,
-) -> Outcome<(u64, Option<Vec<Value>>), sqlmodel_core::Error> {
+) -> Outcome<(u64, Option<JoinedInsertIdentity>), sqlmodel_core::Error> {
     let (count, key) = match write_joined_model_in_tx(
         tx,
         cx,
@@ -2453,9 +2484,9 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
         Outcome::Ok(result) => result,
         failure => return failure,
     };
-    let Some(identity) = key.as_ref() else {
+    let Some(identity) = key else {
         // DO NOTHING can skip the parent before attempting any child write.
-        return Outcome::Ok((count, key));
+        return Outcome::Ok((count, None));
     };
 
     // Affected-row counts and INSERT RETURNING can precede AFTER triggers.
@@ -2465,16 +2496,23 @@ async fn insert_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     // upsert's alternate conflict target may select a different input ID.
     let filter = joined_identity_filter::<M>(
         dialect,
-        identity.clone(),
+        identity.child,
         crate::select::sti_discriminator_filter::<M>().map(Where::new),
-    );
-    let (sql, params) = match build_joined_pk_select_sql::<M>(dialect, Some(&filter), 0) {
-        Ok(statement) => statement,
-        Err(error) => return Outcome::Err(error),
-    };
-    match tx.query_one_dml(cx, &sql, &params).await {
-        Outcome::Ok(Some(_)) => Outcome::Ok((count, key)),
-        Outcome::Ok(None) => Outcome::Err(sqlmodel_core::Error::Custom(
+    )
+    .and_guard(model_key_predicate(
+        M::PRIMARY_KEY,
+        identity.parent,
+        Some((parent_table, dialect)),
+    ));
+    match select_joined_pk_values_in_tx::<_, M>(tx, cx, dialect, Some(&filter)).await {
+        Outcome::Ok(mut found) if found.child.len() == 1 => Outcome::Ok((
+            count,
+            Some(JoinedInsertIdentity {
+                parent: found.parent.swap_remove(0),
+                child: found.child.swap_remove(0),
+            }),
+        )),
+        Outcome::Ok(_) => Outcome::Err(sqlmodel_core::Error::Custom(
             "joined insert or upsert did not preserve the complete parent and child identity; a trigger may have changed or removed a row".into(),
         )),
         Outcome::Err(error) => Outcome::Err(error),
@@ -2491,7 +2529,7 @@ async fn write_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
     parent_table: &'static str,
     parent_fields: &'static [FieldInfo],
     conflict: Option<&OnConflict>,
-) -> Outcome<(u64, Option<Vec<Value>>), sqlmodel_core::Error> {
+) -> Outcome<(u64, Option<JoinedInsertIdentity>), sqlmodel_core::Error> {
     if let Some(conflict) = conflict {
         return upsert_joined_model_in_tx(
             tx,
@@ -2624,7 +2662,7 @@ async fn write_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
             None,
         )
         .await
-        .map(|_| (1, Some(identity)));
+        .map(|_| (1, Some(JoinedInsertIdentity { parent: identity.clone(), child: identity })));
     }
 
     let (child_sql, child_params, _cols) = build_insert_sql_for_table_with_columns(
@@ -2642,7 +2680,7 @@ async fn write_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
         "joined DML statement"
     );
     match tx.execute_dml(cx, &child_sql, &child_params).await {
-        Outcome::Ok(1) => Outcome::Ok((1, Some(identity))),
+        Outcome::Ok(1) => Outcome::Ok((1, Some(JoinedInsertIdentity { parent: identity.clone(), child: identity }))),
         Outcome::Ok(_) => Outcome::Err(sqlmodel_core::Error::Custom(
             "joined insert did not write one child".into(),
         )),
@@ -2884,7 +2922,8 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
             )
             .await
             .map(|(_, key)| {
-                extract_single_pk_i64(&key.unwrap_or_else(|| self.model.primary_key_value()))
+                let key = key.map_or_else(|| self.model.primary_key_value(), |identity| identity.parent);
+                extract_single_pk_i64(&key)
                     .unwrap_or(0)
             });
             return finish_dml_transaction(tx, cx, result).await;
@@ -3518,7 +3557,8 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 .await
                 {
                     Outcome::Ok((_, None)) => continue,
-                    Outcome::Ok((_, Some(pk_vals))) => {
+                    Outcome::Ok((_, Some(identity))) => {
+                        let pk_vals = identity.child;
                         if pk_vals.len() != pk_cols.len() || pk_vals.iter().any(Value::is_null) {
                             tx_rollback_best_effort(tx, cx).await;
                             return Outcome::Err(sqlmodel_core::Error::Custom(

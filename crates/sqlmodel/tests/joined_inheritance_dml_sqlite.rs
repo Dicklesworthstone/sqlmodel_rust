@@ -1664,6 +1664,98 @@ fn joined_mutation_filters_do_not_attach_numeric_children_to_distinct_text_paren
 }
 
 #[test]
+fn joined_upserts_resolve_the_existing_physical_child_before_writing() {
+    #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+    #[sqlmodel(table = "claim_parents", inheritance = "joined")]
+    struct ClaimParent {
+        #[sqlmodel(primary_key)]
+        id: String,
+        #[sqlmodel(unique)]
+        code: String,
+        label: String,
+    }
+
+    #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+    #[sqlmodel(table = "claim_children", inherits = "ClaimParent")]
+    struct ClaimChild {
+        #[sqlmodel(parent)]
+        parent: ClaimParent,
+        #[sqlmodel(primary_key)]
+        id: String,
+        score: i64,
+    }
+
+    let claim = |id: &str, code: &str| ClaimChild {
+        parent: ClaimParent {
+            id: id.into(),
+            code: code.into(),
+            label: "changed".into(),
+        },
+        id: id.into(),
+        score: 99,
+    };
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for (parent_collation, child_collation) in [("NOCASE", "BINARY"), ("BINARY", "NOCASE")] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "PRAGMA foreign_keys=ON".to_owned(),
+                format!("CREATE TABLE claim_parents(id TEXT COLLATE {parent_collation} PRIMARY KEY, code TEXT UNIQUE, label TEXT)"),
+                format!("CREATE TABLE claim_children(id TEXT COLLATE {child_collation} PRIMARY KEY REFERENCES claim_parents(id), score INTEGER)"),
+                "INSERT INTO claim_parents VALUES('alpha','first','original')".into(),
+                "INSERT INTO claim_children VALUES('alpha',10)".into(),
+            ] {
+                unwrap_outcome(conn.execute(&cx, &sql, &[]).await);
+            }
+            if parent_collation == "NOCASE" {
+                unwrap_outcome(conn.execute(&cx, "UPDATE claim_parents SET id='Alpha'", &[]).await);
+                let input = claim("unused", "first");
+                let row = unwrap_outcome(
+                    insert!(&input)
+                        .on_conflict_target_do_update(&["code"], &["label", "score"])
+                        .execute_returning(&cx, &conn)
+                        .await,
+                ).unwrap();
+                let updated = ClaimChild::from_row(&row).unwrap();
+                assert_eq!(updated.id, "alpha");
+                assert_eq!(updated.parent.id, "Alpha");
+                assert_eq!(updated.score, 99);
+                assert_eq!(updated.parent.label, "changed");
+                assert_eq!(unwrap_outcome(select!(ClaimChild).all(&cx, &conn).await).len(), 1);
+
+                unwrap_outcome(conn.execute(&cx, "INSERT INTO claim_children VALUES('ALPHA',20)", &[]).await);
+                let mut ambiguous = input;
+                ambiguous.parent.label = "must roll back".into();
+                let result = insert!(&ambiguous)
+                    .on_conflict_target_do_update(&["code"], &["label", "score"])
+                    .execute_returning(&cx, &conn).await;
+                assert!(matches!(result, Outcome::Err(_)), "{result:?}");
+                let rows = unwrap_outcome(select!(ClaimChild).all(&cx, &conn).await);
+                assert_eq!(rows.len(), 2);
+                assert!(rows.iter().all(|model| model.parent.label == "changed"));
+            } else {
+                unwrap_outcome(conn.execute(&cx, "INSERT INTO claim_parents VALUES('Alpha','second','separate')", &[]).await);
+                let batch = [claim("prefix", "prefix"), claim("Alpha", "second")];
+                let tx = unwrap_outcome(conn.begin(&cx).await);
+                let result = insert_many!(&batch)
+                    .on_conflict_target_do_update(&["code"], &["label", "score"])
+                    .execute_in_transaction(&cx, &tx, conn.dialect()).await;
+                assert!(matches!(result, Outcome::Err(_)), "{result:?}");
+                let rows = unwrap_outcome(tx.query(&cx, "SELECT score FROM claim_children WHERE id='alpha'", &[]).await);
+                assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 10);
+                unwrap_outcome(tx.rollback(&cx).await);
+                assert_eq!(unwrap_outcome(select!(ClaimChild).all(&cx, &conn).await).len(), 1);
+                let labels = unwrap_outcome(conn.query(&cx, "SELECT label FROM claim_parents ORDER BY code", &[]).await);
+                assert_eq!(labels.len(), 2);
+                assert_eq!(labels[0].get_as::<String>(0).unwrap(), "original");
+                assert_eq!(labels[1].get_as::<String>(0).unwrap(), "separate");
+            }
+        }
+    });
+}
+
+#[test]
 fn joined_filtered_mutations_reject_parents_shared_with_unselected_native_aliases() {
     #[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
     #[sqlmodel(table = "scope_parents", inheritance = "joined")]
