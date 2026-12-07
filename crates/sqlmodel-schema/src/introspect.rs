@@ -348,8 +348,10 @@ pub struct ColumnInfo {
     /// Native MySQL/MariaDB attributes that must survive a full-column MODIFY.
     /// Model-derived snapshots leave this unset, preserving the live column's
     /// attributes when changing its type, nullability, or default.
-    /// An explicitly different policy (including `Some(Default::default())`
-    /// to clear one) requires an explicit migration and is never ignored.
+    /// Explicit ordinary-column policies are applied as one complete MODIFY.
+    /// `Some(Default::default())` clears automatic updates/visibility; character
+    /// columns must retain an explicit charset/collation pair. Generation and
+    /// allocator transitions require a hand-written migration.
     pub mysql: Option<MysqlColumnInfo>,
     /// Native PostgreSQL generation, identity and collation attributes.
     /// Model-derived snapshots leave this unset to preserve the live definition.

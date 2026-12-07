@@ -90,7 +90,8 @@ impl DdlGenerator for SqliteDdlGenerator {
             SchemaOperation::UnsupportedPostgresColumn { .. } => {
                 vec![super::UNSUPPORTED_POSTGRES_COLUMN.to_owned()]
             }
-            SchemaOperation::UnsupportedMysqlColumn { .. } => {
+            SchemaOperation::UnsupportedMysqlColumn { .. }
+            | SchemaOperation::AlterMysqlColumn { .. } => {
                 vec![super::UNSUPPORTED_MYSQL_COLUMN.to_owned()]
             }
             SchemaOperation::UnsupportedTableIdentity { .. } => {
@@ -209,7 +210,9 @@ impl DdlGenerator for SqliteDdlGenerator {
             // Columns
             SchemaOperation::AddSqliteColumns { table_info, .. }
             | SchemaOperation::DropSqliteColumns { table_info, .. } => {
-                let updated = op.table_info_after().expect("SQLite column set carries a snapshot");
+                let updated = op
+                    .table_info_after()
+                    .expect("SQLite column set carries a snapshot");
                 let replacement = format!(
                     "__sqlmodel_new_{}_columns",
                     sanitize_temp_ident(&table_info.name)

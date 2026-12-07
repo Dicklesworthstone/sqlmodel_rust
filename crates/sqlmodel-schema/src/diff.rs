@@ -29,7 +29,8 @@ fn unique_effective_name(table: &str, constraint: &UniqueConstraintInfo) -> Stri
 
 /// A single schema modification operation.
 #[derive(Debug, Clone)]
-pub enum SchemaOperation {    // Tables
+pub enum SchemaOperation {
+    // Tables
     /// Namespace metadata is missing, duplicated or malformed; automatic
     /// migration must stop before exposing potentially destructive SQL.
     UnsupportedTableIdentity { name: String },
@@ -41,8 +42,8 @@ pub enum SchemaOperation {    // Tables
     /// An explicit native PostgreSQL column-policy change needs a hand-written
     /// migration; silently ignoring it would falsely report schema convergence.
     UnsupportedPostgresColumn { table: String, column: String },
-    /// An explicit native MySQL column-policy change needs a hand-written
-    /// migration; portable snapshots omit the policy to preserve it instead.
+    /// A MySQL column definition cannot be changed without losing native
+    /// semantics; portable snapshots omit the policy to preserve it instead.
     UnsupportedMysqlColumn { table: String, column: String },
     /// Create a new table.
     CreateTable(TableInfo),
@@ -104,6 +105,15 @@ pub enum SchemaOperation {    // Tables
         from_default: Option<String>,
         to_default: Option<String>,
         table_info: Option<TableInfo>,
+    },
+    /// Replace an ordinary MySQL/MariaDB column's complete definition. Native
+    /// character, automatic-update, visibility and comment changes are folded
+    /// together with type, nullability and default edits in one MODIFY COLUMN.
+    /// Generation and allocator transitions require an explicit migration.
+    AlterMysqlColumn {
+        from: Box<ColumnInfo>,
+        to: Box<ColumnInfo>,
+        table_info: TableInfo,
     },
     /// Change whether or how SQLite generates a column. An ordinary source
     /// holds independently writable values that cannot be recovered on rollback.
@@ -196,9 +206,47 @@ pub enum SchemaOperation {    // Tables
     },
 }
 
+fn mysql_identifier_matches(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn mysql_policy_matches(left: &crate::MysqlColumnInfo, right: &crate::MysqlColumnInfo) -> bool {
+    let update = |value: Option<&str>| {
+        value.map(|value| {
+            crate::introspect::mysql_current_timestamp(value).unwrap_or_else(|| value.to_owned())
+        })
+    };
+    mysql_identifier_matches(
+        left.character_set.as_deref(),
+        right.character_set.as_deref(),
+    ) && mysql_identifier_matches(left.collation.as_deref(), right.collation.as_deref())
+        && update(left.on_update.as_deref()) == update(right.on_update.as_deref())
+        && left.generated == right.generated
+        && left.invisible == right.invisible
+}
+
+fn mysql_column_conversion(from: &ColumnInfo, to: &ColumnInfo) -> bool {
+    let empty = crate::MysqlColumnInfo::default();
+    let before = from.mysql.as_ref().unwrap_or(&empty);
+    let after = to.mysql.as_ref().unwrap_or(&empty);
+    normalize_type(&from.sql_type, Dialect::Mysql) != normalize_type(&to.sql_type, Dialect::Mysql)
+        || !mysql_identifier_matches(
+            before.character_set.as_deref(),
+            after.character_set.as_deref(),
+        )
+        || !mysql_identifier_matches(before.collation.as_deref(), after.collation.as_deref())
+}
+
 impl SchemaOperation {
     /// Check if this operation potentially loses data.
     pub fn is_destructive(&self) -> bool {
+        if let Self::AlterMysqlColumn { from, to, .. } = self {
+            return mysql_column_conversion(from, to);
+        }
         matches!(
             self,
             SchemaOperation::DropTable(_)
@@ -216,6 +264,7 @@ impl SchemaOperation {
             SchemaOperation::AddSqliteDefaultColumn { table_info, .. }
             | SchemaOperation::AddSqliteColumns { table_info, .. }
             | SchemaOperation::DropSqliteColumns { table_info, .. }
+            | SchemaOperation::AlterMysqlColumn { table_info, .. }
             | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
             | SchemaOperation::ReorderPrimaryKey { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. }
@@ -284,11 +333,13 @@ impl SchemaOperation {
                 column: column.name.clone(),
                 table_info: None,
             }),
-            SchemaOperation::AddSqliteDefaultColumn { table_info, column } => Some(SchemaOperation::DropColumn {
-                table: table_info.name.clone(),
-                column: column.name.clone(),
-                table_info: self.table_info_after(),
-            }),
+            SchemaOperation::AddSqliteDefaultColumn { table_info, column } => {
+                Some(SchemaOperation::DropColumn {
+                    table: table_info.name.clone(),
+                    column: column.name.clone(),
+                    table_info: self.table_info_after(),
+                })
+            }
             SchemaOperation::AddSqliteColumns { columns, .. } => Some(Self::DropSqliteColumns {
                 table_info: self.table_info_after()?,
                 columns: columns.iter().map(|col| col.name.clone()).collect(),
@@ -337,6 +388,13 @@ impl SchemaOperation {
                 to_default: from_default.clone(),
                 table_info: self.table_info_after(),
             }),
+            SchemaOperation::AlterMysqlColumn { from, to, .. } => {
+                Some(SchemaOperation::AlterMysqlColumn {
+                    from: to.clone(),
+                    to: from.clone(),
+                    table_info: self.table_info_after()?,
+                })
+            }
             SchemaOperation::AlterSqliteGeneratedColumn { from, to, .. } => {
                 // Recomputing an ordinary column overwrites its original values.
                 from.sqlite_generated.as_ref()?;
@@ -519,6 +577,7 @@ impl SchemaOperation {
             SchemaOperation::AddSqliteDefaultColumn { table_info, .. }
             | SchemaOperation::AddSqliteColumns { table_info, .. }
             | SchemaOperation::DropSqliteColumns { table_info, .. }
+            | SchemaOperation::AlterMysqlColumn { table_info, .. }
             | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
             | SchemaOperation::ReorderPrimaryKey { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. }
@@ -579,7 +638,7 @@ impl SchemaOperation {
             SchemaOperation::DropUnique { .. } => 3,
             SchemaOperation::DropPrimaryKey { .. } => 4,
             SchemaOperation::DropColumn { .. } | SchemaOperation::DropSqliteColumns { .. } => 5,
-            SchemaOperation::AlterColumnType { .. } => 6,
+            SchemaOperation::AlterColumnType { .. } | SchemaOperation::AlterMysqlColumn { .. } => 6,
             SchemaOperation::AlterColumnNullable { .. } => 7,
             SchemaOperation::AlterColumnDefault { .. } => 8,
             SchemaOperation::AddColumn { column, .. } if column.sqlite_generated.is_some() => 13,
@@ -739,6 +798,7 @@ impl SchemaDiff {
                 SchemaOperation::AddSqliteDefaultColumn { table_info, .. }
                 | SchemaOperation::AddSqliteColumns { table_info, .. }
                 | SchemaOperation::DropSqliteColumns { table_info, .. }
+                | SchemaOperation::AlterMysqlColumn { table_info, .. }
                 | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
                 | SchemaOperation::ReorderPrimaryKey { table_info, .. }
                 | SchemaOperation::SetCompositeForeignKey { table_info, .. }
@@ -1055,10 +1115,34 @@ impl SchemaDiffer {
             // needs validation even when the table itself was renamed.
             let mut renamed = before.clone();
             renamed.name.clone_from(to);
+            let first = diff.operations.len();
             for column in &renamed.columns {
                 if let Some(target) = expected.tables[to].column(&column.name) {
-                    diff_column_details(&renamed, column, target, expected.dialect, &mut diff);
+                    // Native MODIFY runs before RENAME TABLE. Its source and
+                    // FK dependencies must therefore use the current identity.
+                    let source = if expected.dialect == Dialect::Mysql {
+                        before
+                    } else {
+                        &renamed
+                    };
+                    diff_column_details(source, column, target, expected.dialect, &mut diff);
                 }
+            }
+            if expected.dialect == Dialect::Mysql {
+                let changed = diff.operations[first..]
+                    .iter()
+                    .filter_map(|op| match op {
+                        SchemaOperation::AlterMysqlColumn { from, .. } => Some(from.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                diff_check_constraints(
+                    before,
+                    &expected.tables[to],
+                    expected.dialect,
+                    &changed,
+                    &mut diff,
+                );
             }
             if expected.dialect == Dialect::Sqlite {
                 // A native UNIQUE policy is not part of the portable rename
@@ -1196,7 +1280,7 @@ impl SchemaDiffer {
     }
 }
 
-/// A native column type change can be blocked by a foreign key on either
+/// A native column type or character-policy change can be blocked by a foreign key on either
 /// side of the relationship. Remove each affected complete constraint before
 /// altering any columns, then restore it after every target type is installed.
 /// Existing constraint removals/replacements remain authoritative, so a rule
@@ -1208,7 +1292,16 @@ fn prepare_native_foreign_key_type_changes(current: &DatabaseSchema, diff: &mut 
     }
     let mut changed = HashMap::<String, HashSet<String>>::new();
     for op in &diff.operations {
-        if let SchemaOperation::AlterColumnType { table, column, .. } = op {
+        let affected = match op {
+            SchemaOperation::AlterColumnType { table, column, .. } => Some((table, column)),
+            SchemaOperation::AlterMysqlColumn {
+                from,
+                to,
+                table_info,
+            } if mysql_column_conversion(from, to) => Some((&table_info.name, &from.name)),
+            _ => None,
+        };
+        if let Some((table, column)) = affected {
             changed
                 .entry(crate::introspect::quote_table_reference(table, dialect))
                 .or_default()
@@ -1401,6 +1494,18 @@ fn ambiguous_native_identity(
 
 fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
     match op {
+        SchemaOperation::AlterMysqlColumn { from, to, .. } => {
+            if let Some(column) = table
+                .columns
+                .iter_mut()
+                .find(|column| column.name == from.name)
+            {
+                // Key membership is owned by separate constraint operations.
+                let primary_key = column.primary_key;
+                *column = to.as_ref().clone();
+                column.primary_key = primary_key;
+            }
+        }
         SchemaOperation::AlterCheckConstraints { remove, add, .. } => {
             if let Some(checks) = check_constraints_after(table, remove, add) {
                 table.check_constraints = checks;
@@ -1425,14 +1530,17 @@ fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
                 col.nullable = to.nullable;
             }
         }
-        SchemaOperation::AddColumn { column, .. } | SchemaOperation::AddSqliteDefaultColumn { column, .. } => {
+        SchemaOperation::AddColumn { column, .. }
+        | SchemaOperation::AddSqliteDefaultColumn { column, .. } => {
             table.columns.push(column.clone());
         }
         SchemaOperation::AddSqliteColumns { columns, .. } => {
             table.columns.extend_from_slice(columns);
         }
         SchemaOperation::DropSqliteColumns { columns, .. } => {
-            table.columns.retain(|column| !columns.contains(&column.name));
+            table
+                .columns
+                .retain(|column| !columns.contains(&column.name));
         }
         SchemaOperation::DropColumn { column, .. } => {
             table.columns.retain(|c| c.name != *column);
@@ -1604,7 +1712,8 @@ fn diff_table(current: &TableInfo, expected: &TableInfo, dialect: Dialect, diff:
             | SchemaOperation::AlterColumnDefault { column, .. } => Some(column.clone()),
             SchemaOperation::AlterColumnNullable { column, .. } => Some(column.name.clone()),
             SchemaOperation::RenameColumn { from, .. } => Some(from.clone()),
-            SchemaOperation::AlterSqliteGeneratedColumn { from, .. } => Some(from.name.clone()),
+            SchemaOperation::AlterSqliteGeneratedColumn { from, .. }
+            | SchemaOperation::AlterMysqlColumn { from, .. } => Some(from.name.clone()),
             _ => None,
         })
         .collect();
@@ -2340,10 +2449,16 @@ fn sqlite_additions_need_rebuild(added: &[&ColumnInfo]) -> bool {
             return false;
         }
         let mut expression: Vec<_> = tokens.collect();
-        if expression.last().is_some_and(|token| token.eq_ignore_ascii_case("STORED")) {
+        if expression
+            .last()
+            .is_some_and(|token| token.eq_ignore_ascii_case("STORED"))
+        {
             return true;
         }
-        if expression.last().is_some_and(|token| token.eq_ignore_ascii_case("VIRTUAL")) {
+        if expression
+            .last()
+            .is_some_and(|token| token.eq_ignore_ascii_case("VIRTUAL"))
+        {
             expression.pop();
         }
         expression.iter().any(|token| {
@@ -2396,7 +2511,7 @@ fn diff_columns(
         });
         // Portable models omit native catalog attributes. A rename keeps
         // those attributes; an explicit policy change must still reach
-        // the refusal path instead of disappearing in rename detection.
+        // the native-policy path instead of disappearing in rename detection.
         diff_column_details(
             current_table,
             current_map[from.as_str()],
@@ -2418,7 +2533,10 @@ fn diff_columns(
     } else {
         for col in added {
             if dialect == Dialect::Sqlite
-                && col.default.as_deref().is_some_and(crate::ddl::sqlite_default_needs_rebuild)
+                && col
+                    .default
+                    .as_deref()
+                    .is_some_and(crate::ddl::sqlite_default_needs_rebuild)
             {
                 diff.add_op(SchemaOperation::AddSqliteDefaultColumn {
                     table_info: current_table.clone(),
@@ -2502,20 +2620,56 @@ fn diff_column_details(
         && ((expected.auto_increment && !current.auto_increment)
             || (expected.comment.is_some() && comments_differ)
             || expected.mysql.as_ref().is_some_and(|native| {
-                current.mysql.as_ref().unwrap_or(&Default::default()) != native
-                    || current.auto_increment != expected.auto_increment
+                !mysql_policy_matches(
+                    current.mysql.as_ref().unwrap_or(&Default::default()),
+                    native,
+                ) || current.auto_increment != expected.auto_increment
                     || comments_differ
             }));
     if mysql_policy_changed {
-        let index = diff.add_op(SchemaOperation::UnsupportedMysqlColumn {
-            table: table.to_owned(),
-            column: col.clone(),
-        });
-        diff.warn(
-            WarningSeverity::Warning,
-            format!("Changing native MySQL generation, collation, automatic updates, visibility, allocator or comments on '{table}.{col}' requires an explicit migration"),
-            Some(index),
-        );
+        let mut target = expected.clone();
+        // MODIFY precedes a separately detected column rename. Missing native
+        // policy/comment/allocator fields in a portable model preserve the
+        // captured definition; an explicit native policy can clear attributes.
+        target.name.clone_from(&current.name);
+        target.primary_key = current.primary_key;
+        if expected.mysql.is_none() {
+            target.mysql.clone_from(&current.mysql);
+            target.auto_increment |= current.auto_increment;
+            if expected.comment.is_none() {
+                target.comment.clone_from(&current.comment);
+            }
+        }
+        target.parsed_type = ParsedSqlType::parse(&target.sql_type);
+        let operation = SchemaOperation::AlterMysqlColumn {
+            from: Box::new(current.clone()),
+            to: Box::new(target),
+            table_info: current_table.clone(),
+        };
+        if !crate::ddl::mysql_column_operation_is_supported(&operation) {
+            let index = diff.add_op(SchemaOperation::UnsupportedMysqlColumn {
+                table: table.to_owned(),
+                column: col.clone(),
+            });
+            diff.warn(
+                WarningSeverity::Warning,
+                format!("Changing MySQL generation or allocation, resetting an unknown character policy, or reconstructing unsupported attributes on '{table}.{col}' requires an explicit migration"),
+                Some(index),
+            );
+        } else if operation.is_destructive() {
+            diff.add_destructive_op(
+                operation,
+                WarningSeverity::Warning,
+                format!("Changing the MySQL type or character policy of '{table}.{col}' may convert stored values or change comparison semantics"),
+            );
+        } else {
+            let index = diff.add_op(operation);
+            if current.nullable && !expected.nullable {
+                diff.warn(WarningSeverity::Warning,
+                    format!("Making '{table}.{col}' NOT NULL may fail if the column contains NULL values"),
+                    Some(index));
+            }
+        }
         return;
     }
 
@@ -3030,7 +3184,9 @@ fn diff_unique_constraints(
             })
             // A named omitted policy should preserve that existing constraint
             // when possible. Catalog/model name differences still converge.
-            .min_by_key(|(_, candidate)| dialect == Dialect::Sqlite && candidate.name != constraint.name)
+            .min_by_key(|(_, candidate)| {
+                dialect == Dialect::Sqlite && candidate.name != constraint.name
+            })
             .map(|(index, _)| index);
         if let Some(index) = existing {
             matched[index] = true;
@@ -3038,7 +3194,10 @@ fn diff_unique_constraints(
             let mut constraint = constraint.clone();
             if dialect == Dialect::Sqlite
                 && (!constraint.sqlite_key_collations.is_empty()
-                    || constraint.name.as_deref().is_some_and(|name| name.starts_with("sqlite_autoindex_")))
+                    || constraint
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| name.starts_with("sqlite_autoindex_")))
             {
                 // Inline clauses have database-owned backing names. Give each
                 // addition a stable, distinct logical identity for snapshot
@@ -3448,8 +3607,10 @@ fn default_for_comparison(
             if body.eq_ignore_ascii_case("NULL") {
                 None
             } else {
-                Some(crate::introspect::mysql_current_timestamp(body)
-                    .map_or(Cow::Borrowed(body), Cow::Owned))
+                Some(
+                    crate::introspect::mysql_current_timestamp(body)
+                        .map_or(Cow::Borrowed(body), Cow::Owned),
+                )
             }
         }
         Dialect::Sqlite => value.map(|sql| Cow::Borrowed(default_body(sql, dialect))),
@@ -3631,7 +3792,7 @@ mod tests {
     }
 
     #[test]
-    fn mysql_explicit_native_policy_changes_refuse_the_complete_migration() {
+    fn mysql_explicit_native_policy_changes_fold_portable_edits_and_reverse() {
         let mut changes = Vec::new();
         for (sql_type, native) in [
             (
@@ -3652,29 +3813,38 @@ mod tests {
             (
                 "INTEGER",
                 crate::MysqlColumnInfo {
-                    generated: Some("GENERATED ALWAYS AS (quantity * 2) STORED".into()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "INTEGER",
-                crate::MysqlColumnInfo {
                     invisible: true,
                     ..Default::default()
                 },
             ),
         ] {
-            let base = make_column("amount", sql_type, true);
+            let mut base = make_column("amount", sql_type, false);
+            base.mysql = Some(if sql_type.starts_with("VARCHAR") {
+                crate::MysqlColumnInfo {
+                    character_set: Some("latin1".into()),
+                    collation: Some("latin1_bin".into()),
+                    ..Default::default()
+                }
+            } else {
+                Default::default()
+            });
             let mut changed = base.clone();
             changed.mysql = Some(native);
+            changed.nullable = true;
+            changed.default = Some(if sql_type.starts_with("VARCHAR") {
+                "'ready'".into()
+            } else if sql_type.starts_with("DATETIME") {
+                "CURRENT_TIMESTAMP(6)".into()
+            } else {
+                "7".into()
+            });
+            changed.comment = Some("owner's value".into());
+            if sql_type.starts_with("VARCHAR") {
+                changed.sql_type = "VARCHAR(40)".into();
+            }
             changes.push((base, changed));
         }
-        let mut base = make_column("amount", "INTEGER", false);
-        base.primary_key = true;
-        let mut allocator = base.clone();
-        allocator.mysql = Some(Default::default());
-        allocator.auto_increment = true;
-        changes.push((base.clone(), allocator));
+        let base = make_column("amount", "INTEGER", false);
         let mut comment = base.clone();
         comment.mysql = Some(Default::default());
         comment.comment = Some("native contract".into());
@@ -3694,38 +3864,144 @@ mod tests {
                 }
                 current.tables.insert("items".into(), table);
                 let mut expected = current.clone();
-                // Some(default) explicitly clears native attributes. None
-                // would instead request preservation of the current policy.
                 let mut target = after;
                 target.mysql.get_or_insert_with(Default::default);
                 expected.tables.get_mut("items").unwrap().columns[0] = target;
                 let diff = schema_diff(&current, &expected);
                 assert!(matches!(
                     diff.operations.as_slice(),
-                    [SchemaOperation::UnsupportedMysqlColumn { table, column }]
-                        if table == "items" && column == "amount"
+                    [SchemaOperation::AlterMysqlColumn { table_info, from, to }]
+                        if table_info.name == "items" && from.name == "amount" && to.name == "amount"
                 ));
-                assert!(!diff.is_empty());
-                assert_eq!(
-                    ddl.generate_all(&diff.operations),
-                    [crate::ddl::UNSUPPORTED_MYSQL_COLUMN]
+                let up = ddl.generate_all(&diff.operations);
+                let down = ddl.generate_rollback(&diff.operations);
+                assert_eq!(up.len(), 1);
+                assert_eq!(down.len(), 1);
+                assert!(
+                    up[0].starts_with("ALTER TABLE `items` MODIFY COLUMN `amount` "),
+                    "{up:?}"
                 );
-                assert_eq!(
-                    ddl.generate_rollback(&diff.operations),
-                    [crate::ddl::IRREVERSIBLE_DOWN]
+                assert!(
+                    down[0].starts_with("ALTER TABLE `items` MODIFY COLUMN `amount` "),
+                    "{down:?}"
                 );
-
-                // A preceding otherwise-valid edit must not survive preflight.
-                let mut ops = vec![SchemaOperation::AddColumn {
-                    table: "items".into(),
-                    column: make_column("independent", "INTEGER", true),
-                }];
-                ops.extend(diff.operations);
-                assert_eq!(
-                    ddl.generate_all(&ops),
-                    [crate::ddl::UNSUPPORTED_MYSQL_COLUMN]
+                let mut simulated = current.clone();
+                simulated.tables.insert(
+                    "items".into(),
+                    diff.operations[0].table_info_after().unwrap(),
                 );
+                assert!(schema_diff(&simulated, &expected).is_empty());
+                let inverse = diff.operations[0].inverse().unwrap();
+                simulated
+                    .tables
+                    .insert("items".into(), inverse.table_info_after().unwrap());
+                assert!(schema_diff(&simulated, &current).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn mysql_policy_matching_normalizes_catalog_spelling_without_hiding_changes() {
+        let mut stamp = make_column("stamp", "DATETIME", true);
+        stamp.mysql = Some(crate::MysqlColumnInfo {
+            on_update: Some("CURRENT_TIMESTAMP".into()),
+            ..Default::default()
+        });
+        let mut label = make_column("label", "VARCHAR(20)", true);
+        label.mysql = Some(crate::MysqlColumnInfo {
+            character_set: Some("utf8mb4".into()),
+            collation: Some("utf8mb4_bin".into()),
+            ..Default::default()
+        });
+        let mut current = DatabaseSchema::new(Dialect::Mysql);
+        current
+            .tables
+            .insert("items".into(), make_table("items", vec![stamp, label]));
+        for update in [
+            "current_timestamp",
+            "CURRENT_TIMESTAMP()",
+            "CURRENT_TIMESTAMP(0)",
+        ] {
+            let mut expected = current.clone();
+            let columns = &mut expected.tables.get_mut("items").unwrap().columns;
+            columns[0].mysql.as_mut().unwrap().on_update = Some(update.into());
+            columns[1].mysql.as_mut().unwrap().character_set = Some("UTF8MB4".into());
+            columns[1].mysql.as_mut().unwrap().collation = Some("UTF8MB4_BIN".into());
+            assert!(schema_diff(&current, &expected).is_empty(), "{update}");
+            expected.tables.get_mut("items").unwrap().columns[1].comment =
+                Some("updated comment".into());
+            let diff = schema_diff(&current, &expected);
+            assert!(matches!(
+                diff.operations.as_slice(),
+                [SchemaOperation::AlterMysqlColumn { .. }]
+            ));
+            assert!(
+                !diff.has_destructive(),
+                "identifier spelling must not request a character conversion"
+            );
+        }
+        let mut invalid = current.clone();
+        invalid.tables.get_mut("items").unwrap().columns[0]
+            .mysql
+            .as_mut()
+            .unwrap()
+            .on_update = Some("unsupported_clock()".into());
+        assert!(matches!(
+            schema_diff(&current, &invalid).operations.as_slice(),
+            [SchemaOperation::UnsupportedMysqlColumn { .. }]
+        ));
+    }
+
+    #[test]
+    fn mysql_generation_allocation_and_unknown_character_resets_still_refuse_whole_scripts() {
+        let mut base = make_column("amount", "INTEGER", false);
+        base.mysql = Some(Default::default());
+        let mut generated = base.clone();
+        generated.mysql.as_mut().unwrap().generated =
+            Some("GENERATED ALWAYS AS (quantity * 2) STORED".into());
+        let mut allocated = base.clone();
+        allocated.auto_increment = true;
+        let mut text = make_column("amount", "VARCHAR(20)", true);
+        text.mysql = Some(crate::MysqlColumnInfo {
+            character_set: Some("utf8mb4".into()),
+            collation: Some("utf8mb4_bin".into()),
+            ..Default::default()
+        });
+        let mut unspecified_text = text.clone();
+        unspecified_text.mysql = Some(Default::default());
+        for (before, after) in [
+            (base.clone(), generated.clone()),
+            (generated, base.clone()),
+            (base.clone(), allocated.clone()),
+            (allocated, base),
+            (text, unspecified_text),
+        ] {
+            let mut current = DatabaseSchema::new(Dialect::Mysql);
+            current.tables.insert(
+                "items".into(),
+                make_table(
+                    "items",
+                    vec![before, make_column("quantity", "INTEGER", true)],
+                ),
+            );
+            let mut expected = current.clone();
+            expected.tables.get_mut("items").unwrap().columns[0] = after;
+            let diff = schema_diff(&current, &expected);
+            assert!(matches!(
+                diff.operations.as_slice(),
+                [SchemaOperation::UnsupportedMysqlColumn { .. }]
+            ));
+            let ddl = crate::generator_for_dialect(Dialect::Mysql);
+            let mut ops = vec![SchemaOperation::AddColumn {
+                table: "items".into(),
+                column: make_column("independent", "INTEGER", true),
+            }];
+            ops.extend(diff.operations);
+            assert_eq!(
+                ddl.generate_all(&ops),
+                [crate::ddl::UNSUPPORTED_MYSQL_COLUMN]
+            );
+            assert_eq!(ddl.generate_rollback(&ops), [crate::ddl::IRREVERSIBLE_DOWN]);
         }
     }
 
@@ -3799,28 +4075,46 @@ mod tests {
     #[test]
     fn mysql_model_comments_are_explicit_even_without_native_metadata() {
         let mut current = DatabaseSchema::new(Dialect::Mysql);
-        current.tables.insert(
-            "items".into(),
-            make_table("items", vec![make_column("label", "VARCHAR(20)", true)]),
-        );
+        let mut source = make_column("label", "VARCHAR(20)", true);
+        source.mysql = Some(crate::MysqlColumnInfo {
+            character_set: Some("utf8mb4".into()),
+            collation: Some("utf8mb4_bin".into()),
+            ..Default::default()
+        });
+        current
+            .tables
+            .insert("items".into(), make_table("items", vec![source]));
         let mut expected = current.clone();
+        expected.tables.get_mut("items").unwrap().columns[0].mysql = None;
         expected.tables.get_mut("items").unwrap().columns[0].comment =
             Some("declared by the model".into());
         let diff = schema_diff(&current, &expected);
         assert!(matches!(
             diff.operations.as_slice(),
-            [SchemaOperation::UnsupportedMysqlColumn { .. }]
+            [SchemaOperation::AlterMysqlColumn { .. }]
         ));
+        let ddl = crate::generator_for_dialect(Dialect::Mysql);
+        let sql = ddl.generate_all(&diff.operations);
         assert_eq!(
-            crate::generator_for_dialect(Dialect::Mysql).generate_all(&diff.operations),
-            [crate::ddl::UNSUPPORTED_MYSQL_COLUMN]
+            sql,
+            [
+                "ALTER TABLE `items` MODIFY COLUMN `label` VARCHAR(20) CHARACTER SET `utf8mb4` COLLATE `utf8mb4_bin` NULL COMMENT 'declared by the model'"
+            ]
         );
-        assert!(schema_diff(&expected, &current).is_empty());
+        let mut live = current.clone();
+        live.tables.insert(
+            "items".into(),
+            diff.operations[0].table_info_after().unwrap(),
+        );
+        let mut portable = current.clone();
+        portable.tables.get_mut("items").unwrap().columns[0].mysql = None;
+        assert!(schema_diff(&live, &portable).is_empty());
 
         // An empty comment and an absent comment have the same native value.
         expected.tables.get_mut("items").unwrap().columns[0].comment = Some(String::new());
         assert!(schema_diff(&current, &expected).is_empty());
-        expected.tables.get_mut("items").unwrap().columns[0].mysql = Some(Default::default());
+        expected.tables.get_mut("items").unwrap().columns[0].mysql =
+            current.tables["items"].columns[0].mysql.clone();
         assert!(schema_diff(&current, &expected).is_empty());
     }
 
@@ -3829,14 +4123,24 @@ mod tests {
         for dialect in [Dialect::Mysql, Dialect::Postgres] {
             let mut column = make_column("old_name", "TEXT", true);
             match dialect {
-                Dialect::Mysql => column.mysql = Some(Default::default()),
+                Dialect::Mysql => {
+                    column.mysql = Some(crate::MysqlColumnInfo {
+                        character_set: Some("utf8mb4".into()),
+                        collation: Some("utf8mb4_bin".into()),
+                        ..Default::default()
+                    })
+                }
                 Dialect::Postgres => column.postgres = Some(Default::default()),
                 Dialect::Sqlite => unreachable!(),
             }
             let mut current = DatabaseSchema::new(dialect);
-            current
-                .tables
-                .insert("items".into(), make_table("items", vec![column]));
+            current.tables.insert(
+                "items".into(),
+                make_table(
+                    "items",
+                    vec![column, make_column("visible", "INTEGER", true)],
+                ),
+            );
             for rename_table in [false, true] {
                 let mut expected = current.clone();
                 if rename_table {
@@ -3855,15 +4159,25 @@ mod tests {
                     Dialect::Sqlite => unreachable!(),
                 }
                 let diff = schema_diff(&current, &expected);
-                let refusal = match dialect {
-                    Dialect::Mysql => crate::ddl::UNSUPPORTED_MYSQL_COLUMN,
-                    Dialect::Postgres => crate::ddl::UNSUPPORTED_POSTGRES_COLUMN,
-                    Dialect::Sqlite => unreachable!(),
-                };
-                assert_eq!(
-                    crate::generator_for_dialect(dialect).generate_all(&diff.operations),
-                    [refusal]
-                );
+                let ddl = crate::generator_for_dialect(dialect);
+                let sql = ddl.generate_all(&diff.operations);
+                if dialect == Dialect::Mysql {
+                    assert_eq!(sql.len(), 2, "{sql:?}");
+                    assert!(
+                        sql[0].starts_with("ALTER TABLE `items` MODIFY COLUMN `old_name` "),
+                        "{sql:?}"
+                    );
+                    assert!(sql[0].contains("INVISIBLE"));
+                    let down = ddl.generate_rollback(&diff.operations);
+                    assert_eq!(down.len(), 2, "{down:?}");
+                    assert!(
+                        down[1].starts_with("ALTER TABLE `items` MODIFY COLUMN `old_name` "),
+                        "{down:?}"
+                    );
+                    assert!(!down[1].contains("INVISIBLE"));
+                } else {
+                    assert_eq!(sql, [crate::ddl::UNSUPPORTED_POSTGRES_COLUMN]);
+                }
                 assert!(diff.operations.iter().any(|op| matches!(
                     op,
                     SchemaOperation::RenameTable { .. } | SchemaOperation::RenameColumn { .. }
@@ -4469,20 +4783,60 @@ mod tests {
             let mut expected = current.clone();
             widen_linked_columns(&mut expected);
             let diff = schema_diff(&current, &expected);
-            assert_eq!(diff.operations.len(), 10, "{dialect:?}: {:?}", diff.operations);
-            assert!(diff.operations[..3].iter().all(|op| matches!(op, SchemaOperation::DropForeignKey { .. })));
-            assert!(diff.operations[3..7].iter().all(|op| matches!(op, SchemaOperation::AlterColumnType { .. })));
-            assert!(diff.operations[7..].iter().all(|op| matches!(op, SchemaOperation::AddForeignKey { .. } | SchemaOperation::SetCompositeForeignKey { replaces: None, .. })));
+            assert_eq!(
+                diff.operations.len(),
+                10,
+                "{dialect:?}: {:?}",
+                diff.operations
+            );
+            assert!(
+                diff.operations[..3]
+                    .iter()
+                    .all(|op| matches!(op, SchemaOperation::DropForeignKey { .. }))
+            );
+            assert!(
+                diff.operations[3..7]
+                    .iter()
+                    .all(|op| matches!(op, SchemaOperation::AlterColumnType { .. }))
+            );
+            assert!(diff.operations[7..].iter().all(|op| matches!(
+                op,
+                SchemaOperation::AddForeignKey { .. }
+                    | SchemaOperation::SetCompositeForeignKey { replaces: None, .. }
+            )));
             for op in &diff.operations[..3] {
-                assert!(!matches!(op, SchemaOperation::DropForeignKey { name, .. } if name == "unaffected_fk"));
+                assert!(
+                    !matches!(op, SchemaOperation::DropForeignKey { name, .. } if name == "unaffected_fk")
+                );
             }
-            let composite = diff.operations.iter().find_map(|op| match op {
-                SchemaOperation::SetCompositeForeignKey { members, table_info, .. } => Some((members, table_info)),
-                _ => None,
-            }).unwrap();
-            assert_eq!(composite.0.iter().map(|fk| (fk.column.as_str(), fk.foreign_column.as_str())).collect::<Vec<_>>(), [("y", "a"), ("x", "b")]);
+            let composite = diff
+                .operations
+                .iter()
+                .find_map(|op| match op {
+                    SchemaOperation::SetCompositeForeignKey {
+                        members,
+                        table_info,
+                        ..
+                    } => Some((members, table_info)),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                composite
+                    .0
+                    .iter()
+                    .map(|fk| (fk.column.as_str(), fk.foreign_column.as_str()))
+                    .collect::<Vec<_>>(),
+                [("y", "a"), ("x", "b")]
+            );
             assert_eq!(composite.1.column("y").unwrap().sql_type, "BIGINT");
-            assert!(!composite.1.foreign_keys.iter().any(|fk| fk.name.as_deref() == Some("pair_fk")));
+            assert!(
+                !composite
+                    .1
+                    .foreign_keys
+                    .iter()
+                    .any(|fk| fk.name.as_deref() == Some("pair_fk"))
+            );
 
             let ddl = generator_for_dialect(dialect);
             let up = ddl.generate_all(&diff.operations).join("\n");
@@ -4492,10 +4846,27 @@ mod tests {
             if dialect == Dialect::Postgres {
                 assert_eq!(up.matches("DEFERRABLE INITIALLY DEFERRED").count(), 3);
             }
-            let down: Vec<_> = diff.operations.iter().rev().map(|op| op.inverse().unwrap()).collect();
-            assert!(down[..3].iter().all(|op| matches!(op, SchemaOperation::DropForeignKey { .. })));
-            assert!(down[3..7].iter().all(|op| matches!(op, SchemaOperation::AlterColumnType { .. })));
-            assert!(!ddl.generate_all(&down).join("\n").contains("__sqlmodel_unsupported"));
+            let down: Vec<_> = diff
+                .operations
+                .iter()
+                .rev()
+                .map(|op| op.inverse().unwrap())
+                .collect();
+            assert!(
+                down[..3]
+                    .iter()
+                    .all(|op| matches!(op, SchemaOperation::DropForeignKey { .. }))
+            );
+            assert!(
+                down[3..7]
+                    .iter()
+                    .all(|op| matches!(op, SchemaOperation::AlterColumnType { .. }))
+            );
+            assert!(
+                !ddl.generate_all(&down)
+                    .join("\n")
+                    .contains("__sqlmodel_unsupported")
+            );
             let mut state = current.clone();
             for op in &diff.operations {
                 apply_op_to_table_info(state.tables.get_mut(op.table().unwrap()).unwrap(), op);
@@ -4509,13 +4880,93 @@ mod tests {
     }
 
     #[test]
+    fn mysql_character_policy_changes_stage_all_fk_members_and_honor_skip() {
+        let mut current = linked_type_change_schema(Dialect::Mysql);
+        for (table, names) in [
+            ("tenant.parents", ["a", "self_a"]),
+            ("tenant.children", ["y", "scalar_a"]),
+        ] {
+            for column in &mut current.tables.get_mut(table).unwrap().columns {
+                if names.contains(&column.name.as_str()) {
+                    column.sql_type = "VARCHAR(20)".into();
+                    column.parsed_type = ParsedSqlType::parse(&column.sql_type);
+                    column.mysql = Some(crate::MysqlColumnInfo {
+                        character_set: Some("utf8mb4".into()),
+                        collation: Some("utf8mb4_bin".into()),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        let mut expected = current.clone();
+        for table in expected.tables.values_mut() {
+            for column in &mut table.columns {
+                if let Some(native) = &mut column.mysql {
+                    native.collation = Some("utf8mb4_general_ci".into());
+                }
+            }
+        }
+        let diff = schema_diff(&current, &expected);
+        assert_eq!(diff.operations.len(), 10, "{:?}", diff.operations);
+        assert!(
+            diff.operations[..3]
+                .iter()
+                .all(|op| matches!(op, SchemaOperation::DropForeignKey { .. }))
+        );
+        assert!(
+            diff.operations[3..7]
+                .iter()
+                .all(|op| matches!(op, SchemaOperation::AlterMysqlColumn { .. }))
+        );
+        assert!(diff.operations[7..].iter().all(|op| matches!(
+            op,
+            SchemaOperation::AddForeignKey { .. }
+                | SchemaOperation::SetCompositeForeignKey { replaces: None, .. }
+        )));
+        assert!(diff.has_destructive());
+        assert!(schema_diff_with_policy(&current, &expected, DestructivePolicy::Skip).is_empty());
+        let ddl = crate::generator_for_dialect(Dialect::Mysql);
+        for sql in [
+            ddl.generate_all(&diff.operations),
+            ddl.generate_rollback(&diff.operations),
+        ] {
+            let script = sql.join("\n");
+            assert!(!script.contains("__sqlmodel_unsupported"), "{script}");
+            assert_eq!(script.matches("MODIFY COLUMN").count(), 4);
+            assert_eq!(script.matches("ON UPDATE CASCADE").count(), 3);
+            assert!(!script.contains("FOREIGN_KEY_CHECKS"));
+        }
+        let mut state = current.clone();
+        for op in &diff.operations {
+            apply_op_to_table_info(state.tables.get_mut(op.table().unwrap()).unwrap(), op);
+        }
+        assert!(schema_diff(&state, &expected).is_empty());
+        for op in diff.operations.iter().rev().map(|op| op.inverse().unwrap()) {
+            apply_op_to_table_info(state.tables.get_mut(op.table().unwrap()).unwrap(), &op);
+        }
+        assert!(schema_diff(&state, &current).is_empty());
+
+        expected = current.clone();
+        expected.tables.get_mut("tenant.children").unwrap().columns[3].comment =
+            Some("linked value".into());
+        let comment = schema_diff_with_policy(&current, &expected, DestructivePolicy::Skip);
+        assert!(matches!(
+            comment.operations.as_slice(),
+            [SchemaOperation::AlterMysqlColumn { .. }]
+        ));
+        assert!(!comment.has_destructive());
+    }
+
+    #[test]
     fn native_type_changes_preserve_explicit_key_removals_and_replacements() {
         for dialect in [Dialect::Postgres, Dialect::Mysql] {
             let current = linked_type_change_schema(dialect);
             let mut expected = current.clone();
             widen_linked_columns(&mut expected);
             let child = expected.tables.get_mut("tenant.children").unwrap();
-            child.foreign_keys.retain(|fk| fk.name.as_deref() != Some("scalar_fk"));
+            child
+                .foreign_keys
+                .retain(|fk| fk.name.as_deref() != Some("scalar_fk"));
             for fk in &mut child.foreign_keys {
                 if fk.name.as_deref() == Some("pair_fk") {
                     fk.on_delete = Some("CASCADE".into());
@@ -4546,11 +4997,19 @@ mod tests {
             let mut expected = current.clone();
             widen_linked_columns(&mut expected);
             let diff = schema_diff_with_policy(&current, &expected, DestructivePolicy::Skip);
-            assert!(diff.operations.is_empty(), "{dialect:?}: {:?}", diff.operations);
+            assert!(
+                diff.operations.is_empty(),
+                "{dialect:?}: {:?}",
+                diff.operations
+            );
             if dialect == Dialect::Sqlite {
                 let diff = schema_diff(&current, &expected);
                 assert_eq!(diff.operations.len(), 4);
-                assert!(diff.operations.iter().all(|op| matches!(op, SchemaOperation::AlterColumnType { .. })));
+                assert!(
+                    diff.operations
+                        .iter()
+                        .all(|op| matches!(op, SchemaOperation::AlterColumnType { .. }))
+                );
             }
         }
     }
@@ -4565,7 +5024,9 @@ mod tests {
             let diff = schema_diff(&current, &expected);
             assert_eq!(diff.operations.iter().filter(|op| matches!(op, SchemaOperation::DropForeignKey { table, .. } if table == "tenant.children")).count(), 2);
             assert!(!diff.operations.iter().any(|op| matches!(op, SchemaOperation::AddForeignKey { table, .. } if table == "tenant.children") || matches!(op, SchemaOperation::SetCompositeForeignKey { table_info, .. } if table_info.name == "tenant.children")));
-            assert!(matches!(diff.operations.last(), Some(SchemaOperation::DropTable(table)) if table == "tenant.children"));
+            assert!(
+                matches!(diff.operations.last(), Some(SchemaOperation::DropTable(table)) if table == "tenant.children")
+            );
         }
     }
 
@@ -5232,6 +5693,58 @@ mod tests {
     }
 
     #[test]
+    fn mysql_checked_native_policy_change_uses_one_final_definition() {
+        let mut column = make_column("label", "VARCHAR(20)", false);
+        column.mysql = Some(crate::MysqlColumnInfo {
+            character_set: Some("utf8mb4".into()),
+            collation: Some("utf8mb4_bin".into()),
+            ..Default::default()
+        });
+        column.default = Some("'draft'".into());
+        column.comment = Some("original".into());
+        let mut table = make_table(
+            "inventory",
+            vec![column, make_column("id", "INTEGER", false)],
+        );
+        table.check_constraints.push(CheckConstraintInfo {
+            name: Some("valid_label".into()),
+            expression: "length(label) > 0".into(),
+        });
+        let mut current = DatabaseSchema::new(Dialect::Mysql);
+        current.tables.insert(table.name.clone(), table);
+        let mut expected = current.clone();
+        let target = &mut expected.tables.get_mut("inventory").unwrap().columns[0];
+        target.sql_type = "VARCHAR(40)".into();
+        target.nullable = true;
+        target.default = Some("'ready'".into());
+        target.comment = Some("owner's label".into());
+        let native = target.mysql.as_mut().unwrap();
+        native.collation = Some("utf8mb4_general_ci".into());
+        native.invisible = true;
+        let diff = schema_diff(&current, &expected);
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [
+                SchemaOperation::AlterCheckConstraints { .. },
+                SchemaOperation::AlterMysqlColumn { .. },
+                SchemaOperation::AlterCheckConstraints { .. },
+            ]
+        ));
+        let ddl = crate::generator_for_dialect(Dialect::Mysql);
+        let up = ddl.generate_all(&diff.operations);
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].matches("MODIFY COLUMN").count(), 1);
+        assert!(up[0].contains("MODIFY COLUMN `label` VARCHAR(40) CHARACTER SET `utf8mb4` COLLATE `utf8mb4_general_ci` NULL DEFAULT 'ready' INVISIBLE COMMENT 'owner''s label'"), "{up:?}");
+        assert!(up[0].contains("DROP CONSTRAINT `valid_label`"));
+        assert!(up[0].contains("ADD CONSTRAINT `valid_label` CHECK (length(label) > 0)"));
+        let down = ddl.generate_rollback(&diff.operations);
+        assert_eq!(down.len(), 1);
+        assert_eq!(down[0].matches("MODIFY COLUMN").count(), 1);
+        assert!(down[0].contains("VARCHAR(20) CHARACTER SET `utf8mb4` COLLATE `utf8mb4_bin` NOT NULL DEFAULT 'draft' COMMENT 'original'"));
+        assert!(!down[0].contains("INVISIBLE"));
+    }
+
+    #[test]
     fn mysql_sequential_column_changes_and_rollback_keep_complete_definitions() {
         let mut column = make_column("qty", "INT", false);
         column.default = Some("7".into());
@@ -5337,8 +5850,10 @@ mod tests {
                     SchemaOperation::AddSqliteColumns { table_info, columns },
                 ] if table_info.column("units").is_some() && columns.len() == 3));
                 let op = &diff.operations[1];
-                assert!(matches!(op.inverse(), Some(SchemaOperation::DropSqliteColumns { table_info, columns })
-                    if table_info.columns.len() == 4 && columns == ["gross", "net", "fee"]));
+                assert!(
+                    matches!(op.inverse(), Some(SchemaOperation::DropSqliteColumns { table_info, columns })
+                    if table_info.columns.len() == 4 && columns == ["gross", "net", "fee"])
+                );
                 assert!(op.inverse_with_dialect(Dialect::Postgres).is_none());
             } else {
                 assert!(matches!(diff.operations.as_slice(), [
@@ -6813,12 +7328,28 @@ mod tests {
     fn mysql_renames_use_the_same_default_equivalence_as_in_place_changes() {
         let cases = [
             (None, Some("((null))"), true),
-            (Some("CURRENT_TIMESTAMP"), Some("current_timestamp(0)"), true),
-            (Some("current_timestamp(6)"), Some("((CURRENT_TIMESTAMP(6)))"), true),
+            (
+                Some("CURRENT_TIMESTAMP"),
+                Some("current_timestamp(0)"),
+                true,
+            ),
+            (
+                Some("current_timestamp(6)"),
+                Some("((CURRENT_TIMESTAMP(6)))"),
+                true,
+            ),
             (Some("(1 + 2)"), Some("((1 + 2))"), true),
-            (Some("CURRENT_TIMESTAMP(3)"), Some("CURRENT_TIMESTAMP(6)"), false),
+            (
+                Some("CURRENT_TIMESTAMP(3)"),
+                Some("CURRENT_TIMESTAMP(6)"),
+                false,
+            ),
             (Some("'NULL'"), None, false),
-            (Some("'CURRENT_TIMESTAMP'"), Some("CURRENT_TIMESTAMP"), false),
+            (
+                Some("'CURRENT_TIMESTAMP'"),
+                Some("CURRENT_TIMESTAMP"),
+                false,
+            ),
             (Some("'a'"), Some("'A'"), false),
         ];
         for (stored, desired, equivalent) in cases {
@@ -6843,7 +7374,11 @@ mod tests {
                     (true, [SchemaOperation::RenameTable { .. }])
                         | (false, [SchemaOperation::RenameColumn { .. }])
                 );
-                assert_eq!(rename_only, equivalent, "{stored:?} -> {desired:?}: {:?}", changes.operations);
+                assert_eq!(
+                    rename_only, equivalent,
+                    "{stored:?} -> {desired:?}: {:?}",
+                    changes.operations
+                );
             }
         }
     }

@@ -46,6 +46,16 @@ impl DdlGenerator for MysqlDdlGenerator {
                 SchemaOperation::UnsupportedMysqlColumn { .. } => {
                     vec![super::UNSUPPORTED_MYSQL_COLUMN.to_owned()]
                 }
+                SchemaOperation::AlterMysqlColumn { to, table_info, .. } => {
+                    if !super::mysql_column_operation_is_supported(op) {
+                        return vec![super::UNSUPPORTED_MYSQL_COLUMN.to_owned()];
+                    }
+                    vec![format!(
+                        "ALTER TABLE {} MODIFY COLUMN {}",
+                        quote_table_reference(&table_info.name, Dialect::Mysql),
+                        format_column_def(to, Dialect::Mysql)
+                    )]
+                }
                 SchemaOperation::UnsupportedTableIdentity { .. } => {
                     vec![super::UNSUPPORTED_TABLE_IDENTITY.to_owned()]
                 }
@@ -619,6 +629,98 @@ mod tests {
             [
                 "ALTER TABLE `heroes` MODIFY COLUMN `stamp` TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"
             ]
+        );
+    }
+
+    #[test]
+    fn complete_native_changes_validate_both_definitions_before_any_sql() {
+        let mut source = make_column("label", "VARCHAR(20)", true);
+        source.mysql = Some(crate::MysqlColumnInfo {
+            character_set: Some("utf8mb4".into()),
+            collation: Some("utf8mb4_bin".into()),
+            ..Default::default()
+        });
+        source.default = Some("'draft'".into());
+        let mut target = source.clone();
+        target.comment = Some("owner's label".into());
+        let operation = SchemaOperation::AlterMysqlColumn {
+            from: Box::new(source.clone()),
+            to: Box::new(target),
+            table_info: make_table("tenant.items", vec![source], vec![]),
+        };
+        let ddl = MysqlDdlGenerator;
+        assert_eq!(
+            ddl.generate(&operation),
+            [
+                "ALTER TABLE `tenant`.`items` MODIFY COLUMN `label` VARCHAR(20) CHARACTER SET `utf8mb4` COLLATE `utf8mb4_bin` NULL DEFAULT 'draft' COMMENT 'owner''s label'"
+            ]
+        );
+        for case in [
+            "stale_source",
+            "charset_reset",
+            "comment_escape",
+            "default_escape",
+            "generation",
+            "allocator",
+            "rename",
+            "only_invisible",
+        ] {
+            let mut invalid = operation.clone();
+            let SchemaOperation::AlterMysqlColumn {
+                from,
+                to,
+                table_info,
+            } = &mut invalid
+            else {
+                unreachable!()
+            };
+            match case {
+                "stale_source" => table_info.columns[0].default = Some("'changed'".into()),
+                "charset_reset" => to.mysql = Some(Default::default()),
+                "comment_escape" => to.comment = Some(r"owner\label".into()),
+                "default_escape" => to.default = Some(r"'a\b'".into()),
+                "generation" => {
+                    to.mysql.as_mut().unwrap().generated =
+                        Some("GENERATED ALWAYS AS ('fixed') STORED".into())
+                }
+                "allocator" => to.auto_increment = !from.auto_increment,
+                "rename" => to.name = "renamed".into(),
+                "only_invisible" => to.mysql.as_mut().unwrap().invisible = true,
+                _ => unreachable!(),
+            }
+            let ops = vec![
+                SchemaOperation::AddColumn {
+                    table: "tenant.items".into(),
+                    column: make_column("independent", "INT", true),
+                },
+                invalid,
+            ];
+            assert_eq!(
+                ddl.generate_all(&ops),
+                [super::super::UNSUPPORTED_MYSQL_COLUMN],
+                "{case}"
+            );
+        }
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            assert_eq!(
+                super::super::generator_for_dialect(dialect)
+                    .generate_all(std::slice::from_ref(&operation)),
+                [super::super::UNSUPPORTED_MYSQL_COLUMN]
+            );
+        }
+
+        let mut timestamp = make_column("stamp", "TIMESTAMP(6)", false);
+        timestamp.mysql = Some(Default::default());
+        let mut changed = timestamp.clone();
+        changed.comment = Some("requires explicit timestamp defaults".into());
+        let ambiguous_timestamp = SchemaOperation::AlterMysqlColumn {
+            from: Box::new(timestamp.clone()),
+            to: Box::new(changed),
+            table_info: make_table("items", vec![timestamp], vec![]),
+        };
+        assert_eq!(
+            ddl.generate(&ambiguous_timestamp),
+            [super::super::UNSUPPORTED_MYSQL_COLUMN]
         );
     }
 

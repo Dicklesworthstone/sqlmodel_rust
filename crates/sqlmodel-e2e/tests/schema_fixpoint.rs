@@ -4812,15 +4812,33 @@ impl Scenario for MysqlCompleteColumnMigrations {
         );
         assert_eq!(count(cx, conn, &quoted_history, d).await, 0);
 
-        // Explicit native policies must never look converged merely because
-        // their portable type/default/nullability fields are unchanged.
+        let retained_values = expect_outcome(
+            conn.query(
+                cx,
+                &format!("SELECT id,code,path FROM {quoted} ORDER BY id"),
+                &[],
+            )
+            .await,
+            d,
+        )
+        .into_iter()
+        .map(|row| {
+            (
+                row.get_named::<i64>("id").unwrap(),
+                row.get_named::<String>("code").unwrap(),
+                row.get_named::<String>("path").unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+        // Explicit ordinary policies change native behavior and can restore
+        // the complete source definition, including simultaneous portable edits.
         for (case, column_name) in [
             ("collation", "code"),
+            ("charset", "code"),
             ("automatic_update", "stamp"),
-            ("generated_expression", "doubled"),
             ("visibility", "hidden"),
-            ("allocator", "id"),
             ("comment", "code"),
+            ("combined", "code"),
         ] {
             let mut requested = restored.clone();
             let column = requested
@@ -4835,21 +4853,147 @@ impl Scenario for MysqlCompleteColumnMigrations {
                 "collation" => {
                     column.mysql.as_mut().unwrap().collation = Some("utf8mb4_general_ci".into())
                 }
-                "automatic_update" => column.mysql.as_mut().unwrap().on_update = None,
-                "generated_expression" => {
-                    column.mysql.as_mut().unwrap().generated =
-                        Some("GENERATED ALWAYS AS (qty * 3) STORED".into())
+                "charset" => {
+                    let native = column.mysql.as_mut().unwrap();
+                    native.character_set = Some("latin1".into());
+                    native.collation = Some("latin1_bin".into());
                 }
+                "automatic_update" => column.mysql.as_mut().unwrap().on_update = None,
                 "visibility" => column.mysql.as_mut().unwrap().invisible = false,
-                "allocator" => column.auto_increment = false,
                 "comment" => column.comment = None,
+                "combined" => {
+                    column.sql_type = "VARCHAR(64)".into();
+                    column.nullable = true;
+                    column.default = Some("'next'".into());
+                    column.comment = Some("owner's revised code".into());
+                    let native = column.mysql.as_mut().unwrap();
+                    native.collation = Some("utf8mb4_general_ci".into());
+                    native.invisible = true;
+                }
                 _ => unreachable!(),
             }
             let diff = schema_diff(&restored, &requested);
             assert!(
-                matches!(diff.operations.as_slice(), [SchemaOperation::UnsupportedMysqlColumn { column, .. }] if column == column_name),
+                matches!(diff.operations.as_slice(), [SchemaOperation::AlterMysqlColumn { from, .. }] if from.name == column_name),
                 "{d}: {case}: {:?}",
                 diff.operations
+            );
+            let mut migration = Migration::from_operations(&diff.operations, &*ddl, case);
+            migration.id = format!("0003_change_{case}");
+            assert_eq!(migration.up.matches("MODIFY COLUMN").count(), 1);
+            assert_eq!(migration.down.matches("MODIFY COLUMN").count(), 1);
+            let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+            expect_outcome(runner.migrate(cx, conn).await, d);
+            let applied = introspect_ours(cx, conn, dialect, &[&table], d).await;
+            let remaining = schema_diff(&applied, &requested);
+            assert!(
+                remaining.is_empty(),
+                "{d}: {case}: apply fixpoint: {:?}",
+                remaining.operations
+            );
+            assert_eq!(count(cx, conn, &quoted_history, d).await, 1);
+            match case {
+                "collation" | "combined" => {
+                    let rows = expect_outcome(
+                        conn.query(
+                            cx,
+                            &format!("SELECT code FROM {quoted} WHERE code='DRAFT'"),
+                            &[],
+                        )
+                        .await,
+                        d,
+                    );
+                    assert_eq!(
+                        rows.len(),
+                        retained_values
+                            .iter()
+                            .filter(|(_, code, _)| code == "draft")
+                            .count(),
+                        "{d}: changed collation must change comparisons"
+                    );
+                }
+                "automatic_update" => {
+                    for sql in [
+                        format!("UPDATE {quoted} SET stamp='2001-01-01 00:00:00' WHERE id=1"),
+                        format!("UPDATE {quoted} SET qty=qty+1 WHERE id=1"),
+                    ] {
+                        expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+                    }
+                    let rows = expect_outcome(conn.query(cx, &format!("SELECT CAST(stamp = '2001-01-01 00:00:00' AS SIGNED) AS retained FROM {quoted} WHERE id=1"), &[]).await, d);
+                    assert_eq!(
+                        rows[0].get_named::<i64>("retained").unwrap(),
+                        1,
+                        "{d}: explicit ON UPDATE removal"
+                    );
+                }
+                "visibility" => {
+                    let rows = expect_outcome(
+                        conn.query(cx, &format!("SELECT * FROM {quoted}"), &[])
+                            .await,
+                        d,
+                    );
+                    assert!(
+                        rows[0].column_names().any(|name| name == "hidden"),
+                        "{d}: restored visibility changes implicit projection"
+                    );
+                }
+                _ => {}
+            }
+            let values = expect_outcome(
+                conn.query(
+                    cx,
+                    &format!("SELECT id,code,path FROM {quoted} ORDER BY id"),
+                    &[],
+                )
+                .await,
+                d,
+            );
+            assert_eq!(values.len(), 3);
+            for (row, expected) in values.iter().zip(&retained_values) {
+                assert_eq!(
+                    &(
+                        row.get_named::<i64>("id").unwrap(),
+                        row.get_named::<String>("code").unwrap(),
+                        row.get_named::<String>("path").unwrap(),
+                    ),
+                    expected,
+                    "{d}: {case}: stored IDs and text must survive MODIFY"
+                );
+            }
+            expect_outcome(runner.rollback(cx, conn).await, d);
+            let after_down = introspect_ours(cx, conn, dialect, &[&table], d).await;
+            let remaining = schema_diff(&after_down, &restored);
+            assert!(
+                remaining.is_empty(),
+                "{d}: {case}: rollback fixpoint: {:?}",
+                remaining.operations
+            );
+            assert_eq!(count(cx, conn, &quoted_history, d).await, 0);
+            expect_outcome(runner.migrate(cx, conn).await, d);
+            expect_outcome(runner.rollback(cx, conn).await, d);
+        }
+
+        // Generation and allocation transitions remain explicit; their data
+        // or allocator state cannot be recovered from a column snapshot.
+        for (case, column_name) in [("generated_expression", "doubled"), ("allocator", "id")] {
+            let mut requested = restored.clone();
+            let column = requested
+                .tables
+                .get_mut(&table)
+                .unwrap()
+                .columns
+                .iter_mut()
+                .find(|column| column.name == column_name)
+                .unwrap();
+            if case == "generated_expression" {
+                column.mysql.as_mut().unwrap().generated =
+                    Some("GENERATED ALWAYS AS (qty * 3) STORED".into());
+            } else {
+                column.auto_increment = false;
+            }
+            let diff = schema_diff(&restored, &requested);
+            assert!(
+                matches!(diff.operations.as_slice(), [SchemaOperation::UnsupportedMysqlColumn { column, .. }] if column == column_name)
             );
             let guarded = Migration::from_operations(&diff.operations, &*ddl, case);
             let migration = Migration::new(
@@ -4886,6 +5030,276 @@ impl Scenario for MysqlCompleteColumnMigrations {
         for name in [quoted, quoted_history] {
             expect_outcome(
                 conn.execute(cx, &format!("DROP TABLE {name}"), &[]).await,
+                d,
+            );
+        }
+    }
+}
+
+/// Character policies affect referenced keys; checked native changes must
+/// install their final definition and validation in the same atomic ALTER.
+struct MysqlNativeColumnPolicyConstraints;
+
+impl Scenario for MysqlNativeColumnPolicyConstraints {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let parent = unique_table("e2e_policy_parent");
+        let moved_parent = unique_table("e2e_policy_moved");
+        let child = unique_table("e2e_policy_child");
+        let checked = unique_table("e2e_policy_checked");
+        let history = unique_table("e2e_policy_history");
+        let q = |name: &str| dialect.quote_identifier(name);
+        let foreign_key = unique_table("e2e_policy_fk");
+        let check_name = unique_table("e2e_policy_check");
+        for sql in [
+            format!(
+                "CREATE TABLE {} (code VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY)",
+                q(&parent)
+            ),
+            format!(
+                "CREATE TABLE {} (id INT NOT NULL PRIMARY KEY, code VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, CONSTRAINT {} FOREIGN KEY (code) REFERENCES {}(code) ON UPDATE CASCADE ON DELETE RESTRICT)",
+                q(&child),
+                q(&foreign_key),
+                q(&parent)
+            ),
+            format!("INSERT INTO {} VALUES ('alpha')", q(&parent)),
+            format!("INSERT INTO {} VALUES (1, 'alpha')", q(&child)),
+            format!(
+                "CREATE TABLE {} (qty INT NOT NULL, code VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'alpha' COMMENT 'owner''s code', CONSTRAINT {} CHECK (length(code) > 0))",
+                q(&checked),
+                q(&check_name)
+            ),
+            format!("INSERT INTO {} VALUES (1, 'alpha')", q(&checked)),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let ddl = generator_for_dialect(dialect);
+        let original = introspect_ours(cx, conn, dialect, &[&parent, &child], d).await;
+        let mut desired = original.clone();
+        for table in desired.tables.values_mut() {
+            let column = table
+                .columns
+                .iter_mut()
+                .find(|column| column.name == "code")
+                .unwrap();
+            column.mysql.as_mut().unwrap().collation = Some("utf8mb4_general_ci".into());
+            column.comment = Some("linked owner's code".into());
+        }
+        let mut renamed = desired.tables.remove(&parent).unwrap();
+        renamed.name.clone_from(&moved_parent);
+        desired.tables.insert(moved_parent.clone(), renamed);
+        for fk in &mut desired.tables.get_mut(&child).unwrap().foreign_keys {
+            fk.foreign_table.clone_from(&moved_parent);
+        }
+        let diff = schema_diff(&original, &desired);
+        assert_eq!(
+            diff.operations
+                .iter()
+                .filter(|op| matches!(op, SchemaOperation::AlterMysqlColumn { .. }))
+                .count(),
+            2
+        );
+        assert!(diff.operations.iter().any(|op| matches!(op, SchemaOperation::RenameTable { from, to } if from == &parent && to == &moved_parent)));
+        let mut migration = Migration::from_operations(
+            &diff.operations,
+            &*ddl,
+            "change linked character policies and rename parent",
+        );
+        migration.id = "0001_linked_policy".into();
+        assert_eq!(migration.up.matches("MODIFY COLUMN").count(), 2);
+        assert!(migration.up.contains("DROP FOREIGN KEY"));
+        assert!(!migration.up.contains("FOREIGN_KEY_CHECKS"));
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        let applied = introspect_ours(cx, conn, dialect, &[&moved_parent, &child], d).await;
+        let remaining = schema_diff(&applied, &desired);
+        assert!(
+            remaining.is_empty(),
+            "{d}: linked policy fixpoint: {:?}",
+            remaining.operations
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("UPDATE {} SET code='ALPHA' WHERE id=1", q(&child)),
+                &[],
+            )
+            .await,
+            "new parent and child collation must agree",
+        );
+        assert!(
+            matches!(
+                conn.execute(
+                    cx,
+                    &format!("INSERT INTO {} VALUES (2, 'orphan')", q(&child)),
+                    &[]
+                )
+                .await,
+                Outcome::Err(_)
+            ),
+            "{d}: FK must be restored after native policy changes"
+        );
+        assert!(
+            matches!(
+                conn.execute(
+                    cx,
+                    &format!("INSERT INTO {} VALUES ('ALPHA')", q(&moved_parent)),
+                    &[]
+                )
+                .await,
+                Outcome::Err(_)
+            ),
+            "{d}: changed primary-key comparison semantics"
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("UPDATE {} SET code='alpha' WHERE id=1", q(&child)),
+                &[],
+            )
+            .await,
+            d,
+        );
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored = introspect_ours(cx, conn, dialect, &[&parent, &child], d).await;
+        let remaining = schema_diff(&restored, &original);
+        assert!(
+            remaining.is_empty(),
+            "{d}: linked policy rollback: {:?}",
+            remaining.operations
+        );
+        assert!(
+            matches!(
+                conn.execute(
+                    cx,
+                    &format!("UPDATE {} SET code='ALPHA' WHERE id=1", q(&child)),
+                    &[]
+                )
+                .await,
+                Outcome::Err(_)
+            ),
+            "{d}: binary FK comparison must return on rollback"
+        );
+        assert_eq!(count(cx, conn, &q(&history), d).await, 0);
+
+        // Quoted comments/defaults are stable with NO_BACKSLASH_ESCAPES too.
+        expect_outcome(
+            conn.execute(cx, "SET @mysql_policy_sql_mode = @@SESSION.sql_mode", &[])
+                .await,
+            d,
+        );
+        expect_outcome(conn.execute(cx, "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@mysql_policy_sql_mode, ''), 'NO_BACKSLASH_ESCAPES')", &[]).await, d);
+        let original = introspect_ours(cx, conn, dialect, &[&checked], d).await;
+        let mut desired = original.clone();
+        let table = desired.tables.get_mut(&checked).unwrap();
+        let column = table
+            .columns
+            .iter_mut()
+            .find(|column| column.name == "code")
+            .unwrap();
+        column.sql_type = "VARCHAR(40)".into();
+        column.nullable = true;
+        column.default = Some("'ready'".into());
+        column.comment = Some("owner's revised code".into());
+        let policy = column.mysql.as_mut().unwrap();
+        policy.collation = Some("utf8mb4_general_ci".into());
+        policy.invisible = true;
+        table.check_constraints[0].expression = "length(code) > 0 AND qty >= 5".into();
+        let diff = schema_diff(&original, &desired);
+        let up = ddl.generate_all(&diff.operations);
+        assert_eq!(
+            up.len(),
+            1,
+            "{d}: checked native policy requires one atomic ALTER: {up:?}"
+        );
+        assert_eq!(up[0].matches("MODIFY COLUMN").count(), 1);
+        let mut migration = Migration::from_operations(
+            &diff.operations,
+            &*ddl,
+            "change checked native policy atomically",
+        );
+        migration.id = "0002_checked_policy".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        assert!(
+            matches!(runner.migrate(cx, conn).await, Outcome::Err(_)),
+            "{d}: existing qty=1 must reject the entire ALTER"
+        );
+        let failed = introspect_ours(cx, conn, dialect, &[&checked], d).await;
+        assert!(
+            schema_diff(&failed, &original).is_empty(),
+            "{d}: rejected validation must preserve the original complete definition"
+        );
+        assert_eq!(count(cx, conn, &q(&checked), d).await, 1);
+        assert_eq!(count(cx, conn, &q(&history), d).await, 0);
+        assert!(
+            matches!(
+                conn.execute(cx, &format!("UPDATE {} SET code=''", q(&checked)), &[])
+                    .await,
+                Outcome::Err(_)
+            ),
+            "{d}: failed ALTER must retain the old check"
+        );
+        expect_outcome(
+            conn.execute(cx, &format!("UPDATE {} SET qty=7", q(&checked)), &[])
+                .await,
+            d,
+        );
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        let applied = introspect_ours(cx, conn, dialect, &[&checked], d).await;
+        let remaining = schema_diff(&applied, &desired);
+        assert!(
+            remaining.is_empty(),
+            "{d}: checked policy fixpoint: {:?}",
+            remaining.operations
+        );
+        assert!(
+            matches!(
+                conn.execute(cx, &format!("UPDATE {} SET qty=1", q(&checked)), &[])
+                    .await,
+                Outcome::Err(_)
+            ),
+            "{d}: new check must enforce its final definition"
+        );
+        let rows = expect_outcome(
+            conn.query(cx, &format!("SELECT * FROM {}", q(&checked)), &[])
+                .await,
+            d,
+        );
+        assert!(!rows[0].column_names().any(|name| name == "code"));
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored = introspect_ours(cx, conn, dialect, &[&checked], d).await;
+        let remaining = schema_diff(&restored, &original);
+        assert!(
+            remaining.is_empty(),
+            "{d}: checked policy rollback: {:?}",
+            remaining.operations
+        );
+        expect_outcome(
+            conn.execute(cx, &format!("UPDATE {} SET qty=1", q(&checked)), &[])
+                .await,
+            d,
+        );
+        assert!(matches!(
+            conn.execute(cx, &format!("UPDATE {} SET code=''", q(&checked)), &[])
+                .await,
+            Outcome::Err(_)
+        ));
+        let rows = expect_outcome(
+            conn.query(cx, &format!("SELECT * FROM {}", q(&checked)), &[])
+                .await,
+            d,
+        );
+        assert_eq!(rows[0].get_named::<String>("code").unwrap(), "alpha");
+        expect_outcome(
+            conn.execute(cx, "SET SESSION sql_mode = @mysql_policy_sql_mode", &[])
+                .await,
+            d,
+        );
+        for name in [&child, &parent, &checked, &history] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {}", q(name)), &[])
+                    .await,
                 d,
             );
         }
@@ -5353,4 +5767,9 @@ fn mysql_column_modifications_preserve_native_attributes_and_rollback() {
         return;
     }
     run_on_drivers(&Cx::for_testing(), &drivers, &MysqlCompleteColumnMigrations);
+    run_on_drivers(
+        &Cx::for_testing(),
+        &drivers,
+        &MysqlNativeColumnPolicyConstraints,
+    );
 }

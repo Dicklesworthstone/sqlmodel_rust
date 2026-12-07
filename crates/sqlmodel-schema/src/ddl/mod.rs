@@ -85,6 +85,14 @@ pub trait DdlGenerator {
         {
             return vec![UNSUPPORTED_UNIQUE_DEFINITION.to_owned()];
         }
+        // The CHECK combiner reconstructs definitions directly; validate full
+        // native edits before taking that path or emitting any earlier DDL.
+        if ops.iter().any(|op| {
+            matches!(op, SchemaOperation::AlterMysqlColumn { .. })
+                && (dialect != Dialect::Mysql || !mysql_column_operation_is_supported(op))
+        }) {
+            return vec![UNSUPPORTED_MYSQL_COLUMN.to_owned()];
+        }
         // MySQL commits each ALTER independently. Keep a checked column
         // change in one statement, including constraint removal/restoration,
         // so invalid existing data cannot leave the old validation removed.
@@ -158,6 +166,7 @@ fn modified_column_name(op: &SchemaOperation) -> Option<&str> {
         SchemaOperation::AlterColumnType { column, .. }
         | SchemaOperation::AlterColumnDefault { column, .. } => Some(column),
         SchemaOperation::AlterColumnNullable { column, .. } => Some(&column.name),
+        SchemaOperation::AlterMysqlColumn { from, .. } => Some(&from.name),
         _ => None,
     }
 }
@@ -201,6 +210,7 @@ fn mysql_combined_check_change<G: DdlGenerator + ?Sized>(
             SchemaOperation::AlterColumnDefault { to_default, .. } => {
                 column.default.clone_from(to_default)
             }
+            SchemaOperation::AlterMysqlColumn { to, .. } => *column = to.as_ref().clone(),
             _ => {}
         }
     }
@@ -232,6 +242,7 @@ fn mysql_combined_check_change<G: DdlGenerator + ?Sized>(
                 | SchemaOperation::AlterColumnType { .. }
                 | SchemaOperation::AlterColumnNullable { .. }
                 | SchemaOperation::AlterColumnDefault { .. }
+                | SchemaOperation::AlterMysqlColumn { .. }
                 | SchemaOperation::RenameColumn { .. }
         ) || op.table().is_none_or(|table| {
             quote_table_reference(table, Dialect::Mysql)
@@ -287,6 +298,7 @@ fn mysql_mixed_check_changes(ops: &[SchemaOperation]) -> bool {
                     | SchemaOperation::AlterColumnType { .. }
                     | SchemaOperation::AlterColumnNullable { .. }
                     | SchemaOperation::AlterColumnDefault { .. }
+                    | SchemaOperation::AlterMysqlColumn { .. }
                     | SchemaOperation::RenameColumn { .. }
             ) {
                 return false;
@@ -759,6 +771,87 @@ pub(crate) fn mysql_column_is_supported(column: &ColumnInfo) -> bool {
                     && !column.auto_increment
                     && mysql.on_update.is_none()
             })
+    })
+}
+
+/// Full native changes need two reproducible ordinary definitions and a source
+/// snapshot that still describes the column. In particular, an omitted text
+/// charset/collation cannot tell us how to restore an inherited table default.
+pub(crate) fn mysql_column_operation_is_supported(op: &SchemaOperation) -> bool {
+    let SchemaOperation::AlterMysqlColumn {
+        from,
+        to,
+        table_info,
+    } = op
+    else {
+        return !matches!(op, SchemaOperation::UnsupportedMysqlColumn { .. });
+    };
+    let Some(source) = table_info.column(&from.name) else {
+        return false;
+    };
+    let native = |column: &ColumnInfo| column.mysql.clone().unwrap_or_default();
+    if from.name != to.name
+        || from.name.is_empty()
+        || from.name.contains('\0')
+        || source.sql_type != from.sql_type
+        || source.nullable != from.nullable
+        || source.default != from.default
+        || source.auto_increment != from.auto_increment
+        || source.comment.as_deref().unwrap_or_default()
+            != from.comment.as_deref().unwrap_or_default()
+        || native(source) != native(from)
+        || from.auto_increment != to.auto_increment
+        || from.primary_key != to.primary_key
+    {
+        return false;
+    }
+    for column in [from.as_ref(), to.as_ref()] {
+        let policy = native(column);
+        let sql_type = column.sql_type.trim().to_ascii_uppercase();
+        let base = sql_type.split('(').next().unwrap_or_default().trim();
+        if !mysql_column_is_supported(column)
+            || policy.generated.is_some()
+            || mysql_character_type(&column.sql_type) != policy.character_set.is_some()
+            || column.default.as_ref().is_some_and(|value| value.contains(['\\', '\0']))
+            || policy.invisible && !column.nullable && column.default.is_none() && !column.auto_increment
+            // With explicit_defaults_for_timestamp disabled, omitting both
+            // NULL and DEFAULT can silently install automatic timestamp rules.
+            || base == "TIMESTAMP" && !column.nullable && column.default.is_none()
+        {
+            return false;
+        }
+        if let Some(update) = policy.on_update {
+            let Some(update) = crate::introspect::mysql_current_timestamp(&update) else {
+                return false;
+            };
+            if !matches!(base, "TIMESTAMP" | "DATETIME") {
+                return false;
+            }
+            let precision = |value: &str| -> Option<u8> {
+                match value.split_once('(') {
+                    Some((_, digits)) => digits
+                        .strip_suffix(')')?
+                        .trim()
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| *n <= 6),
+                    None => Some(0),
+                }
+            };
+            if precision(&sql_type).is_none() || precision(&sql_type) != precision(&update) {
+                return false;
+            }
+        }
+    }
+    // Both engines require at least one visible column. Check the final
+    // definition before another operation in this migration can run.
+    table_info.columns.iter().any(|column| {
+        let column = if column.name == from.name {
+            to.as_ref()
+        } else {
+            column
+        };
+        column.mysql.as_ref().is_none_or(|policy| !policy.invisible)
     })
 }
 

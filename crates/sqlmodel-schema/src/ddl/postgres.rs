@@ -74,7 +74,8 @@ impl DdlGenerator for PostgresDdlGenerator {
             SchemaOperation::UnsupportedPostgresColumn { .. } => {
                 vec![super::UNSUPPORTED_POSTGRES_COLUMN.to_owned()]
             }
-            SchemaOperation::UnsupportedMysqlColumn { .. } => {
+            SchemaOperation::UnsupportedMysqlColumn { .. }
+            | SchemaOperation::AlterMysqlColumn { .. } => {
                 vec![super::UNSUPPORTED_MYSQL_COLUMN.to_owned()]
             }
             SchemaOperation::UnsupportedTableIdentity { .. } => {
