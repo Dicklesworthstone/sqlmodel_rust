@@ -7031,24 +7031,27 @@ impl<C: Connection> Session<C> {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
-            let endpoint = |token| {
-                self.resolve_tracked_key(token)
-                    .and_then(|key| self.identity_map.get(&key))
-                    .filter(|tracked| {
-                        matches!(
-                            tracked.state,
-                            ObjectState::Persistent | ObjectState::Expired
-                        )
-                    })
+            let (sql, params, child_table, parent_table) = {
+                let endpoint = |token| {
+                    self.resolve_tracked_key(token)
+                        .and_then(|key| self.identity_map.get(&key))
+                        .filter(|tracked| {
+                            matches!(
+                                tracked.state,
+                                ObjectState::Persistent | ObjectState::Expired
+                            )
+                        })
+                };
+                let (Some(child), Some(parent)) = (endpoint(&binding.child), endpoint(&binding.parent))
+                else {
+                    return Outcome::Err(Error::Custom(
+                        "flush did not acknowledge both explicitly bound relationship endpoints".into(),
+                    ));
+                };
+                let (sql, params) =
+                    binding.verification_query(self.connection.dialect(), child, parent);
+                (sql, params, child.table_name, parent.table_name)
             };
-            let (Some(child), Some(parent)) = (endpoint(&binding.child), endpoint(&binding.parent))
-            else {
-                return Outcome::Err(Error::Custom(
-                    "flush did not acknowledge both explicitly bound relationship endpoints".into(),
-                ));
-            };
-            let (sql, params) =
-                binding.verification_query(self.connection.dialect(), child, parent);
             let rows = match self.connection.query(cx, &sql, &params).await {
                 Outcome::Ok(rows) => rows,
                 failure => return failure.map(|_| ()),
@@ -7056,7 +7059,7 @@ impl<C: Connection> Session<C> {
             if rows.len() != 1 || !matches!(rows[0].get_as::<i64>(0), Ok(1)) {
                 return Outcome::Err(Error::Custom(format!(
                     "stored relationship {}.{} does not uniquely identify its bound parent in {}",
-                    child.table_name, binding.relationship, parent.table_name
+                    child_table, binding.relationship, parent_table
                 )));
             }
         }
