@@ -52,19 +52,29 @@ impl Migration {
         }
     }
 
-    /// Fingerprint of the `up` SQL (64-bit FNV-1a, 16 hex digits).
+    /// Versioned fingerprint of the forward and rollback SQL. Each component
+    /// uses 64-bit FNV-1a. Legacy 16-digit records cover only the forward SQL.
     ///
     /// Recorded in the tracking table when the migration is applied and
     /// compared on every later run, so a migration edited after it ran is
     /// reported as [`MigrationStatus::Drifted`] instead of silently trusted.
     #[must_use]
     pub fn checksum(&self) -> String {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in self.up.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        format!("v2:{:016x}:{:016x}", Self::sql_digest(&self.up), Self::sql_digest(&self.down))
+    }
+
+    fn sql_digest(sql: &str) -> u64 {
+        sql.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    fn matches_history(&self, recorded: &str) -> bool {
+        match recorded.len() {
+            0 => true,
+            16 => recorded == format!("{:016x}", Self::sql_digest(&self.up)),
+            _ => recorded == self.checksum(),
         }
-        format!("{hash:016x}")
     }
 
     /// Generate a new migration version from the current timestamp.
@@ -1536,16 +1546,13 @@ impl MigrationRunner {
                         at,
                         checksum: recorded,
                     }) => {
-                        let current = m.checksum();
-                        // An empty recorded checksum is a row written before
-                        // checksums existed; it cannot be verified.
-                        if recorded.is_empty() || *recorded == current {
+                        if m.matches_history(recorded) {
                             MigrationStatus::Applied { at: *at }
                         } else {
                             MigrationStatus::Drifted {
                                 at: *at,
                                 recorded: recorded.clone(),
-                                current,
+                                current: m.checksum(),
                             }
                         }
                     }
@@ -1587,7 +1594,7 @@ impl MigrationRunner {
         let Some((migration, record)) = latest else {
             return Ok(None);
         };
-        if !record.checksum.is_empty() && record.checksum != migration.checksum() {
+        if !migration.matches_history(&record.checksum) {
             return Err(Error::Custom(format!(
                 "migration `{}` was modified after it was applied; restore its original definition before rolling back",
                 migration.id
@@ -1819,7 +1826,7 @@ impl MigrationRunner {
                 ScriptDirection::Down => recorded.is_none(),
             };
             if let Some(record) = recorded {
-                if !record.checksum.is_empty() && record.checksum != migration.checksum() {
+                if !migration.matches_history(&record.checksum) {
                     let _ = tx.rollback(cx).await;
                     return Outcome::Err(Error::Custom(format!(
                         "migration `{id}` was modified after it was applied; refusing {direction}"
@@ -2902,7 +2909,7 @@ mod tests {
     }
 
     #[test]
-    fn checksum_is_stable_and_tracks_the_up_sql_only() {
+    fn checksum_tracks_both_scripts_and_reads_legacy_forward_only_history() {
         let a = Migration::new(
             "0001",
             "create",
@@ -2913,7 +2920,7 @@ mod tests {
             "0001",
             "other description",
             "CREATE TABLE t (id INTEGER)",
-            "",
+            "DROP TABLE t",
         );
         let edited = Migration::new(
             "0001",
@@ -2921,13 +2928,19 @@ mod tests {
             "CREATE TABLE t (id BIGINT)",
             "DROP TABLE t",
         );
-        assert_eq!(a.checksum().len(), 16);
+        assert!(a.checksum().starts_with("v2:"));
         assert_eq!(
             a.checksum(),
             same.checksum(),
-            "id/description/down do not count"
+            "changing the description does not change executable SQL"
         );
         assert_ne!(a.checksum(), edited.checksum(), "the up SQL does");
+        let mut changed_down = a.clone();
+        changed_down.down = "DELETE FROM protected_data".into();
+        assert!(!changed_down.matches_history(&a.checksum()));
+        let old = format!("{:016x}", Migration::sql_digest(&a.up));
+        assert!(changed_down.matches_history(&old));
+        assert!(!edited.matches_history(&old));
         assert_eq!(a.checksum(), a.checksum(), "deterministic");
     }
 

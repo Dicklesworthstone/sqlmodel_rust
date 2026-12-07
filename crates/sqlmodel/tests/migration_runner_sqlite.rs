@@ -879,10 +879,11 @@ fn rollback_refuses_missing_or_drifted_latest_history_without_touching_data() {
         }
 
         let mut changed = migrations();
-        changed[2].up.push_str("; INSERT INTO widgets VALUES (2, 'new')");
+        // Editing only the inverse must never authorize different destructive SQL.
         changed[2].down = "DELETE FROM widgets".to_string();
         let changed = MigrationRunner::new(changed);
         assert!(matches!(unwrap_outcome(changed.status(&cx, &conn).await)[2].1, MigrationStatus::Drifted { .. }));
+        assert!(matches!(changed.migrate(&cx, &conn).await, Outcome::Err(_)));
         let result = changed.rollback(&cx, &conn).await;
         assert!(matches!(&result, Outcome::Err(error) if error.to_string().contains("original definition")), "{result:?}");
         let rows = unwrap_outcome(conn.query(&cx, "SELECT name FROM widgets WHERE id = 1", &[]).await);
