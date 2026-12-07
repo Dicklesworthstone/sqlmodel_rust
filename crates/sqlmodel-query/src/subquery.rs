@@ -185,13 +185,41 @@ impl SelectQuery {
     /// aggregates, and DISTINCT plus OFFSET depends on the projected values,
     /// so those projections and pagination must be retained.
     pub fn build_exists_subquery_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
-        let (sql, params) = self.build_query(dialect, true);
+        // GROUP BY and ORDER BY can address result columns by position. A
+        // constant projection would turn GROUP BY 1 into a single group and
+        // make ORDER BY 2 out of range. Keep the original SELECT in its own
+        // scope so an engine optimizing EXISTS cannot discard its projection.
+        let positional = self.columns.is_empty()
+            && (self.group_by.iter().any(|term| could_use_ordinal(term))
+                || self.order_by.iter().any(|order| ordinal_order(&order.expr)));
+        let (sql, params) = self.build_query(dialect, !positional);
         // Some engines discard DISTINCT directly inside EXISTS. With OFFSET
         // that can turn one distinct row into multiple rows before skipping.
-        if self.distinct && self.offset.is_some() {
+        if positional || (self.distinct && self.offset.is_some()) {
             (format!("SELECT 1 FROM ({sql}) AS exists_rows"), params)
         } else {
             (sql, params)
         }
+    }
+}
+
+// A position must contain a numeric token. Named columns, including quoted
+// names, and SQL fragments without digits do not depend on the result width.
+// Preserve opaque fragments conservatively (including lists and comments).
+fn could_use_ordinal(term: &str) -> bool {
+    let term = term.trim();
+    term.bytes().any(|b| b.is_ascii_digit())
+        && !term.split('.').all(|part| {
+            let mut bytes = part.bytes();
+            bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+fn ordinal_order(expr: &Expr) -> bool {
+    match expr {
+        Expr::Raw(term) => could_use_ordinal(term),
+        Expr::Paren(inner) => ordinal_order(inner),
+        _ => false,
     }
 }

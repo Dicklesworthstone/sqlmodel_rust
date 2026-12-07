@@ -1009,6 +1009,30 @@ impl Scenario for Expressions {
             ("exhausted OFFSET", select!(Item).offset(6), 0),
             ("remaining OFFSET", select!(Item).offset(5), 6),
             (
+                "default projection grouped by primary key position",
+                select!(Item)
+                    .filter(price().lt(100))
+                    .group_by(&["1"])
+                    .offset(1),
+                6,
+            ),
+            (
+                "exhausted positional groups",
+                select!(Item)
+                    .filter(price().lt(100))
+                    .group_by(&["1"])
+                    .offset(3),
+                0,
+            ),
+            (
+                "positional order on default projection",
+                select!(Item)
+                    .order_by(Expr::raw("2").asc())
+                    .limit(1)
+                    .offset(1),
+                6,
+            ),
+            (
                 "DISTINCT model before JOIN fan-out OFFSET",
                 select!(Item)
                     .join(sqlmodel_query::Join::cross(<Item as Model>::TABLE_NAME).alias("copies"))
