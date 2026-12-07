@@ -908,8 +908,9 @@ fn cancellation_sweep_transaction_and_inheritance_ops_on_c_sqlite_memory() {
         // The application owns this transaction and has already made a write.
         // A cancelled bulk joined UPDATE must leave that entire transaction
         // recoverable, including cancellation at its post-write identity check.
+        for returning in [false, true] {
         sweep(
-            "caller-owned joined expression UPDATE with preceding write",
+            if returning { "caller-owned joined expression UPDATE RETURNING with preceding write" } else { "caller-owned joined expression UPDATE with preceding write" },
             &people,
             Oracle::Snapshot,
             inheritance_state,
@@ -924,12 +925,20 @@ fn cancellation_sweep_transaction_and_inheritance_ops_on_c_sqlite_memory() {
                     .execute(cx, "UPDATE person SET name = 'application prefix' WHERE id = 1", &[])
                     .await
                 {
-                    Outcome::Ok(_) => sqlmodel::UpdateBuilder::<Student>::empty()
-                        .set_expr("name", Expr::col("name").upper())
-                        .set("grade", "updated child")
-                        .execute_in_transaction(cx, &tx, conn.dialect())
-                        .await
-                        .map(|count| assert_eq!(count, 2)),
+                    Outcome::Ok(_) => {
+                        let update = sqlmodel::UpdateBuilder::<Student>::empty()
+                            .set_expr("name", Expr::col("name").upper())
+                            .set("grade", "updated child");
+                        if returning {
+                            update.execute_returning_in_transaction(cx, &tx, conn.dialect()).await.map(|rows| {
+                                assert_eq!(rows.len(), 1);
+                                let student = Student::from_row(&rows[0]).expect("returned student");
+                                assert_eq!(student.grade, "updated child");
+                            })
+                        } else {
+                            update.execute_in_transaction(cx, &tx, conn.dialect()).await.map(|count| assert_eq!(count, 2))
+                        }
+                    }
                     failure => failure.map(|_| ()),
                 };
                 match result {
@@ -942,6 +951,7 @@ fn cancellation_sweep_transaction_and_inheritance_ops_on_c_sqlite_memory() {
             },
         )
         .await;
+        }
 
         // Native key capture, each physical write and the final identity
         // verification all participate in the same rollback boundary.

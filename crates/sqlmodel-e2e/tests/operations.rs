@@ -182,6 +182,75 @@ impl Scenario for Operations {
             );
         }
 
+        // Returned changes must compose with preceding application writes
+        // without committing or replacing the transaction supplied by it.
+        let tx = if dialect == Dialect::Mysql {
+            expect_outcome(
+                conn.begin_with(cx, IsolationLevel::RepeatableRead).await,
+                "begin borrowed UPDATE RETURNING",
+            )
+        } else {
+            expect_outcome(conn.begin(cx).await, "begin borrowed UPDATE RETURNING")
+        };
+        expect_outcome(
+            UpdateBuilder::<Team>::empty()
+                .set("name", "application prefix")
+                .filter(Expr::col("id").eq(3_i64))
+                .execute_in_transaction(cx, &tx, dialect)
+                .await,
+            "write before returned update",
+        );
+        let returned = expect_outcome(
+            UpdateBuilder::<Team>::empty()
+                .set_expr("name", Expr::lit("returned ").concat(Expr::col("name")))
+                .filter(Expr::col("name").eq("red"))
+                .execute_returning_in_transaction(cx, &tx, dialect)
+                .await,
+            "borrowed UPDATE RETURNING",
+        );
+        assert_eq!(returned.len(), 1, "{d}");
+        let changed = Team::from_row(&returned[0]).expect("returned Team");
+        assert_eq!(
+            (changed.id, changed.name.as_str()),
+            (1, "returned red"),
+            "{d}"
+        );
+        assert!(
+            expect_outcome(
+                UpdateBuilder::<Team>::empty()
+                    .set("name", "absent")
+                    .filter(Expr::col("id").eq(99_i64))
+                    .execute_returning_in_transaction(cx, &tx, dialect)
+                    .await,
+                "empty returned update"
+            )
+            .is_empty()
+        );
+        let (sql, params) = select!(Team)
+            .filter(Expr::col("id").eq(3_i64))
+            .build_with_dialect(dialect);
+        let prefix = expect_outcome(
+            tx.query_one(cx, &sql, &params).await,
+            "read caller's prefix",
+        )
+        .expect("prefix row");
+        assert_eq!(
+            Team::from_row(&prefix).unwrap().name,
+            "application prefix",
+            "{d}"
+        );
+        expect_outcome(tx.rollback(cx).await, "owner rolls back UPDATE RETURNING");
+        assert_eq!(
+            team_name(cx, conn, 1, "returned update rolled back").await,
+            "red",
+            "{d}"
+        );
+        assert_eq!(
+            team_name(cx, conn, 3, "prefix rolled back").await,
+            "green",
+            "{d}"
+        );
+
         // ---- Upserts -------------------------------------------------------
         // Conflict on the primary key, update the named column.
         expect_outcome(
@@ -3738,6 +3807,59 @@ impl Scenario for JoinedModelReturning {
             "{}",
             driver.name()
         );
+
+        // Both instance and explicit returned updates must keep complete
+        // composite identities and the untouched table's stored fields.
+        for instance in [false, true] {
+            let tx = if dialect == Dialect::Mysql {
+                expect_outcome(
+                    conn.begin_with(cx, IsolationLevel::RepeatableRead).await,
+                    "begin joined returned update",
+                )
+            } else {
+                expect_outcome(conn.begin(cx).await, "begin joined returned update")
+            };
+            let input = leaf(7, 2, "returned neighbor", -999);
+            let update = if instance {
+                update!(&input).set_only(&["name"])
+            } else {
+                UpdateBuilder::<JoinedReturningLeaf>::empty()
+                    .set("name", "returned neighbor")
+                    .set_expr("score", Expr::col("score").add(5_i64))
+                    .filter(Expr::table_column(JoinedReturningLeaf::TABLE_NAME, "tenant").eq(7_i64))
+                    .filter(
+                        Expr::table_column(JoinedReturningBase::TABLE_NAME, "name").eq("neighbor"),
+                    )
+            };
+            let returned = expect_outcome(
+                update
+                    .execute_returning_in_transaction(cx, &tx, dialect)
+                    .await,
+                "return complete joined update",
+            );
+            assert_eq!(returned.len(), 1, "{}", driver.name());
+            let model =
+                JoinedReturningLeaf::from_row(&returned[0]).expect("complete returned joined row");
+            assert_eq!(
+                (model.tenant, model.id, model.base.tenant, model.base.id),
+                (7, 2, 7, 2)
+            );
+            assert_eq!(model.base.name, "returned neighbor");
+            assert_eq!(model.score, if instance { 11 } else { 16 });
+            let (sql, params) = select!(JoinedReturningLeaf)
+                .filter(Expr::table_column(JoinedReturningLeaf::TABLE_NAME, "tenant").eq(8_i64))
+                .build_with_dialect(dialect);
+            let other = expect_outcome(
+                tx.query_one(cx, &sql, &params).await,
+                "read untouched tenant",
+            )
+            .expect("other tenant");
+            assert_eq!(JoinedReturningLeaf::from_row(&other).unwrap().score, 12);
+            expect_outcome(
+                tx.rollback(cx).await,
+                "caller rolls back returned joined rows",
+            );
+        }
 
         // Compose a bulk joined UPDATE with application-owned work. Both the
         // parent and child writes must remain in the caller's transaction,

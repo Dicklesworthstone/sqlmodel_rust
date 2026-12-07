@@ -191,6 +191,51 @@ async fn create_item(cx: &Cx, conn: &impl Connection) -> Outcome<Option<Row>, Er
 
 ---
 
+## Mutations Inside an Existing Transaction
+
+Use `execute_returning_in_transaction(cx, &tx, dialect)` for UPDATE or DELETE
+when your application already owns the transaction. These methods return rows
+without starting, committing, or rolling back that transaction. Joined models
+return complete parent and child projections that can be decoded with
+`Model::from_row`; ordinary models retain the database's native RETURNING
+semantics. UPDATE also accepts SQL expression assignments and `set_only`.
+
+```rust,no_run
+use sqlmodel::prelude::*;
+use sqlmodel::{TransactionOps, UpdateBuilder};
+
+#[derive(Model, Debug, Clone)]
+#[sqlmodel(table = "accounts")]
+struct Account {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    balance: i64,
+}
+
+async fn credit(
+    cx: &Cx,
+    tx: &impl TransactionOps,
+    dialect: Dialect,
+) -> Outcome<Vec<Row>, Error> {
+    UpdateBuilder::<Account>::empty()
+        .set_expr("balance", Expr::col("balance").add(25_i64))
+        .filter(Expr::col("id").eq(7_i64))
+        .execute_returning_in_transaction(cx, tx, dialect)
+        .await
+}
+```
+
+The caller can combine the returned rows with other operations, then decide
+whether to commit or roll back. Returned rows remain provisional until commit.
+After an error, cancellation, panic, or dropped mutation future, roll back the
+whole transaction, including any earlier successful statements. On MySQL, begin
+with `IsolationLevel::RepeatableRead` or `IsolationLevel::Serializable`: locking
+reads must protect both selected rows and absent destination keys. Joined MySQL
+readback uses a current locking read even if the transaction has an older read
+snapshot.
+
+---
+
 ## Executing Queries
 
 When executing queries against a live connection, builders provide async execution methods:

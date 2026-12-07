@@ -25,6 +25,66 @@ struct Account {
 }
 
 #[test]
+fn update_returning_composes_with_caller_owned_commit_and_rollback() {
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        for commit in [false, true] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            ok(conn.execute(&cx, "CREATE TABLE atomic_accounts(id INTEGER PRIMARY KEY, balance INTEGER NOT NULL, label TEXT NOT NULL)", &[]).await);
+            ok(conn.execute(&cx, "INSERT INTO atomic_accounts VALUES (1, 10, 'selected'), (2, 20, 'neighbor')", &[]).await);
+            let tx = ok(conn.begin(&cx).await);
+            ok(tx.execute(&cx, "INSERT INTO atomic_accounts VALUES (3, 30, 'prefix')", &[]).await);
+            let rows = ok(UpdateBuilder::<Account>::empty()
+                .set_expr("balance", Expr::col("balance").add(7_i64))
+                .set("label", "returned")
+                .filter(Expr::col("label").eq("selected"))
+                .execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite)
+                .await);
+            assert_eq!(rows.len(), 1);
+            let returned = Account::from_row(&rows[0]).unwrap();
+            assert_eq!((returned.id, returned.balance, returned.label.as_str()), (1, 17, "returned"));
+
+            // Instance updates retain their identity guard even with a broad
+            // filter, and return stored fields omitted by set_only.
+            let input = Account { id: 2, balance: -999, label: "instance".into() };
+            let rows = ok(UpdateBuilder::new(&input)
+                .set_only(&["label"])
+                .filter(Expr::col("id").gt(0_i64))
+                .execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite)
+                .await);
+            assert_eq!(rows.len(), 1);
+            let returned = Account::from_row(&rows[0]).unwrap();
+            assert_eq!((returned.id, returned.balance, returned.label.as_str()), (2, 20, "instance"));
+            assert!(ok(UpdateBuilder::<Account>::empty()
+                .set("balance", 0_i64)
+                .filter(Expr::col("id").eq(99_i64))
+                .execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite)
+                .await).is_empty());
+            assert!(ok(UpdateBuilder::<Account>::empty()
+                .execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite)
+                .await).is_empty());
+            let invalid = UpdateBuilder::<Account>::empty()
+                .set_expr("balance", Expr::lit(Value::Default).paren())
+                .execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite)
+                .await;
+            assert!(matches!(invalid, Outcome::Err(_)), "{invalid:?}");
+            // Success, an empty result, and preflight failure all leave the
+            // transaction and its preceding writes owned by the application.
+            ok(tx.execute(&cx, "INSERT INTO atomic_accounts VALUES (4, 40, 'suffix')", &[]).await);
+            if commit {
+                ok(tx.commit(&cx).await);
+            } else {
+                ok(tx.rollback(&cx).await);
+            }
+            let models = ok(select!(Account).order_by(Expr::col("id").asc()).all(&cx, &conn).await);
+            assert_eq!(models.len(), if commit { 4 } else { 2 });
+            assert_eq!((models[0].balance, models[0].label.as_str()), if commit { (17, "returned") } else { (10, "selected") });
+            assert_eq!((models[1].balance, models[1].label.as_str()), if commit { (20, "instance") } else { (20, "neighbor") });
+        }
+    });
+}
+
+#[test]
 fn concurrent_expression_updates_preserve_every_increment_and_rollback() {
     let conn = Arc::new(SqliteConnection::open_memory().unwrap());
     let cx = Cx::for_testing();

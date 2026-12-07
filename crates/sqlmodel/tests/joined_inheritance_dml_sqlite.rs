@@ -134,7 +134,7 @@ fn explicit_joined_updates_compose_with_caller_transaction_commit_and_rollback()
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();
     runtime.block_on(async {
-        for commit in [false, true] {
+        for (returning, commit) in [(false, false), (false, true), (true, false), (true, true)] {
             let conn = SqliteConnection::open_memory().unwrap();
             for sql in SchemaBuilder::new()
                 .create_table::<Person>()
@@ -157,15 +157,28 @@ fn explicit_joined_updates_compose_with_caller_transaction_commit_and_rollback()
             }
             let tx = unwrap_outcome(conn.begin(&cx).await);
             unwrap_outcome(tx.execute(&cx, "INSERT INTO notes VALUES ('before')", &[]).await);
-            let count = unwrap_outcome(
-                UpdateBuilder::<Student>::empty()
+            let update = UpdateBuilder::<Student>::empty()
                     .set_expr("name", Expr::lit("updated-").concat(Expr::col("name")))
                     .set_expr("grade", Expr::col("grade").concat(Expr::lit("+")))
-                    .filter(Expr::table_column(Person::TABLE_NAME, "name").starts_with("selected-"))
-                    .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
-                    .await,
-            );
-            assert_eq!(count, 4, "both tables must update for every selected model");
+                    .filter(Expr::table_column(Person::TABLE_NAME, "name").starts_with("selected-"));
+            if returning {
+                let rows = unwrap_outcome(update.execute_returning_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite).await);
+                let mut models: Vec<_> = rows.iter().map(|row| Student::from_row(row).unwrap()).collect();
+                models.sort_by_key(|model| model.id);
+                assert_eq!(models.len(), 2);
+                for (model, (id, name, grade)) in models.iter().zip([
+                    (1, "updated-selected-one", "A+"),
+                    (2, "updated-selected-two", "B+"),
+                ]) {
+                    assert_eq!(model.id, Some(id));
+                    assert_eq!(model.person.id, Some(id));
+                    assert_eq!(model.person.name, name);
+                    assert_eq!(model.grade, grade);
+                }
+            } else {
+                let count = unwrap_outcome(update.execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite).await);
+                assert_eq!(count, 4, "both tables must update for every selected model");
+            }
             // Parent writes remove the original predicate. Child writes must
             // still use the frozen keys, and the caller's transaction is open.
             unwrap_outcome(tx.execute(&cx, "INSERT INTO notes VALUES ('after')", &[]).await);
@@ -183,16 +196,14 @@ fn explicit_joined_updates_compose_with_caller_transaction_commit_and_rollback()
                 assert_eq!(row.get_as::<String>(1).unwrap(), grade);
             }
             // An empty match also leaves lifecycle ownership with the caller.
-            assert_eq!(
-                unwrap_outcome(
-                    UpdateBuilder::<Student>::empty()
-                        .set("grade", "absent")
-                        .filter(Expr::table_column(Student::TABLE_NAME, "id").eq(99_i64))
-                        .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
-                        .await,
-                ),
-                0
-            );
+            let absent = UpdateBuilder::<Student>::empty()
+                .set("grade", "absent")
+                .filter(Expr::table_column(Student::TABLE_NAME, "id").eq(99_i64));
+            if returning {
+                assert!(unwrap_outcome(absent.execute_returning_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite).await).is_empty());
+            } else {
+                assert_eq!(unwrap_outcome(absent.execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite).await), 0);
+            }
             if commit {
                 unwrap_outcome(tx.commit(&cx).await);
             } else {
@@ -246,12 +257,23 @@ fn explicit_joined_update_preflights_all_assignments_in_a_borrowed_transaction()
             tx.execute(&cx, "INSERT INTO notes VALUES ('caller-owned')", &[])
                 .await,
         );
-        let invalid = UpdateBuilder::<Student>::empty()
-            .set("name", "must not write")
-            .set_expr("grade", Expr::table_column(Person::TABLE_NAME, "name"))
-            .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
-            .await;
-        assert!(matches!(invalid, Outcome::Err(_)), "{invalid:?}");
+        for returning in [false, true] {
+            let invalid = UpdateBuilder::<Student>::empty()
+                .set("name", "must not write")
+                .set_expr("grade", Expr::table_column(Person::TABLE_NAME, "name"));
+            let result = if returning {
+                invalid
+                    .execute_returning_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
+                    .await
+                    .map(|_| ())
+            } else {
+                invalid
+                    .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
+                    .await
+                    .map(|_| ())
+            };
+            assert!(matches!(result, Outcome::Err(_)), "{result:?}");
+        }
         let (sql, params) = select!(Student).build_with_dialect(sqlmodel_core::Dialect::Sqlite);
         let rows = unwrap_outcome(tx.query(&cx, &sql, &params).await);
         assert_eq!(rows.len(), 1);
@@ -1514,7 +1536,7 @@ fn joined_mutations_preserve_distinct_native_parent_and_child_keys() {
         let mut transient = changed.clone();
         transient.parent.label = "temporary".into();
         transient.score = 99;
-        for explicit in [false, true] {
+        for (explicit, returning) in [(false, false), (true, false), (false, true), (true, true)] {
             let tx = unwrap_outcome(conn.begin(&cx).await);
             let update = if explicit {
                 UpdateBuilder::<NativeChild>::empty()
@@ -1524,14 +1546,24 @@ fn joined_mutations_preserve_distinct_native_parent_and_child_keys() {
             } else {
                 update!(&transient)
             };
-            assert_eq!(
-                unwrap_outcome(
+            if returning {
+                let rows = unwrap_outcome(
                     update
-                        .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
-                        .await
-                ),
-                2
-            );
+                        .execute_returning_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
+                        .await,
+                );
+                assert_eq!(rows.len(), 1);
+                assert_eq!(NativeChild::from_row(&rows[0]).unwrap(), transient);
+            } else {
+                assert_eq!(
+                    unwrap_outcome(
+                        update
+                            .execute_in_transaction(&cx, &tx, sqlmodel_core::Dialect::Sqlite)
+                            .await
+                    ),
+                    2
+                );
+            }
             let (sql, params) = select!(NativeChild)
                 .filter(filter())
                 .build_with_dialect(sqlmodel_core::Dialect::Sqlite);

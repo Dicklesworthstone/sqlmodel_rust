@@ -856,11 +856,17 @@ async fn read_joined_rows<Tx: DmlExecutor, M: Model>(
     };
     let mut rows = Vec::with_capacity(keys.len());
     for batch in keys.chunks(size) {
-        let (sql, params) =
+        let (mut sql, params) =
             match build_joined_child_select_sql_by_pk_in::<M>(dialect, M::PRIMARY_KEY, batch) {
                 Ok(statement) => statement,
                 Err(error) => return Outcome::Err(error),
             };
+        // An application-owned InnoDB transaction may already have a
+        // consistent-read snapshot older than our locking target capture.
+        // Return the current parent and child, including untouched fields.
+        if dialect == Dialect::Mysql {
+            sql.push_str(" FOR UPDATE");
+        }
         match tx.query_dml(cx, &sql, &params).await {
             Outcome::Ok(mut found) if found.len() == batch.len() => rows.append(&mut found),
             Outcome::Ok(_) => {
@@ -3893,7 +3899,7 @@ fn mysql_returning_key_updates<M: Model>(
 
 /// Mutate exactly the identities captured by the locking read, without
 /// reevaluating a potentially volatile or concurrently changing predicate.
-async fn mysql_update_returning_rows<Tx: TransactionOps, M: Model>(
+async fn mysql_update_returning_rows<Tx: DmlExecutor, M: Model>(
     tx: &Tx,
     cx: &Cx,
     keys: &[Vec<Value>],
@@ -3926,7 +3932,7 @@ async fn mysql_update_returning_rows<Tx: TransactionOps, M: Model>(
             .collect();
         if moves_keys {
             let (sql, params) = mysql_returning_readback::<M>(&new_keys, false);
-            let existing = match tx.query(cx, &sql, &params).await {
+            let existing = match tx.query_dml(cx, &sql, &params).await {
                 Outcome::Ok(rows) => match returning_keys::<M>(&rows) {
                     Ok(keys) => keys,
                     Err(error) => return Outcome::Err(error),
@@ -3947,7 +3953,7 @@ async fn mysql_update_returning_rows<Tx: TransactionOps, M: Model>(
         );
         let mut params = set_params.clone();
         params.extend(key_params);
-        match tx.execute(cx, &sql, &params).await {
+        match tx.execute_dml(cx, &sql, &params).await {
             // MySQL reports zero changed rows for a no-op update; its matched
             // row must still be returned.
             Outcome::Ok(_) => {}
@@ -3956,7 +3962,7 @@ async fn mysql_update_returning_rows<Tx: TransactionOps, M: Model>(
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         }
         let (sql, params) = mysql_returning_readback::<M>(&new_keys, true);
-        match tx.query(cx, &sql, &params).await {
+        match tx.query_dml(cx, &sql, &params).await {
             Outcome::Ok(mut rows) if rows.len() == batch.len() => returned.append(&mut rows),
             Outcome::Ok(_) => {
                 return Outcome::Err(sqlmodel_core::Error::Custom(
@@ -4011,6 +4017,79 @@ struct JoinedExplicitUpdate {
     child_sets: Vec<SetClause>,
     filter: Option<Where>,
     dialect: Dialect,
+}
+
+/// Preflight once, then run the same RETURNING operation with either an
+/// application-owned transaction or the builder's own transaction.
+enum ReturningUpdate {
+    Empty,
+    Native {
+        sql: String,
+        params: Vec<Value>,
+    },
+    JoinedExplicit(JoinedExplicitUpdate),
+    JoinedModel(JoinedModelUpdate),
+    Mysql {
+        select: String,
+        params: Vec<Value>,
+        assignments: Vec<SetClause>,
+        key_updates: Vec<Option<Value>>,
+    },
+}
+
+impl ReturningUpdate {
+    async fn apply<E: DmlExecutor, M: Model>(
+        &self,
+        cx: &Cx,
+        executor: &E,
+    ) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+        match self {
+            Self::Empty => Outcome::Ok(Vec::new()),
+            Self::Native { sql, params } => executor.query_dml(cx, sql, params).await,
+            Self::JoinedExplicit(update) => match update.apply::<_, M>(cx, executor).await {
+                Outcome::Ok((_, keys)) => {
+                    read_joined_rows::<_, M>(executor, cx, update.dialect, &keys.child).await
+                }
+                Outcome::Err(error) => Outcome::Err(error),
+                Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => Outcome::Panicked(info),
+            },
+            Self::JoinedModel(update) => match update.apply::<_, M>(cx, executor).await {
+                Outcome::Ok(Some((_, key))) => {
+                    read_joined_rows::<_, M>(
+                        executor,
+                        cx,
+                        update.dialect,
+                        std::slice::from_ref(&key),
+                    )
+                    .await
+                }
+                Outcome::Ok(None) => Outcome::Ok(Vec::new()),
+                Outcome::Err(error) => Outcome::Err(error),
+                Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => Outcome::Panicked(info),
+            },
+            Self::Mysql {
+                select,
+                params,
+                assignments,
+                key_updates,
+            } => {
+                let keys = match executor.query_dml(cx, select, params).await {
+                    Outcome::Ok(rows) => match returning_keys::<M>(&rows) {
+                        Ok(keys) => keys,
+                        Err(error) => return Outcome::Err(error),
+                    },
+                    failure => return failure,
+                };
+                if keys.is_empty() {
+                    return Outcome::Ok(Vec::new());
+                }
+                mysql_update_returning_rows::<_, M>(executor, cx, &keys, assignments, key_updates)
+                    .await
+            }
+        }
+    }
 }
 
 impl JoinedExplicitUpdate {
@@ -4539,6 +4618,79 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         }
     }
 
+    #[allow(clippy::result_large_err)]
+    fn plan_returning(mut self, dialect: Dialect) -> Result<ReturningUpdate, sqlmodel_core::Error> {
+        if is_joined_inheritance_child::<M>() {
+            if self.model.is_none() {
+                return self
+                    .build_joined_explicit_update(dialect)
+                    .map(ReturningUpdate::JoinedExplicit);
+            }
+            let update = self.build_joined_model_update(dialect)?;
+            return Ok(if update.is_empty() {
+                ReturningUpdate::Empty
+            } else {
+                ReturningUpdate::JoinedModel(update)
+            });
+        }
+        if dialect == Dialect::Mysql {
+            let assignments = self.assignments(dialect);
+            if assignments.is_empty() {
+                return Ok(ReturningUpdate::Empty);
+            }
+            // Reserve every SET binding before any target lookup or write.
+            // This also rejects nested DEFAULTs and unresolvable key moves.
+            let (_, set_params) = build_set_clauses(dialect, &assignments)?;
+            keys_per_statement(dialect, M::PRIMARY_KEY.len(), set_params.len())?;
+            let (select, params) =
+                mysql_returning_target::<M>(self.where_clause.as_ref(), self.model, false)?;
+            let key_updates = mysql_returning_key_updates::<M>(&assignments)?;
+            return Ok(ReturningUpdate::Mysql {
+                select,
+                params,
+                assignments,
+                key_updates,
+            });
+        }
+        self.returning = true;
+        let (sql, params) = self.try_build_with_dialect(dialect)?;
+        Ok(if sql.is_empty() {
+            ReturningUpdate::Empty
+        } else {
+            ReturningUpdate::Native { sql, params }
+        })
+    }
+
+    /// Update matching rows and return them inside the caller's active transaction.
+    ///
+    /// Ordinary PostgreSQL and SQLite models use native RETURNING semantics.
+    /// Joined models support both model-based and explicit WHERE/SET updates,
+    /// including expressions and `set_only`; their complete parent/child rows
+    /// are read back after all writes and identity checks. Empty scopes and
+    /// model updates without writable fields return an empty vector.
+    ///
+    /// MySQL locks the complete matching identities once and returns current
+    /// rows after updating those identities. Literal primary-key assignments
+    /// are supported for ordinary models; expression-generated keys are
+    /// rejected before SQL. Use REPEATABLE READ or SERIALIZABLE on MySQL so
+    /// locking reads also protect absent destination keys and joined aliases.
+    ///
+    /// The executor must refer to an active transaction in the supplied
+    /// dialect. This method never begins, commits, or rolls back a transaction.
+    /// After an error or cancellation, the caller must roll back all writes,
+    /// including any successful prefix of this operation, before reusing it.
+    pub async fn execute_returning_in_transaction<E: DmlExecutor>(
+        self,
+        cx: &Cx,
+        executor: &E,
+        dialect: Dialect,
+    ) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+        match self.plan_returning(dialect) {
+            Ok(plan) => plan.apply::<_, M>(cx, executor).await,
+            Err(error) => Outcome::Err(error),
+        }
+    }
+
     /// Execute the UPDATE with RETURNING and get the updated rows.
     ///
     /// Joined-table models return both child and parent fields with their
@@ -4554,121 +4706,36 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
     /// conflicting destination, or trigger-assigned key that cannot be
     /// identified aborts the operation and rolls back its writes.
     pub async fn execute_returning<C: Connection>(
-        mut self,
+        self,
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
-        self.returning = true;
-        if is_joined_inheritance_child::<M>() {
-            if self.model.is_none() {
-                let dialect = conn.dialect();
-                let update = match self.build_joined_explicit_update(dialect) {
-                    Ok(update) => update,
-                    Err(error) => return Outcome::Err(error),
+        let dialect = conn.dialect();
+        let plan = match self.plan_returning(dialect) {
+            Ok(plan) => plan,
+            Err(error) => return Outcome::Err(error),
+        };
+        match plan {
+            ReturningUpdate::Empty => Outcome::Ok(Vec::new()),
+            ReturningUpdate::Native { sql, params } => conn.query(cx, &sql, &params).await,
+            plan => {
+                // InnoDB's current locking reads must protect both selected
+                // identities and absent destination keys or joined aliases.
+                let start = if dialect == Dialect::Mysql {
+                    conn.begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
+                        .await
+                } else {
+                    conn.begin(cx).await
                 };
-                let tx = match conn.begin(cx).await {
-                    Outcome::Ok(t) => t,
-                    Outcome::Err(e) => return Outcome::Err(e),
-                    Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => return Outcome::Panicked(p),
+                let tx = match start {
+                    Outcome::Ok(tx) => tx,
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(info) => return Outcome::Panicked(info),
                 };
-                let result = match update.apply::<_, M>(cx, &tx).await {
-                    Outcome::Ok((_, keys)) => {
-                        read_joined_rows::<_, M>(&tx, cx, dialect, &keys.child).await
-                    }
-                    Outcome::Err(error) => Outcome::Err(error),
-                    Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
-                    Outcome::Panicked(info) => Outcome::Panicked(info),
-                };
-                return finish_dml_transaction(tx, cx, result).await;
+                let result = plan.apply::<_, M>(cx, &tx).await;
+                finish_dml_transaction(tx, cx, result).await
             }
-
-            let dialect = conn.dialect();
-            let update = match self.build_joined_model_update(dialect) {
-                Ok(update) => update,
-                Err(e) => return Outcome::Err(e),
-            };
-            if update.is_empty() {
-                return Outcome::Ok(Vec::new());
-            }
-            let tx = match conn.begin(cx).await {
-                Outcome::Ok(tx) => tx,
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
-            };
-            let result = match update.apply::<_, M>(cx, &tx).await {
-                Outcome::Ok(Some((_, key))) => {
-                    read_joined_rows::<_, M>(&tx, cx, dialect, std::slice::from_ref(&key)).await
-                }
-                Outcome::Ok(None) => Outcome::Ok(Vec::new()),
-                Outcome::Err(e) => Outcome::Err(e),
-                Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                Outcome::Panicked(p) => Outcome::Panicked(p),
-            };
-            finish_dml_transaction(tx, cx, result).await
-        } else if conn.dialect() == Dialect::Mysql {
-            let assignments = self.assignments(Dialect::Mysql);
-            if assignments.is_empty() {
-                return Outcome::Ok(Vec::new());
-            }
-            // Validate before BEGIN, including DEFAULT placement and the real
-            // number of expression bindings reserved by every UPDATE batch.
-            let set_params = match build_set_clauses(Dialect::Mysql, &assignments) {
-                Ok((_, params)) => params,
-                Err(error) => return Outcome::Err(error),
-            };
-            if let Err(error) =
-                keys_per_statement(Dialect::Mysql, M::PRIMARY_KEY.len(), set_params.len())
-            {
-                return Outcome::Err(error);
-            }
-            let (select, params) =
-                match mysql_returning_target::<M>(self.where_clause.as_ref(), self.model, false) {
-                    Ok(query) => query,
-                    Err(error) => return Outcome::Err(error),
-                };
-            let key_updates = match mysql_returning_key_updates::<M>(&assignments) {
-                Ok(updates) => updates,
-                Err(error) => return Outcome::Err(error),
-            };
-            // Repeatable-read locking reads protect both selected identities
-            // and absent destination-key gaps until their writes and readback
-            // have completed.
-            let tx = match conn
-                .begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
-                .await
-            {
-                Outcome::Ok(t) => t,
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
-            };
-            let result = async {
-                let keys = match tx.query(cx, &select, &params).await {
-                    Outcome::Ok(rows) => match returning_keys::<M>(&rows) {
-                        Ok(keys) => keys,
-                        Err(error) => return Outcome::Err(error),
-                    },
-                    failure => return failure,
-                };
-                if keys.is_empty() {
-                    return Outcome::Ok(Vec::new());
-                }
-                mysql_update_returning_rows::<_, M>(&tx, cx, &keys, &assignments, &key_updates)
-                    .await
-            }
-            .await;
-            finish_dml_transaction(tx, cx, result).await
-        } else {
-            let (sql, params) = match self.try_build_with_dialect(conn.dialect()) {
-                Ok(statement) => statement,
-                Err(error) => return Outcome::Err(error),
-            };
-            if sql.is_empty() {
-                return Outcome::Ok(Vec::new());
-            }
-            conn.query(cx, &sql, &params).await
         }
     }
 }
@@ -4941,7 +5008,10 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
 
-            let result = self.delete_joined(cx, &tx, dialect, parent_table, false).await.map(|(count, _)| count);
+            let result = self
+                .delete_joined(cx, &tx, dialect, parent_table, false)
+                .await
+                .map(|(count, _)| count);
             finish_dml_transaction(tx, cx, result).await
         } else {
             let (sql, params) = self.build_with_dialect(conn.dialect());
@@ -5009,7 +5079,10 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
 
-            let result = self.delete_joined(cx, &tx, dialect, parent_table, true).await.map(|(_, rows)| rows);
+            let result = self
+                .delete_joined(cx, &tx, dialect, parent_table, true)
+                .await
+                .map(|(_, rows)| rows);
             return finish_dml_transaction(tx, cx, result).await;
         }
         let dialect = conn.dialect();
@@ -5133,6 +5206,90 @@ mod tests {
     use crate::expr::Dialect;
     use sqlmodel_core::field::FieldInfo;
     use sqlmodel_core::types::SqlType;
+
+    enum DmlResponse {
+        Rows(Outcome<Vec<Row>, sqlmodel_core::Error>),
+        Count(Outcome<u64, sqlmodel_core::Error>),
+    }
+
+    struct RecordingDml {
+        calls: std::sync::Mutex<Vec<(&'static str, String, Vec<Value>)>>,
+        responses: std::sync::Mutex<std::collections::VecDeque<DmlResponse>>,
+    }
+
+    impl RecordingDml {
+        fn new(responses: impl IntoIterator<Item = DmlResponse>) -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                responses: std::sync::Mutex::new(responses.into_iter().collect()),
+            }
+        }
+
+        fn respond(&self, kind: &'static str, sql: &str, params: &[Value]) -> DmlResponse {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((kind, sql.to_string(), params.to_vec()));
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected DML statement after the scripted outcome")
+        }
+    }
+
+    impl DmlExecutor for RecordingDml {
+        fn execute_dml(
+            &self,
+            _cx: &Cx,
+            sql: &str,
+            params: &[Value],
+        ) -> impl Future<Output = Outcome<u64, sqlmodel_core::Error>> + Send {
+            match self.respond("execute", sql, params) {
+                DmlResponse::Count(result) => std::future::ready(result),
+                DmlResponse::Rows(_) => panic!("expected a query, got execute: {sql}"),
+            }
+        }
+
+        fn query_dml(
+            &self,
+            _cx: &Cx,
+            sql: &str,
+            params: &[Value],
+        ) -> impl Future<Output = Outcome<Vec<Row>, sqlmodel_core::Error>> + Send {
+            match self.respond("query", sql, params) {
+                DmlResponse::Rows(result) => std::future::ready(result),
+                DmlResponse::Count(_) => panic!("expected execute, got a query: {sql}"),
+            }
+        }
+
+        fn query_one_dml(
+            &self,
+            _cx: &Cx,
+            sql: &str,
+            params: &[Value],
+        ) -> impl Future<Output = Outcome<Option<Row>, sqlmodel_core::Error>> + Send {
+            match self.respond("query_one", sql, params) {
+                DmlResponse::Rows(result) => std::future::ready(result.map(|mut rows| {
+                    assert!(
+                        rows.len() <= 1,
+                        "scripted singleton query returned multiple rows"
+                    );
+                    rows.pop()
+                })),
+                DmlResponse::Count(_) => panic!("expected execute, got a singleton query: {sql}"),
+            }
+        }
+    }
+
+    fn ready_dml<T>(future: impl Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => panic!("scripted DML unexpectedly suspended"),
+        }
+    }
 
     #[test]
     fn joined_key_capture_retains_both_complete_physical_tuples() {
@@ -6380,6 +6537,131 @@ mod tests {
                 .unwrap(),
             [Some(Value::BigInt(42))]
         );
+    }
+
+    #[test]
+    fn transaction_update_returning_uses_native_rows_without_lifecycle_operations() {
+        let cx = Cx::for_testing();
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            let executor = RecordingDml::new([DmlResponse::Rows(Outcome::Ok(vec![Row::new(
+                vec!["id".into(), "age".into()],
+                vec![Value::BigInt(7), Value::Int(27)],
+            )]))]);
+            let result = ready_dml(
+                UpdateBuilder::<TestHero>::empty()
+                    .set_expr("age", Expr::col("age").add(2))
+                    .filter(Expr::col("id").eq(7_i64))
+                    .execute_returning_in_transaction(&cx, &executor, dialect),
+            );
+            let Outcome::Ok(rows) = result else {
+                panic!("native UPDATE RETURNING failed: {result:?}");
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_by_name("age"), Some(&Value::Int(27)));
+            let calls = executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "query");
+            assert!(calls[0].1.ends_with(" RETURNING *"));
+            assert_eq!(calls[0].2, [Value::Int(2), Value::BigInt(7)]);
+            assert!(executor.responses.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn transaction_update_returning_preflights_failures_and_empty_writes() {
+        let cx = Cx::for_testing();
+        let invalid = [
+            (
+                Dialect::Sqlite,
+                UpdateBuilder::<TestHero>::empty().set("age", Value::Default),
+            ),
+            (
+                Dialect::Mysql,
+                UpdateBuilder::<TestHero>::empty().set_expr("id", Expr::col("id").add(1)),
+            ),
+            (
+                Dialect::Mysql,
+                UpdateBuilder::<TestHero>::empty().set("id", Value::Null),
+            ),
+        ];
+        for (dialect, builder) in invalid {
+            let executor = RecordingDml::new([]);
+            assert!(matches!(
+                ready_dml(builder.execute_returning_in_transaction(&cx, &executor, dialect)),
+                Outcome::Err(_)
+            ));
+            assert!(executor.calls.lock().unwrap().is_empty());
+        }
+        let hero = TestHero {
+            id: Some(7),
+            name: "unchanged".into(),
+            age: 25,
+        };
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let executor = RecordingDml::new([]);
+            assert!(matches!(
+                ready_dml(
+                    UpdateBuilder::new(&hero)
+                        .set_only(&[])
+                        .execute_returning_in_transaction(&cx, &executor, dialect)
+                ),
+                Outcome::Ok(rows) if rows.is_empty()
+            ));
+            assert!(executor.calls.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn transaction_mysql_update_returning_freezes_scope_and_checks_current_rows() {
+        let cx = Cx::for_testing();
+        for survives in [true, false] {
+            let returned = if survives {
+                vec![Row::new(
+                    vec!["id".into(), "age".into()],
+                    vec![Value::BigInt(7), Value::Int(25)],
+                )]
+            } else {
+                Vec::new()
+            };
+            let executor = RecordingDml::new([
+                DmlResponse::Rows(Outcome::Ok(vec![Row::new(
+                    vec!["id".into()],
+                    vec![Value::BigInt(7)],
+                )])),
+                DmlResponse::Count(Outcome::Ok(u64::from(!survives))),
+                DmlResponse::Rows(Outcome::Ok(returned)),
+            ]);
+            let result = ready_dml(
+                UpdateBuilder::<TestHero>::empty()
+                    .set("age", 25)
+                    .filter(Expr::col("age").eq(25))
+                    .execute_returning_in_transaction(&cx, &executor, Dialect::Mysql),
+            );
+            if survives {
+                // MySQL's zero changed-row count must still return the
+                // selected row when its values were already equal.
+                assert!(matches!(result, Outcome::Ok(rows) if rows.len() == 1));
+            } else {
+                // A successful write count does not acknowledge a row
+                // whose identity disappeared before current readback.
+                assert!(matches!(result, Outcome::Err(_)));
+            }
+            let calls = executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[0].0, "query");
+            assert!(calls[0].1.ends_with(" FOR UPDATE"));
+            assert_eq!(calls[0].2, [Value::Int(25)]);
+            assert_eq!(calls[1].0, "execute");
+            assert_eq!(
+                calls[1].1,
+                "UPDATE `heroes` SET `age` = ? WHERE `id` IN (?)"
+            );
+            assert_eq!(calls[1].2, [Value::Int(25), Value::BigInt(7)]);
+            assert_eq!(calls[2].0, "query");
+            assert!(calls[2].1.ends_with(" FOR UPDATE"));
+            assert_eq!(calls[2].2, [Value::BigInt(7)]);
+            assert!(executor.responses.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
