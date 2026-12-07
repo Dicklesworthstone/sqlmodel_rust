@@ -1427,11 +1427,25 @@ impl MigrationRunner {
         self
     }
 
+    /// SQLite resolves unqualified reads and writes against temp before main.
+    /// Every history access, including rechecks inside the migration transaction,
+    /// must refer to the same durable table that init creates.
+    fn history_table_sql(&self, dialect: Dialect) -> String {
+        if dialect == Dialect::Sqlite {
+            format!("main.{}", dialect.quote_identifier(&self.table_name))
+        } else {
+            self.table_name.clone()
+        }
+    }
+
     /// Validate the complete definition list before creating the history table,
     /// acquiring a server lock, or executing a migration. Duplicate IDs used to
     /// select the first definition twice and silently lose the second script.
     #[allow(clippy::result_large_err)]
     fn validate_definitions(&self) -> Result<(), Error> {
+        if self.table_name.is_empty() {
+            return Err(Error::Custom("migration history table name is empty".into()));
+        }
         let mut ids = HashSet::with_capacity(self.migrations.len());
         for migration in &self.migrations {
             if migration.id.trim().is_empty()
@@ -1468,7 +1482,7 @@ impl MigrationRunner {
                 applied_at BIGINT NOT NULL,
                 checksum VARCHAR(64) NOT NULL DEFAULT ''
             )",
-            self.table_name
+            self.history_table_sql(conn.dialect())
         );
 
         conn.execute(cx, &sql, &[]).await.map(|_| ())
@@ -1495,7 +1509,10 @@ impl MigrationRunner {
         }
 
         // Query applied migrations
-        let sql = format!("SELECT id, applied_at, checksum FROM {}", self.table_name);
+        let sql = format!(
+            "SELECT id, applied_at, checksum FROM {}",
+            self.history_table_sql(conn.dialect())
+        );
         let rows = match conn.query(cx, &sql, &[]).await {
             Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -1754,17 +1771,17 @@ impl MigrationRunner {
             };
             // Re-check under the lock: another runner may have applied (or
             // rolled back) this migration between our status read and BEGIN.
+            let table = self.history_table_sql(dialect);
             let (check_sql, check_params) = match direction_kind {
                 ScriptDirection::Up => (
                     format!(
-                        "SELECT id, applied_at, checksum FROM {} WHERE id = {}",
-                        self.table_name,
-                        conn.dialect().placeholder(1)
+                        "SELECT id, applied_at, checksum FROM {table} WHERE id = {}",
+                        dialect.placeholder(1)
                     ),
                     vec![Value::Text(id.to_string())],
                 ),
                 ScriptDirection::Down => (
-                    format!("SELECT id, applied_at, checksum FROM {}", self.table_name),
+                    format!("SELECT id, applied_at, checksum FROM {table}"),
                     Vec::new(),
                 ),
             };
@@ -2145,7 +2162,7 @@ impl MigrationRunner {
                 let dialect = conn.dialect();
                 let record_sql = format!(
                     "INSERT INTO {} (id, description, applied_at, checksum) VALUES ({}, {}, {}, {})",
-                    self.table_name,
+                    self.history_table_sql(dialect),
                     dialect.placeholder(1),
                     dialect.placeholder(2),
                     dialect.placeholder(3),
@@ -2235,7 +2252,7 @@ impl MigrationRunner {
         // statement splitting and transaction rules as `migrate`.
         let delete_sql = format!(
             "DELETE FROM {} WHERE id = {}",
-            self.table_name,
+            self.history_table_sql(conn.dialect()),
             conn.dialect().placeholder(1)
         );
         match self

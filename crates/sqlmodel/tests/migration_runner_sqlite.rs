@@ -70,6 +70,46 @@ async fn recorded_ids(cx: &Cx, conn: &SqliteConnection, table: &str) -> Vec<Stri
 }
 
 #[test]
+fn temp_history_cannot_redirect_status_apply_or_rollback() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TEMP TABLE customhistory (id TEXT PRIMARY KEY, description TEXT, applied_at INTEGER, checksum TEXT)",
+            "INSERT INTO temp.customhistory VALUES ('001', 'temporary record', 1, 'different checksum')",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let migration = Migration::new(
+            "001",
+            "create widgets",
+            "CREATE TABLE main.widgets (id INTEGER PRIMARY KEY)",
+            "DROP TABLE main.widgets",
+        );
+        let runner = MigrationRunner::new(vec![migration]).table_name("custom-history");
+        unwrap_outcome(runner.init(&cx, &conn).await);
+        assert!(recorded_ids(&cx, &conn, "main.customhistory").await.is_empty());
+        assert_eq!(
+            unwrap_outcome(runner.status(&cx, &conn).await),
+            vec![("001".into(), MigrationStatus::Pending)]
+        );
+        assert_eq!(unwrap_outcome(runner.migrate(&cx, &conn).await), ["001"]);
+        assert!(table_exists(&cx, &conn, "widgets").await);
+        assert_eq!(recorded_ids(&cx, &conn, "main.customhistory").await, ["001"]);
+        assert!(unwrap_outcome(runner.migrate(&cx, &conn).await).is_empty());
+        assert_eq!(unwrap_outcome(runner.rollback(&cx, &conn).await).as_deref(), Some("001"));
+        assert!(!table_exists(&cx, &conn, "widgets").await);
+        assert!(recorded_ids(&cx, &conn, "main.customhistory").await.is_empty());
+        let rows = unwrap_outcome(conn.query(&cx,
+            "SELECT checksum FROM temp.customhistory WHERE id='001'", &[],
+        ).await);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), "different checksum");
+    });
+}
+
+#[test]
 fn migration_runner_applies_records_is_idempotent_and_rolls_back_on_sqlite() {
     let rt = RuntimeBuilder::current_thread()
         .build()
