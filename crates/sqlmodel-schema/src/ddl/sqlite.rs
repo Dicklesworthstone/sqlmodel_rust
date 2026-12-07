@@ -84,6 +84,9 @@ impl DdlGenerator for SqliteDdlGenerator {
             SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => {
                 vec![super::UNSUPPORTED_SQLITE_GENERATED_KEY.to_owned()]
             }
+            SchemaOperation::UnsupportedSqliteColumn { .. } => {
+                vec![super::UNSUPPORTED_SQLITE_COLUMN.to_owned()]
+            }
             SchemaOperation::UnsupportedPostgresColumn { .. } => {
                 vec![super::UNSUPPORTED_POSTGRES_COLUMN.to_owned()]
             }
@@ -383,6 +386,8 @@ impl DdlGenerator for SqliteDdlGenerator {
             } if is_inline_unique(constraint) => {
                 // SQLite owns sqlite_autoindex_* names. Restoring this kind
                 // of UNIQUE requires an inline clause on a rebuilt table.
+                // Explicit collation policy also stays inline so introspection
+                // retains it as a UNIQUE constraint, not opaque index SQL.
                 if let Some(snapshot) = table_info {
                     let mut restored = snapshot.clone();
                     restored.unique_constraints.push(constraint.clone());
@@ -394,7 +399,7 @@ impl DdlGenerator for SqliteDdlGenerator {
                     sqlite_recreate_table(snapshot, &restored, &replacement, &cols, &cols)
                 } else {
                     vec![format!(
-                        "SELECT __sqlmodel_error__('SQLite ADD UNIQUE autoindex requires table_info: {}')",
+                        "SELECT __sqlmodel_error__('SQLite ADD UNIQUE native constraint requires table_info: {}')",
                         sanitize_temp_ident(table)
                     )]
                 }
@@ -426,7 +431,14 @@ impl DdlGenerator for SqliteDdlGenerator {
             } => {
                 // If this is a SQLite autoindex (constraint-backed), DROP INDEX will fail.
                 // In that case we must recreate the table without the unique constraint.
-                if name.starts_with("sqlite_autoindex_") {
+                if name.starts_with("sqlite_autoindex_")
+                    || table_info.as_ref().is_some_and(|snapshot| {
+                        snapshot.unique_constraints.iter().any(|constraint| {
+                            sqlite_unique_effective_name(table, constraint) == *name
+                                && is_inline_unique(constraint)
+                        })
+                    })
+                {
                     if let Some(table_info) = table_info {
                         sqlite_drop_unique_recreate(table_info, name)
                     } else {
@@ -474,10 +486,11 @@ fn sanitize_temp_ident(s: &str) -> String {
 }
 
 fn is_inline_unique(constraint: &UniqueConstraintInfo) -> bool {
-    constraint
-        .name
-        .as_deref()
-        .is_some_and(|name| name.starts_with("sqlite_autoindex_"))
+    !constraint.sqlite_key_collations.is_empty()
+        || constraint
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("sqlite_autoindex_"))
 }
 
 fn keep_inline_uniques(table: &mut TableInfo) {

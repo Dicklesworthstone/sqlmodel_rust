@@ -35,6 +35,9 @@ pub enum SchemaOperation {    // Tables
     UnsupportedTableIdentity { name: String },
     /// The existing SQLite primary key cannot supply the model's generated ID.
     UnsupportedSqliteGeneratedKey { table: String, column: String },
+    /// An explicit SQLite column-collation change requires a hand-written
+    /// migration; ordinary column rebuilds preserve the existing declaration.
+    UnsupportedSqliteColumn { table: String, column: String },
     /// An explicit native PostgreSQL column-policy change needs a hand-written
     /// migration; silently ignoring it would falsely report schema convergence.
     UnsupportedPostgresColumn { table: String, column: String },
@@ -257,6 +260,7 @@ impl SchemaOperation {
             }
             SchemaOperation::DropTable(_)
             | SchemaOperation::UnsupportedSqliteGeneratedKey { .. }
+            | SchemaOperation::UnsupportedSqliteColumn { .. }
             | SchemaOperation::UnsupportedPostgresColumn { .. }
             | SchemaOperation::UnsupportedMysqlColumn { .. }
             | SchemaOperation::UnsupportedTableIdentity { .. }
@@ -522,6 +526,7 @@ impl SchemaOperation {
             SchemaOperation::CreateTable(t) => Some(&t.name),
             SchemaOperation::UnsupportedTableIdentity { name } => Some(name),
             SchemaOperation::UnsupportedSqliteGeneratedKey { table, .. } => Some(table),
+            SchemaOperation::UnsupportedSqliteColumn { table, .. } => Some(table),
             SchemaOperation::UnsupportedPostgresColumn { table, .. } => Some(table),
             SchemaOperation::UnsupportedMysqlColumn { table, .. } => Some(table),
             SchemaOperation::DropTable(name) => Some(name),
@@ -565,7 +570,8 @@ impl SchemaOperation {
             | SchemaOperation::UnsupportedTableIdentity { .. }
             | SchemaOperation::UnsupportedSqliteGeneratedKey { .. } => 0,
             SchemaOperation::UnsupportedPostgresColumn { .. }
-            | SchemaOperation::UnsupportedMysqlColumn { .. } => 0,
+            | SchemaOperation::UnsupportedMysqlColumn { .. }
+            | SchemaOperation::UnsupportedSqliteColumn { .. } => 0,
             SchemaOperation::AlterCheckConstraints { add, .. } if add.is_empty() => 1,
             SchemaOperation::AlterCheckConstraints { .. } => 14,
             SchemaOperation::DropForeignKey { .. } => 1,
@@ -1044,15 +1050,30 @@ impl SchemaDiffer {
                 renamed.name.clone_from(to);
                 diff_primary_key(&renamed, wanted, &mut diff);
             }
-            if matches!(expected.dialect, Dialect::Postgres | Dialect::Mysql) {
-                // The rename signature deliberately ignores native attributes
-                // omitted by portable models. An explicit target policy still
-                // needs validation even when the table itself was renamed.
-                let mut renamed = before.clone();
-                renamed.name.clone_from(to);
-                for column in &renamed.columns {
-                    if let Some(target) = expected.tables[to].column(&column.name) {
-                        diff_column_details(&renamed, column, target, expected.dialect, &mut diff);
+            // The rename signature deliberately ignores native attributes
+            // omitted by portable models. An explicit target policy still
+            // needs validation even when the table itself was renamed.
+            let mut renamed = before.clone();
+            renamed.name.clone_from(to);
+            for column in &renamed.columns {
+                if let Some(target) = expected.tables[to].column(&column.name) {
+                    diff_column_details(&renamed, column, target, expected.dialect, &mut diff);
+                }
+            }
+            if expected.dialect == Dialect::Sqlite {
+                // A native UNIQUE policy is not part of the portable rename
+                // signature. Drop it before the rename, then install the
+                // explicit target policy on the renamed table.
+                let first = diff.operations.len();
+                diff_unique_constraints(
+                    before,
+                    &expected.tables[to].unique_constraints,
+                    expected.dialect,
+                    &mut diff,
+                );
+                for operation in &mut diff.operations[first..] {
+                    if let SchemaOperation::AddUnique { table, .. } = operation {
+                        table.clone_from(to);
                     }
                 }
             }
@@ -1538,6 +1559,7 @@ fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
         | SchemaOperation::DropTable(_)
         | SchemaOperation::RenameTable { .. }
         | SchemaOperation::UnsupportedSqliteGeneratedKey { .. }
+        | SchemaOperation::UnsupportedSqliteColumn { .. }
         | SchemaOperation::UnsupportedPostgresColumn { .. }
         | SchemaOperation::UnsupportedMysqlColumn { .. }
         | SchemaOperation::UnsupportedTableIdentity { .. }
@@ -1595,7 +1617,7 @@ fn diff_table(current: &TableInfo, expected: &TableInfo, dialect: Dialect, diff:
     diff_foreign_keys(current, &expected.foreign_keys, dialect, diff);
 
     // Diff unique constraints
-    diff_unique_constraints(current, &expected.unique_constraints, diff);
+    diff_unique_constraints(current, &expected.unique_constraints, dialect, diff);
 
     // Diff indexes
     diff_indexes(
@@ -2372,18 +2394,16 @@ fn diff_columns(
             from: from.clone(),
             to: to.clone(),
         });
-        if matches!(dialect, Dialect::Postgres | Dialect::Mysql) {
-            // Portable models omit native catalog attributes. A rename keeps
-            // those attributes; an explicit policy change must still reach
-            // the refusal path instead of disappearing in rename detection.
-            diff_column_details(
-                current_table,
-                current_map[from.as_str()],
-                expected_map[to.as_str()],
-                dialect,
-                diff,
-            );
-        }
+        // Portable models omit native catalog attributes. A rename keeps
+        // those attributes; an explicit policy change must still reach
+        // the refusal path instead of disappearing in rename detection.
+        diff_column_details(
+            current_table,
+            current_map[from.as_str()],
+            expected_map[to.as_str()],
+            dialect,
+            diff,
+        );
     }
 
     let added: Vec<_> = added
@@ -2451,6 +2471,30 @@ fn diff_column_details(
 ) {
     let table = current_table.name.as_str();
     let col = &current.name;
+
+    if dialect == Dialect::Sqlite
+        && expected
+            .sqlite_collation
+            .as_deref()
+            .is_some_and(|collation| {
+                !current
+                    .sqlite_collation
+                    .as_deref()
+                    .unwrap_or("BINARY")
+                    .eq_ignore_ascii_case(collation)
+            })
+    {
+        let index = diff.add_op(SchemaOperation::UnsupportedSqliteColumn {
+            table: table.to_owned(),
+            column: col.clone(),
+        });
+        diff.warn(
+            WarningSeverity::Warning,
+            format!("Changing the declared SQLite collation on '{table}.{col}' requires an explicit migration"),
+            Some(index),
+        );
+        return;
+    }
 
     let comments_differ = current.comment.as_deref().unwrap_or_default()
         != expected.comment.as_deref().unwrap_or_default();
@@ -2913,10 +2957,39 @@ fn fk_matches(
             == normalize_fk_action(dialect, expected.on_update.as_deref())
 }
 
+/// Omitted SQLite metadata preserves native policy. Explicit terms compare
+/// their effective collations: catalog spelling and redundant inherited
+/// collations must not cause repeated replacement after introspection.
+fn sqlite_unique_collations_match(
+    table: &TableInfo,
+    current: &UniqueConstraintInfo,
+    expected: &UniqueConstraintInfo,
+) -> bool {
+    expected.sqlite_key_collations.is_empty()
+        || current.columns.iter().enumerate().all(|(index, name)| {
+            let inherited = table
+                .column(name)
+                .and_then(|column| column.sqlite_collation.as_deref())
+                .unwrap_or("BINARY");
+            let current = current
+                .sqlite_key_collations
+                .get(index)
+                .and_then(Option::as_deref)
+                .unwrap_or(inherited);
+            let expected = expected
+                .sqlite_key_collations
+                .get(index)
+                .and_then(Option::as_deref)
+                .unwrap_or(inherited);
+            current.eq_ignore_ascii_case(expected)
+        })
+}
+
 /// Compare unique constraints.
 fn diff_unique_constraints(
     current_table: &TableInfo,
     expected: &[UniqueConstraintInfo],
+    dialect: Dialect,
     diff: &mut SchemaDiff,
 ) {
     let table = current_table.name.as_str();
@@ -2926,25 +2999,64 @@ fn diff_unique_constraints(
     // snapshot for rollback. Names remain independent so model-generated names
     // and database-generated names continue to reach the same fixpoint.
     let mut matched = vec![false; current.len()];
+    let mut expected: Vec<_> = expected.iter().collect();
+    if dialect == Dialect::Sqlite {
+        // Match explicit native requests first, leaving omitted policies to
+        // preserve the remaining constraints on the same ordered columns.
+        expected.sort_by_key(|constraint| constraint.sqlite_key_collations.is_empty());
+    }
+    let mut reserved_names: HashSet<_> = current
+        .iter()
+        .chain(expected.iter().copied())
+        .map(|constraint| unique_effective_name(table, constraint))
+        .collect();
     for constraint in expected {
-        let existing = current.iter().enumerate().position(|(index, candidate)| {
-            !matched[index]
-                && candidate.columns == constraint.columns
-                && candidate
-                    .postgres
-                    .as_ref()
-                    .filter(|options| !options.is_default())
-                    == constraint
+        let existing = current
+            .iter()
+            .enumerate()
+            .filter(|&(index, candidate)| {
+                !matched[index]
+                    && candidate.columns == constraint.columns
+                    && candidate
                         .postgres
                         .as_ref()
                         .filter(|options| !options.is_default())
-        });
+                        == constraint
+                            .postgres
+                            .as_ref()
+                            .filter(|options| !options.is_default())
+                    && (dialect != Dialect::Sqlite
+                        || sqlite_unique_collations_match(current_table, candidate, constraint))
+            })
+            // A named omitted policy should preserve that existing constraint
+            // when possible. Catalog/model name differences still converge.
+            .min_by_key(|(_, candidate)| dialect == Dialect::Sqlite && candidate.name != constraint.name)
+            .map(|(index, _)| index);
         if let Some(index) = existing {
             matched[index] = true;
         } else {
+            let mut constraint = constraint.clone();
+            if dialect == Dialect::Sqlite
+                && (!constraint.sqlite_key_collations.is_empty()
+                    || constraint.name.as_deref().is_some_and(|name| name.starts_with("sqlite_autoindex_")))
+            {
+                // Inline clauses have database-owned backing names. Give each
+                // addition a stable, distinct logical identity for snapshot
+                // replay and rollback, including through a table rename.
+                let base = unique_effective_name(table, &constraint);
+                let mut ordinal = 1_usize;
+                loop {
+                    let name = format!("{base}__sqlmodel_{ordinal}");
+                    if reserved_names.insert(name.clone()) {
+                        constraint.name = Some(name);
+                        break;
+                    }
+                    ordinal += 1;
+                }
+            }
             diff.add_op(SchemaOperation::AddUnique {
                 table: table.to_string(),
-                constraint: constraint.clone(),
+                constraint,
                 table_info: Some(current_table.clone()),
             });
         }
@@ -3934,6 +4046,311 @@ mod tests {
             );
             assert!(dropped.unique_constraints.is_empty());
         }
+    }
+
+    #[test]
+    fn sqlite_explicit_column_collations_refuse_mixed_and_renamed_migrations() {
+        for case in 0..4 {
+            let mut code = make_column("code", "TEXT", true);
+            code.sqlite_collation = Some("NOCASE".into());
+            if case == 1 {
+                code.sqlite_generated = Some("AS (payload) VIRTUAL".into());
+            }
+            let mut table =
+                make_table("accounts", vec![make_column("payload", "TEXT", true), code]);
+            table.unique_constraints.push(UniqueConstraintInfo {
+                name: Some("sqlite_autoindex_accounts_1".into()),
+                columns: vec!["code".into()],
+                postgres: None,
+                sqlite_key_collations: vec![Some("BINARY".into())],
+            });
+            let mut current = DatabaseSchema::new(Dialect::Sqlite);
+            current.tables.insert(table.name.clone(), table.clone());
+            table.columns[1].sqlite_collation = Some("RTRIM".into());
+            table.unique_constraints[0].sqlite_key_collations = vec![None];
+            if case == 1 {
+                table.columns[1].sqlite_generated = Some("AS (lower(payload)) VIRTUAL".into());
+            } else if case == 2 {
+                table.name = "customers".into();
+            } else if case == 3 {
+                table.columns[1].name = "handle".into();
+                table.unique_constraints[0].columns[0] = "handle".into();
+            }
+            let mut expected = DatabaseSchema::new(Dialect::Sqlite);
+            expected.tables.insert(table.name.clone(), table);
+            let diff = schema_diff(&current, &expected);
+            assert!(diff.operations.iter().any(|operation| matches!(
+                operation,
+                SchemaOperation::UnsupportedSqliteColumn { .. }
+            )));
+            if case == 2 {
+                assert!(
+                    diff.operations
+                        .iter()
+                        .any(|operation| matches!(operation, SchemaOperation::RenameTable { .. }))
+                );
+            } else if case == 3 {
+                assert!(
+                    diff.operations
+                        .iter()
+                        .any(|operation| matches!(operation, SchemaOperation::RenameColumn { .. }))
+                );
+            }
+            let ddl = crate::generator_for_dialect(Dialect::Sqlite);
+            assert_eq!(
+                ddl.generate_all(&diff.operations),
+                [crate::ddl::UNSUPPORTED_SQLITE_COLUMN]
+            );
+            assert_eq!(
+                ddl.generate_rollback(&diff.operations),
+                [crate::ddl::IRREVERSIBLE_DOWN]
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_generated_replacement_and_unique_reset_keep_omitted_column_collation() {
+        let mut code = make_column("code", "TEXT", true);
+        code.sqlite_collation = Some("NOCASE".into());
+        code.sqlite_generated = Some("AS (payload) VIRTUAL".into());
+        let mut table = make_table("accounts", vec![make_column("payload", "TEXT", true), code]);
+        table.unique_constraints.push(UniqueConstraintInfo {
+            name: Some("sqlite_autoindex_accounts_1".into()),
+            columns: vec!["code".into()],
+            postgres: None,
+            sqlite_key_collations: vec![Some("BINARY".into())],
+        });
+        let mut current = DatabaseSchema::new(Dialect::Sqlite);
+        current.tables.insert(table.name.clone(), table);
+        let mut expected = current.clone();
+        let target = expected.tables.get_mut("accounts").unwrap();
+        target.columns[1].sqlite_generated = Some("AS (lower(payload)) VIRTUAL".into());
+        target.columns[1].sqlite_collation = None;
+        target.unique_constraints[0].sqlite_key_collations = vec![None];
+        let diff = schema_diff(&current, &expected);
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [
+                SchemaOperation::DropUnique { .. },
+                SchemaOperation::AlterSqliteGeneratedColumn { .. },
+                SchemaOperation::AddUnique { .. }
+            ]
+        ));
+        let after = diff.operations.last().unwrap().table_info_after().unwrap();
+        assert_eq!(
+            after.column("code").unwrap().sqlite_collation.as_deref(),
+            Some("NOCASE")
+        );
+        assert_eq!(after.unique_constraints[0].sqlite_key_collations, [None]);
+        let mut applied = current.clone();
+        applied.tables.insert(after.name.clone(), after);
+        assert!(schema_diff(&applied, &expected).is_empty());
+    }
+
+    #[test]
+    fn sqlite_unique_collations_distinguish_omission_explicit_reset_and_equivalence() {
+        let mut code = make_column("code", "TEXT", false);
+        code.sqlite_collation = Some("RTRIM".into());
+        let mut table = make_table(
+            "accounts",
+            vec![make_column("tenant", "INTEGER", false), code],
+        );
+        table.unique_constraints.push(UniqueConstraintInfo {
+            name: Some("sqlite_autoindex_accounts_1".into()),
+            columns: vec!["tenant".into(), "code".into()],
+            postgres: None,
+            sqlite_key_collations: vec![None, Some("BINARY".into())],
+        });
+        let mut current = DatabaseSchema::new(Dialect::Sqlite);
+        current.tables.insert(table.name.clone(), table);
+        let mut omitted = current.clone();
+        omitted
+            .tables
+            .get_mut("accounts")
+            .unwrap()
+            .unique_constraints[0]
+            .sqlite_key_collations
+            .clear();
+        assert!(schema_diff(&current, &omitted).is_empty());
+
+        let mut equivalent = current.clone();
+        equivalent
+            .tables
+            .get_mut("accounts")
+            .unwrap()
+            .unique_constraints[0]
+            .sqlite_key_collations = vec![Some("binary".into()), Some("binary".into())];
+        assert!(schema_diff(&current, &equivalent).is_empty());
+
+        for policy in [vec![None, Some("NOCASE".into())], vec![None, None]] {
+            let mut expected = current.clone();
+            expected
+                .tables
+                .get_mut("accounts")
+                .unwrap()
+                .unique_constraints[0]
+                .sqlite_key_collations = policy;
+            let diff = schema_diff(&current, &expected);
+            assert!(matches!(
+                diff.operations.as_slice(),
+                [
+                    SchemaOperation::DropUnique { .. },
+                    SchemaOperation::AddUnique { .. }
+                ]
+            ));
+            let mut applied = current.clone();
+            for operation in &diff.operations {
+                apply_op_to_table_info(applied.tables.get_mut("accounts").unwrap(), operation);
+            }
+            assert!(schema_diff(&applied, &expected).is_empty());
+            for operation in diff.operations.iter().rev() {
+                apply_op_to_table_info(
+                    applied.tables.get_mut("accounts").unwrap(),
+                    &operation.inverse().unwrap(),
+                );
+            }
+            assert!(schema_diff(&applied, &current).is_empty());
+        }
+
+        let mut inherited = current.clone();
+        inherited
+            .tables
+            .get_mut("accounts")
+            .unwrap()
+            .unique_constraints[0]
+            .sqlite_key_collations
+            .clear();
+        let mut explicit = inherited.clone();
+        explicit
+            .tables
+            .get_mut("accounts")
+            .unwrap()
+            .unique_constraints[0]
+            .sqlite_key_collations = vec![None, Some("rtrim".into())];
+        assert!(schema_diff(&inherited, &explicit).is_empty());
+    }
+
+    #[test]
+    fn sqlite_omitted_unique_policy_does_not_consume_an_explicit_native_match() {
+        let mut table = make_table("accounts", vec![make_column("code", "TEXT", false)]);
+        for (number, collation) in [(1, "NOCASE"), (2, "RTRIM")] {
+            table.unique_constraints.push(UniqueConstraintInfo {
+                name: Some(format!("sqlite_autoindex_accounts_{number}")),
+                columns: vec!["code".into()],
+                postgres: None,
+                sqlite_key_collations: vec![Some(collation.into())],
+            });
+        }
+        let mut current = DatabaseSchema::new(Dialect::Sqlite);
+        current.tables.insert(table.name.clone(), table);
+        let mut expected = current.clone();
+        let constraints = &mut expected
+            .tables
+            .get_mut("accounts")
+            .unwrap()
+            .unique_constraints;
+        constraints[0].sqlite_key_collations.clear();
+        constraints[1].sqlite_key_collations = vec![Some("NOCASE".into())];
+        assert!(schema_diff(&current, &expected).is_empty());
+    }
+
+    #[test]
+    fn sqlite_inline_unique_additions_have_distinct_reversible_snapshot_identities() {
+        let unique = |name: Option<&str>, collation: &str| UniqueConstraintInfo {
+            name: name.map(String::from),
+            columns: vec!["code".into()],
+            postgres: None,
+            sqlite_key_collations: vec![Some(collation.into())],
+        };
+        let table = make_table("accounts", vec![make_column("code", "TEXT", false)]);
+        let mut current = DatabaseSchema::new(Dialect::Sqlite);
+        current.tables.insert(table.name.clone(), table);
+        let mut desired = current.clone();
+        desired
+            .tables
+            .get_mut("accounts")
+            .unwrap()
+            .unique_constraints = vec![unique(None, "NOCASE"), unique(None, "RTRIM")];
+        let diff = schema_diff(&current, &desired);
+        assert_eq!(diff.operations.len(), 2);
+        let after = diff.operations.last().unwrap().table_info_after().unwrap();
+        assert_eq!(after.unique_constraints.len(), 2);
+        let identities: HashSet<_> = after
+            .unique_constraints
+            .iter()
+            .map(|constraint| constraint.name.as_ref().unwrap())
+            .collect();
+        assert_eq!(identities.len(), 2);
+        let mut applied = current.clone();
+        for operation in &diff.operations {
+            apply_op_to_table_info(applied.tables.get_mut("accounts").unwrap(), operation);
+        }
+        assert!(schema_diff(&applied, &desired).is_empty());
+        for operation in diff.operations.iter().rev() {
+            apply_op_to_table_info(
+                applied.tables.get_mut("accounts").unwrap(),
+                &operation.inverse().unwrap(),
+            );
+        }
+        assert!(schema_diff(&applied, &current).is_empty());
+
+        // A new policy's requested name can also belong to a surviving
+        // constraint. Omitted native policy prefers its existing named owner.
+        current
+            .tables
+            .get_mut("accounts")
+            .unwrap()
+            .unique_constraints = vec![unique(Some("a"), "NOCASE"), unique(Some("b"), "RTRIM")];
+        let mut desired = current.clone();
+        let constraints = &mut desired
+            .tables
+            .get_mut("accounts")
+            .unwrap()
+            .unique_constraints;
+        constraints[0].sqlite_key_collations = vec![Some("BINARY".into())];
+        constraints[1].sqlite_key_collations.clear();
+        let diff = schema_diff(&current, &desired);
+        let after = diff.operations.last().unwrap().table_info_after().unwrap();
+        assert_eq!(after.unique_constraints.len(), 2);
+        assert!(
+            after
+                .unique_constraints
+                .iter()
+                .any(|constraint| constraint.name.as_deref() == Some("b")
+                    && constraint.sqlite_key_collations == [Some("RTRIM".into())])
+        );
+        assert!(
+            after
+                .unique_constraints
+                .iter()
+                .any(|constraint| constraint.name.as_deref() != Some("b")
+                    && constraint.sqlite_key_collations == [Some("BINARY".into())])
+        );
+    }
+
+    #[test]
+    fn sqlite_native_unique_replacement_survives_table_rename_detection() {
+        let mut table = make_table("accounts", vec![make_column("code", "TEXT", false)]);
+        table.unique_constraints.push(UniqueConstraintInfo {
+            name: Some("sqlite_autoindex_accounts_1".into()),
+            columns: vec!["code".into()],
+            postgres: None,
+            sqlite_key_collations: Vec::new(),
+        });
+        let mut current = DatabaseSchema::new(Dialect::Sqlite);
+        current.tables.insert(table.name.clone(), table.clone());
+        table.name = "customers".into();
+        table.unique_constraints[0].sqlite_key_collations = vec![Some("NOCASE".into())];
+        let mut expected = DatabaseSchema::new(Dialect::Sqlite);
+        expected.tables.insert(table.name.clone(), table);
+        let diff = schema_diff(&current, &expected);
+        assert!(matches!(diff.operations.as_slice(), [
+            SchemaOperation::DropUnique { table: before, table_info: Some(source), .. },
+            SchemaOperation::RenameTable { from, to },
+            SchemaOperation::AddUnique { table: after, table_info: Some(target), .. }
+        ] if before == "accounts" && source.name == "accounts"
+            && from == "accounts" && to == "customers"
+            && after == "customers" && target.name == "customers"));
     }
 
     fn make_column(name: &str, sql_type: &str, nullable: bool) -> ColumnInfo {

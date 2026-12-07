@@ -2445,6 +2445,375 @@ fn sqlite_column_and_key_collations_survive_rebuild_and_rollback() {
     assert_eq!(run_on_drivers(&cx, &drivers, &ColumnCollations).len(), 1);
 }
 
+struct ChangeUniqueCollation;
+
+impl Scenario for ChangeUniqueCollation {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = Dialect::Sqlite;
+        for named in [false, true] {
+            let table = unique_table("changing_unique_collation");
+            let child = unique_table("unique_collation_child");
+            let index = unique_table("unique_collation_expression");
+            let history = unique_table("unique_collation_history");
+            let reset_history = unique_table("unique_collation_reset");
+            for sql in [
+                "PRAGMA foreign_keys=ON".to_owned(),
+                format!(
+                    "CREATE TABLE {table} (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                     tenant INTEGER NOT NULL, code TEXT COLLATE RTRIM NOT NULL, payload TEXT, \
+                     UNIQUE(tenant, code COLLATE BINARY))"
+                ),
+                format!(
+                    "CREATE INDEX {index} ON {table}(lower(payload)) WHERE payload IS NOT NULL"
+                ),
+                format!("CREATE TABLE {child} (parent_id INTEGER REFERENCES {table}(id))"),
+                format!(
+                    "INSERT INTO {table} VALUES (-7,1,'Alpha','one'), \
+                     (2,1,'alpha','two'), (90,2,'high','deleted')"
+                ),
+                format!("DELETE FROM {table} WHERE id=90"),
+                format!("INSERT INTO {child} VALUES (-7)"),
+            ] {
+                expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+            }
+            let names = [table.as_str()];
+            let original = introspect_ours(cx, conn, dialect, &names, d).await;
+            let mut unsupported = original.clone();
+            unsupported
+                .tables
+                .get_mut(&table)
+                .unwrap()
+                .columns
+                .iter_mut()
+                .find(|column| column.name == "code")
+                .unwrap()
+                .sqlite_collation = Some("NOCASE".into());
+            unsupported
+                .tables
+                .get_mut(&table)
+                .unwrap()
+                .unique_constraints[0]
+                .sqlite_key_collations = vec![None, None];
+            let refusal = schema_diff(&original, &unsupported);
+            assert!(refusal.operations.iter().any(|operation| matches!(
+                operation,
+                SchemaOperation::UnsupportedSqliteColumn { .. }
+            )));
+            let ddl = generator_for_dialect(dialect);
+            let mut refused = Migration::from_operations(
+                &refusal.operations,
+                &*ddl,
+                "refuse changed column inheritance",
+            );
+            refused.up = format!("DELETE FROM {table};\n{}", refused.up);
+            let refusal_runner = MigrationRunner::new(vec![refused]).table_name(&history);
+            assert!(matches!(
+                refusal_runner.migrate(cx, conn).await,
+                Outcome::Err(_)
+            ));
+            assert_eq!(
+                count(cx, conn, &table, d).await,
+                2,
+                "{d}: refusal precedes custom SQL"
+            );
+            assert_eq!(count(cx, conn, &history, d).await, 0);
+            let mut portable = original.clone();
+            portable.tables.get_mut(&table).unwrap().unique_constraints[0]
+                .sqlite_key_collations
+                .clear();
+            assert!(
+                schema_diff(&original, &portable).is_empty(),
+                "{d}: omitted native policy"
+            );
+            let mut desired = original.clone();
+            let constraint = &mut desired.tables.get_mut(&table).unwrap().unique_constraints[0];
+            constraint.name = named.then(|| format!("named_{table}_unique"));
+            constraint.sqlite_key_collations = vec![None, Some("NOCASE".into())];
+            let diff = schema_diff(&original, &desired);
+            assert!(matches!(
+                diff.operations.as_slice(),
+                [
+                    SchemaOperation::DropUnique { .. },
+                    SchemaOperation::AddUnique { .. }
+                ]
+            ));
+            let ddl = generator_for_dialect(dialect);
+            let migration =
+                Migration::from_operations(&diff.operations, &*ddl, "change UNIQUE collation");
+            let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+
+            // The stricter policy rejects existing case variants. The first
+            // rebuild has already removed the old constraint, so failure in
+            // the second must roll back rows, schema, indexes and history.
+            assert!(
+                matches!(runner.migrate(cx, conn).await, Outcome::Err(_)),
+                "{d}: conflicting rows"
+            );
+            assert_eq!(count(cx, conn, &table, d).await, 2);
+            assert_eq!(count(cx, conn, &child, d).await, 1);
+            assert_eq!(count(cx, conn, &history, d).await, 0);
+            let failed = introspect_ours(cx, conn, dialect, &names, d).await;
+            assert!(
+                schema_diff(&failed, &original).is_empty(),
+                "{d}: atomic failed replacement"
+            );
+            expect_outcome(
+                conn.execute(cx, &format!("DELETE FROM {table} WHERE id=2"), &[])
+                    .await,
+                d,
+            );
+            expect_outcome(runner.migrate(cx, conn).await, d);
+            let changed = introspect_ours(cx, conn, dialect, &names, d).await;
+            assert!(
+                schema_diff(&changed, &desired).is_empty(),
+                "{d}: native UNIQUE fixpoint"
+            );
+            assert_eq!(
+                changed.tables[&table].indexes.len(),
+                1,
+                "{d}: expression index retained"
+            );
+            assert_eq!(
+                count(cx, conn, &child, d).await,
+                1,
+                "{d}: incoming FK retained"
+            );
+            let sequence = expect_outcome(
+                conn.query(
+                    cx,
+                    "SELECT seq FROM sqlite_sequence WHERE name=?1",
+                    &[Value::Text(table.clone())],
+                )
+                .await,
+                d,
+            );
+            assert_eq!(
+                sequence[0].get_as::<i64>(0).unwrap(),
+                90,
+                "{d}: allocator high-water mark"
+            );
+            assert!(
+                matches!(
+                    conn.execute(
+                        cx,
+                        &format!("INSERT INTO {table}(tenant,code) VALUES (1,'alpha')"),
+                        &[]
+                    )
+                    .await,
+                    Outcome::Err(_)
+                ),
+                "{d}: NOCASE enforcement"
+            );
+
+            // Empty metadata preserves native policy; explicit None entries
+            // remove overrides and inherit the unchanged RTRIM declaration.
+            let mut inherited = changed.clone();
+            inherited.tables.get_mut(&table).unwrap().unique_constraints[0].sqlite_key_collations =
+                vec![None, None];
+            let reset = schema_diff(&changed, &inherited);
+            let reset_migration =
+                Migration::from_operations(&reset.operations, &*ddl, "inherit column collation");
+            let reset_runner =
+                MigrationRunner::new(vec![reset_migration]).table_name(&reset_history);
+            expect_outcome(reset_runner.migrate(cx, conn).await, d);
+            let reset_schema = introspect_ours(cx, conn, dialect, &names, d).await;
+            assert!(
+                schema_diff(&reset_schema, &inherited).is_empty(),
+                "{d}: explicit inherited fixpoint"
+            );
+            assert!(
+                reset_schema.tables[&table].unique_constraints[0]
+                    .sqlite_key_collations
+                    .is_empty()
+            );
+            assert!(
+                matches!(
+                    conn.execute(
+                        cx,
+                        &format!("INSERT INTO {table}(tenant,code) VALUES (1,'Alpha ')"),
+                        &[]
+                    )
+                    .await,
+                    Outcome::Err(_)
+                ),
+                "{d}: inherited RTRIM enforcement"
+            );
+            expect_outcome(reset_runner.rollback(cx, conn).await, d);
+            let native_again = introspect_ours(cx, conn, dialect, &names, d).await;
+            assert!(
+                schema_diff(&native_again, &desired).is_empty(),
+                "{d}: reset rollback restores NOCASE"
+            );
+
+            // The inverse must find native constraints even when the target
+            // used an ordinary logical name or no name, not an autoindex name.
+            expect_outcome(runner.rollback(cx, conn).await, d);
+            let restored = introspect_ours(cx, conn, dialect, &names, d).await;
+            assert!(
+                schema_diff(&restored, &original).is_empty(),
+                "{d}: rollback restores BINARY"
+            );
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("INSERT INTO {table}(tenant,code) VALUES (1,'alpha')"),
+                    &[],
+                )
+                .await,
+                d,
+            );
+            let allocated = expect_outcome(
+                conn.query(cx, &format!("SELECT MAX(id) FROM {table}"), &[])
+                    .await,
+                d,
+            );
+            assert!(
+                allocated[0].get_as::<i64>(0).unwrap() > 90,
+                "{d}: deleted IDs remain reserved"
+            );
+            for name in [&child, &table, &history, &reset_history] {
+                expect_outcome(
+                    conn.execute(cx, &format!("DROP TABLE {name}"), &[]).await,
+                    d,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sqlite_unique_collation_changes_converge_preserve_rows_and_rollback() {
+    let cx = Cx::for_testing();
+    let drivers = [DriverUnderTest::CSqliteMemory];
+    assert_eq!(
+        run_on_drivers(&cx, &drivers, &ChangeUniqueCollation).len(),
+        1
+    );
+}
+
+struct AddUniqueCollations;
+
+impl Scenario for AddUniqueCollations {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = Dialect::Sqlite;
+        let table = unique_table("multiple_unique_collations");
+        let history = unique_table("multiple_unique_history");
+        expect_outcome(conn.execute(cx, &format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, code TEXT NOT NULL, payload TEXT)"
+        ), &[]).await, d);
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {table} VALUES (17,'Alpha','payload')"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        let names = [table.as_str()];
+        let original = introspect_ours(cx, conn, dialect, &names, d).await;
+        let mut desired = original.clone();
+        desired.tables.get_mut(&table).unwrap().unique_constraints = ["NOCASE", "RTRIM"]
+            .into_iter()
+            .map(|collation| sqlmodel_schema::UniqueConstraintInfo {
+                name: None,
+                columns: vec!["code".into()],
+                postgres: None,
+                sqlite_key_collations: vec![Some(collation.into())],
+            })
+            .collect();
+        let mut operations = schema_diff(&original, &desired).operations;
+        assert_eq!(operations.len(), 2);
+        let snapshot = match operations.last().unwrap().inverse().unwrap() {
+            SchemaOperation::DropUnique {
+                table_info: Some(snapshot),
+                ..
+            } => snapshot,
+            unexpected => panic!("{d}: missing post-add snapshot: {unexpected:?}"),
+        };
+        assert_eq!(
+            snapshot.unique_constraints.len(),
+            2,
+            "{d}: distinct anonymous policies in snapshot"
+        );
+        let mut column = snapshot.column("payload").unwrap().clone();
+        column.nullable = false;
+        // Another rebuild in the same migration must see both earlier Adds.
+        // A shared fallback name used to erase one from snapshot replay.
+        operations.push(SchemaOperation::AlterColumnNullable {
+            table: table.clone(),
+            column,
+            from_nullable: true,
+            to_nullable: false,
+            table_info: Some(snapshot),
+        });
+        desired
+            .tables
+            .get_mut(&table)
+            .unwrap()
+            .columns
+            .iter_mut()
+            .find(|column| column.name == "payload")
+            .unwrap()
+            .nullable = false;
+        let ddl = generator_for_dialect(dialect);
+        let migration =
+            Migration::from_operations(&operations, &*ddl, "add independent UNIQUE collations");
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        let applied = introspect_ours(cx, conn, dialect, &names, d).await;
+        assert!(
+            schema_diff(&applied, &desired).is_empty(),
+            "{d}: both native policies converge"
+        );
+        for code in ["alpha", "Alpha "] {
+            assert!(
+                matches!(
+                    conn.execute(
+                        cx,
+                        &format!("INSERT INTO {table}(id,code,payload) VALUES (18,?1,'payload')"),
+                        &[Value::Text(code.into())]
+                    )
+                    .await,
+                    Outcome::Err(_)
+                ),
+                "{d}: enforce {code:?}"
+            );
+        }
+        assert_eq!(count(cx, conn, &table, d).await, 1);
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        let restored = introspect_ours(cx, conn, dialect, &names, d).await;
+        assert!(
+            schema_diff(&restored, &original).is_empty(),
+            "{d}: independent inverse identities"
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {table}(id,code) VALUES (18,'alpha'), (19,'Alpha ')"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        for name in [&table, &history] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {name}"), &[]).await,
+                d,
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_distinct_unnamed_unique_collations_survive_later_rebuilds() {
+    let cx = Cx::for_testing();
+    let drivers = [DriverUnderTest::CSqliteMemory];
+    assert_eq!(run_on_drivers(&cx, &drivers, &AddUniqueCollations).len(), 1);
+}
+
 struct ChangeGeneratedColumn;
 
 impl Scenario for ChangeGeneratedColumn {

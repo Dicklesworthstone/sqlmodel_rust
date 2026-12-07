@@ -38,6 +38,8 @@ pub(crate) const UNSUPPORTED_INHERITED_FK_DEFERRABILITY: &str =
 
 pub(crate) const UNSUPPORTED_SQLITE_GENERATED_KEY: &str =
     "SELECT __sqlmodel_unsupported_sqlite_generated_key__()";
+pub(crate) const UNSUPPORTED_SQLITE_COLUMN: &str =
+    "SELECT __sqlmodel_unsupported_sqlite_column_definition__()";
 pub(crate) const SQLITE_COLUMN_REBUILD_ONLY: &str =
     "SELECT __sqlmodel_sqlite_column_rebuild_requires_sqlite__()";
 
@@ -115,6 +117,7 @@ pub trait DdlGenerator {
                         | UNSUPPORTED_FK_DEFERRABILITY
                         | UNSUPPORTED_PK_REORDER
                         | UNSUPPORTED_SQLITE_GENERATED_KEY
+                        | UNSUPPORTED_SQLITE_COLUMN
                         | SQLITE_COLUMN_REBUILD_ONLY
                         | UNSUPPORTED_MYSQL_COLUMN
                         | UNSUPPORTED_POSTGRES_COLUMN

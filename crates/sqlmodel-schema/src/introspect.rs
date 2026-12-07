@@ -191,8 +191,12 @@ pub struct UniqueConstraintInfo {
     /// PostgreSQL null, coverage, deferral and backing-index storage semantics.
     /// `None` is equivalent to the default PostgreSQL options.
     pub postgres: Option<PostgresUniqueInfo>,
-    /// SQLite collation overrides in key ordinal order. Empty when all terms
-    /// inherit their column's collation.
+    /// SQLite collation overrides in key ordinal order. Introspection returns
+    /// an empty vector when every term inherits its column's collation.
+    /// In an expected schema an empty vector omits native policy, preserving
+    /// existing overrides. A nonempty vector explicitly specifies the policy:
+    /// `Some(name)` selects a collation and `None` inherits the column's
+    /// collation, allowing an existing override to be removed deliberately.
     pub sqlite_key_collations: Vec<Option<String>>,
 }
 
@@ -334,6 +338,8 @@ pub struct ColumnInfo {
     /// Parsed SQL type with extracted metadata
     pub parsed_type: ParsedSqlType,
     /// Collation explicitly declared on this SQLite column, if any.
+    /// Expected schemas omit this to preserve the current declaration. An
+    /// explicitly different collation requires a hand-written migration.
     pub sqlite_collation: Option<String>,
     /// SQLite's generated-column clause, including its original expression
     /// and storage mode. Generated columns are readable but cannot be copied
