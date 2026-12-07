@@ -71,6 +71,41 @@ fn item_of(id: i64, name: &str) -> Item {
     }
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_cancel_bound_nodes")]
+struct BoundCancelNode {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(foreign_key = "e2e_cancel_bound_nodes.id")]
+    parent_id: Option<i64>,
+    label: String,
+    #[sqlmodel(relationship(model = "BoundCancelNode", foreign_key = "parent_id"))]
+    parent: Lazy<BoundCancelNode>,
+}
+
+impl BoundCancelNode {
+    fn new(label: &str) -> Self {
+        Self {
+            id: None,
+            parent_id: None,
+            label: label.into(),
+            parent: Lazy::empty(),
+        }
+    }
+}
+
+fn assign_cancel_graph_parent(
+    child: &mut BoundCancelNode,
+    parent: &BoundCancelNode,
+) -> sqlmodel_core::Result<()> {
+    let id = parent
+        .id
+        .ok_or_else(|| Error::Custom("missing acknowledged graph identity".into()))?;
+    child.parent_id = Some(id);
+    child.parent = Lazy::from_fk(id);
+    Ok(())
+}
+
 #[derive(sqlmodel::Model, Debug, Clone)]
 #[sqlmodel(
     table = "e2e_cancel_subtypes",
@@ -601,6 +636,40 @@ fn cancellation_sweep_builder_and_schema_ops_on_c_sqlite_memory() {
             async |cx, conn| select!(Item).first(cx, conn).await.map(|_| ()),
         )
         .await;
+
+        sweep(
+            "derived model select all",
+            &items,
+            Oracle::Snapshot,
+            items_state,
+            async |cx, conn| select!(Item).derived("items").all(cx, conn).await.map(|_| ()),
+        ).await;
+        sweep(
+            "derived scalar values",
+            &items,
+            Oracle::Snapshot,
+            items_state,
+            async |cx, conn| select!(Item).project("id", Expr::col("id"))
+                .derived("items").values::<i64>(cx, conn).await.map(|_| ()),
+        ).await;
+        sweep(
+            "derived projected rows",
+            &items,
+            Oracle::Snapshot,
+            items_state,
+            async |cx, conn| select!(Item).derived("items")
+                .project("id", Expr::qualified("items", "id"))
+                .all(cx, conn).await.map(|_| ()),
+        ).await;
+        sweep(
+            "derived projected values",
+            &items,
+            Oracle::Snapshot,
+            items_state,
+            async |cx, conn| select!(Item).derived("items")
+                .project("id", Expr::qualified("items", "id"))
+                .values::<i64>(cx, conn).await.map(|_| ()),
+        ).await;
 
         sweep(
             "select one_or_none",
@@ -1504,6 +1573,60 @@ fn cancellation_sweep_session_ops_on_c_sqlite_memory() {
         .build()
         .expect("asupersync runtime");
     rt.block_on(async {
+        let graph = Fixture {
+            ddl: vec![
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE e2e_cancel_bound_nodes (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES e2e_cancel_bound_nodes(id), label TEXT NOT NULL)",
+            ],
+            seed: vec!["INSERT INTO e2e_cancel_bound_nodes VALUES (1, NULL, 'durable row')"],
+        };
+        for replay in [false, true] {
+            sweep_session(
+                if replay { "Session bound graph savepoint replay" } else { "Session generated-key relationship graph" },
+                &graph,
+                async |cx, conn| snapshot_table(cx, conn,
+                    "SELECT CAST(id AS TEXT), COALESCE(CAST(parent_id AS TEXT), 'NULL'), label FROM e2e_cancel_bound_nodes ORDER BY id",
+                ).await,
+                async |session, cx| {
+                    let leaf = session.add(&BoundCancelNode::new("leaf"));
+                    let middle = session.add(&BoundCancelNode::new("middle"));
+                    let root = session.add(&BoundCancelNode::new("root"));
+                    for (child, parent) in [(&leaf, &middle), (&middle, &root)] {
+                        if let Err(error) = session.bind_relationship::<BoundCancelNode, BoundCancelNode>(
+                            child, "parent", parent, assign_cancel_graph_parent,
+                        ) {
+                            return Outcome::Err(error);
+                        }
+                    }
+                    if replay {
+                        match session.savepoint(cx, "graph").await {
+                            Outcome::Ok(()) => {}
+                            failure => return failure,
+                        }
+                    }
+                    match session.flush(cx).await {
+                        Outcome::Ok(()) => {}
+                        failure => return failure,
+                    }
+                    assert_eq!(session.tracked::<BoundCancelNode>(&leaf).unwrap().parent_id,
+                        session.tracked::<BoundCancelNode>(&middle).unwrap().id);
+                    if replay {
+                        match session.rollback_to(cx, "graph").await {
+                            Outcome::Ok(()) => {}
+                            failure => return failure,
+                        }
+                        assert_eq!(session.tracked::<BoundCancelNode>(&leaf).unwrap().parent_id, None);
+                        match session.flush(cx).await {
+                            Outcome::Ok(()) => {}
+                            failure => return failure,
+                        }
+                        session.release(cx, "graph").await
+                    } else {
+                        Outcome::Ok(())
+                    }
+                },
+            ).await;
+        }
         let family = family_fixture();
         let link = LinkTableInfo::new("e2e_cancel_parent_tags", "parent_id", "tag_id");
 
@@ -2083,6 +2206,140 @@ async fn sweep_pool_checkout_validation(cancel_from: u64, check_connection: bool
     assert_eq!(drained.pending_requests, 0);
     assert_eq!(drained.connections_created, drained.connections_closed);
     checkpoints
+}
+
+#[test]
+fn native_scoped_introspection_cancels_at_every_catalog_read() {
+    let runtime = RuntimeBuilder::current_thread()
+        .build()
+        .expect("namespace sweep runtime");
+    let mut exercised = false;
+    for driver in sqlmodel_e2e::DriverUnderTest::available() {
+        match driver {
+            sqlmodel_e2e::DriverUnderTest::Postgres(config) => {
+                exercised = true;
+                runtime.block_on(async {
+                    let conn = expect_outcome(
+                        sqlmodel_postgres::SharedPgConnection::connect(&Cx::for_testing(), config)
+                            .await,
+                        "namespace sweep connection",
+                    );
+                    sweep_scoped_introspection(conn).await;
+                });
+            }
+            sqlmodel_e2e::DriverUnderTest::MySql(config)
+            | sqlmodel_e2e::DriverUnderTest::MariaDb(config) => {
+                exercised = true;
+                runtime.block_on(async {
+                    let conn = expect_outcome(
+                        sqlmodel_mysql::SharedMySqlConnection::connect(&Cx::for_testing(), config)
+                            .await,
+                        "namespace sweep connection",
+                    );
+                    sweep_scoped_introspection(conn).await;
+                });
+            }
+            _ => {}
+        }
+    }
+    if !exercised {
+        eprintln!("Native namespace cancellation sweep not exercised: no network test URL");
+    }
+}
+
+async fn sweep_scoped_introspection<C: Connection + Clone>(conn: C) {
+    let setup = Cx::for_testing();
+    let dialect = conn.dialect();
+    let namespace = sqlmodel_e2e::unique_table("e2e_cancel_scope");
+    let quoted = dialect.quote_identifier(&namespace);
+    let kind = if dialect == Dialect::Postgres {
+        "SCHEMA"
+    } else {
+        "DATABASE"
+    };
+    for sql in [
+        format!("CREATE {kind} {quoted}"),
+        format!("CREATE TABLE {quoted}.first_table (id INTEGER PRIMARY KEY)"),
+        format!(
+            "CREATE TABLE {quoted}.second_table (id INTEGER PRIMARY KEY, first_id INTEGER, FOREIGN KEY (first_id) REFERENCES {quoted}.first_table(id))"
+        ),
+        format!("INSERT INTO {quoted}.first_table VALUES (1)"),
+        format!("INSERT INTO {quoted}.second_table VALUES (2,1)"),
+    ] {
+        expect_outcome(
+            conn.execute(&setup, &sql, &[]).await,
+            "namespace sweep setup",
+        );
+    }
+    let inspector = Introspector::new(dialect);
+    for operation in 0..2 {
+        let mut checkpoints = 0;
+        let mut checkpoint = 0;
+        loop {
+            let cx = Cx::for_testing();
+            let wrapped = CancelAt::new(conn.clone(), checkpoint);
+            let result = if operation == 0 {
+                inspector
+                    .table_names_in(&cx, &wrapped, &quoted)
+                    .await
+                    .map(|names| names.len())
+            } else {
+                inspector
+                    .introspect_namespaces(&cx, &wrapped, &[&quoted])
+                    .await
+                    .map(|schema| schema.tables.len())
+            };
+            if checkpoint == 0 {
+                assert_eq!(expect_outcome(result, "namespace sweep baseline"), 2);
+                checkpoints = wrapped.calls_made();
+                assert!(checkpoints > 0);
+            } else {
+                assert!(
+                    matches!(result, Outcome::Cancelled(_)),
+                    "operation {operation}, checkpoint {checkpoint}: {result:?}"
+                );
+                assert!(wrapped.cancellation_injected());
+                assert!(
+                    wrapped
+                        .log()
+                        .iter()
+                        .all(|record| record.call == "query" || record.call == "query_one")
+                );
+                let rows = expect_outcome(
+                    conn.query(
+                        &setup,
+                        &format!("SELECT COUNT(*) FROM {quoted}.second_table WHERE first_id=1"),
+                        &[],
+                    )
+                    .await,
+                    "namespace sweep state",
+                );
+                assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 1);
+            }
+            if checkpoint == checkpoints {
+                break;
+            }
+            checkpoint += 1;
+        }
+    }
+    let cancelled = Cx::for_testing();
+    cancelled.set_cancel_requested(true);
+    assert!(matches!(
+        inspector
+            .introspect_namespaces(&cancelled, &conn, &[])
+            .await,
+        Outcome::Cancelled(_)
+    ));
+    for sql in [
+        format!("DROP TABLE {quoted}.second_table"),
+        format!("DROP TABLE {quoted}.first_table"),
+        format!("DROP {kind} {quoted}"),
+    ] {
+        expect_outcome(
+            conn.execute(&setup, &sql, &[]).await,
+            "namespace sweep cleanup",
+        );
+    }
 }
 
 #[test]

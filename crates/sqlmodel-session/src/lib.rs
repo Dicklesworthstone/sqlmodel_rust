@@ -66,6 +66,7 @@ use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// Budget/cancellation gate used at statement boundaries of multi-statement
 /// operations (`flush`, `commit`).
@@ -852,6 +853,137 @@ struct InsertTracking {
     assign_key: fn(&mut TrackedObject, &str, i64) -> Result<(), Error>,
 }
 
+/// An explicit relationship between insertion tokens. The setter is shared
+/// across savepoint snapshots, but never owns a mutable model or pending row.
+#[derive(Clone)]
+struct PendingRelationshipBinding {
+    child: ObjectKey,
+    parent: ObjectKey,
+    relationship: &'static str,
+    local_columns: Vec<&'static str>,
+    remote_columns: Vec<&'static str>,
+    queued_values: Vec<Value>,
+    prepare: Arc<RelationshipBindingSetter>,
+}
+
+type RelationshipBindingSetter = dyn Fn(&TrackedObject, &TrackedObject, &sqlmodel_core::Row) -> Result<PreparedModelEvent, Error>
+    + Send
+    + Sync;
+
+#[allow(clippy::result_large_err)]
+fn binding_column_values(tracked: &TrackedObject, columns: &[&str]) -> Result<Vec<Value>, Error> {
+    columns
+        .iter()
+        .map(|column| {
+            tracked
+                .column_names
+                .iter()
+                .position(|name| name == column)
+                .and_then(|index| tracked.values.get(index))
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Custom(format!(
+                        "relationship binding omitted mapped column {column} in {}",
+                        tracked.table_name
+                    ))
+                })
+        })
+        .collect()
+}
+
+fn binding_values_match(left: &[Value], right: &[Value]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| CollectionBatchKeys::equivalent(left, right))
+}
+
+#[allow(clippy::result_large_err)]
+fn prepare_relationship_binding<Child, Parent>(
+    child: &TrackedObject,
+    parent: &TrackedObject,
+    stored_parent: &sqlmodel_core::Row,
+    local_columns: &[&str],
+    remote_columns: &[&str],
+    dialect: sqlmodel_core::Dialect,
+    setter: &impl Fn(&mut Child, &Parent) -> Result<(), Error>,
+) -> Result<PreparedModelEvent, Error>
+where
+    Child: Model + Clone + 'static,
+    Parent: Model + 'static,
+{
+    let original = child.object.downcast_ref::<Child>().ok_or_else(|| {
+        Error::Custom("relationship binding received an incompatible child type".into())
+    })?;
+    // Use the acknowledged stored row. A trigger or server default can change
+    // an alternate target key without changing the generated primary key.
+    let target = Parent::from_row(stored_parent)?;
+    if !binding_values_match(&target.primary_key_value(), &parent.pk_values) {
+        return Err(Error::Custom(
+            "relationship target readback changed its acknowledged primary key".into(),
+        ));
+    }
+    let expected = relationship_key_values(&target, remote_columns, dialect)?;
+    if expected
+        .iter()
+        .any(|value| matches!(value, Value::Null | Value::Default))
+    {
+        return Err(Error::Custom(
+            "relationship target did not supply a complete stored key".into(),
+        ));
+    }
+    // Capture mapped values before Clone or user code can touch shared state.
+    // Skipped Rust fields and relationship caches are deliberately preserved by
+    // the typed clone; they have no SQL representation to compare here.
+    let previous_pk = original.primary_key_value();
+    let before = original.to_row();
+    let mut candidate = original.clone();
+    setter(&mut candidate, &target)?;
+    let pk_values = candidate.primary_key_value();
+    let after = candidate.to_row();
+    if previous_pk.len() != pk_values.len()
+        || !previous_pk
+            .iter()
+            .zip(&pk_values)
+            .all(|(old, new)| same_bound_value(old, new))
+        || before.len() != after.len()
+        || before
+            .iter()
+            .zip(&after)
+            .any(|((old, _), (new, _))| old != new)
+    {
+        return Err(Error::Custom(
+            "relationship setter cannot change the child identity or mapped column shape".into(),
+        ));
+    }
+    for ((column, old), (_, new)) in before.iter().zip(&after) {
+        let stored = !child
+            .fields
+            .iter()
+            .find(|field| field.column_name == *column)
+            .is_some_and(|field| field.computed);
+        if stored && !local_columns.contains(column) && !same_bound_value(old, new) {
+            return Err(Error::Custom(format!(
+                "relationship setter cannot change unrelated mapped column {column}"
+            )));
+        }
+    }
+    let actual = relationship_key_values(&candidate, local_columns, dialect)?;
+    if !binding_values_match(&actual, &expected) {
+        return Err(Error::Custom(
+            "relationship setter must assign the complete declared target tuple".into(),
+        ));
+    }
+    let (column_names, values) = after.into_iter().unzip();
+    Ok(PreparedModelEvent {
+        object: Box::new(candidate),
+        column_names,
+        values,
+        pk_values,
+    })
+}
+
 type ModelRow = Vec<(&'static str, Value)>;
 type JoinedParentRow = (&'static str, &'static [sqlmodel_core::FieldInfo], ModelRow);
 type NormalizeTrackedKey = fn(
@@ -930,6 +1062,55 @@ struct FlushReference {
 }
 
 impl FlushReference {
+    fn from_relationship(
+        tracked: &TrackedObject,
+        relationship: &sqlmodel_core::RelationshipInfo,
+    ) -> Option<Self> {
+        let (child_table, child_columns, parent_table, parent_columns) = match relationship.kind {
+            sqlmodel_core::RelationshipKind::OneToMany
+            | sqlmodel_core::RelationshipKind::OneToOne
+                if !relationship.remote_key_cols().is_empty() =>
+            {
+                (
+                    relationship.related_table,
+                    relationship.remote_key_cols().to_vec(),
+                    tracked.table_name,
+                    if relationship.local_key_cols().is_empty() {
+                        tracked.pk_columns.clone()
+                    } else {
+                        relationship.local_key_cols().to_vec()
+                    },
+                )
+            }
+            sqlmodel_core::RelationshipKind::ManyToOne => (
+                tracked.table_name,
+                relationship.local_key_cols().to_vec(),
+                relationship.related_table,
+                if relationship.remote_key_cols().is_empty() {
+                    let declared = (relationship.related_primary_key_fn)();
+                    if declared.is_empty() {
+                        (relationship.related_fields_fn)()
+                            .iter()
+                            .filter(|field| field.primary_key)
+                            .map(|field| field.column_name)
+                            .collect()
+                    } else {
+                        declared.to_vec()
+                    }
+                } else {
+                    relationship.remote_key_cols().to_vec()
+                },
+            ),
+            _ => return None,
+        };
+        (!child_columns.is_empty() && child_columns.len() == parent_columns.len()).then_some(Self {
+            child_table,
+            child_columns,
+            parent_table,
+            parent_columns,
+        })
+    }
+
     fn tuple(
         rows: &[FlushTableRow<'_>],
         object: usize,
@@ -2273,7 +2454,10 @@ fn lookup_index_alias<M: Model>(
             dialect.quote_identifier("__sqlmodel_related"),
             dialect.quote_identifier(&alias)
         );
-        source.projection.iter().any(|column| column.eq_ignore_ascii_case(&expression))
+        source
+            .projection
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(&expression))
     }) {
         alias.push('_');
     }
@@ -3276,6 +3460,8 @@ pub struct Session<C: Connection> {
     pending_delete: Vec<ObjectKey>,
     /// Objects that are dirty (need UPDATE).
     pending_dirty: Vec<ObjectKey>,
+    /// Explicit foreign-key assignments awaiting acknowledged parent inserts.
+    pending_relationships: Vec<PendingRelationshipBinding>,
     /// Objects whose INSERT ran inside the current transaction. A rollback
     /// makes them transient again (their rows are gone); a commit forgets them.
     inserted_in_transaction: std::collections::HashSet<ObjectKey>,
@@ -3316,6 +3502,7 @@ struct SessionSnapshot {
     pending_new: Vec<ObjectKey>,
     pending_delete: Vec<ObjectKey>,
     pending_dirty: Vec<ObjectKey>,
+    pending_relationships: Vec<PendingRelationshipBinding>,
     inserted_in_transaction: HashSet<ObjectKey>,
     rollback_snapshots: HashMap<ObjectKey, RowSnapshot>,
     rollback_expired_snapshots: HashSet<ObjectKey>,
@@ -3340,6 +3527,7 @@ impl SessionSnapshot {
             pending_new: session.pending_new.clone(),
             pending_delete: session.pending_delete.clone(),
             pending_dirty: session.pending_dirty.clone(),
+            pending_relationships: session.pending_relationships.clone(),
             inserted_in_transaction: session.inserted_in_transaction.clone(),
             rollback_snapshots: session.rollback_snapshots.clone(),
             rollback_expired_snapshots: session.rollback_expired_snapshots.clone(),
@@ -3353,6 +3541,7 @@ impl SessionSnapshot {
             pending_new: self.pending_new.clone(),
             pending_delete: self.pending_delete.clone(),
             pending_dirty: self.pending_dirty.clone(),
+            pending_relationships: self.pending_relationships.clone(),
             inserted_in_transaction: self.inserted_in_transaction.clone(),
             rollback_snapshots: self.rollback_snapshots.clone(),
             rollback_expired_snapshots: self.rollback_expired_snapshots.clone(),
@@ -3365,6 +3554,7 @@ impl SessionSnapshot {
         session.pending_new = self.pending_new;
         session.pending_delete = self.pending_delete;
         session.pending_dirty = self.pending_dirty;
+        session.pending_relationships = self.pending_relationships;
         session.inserted_in_transaction = self.inserted_in_transaction;
         session.rollback_snapshots = self.rollback_snapshots;
         session.rollback_expired_snapshots = self.rollback_expired_snapshots;
@@ -3410,6 +3600,7 @@ impl<C: Connection> Session<C> {
             pending_new: Vec::new(),
             pending_delete: Vec::new(),
             pending_dirty: Vec::new(),
+            pending_relationships: Vec::new(),
             inserted_in_transaction: std::collections::HashSet::new(),
             rollback_snapshots: HashMap::new(),
             rollback_expired_snapshots: std::collections::HashSet::new(),
@@ -3453,9 +3644,13 @@ impl<C: Connection> Session<C> {
     ///
     /// Hooks run on cloned candidates. Their isolation requires independently
     /// cloned mutable model state: shared interior state and external effects
-    /// cannot be undone. The complete pending batch is prepared before foreign-key
+    /// cannot be undone. Independent pending writes are prepared before foreign-key
     /// ordering and cascade planning; one rejected candidate publishes no prepared
-    /// candidate from that batch. After-write callbacks run
+    /// candidate from that batch. A child with [`Self::bind_relationship`] defers
+    /// its before-insert hook until its acknowledged parents supply the foreign
+    /// keys. All its setters and its hook publish together. A deferred hook cannot
+    /// rewire planned relationship columns, and failure after prerequisite writes
+    /// requires rollback. After-write callbacks run
     /// only after identity verification, with generated keys already assigned.
     /// Their errors leave the transaction requiring rollback. External effects
     /// of a callback are not transactional, and after-write does not mean commit.
@@ -3561,6 +3756,17 @@ impl<C: Connection> Session<C> {
                     || !self.model_events.dispatch.contains_key(&key.type_id)
                     || !seen.insert(*key)
                 {
+                    continue;
+                }
+                if event == ModelEvent::BeforeInsert
+                    && self
+                        .pending_relationships
+                        .iter()
+                        .any(|binding| self.resolve_tracked_key(&binding.child) == Some(*key))
+                {
+                    // A dependent hook must see the acknowledged generated
+                    // foreign key. It is staged with its setters immediately
+                    // before INSERT; earlier prerequisite writes stay guarded.
                     continue;
                 }
                 if event == ModelEvent::BeforeUpdate {
@@ -3781,6 +3987,339 @@ impl<C: Connection> Session<C> {
         objects.into_iter().map(|obj| self.add(obj)).collect()
     }
 
+    /// Bind a pending child's declared to-one relationship to a tracked parent.
+    ///
+    /// Both tokens come from [`Self::add`]. The child must still be new; the
+    /// parent may be new or a clean persistent/expired object, including an
+    /// earlier generated insert addressed through its original token. No SQL
+    /// or setter runs here. Flush inserts prerequisites first, reads the
+    /// acknowledged parent's current row, then calls the typed setter on a
+    /// clone of the child. Only the relationship's complete local foreign-key
+    /// tuple may change among mapped fields. Skipped fields and caches remain
+    /// under the setter's control; caller-owned models are never mutated.
+    ///
+    /// The named `ManyToOne` or owning `OneToOne` mapping supplies column order;
+    /// an omitted remote mapping means the parent's complete primary key.
+    /// Explicit alternate and composite mappings are supported. Local columns
+    /// must be writable, stored, non-key columns on an ordinary or single-table
+    /// model. Joined participants, shared-primary-key relationships, overlapping
+    /// assignments, dirty parents, pending writes through possible parent aliases,
+    /// and dependency cycles are rejected before SQL. Existing aliases sharing a
+    /// table require distinct complete integer identities to prove separation.
+    /// Changing a bound local value after registration requires rebinding.
+    ///
+    /// A dependent child's `before_insert` runs after all its bindings resolve,
+    /// so it sees generated foreign keys. It may change other writable fields,
+    /// but cannot rewire columns already used in the pending dependency plan.
+    /// A setter, hook, readback or write failure after a prerequisite write
+    /// requires rollback. Savepoints restore both models and binding intents.
+    /// Deleting or expunging a child withdraws its bindings; removing a still
+    /// required parent makes the next flush fail before writing anything.
+    ///
+    /// ```ignore
+    /// let child = session.add(&hero);
+    /// let parent = session.add(&team);
+    /// session.bind_relationship::<Hero, Team>(&child, "team", &parent, |hero, team| {
+    ///     hero.team_id = team.id;
+    ///     hero.team = Related::from_fk(team.id.expect("acknowledged parent"));
+    ///     Ok(())
+    /// })?;
+    /// session.commit(cx).await?;
+    /// let saved = session.tracked::<Hero>(&child).unwrap();
+    /// ```
+    #[allow(clippy::result_large_err)]
+    pub fn bind_relationship<Child, Parent>(
+        &mut self,
+        child: &ObjectKey,
+        relationship_name: &str,
+        parent: &ObjectKey,
+        setter: impl Fn(&mut Child, &Parent) -> Result<(), Error> + Send + Sync + 'static,
+    ) -> Result<(), Error>
+    where
+        Child: Model + Clone + 'static,
+        Parent: Model + 'static,
+    {
+        if let Some(error) = self.rollback_required_error() {
+            return Err(error);
+        }
+        if child.type_id != TypeId::of::<Child>() || parent.type_id != TypeId::of::<Parent>() {
+            return Err(Error::Custom(
+                "relationship binding tokens do not match the requested model types".into(),
+            ));
+        }
+        let child_key = self.resolve_tracked_key(child).ok_or_else(|| {
+            Error::Custom("relationship binding requires a tracked child token".into())
+        })?;
+        let parent_key = self.resolve_tracked_key(parent).ok_or_else(|| {
+            Error::Custom("relationship binding requires a tracked parent token".into())
+        })?;
+        let child = &self.identity_map[&child_key];
+        let parent = &self.identity_map[&parent_key];
+        self.validate_relationship_endpoints(&child_key, child, &parent_key, parent)?;
+        let relationship = Child::RELATIONSHIPS
+            .iter()
+            .find(|relationship| relationship.name == relationship_name)
+            .ok_or_else(|| {
+                Error::Custom(format!(
+                    "unknown relationship {relationship_name} on {}",
+                    Child::TABLE_NAME
+                ))
+            })?;
+        if !matches!(
+            relationship.kind,
+            sqlmodel_core::RelationshipKind::ManyToOne | sqlmodel_core::RelationshipKind::OneToOne
+        ) || relationship.local_key_cols().is_empty()
+            || relationship.link_table.is_some()
+            || relationship.related_table != Parent::TABLE_NAME
+        {
+            return Err(Error::Custom(
+                "relationship binding requires a declared owning to-one mapping to the parent table"
+                    .into(),
+            ));
+        }
+        let dialect = self.connection.dialect();
+        let local_columns =
+            relationship_key_columns::<Child>(relationship.local_key_cols(), dialect)?;
+        let remote_columns = relationship_key_columns::<Parent>(
+            if relationship.remote_key_cols().is_empty() {
+                Parent::PRIMARY_KEY
+            } else {
+                relationship.remote_key_cols()
+            },
+            dialect,
+        )?;
+        if local_columns.len() != remote_columns.len() {
+            return Err(Error::Custom(
+                "relationship binding requires equally sized complete local and remote tuples"
+                    .into(),
+            ));
+        }
+        for column in &local_columns {
+            let field = Child::fields()
+                .iter()
+                .find(|field| field.column_name == *column)
+                .ok_or_else(|| {
+                    Error::Custom("relationship binding has an unmapped local column".into())
+                })?;
+            if field.primary_key
+                || Child::PRIMARY_KEY.contains(column)
+                || field.computed
+                || field.skip_insert
+                || field.auto_increment
+                || child.inheritance.discriminator_column == Some(*column)
+            {
+                return Err(Error::Custom(format!(
+                    "relationship binding requires writable non-key local column {column}"
+                )));
+            }
+        }
+        // A declared composite constraint cannot be reduced to a scalar edge,
+        // nor can relationship metadata silently point its members elsewhere.
+        for group in foreign_key_groups(Child::fields())? {
+            if !group
+                .fields
+                .iter()
+                .any(|field| local_columns.contains(&field.column_name))
+            {
+                continue;
+            }
+            let target = resolve_flush_foreign_table(
+                dialect,
+                Child::TABLE_NAME,
+                group.foreign_table,
+                [Parent::TABLE_NAME],
+            )?;
+            if target != Some(Parent::TABLE_NAME)
+                || group
+                    .fields
+                    .iter()
+                    .zip(&group.foreign_columns)
+                    .any(|(field, remote)| {
+                        local_columns
+                            .iter()
+                            .position(|column| *column == field.column_name)
+                            .is_none_or(|index| {
+                                if dialect == sqlmodel_core::Dialect::Postgres {
+                                    remote_columns[index] != *remote
+                                } else {
+                                    !remote_columns[index].eq_ignore_ascii_case(remote)
+                                }
+                            })
+                    })
+            {
+                return Err(Error::Custom(
+                    "relationship binding must preserve every member of its declared foreign key"
+                        .into(),
+                ));
+            }
+        }
+        let child_token = child.insert_tracking.map_or(child_key, |insert| insert.key);
+        let parent_token = parent
+            .insert_tracking
+            .map_or(parent_key, |insert| insert.key);
+        if self.pending_relationships.iter().any(|binding| {
+            binding.child == child_token
+                && binding.relationship != relationship.name
+                && binding
+                    .local_columns
+                    .iter()
+                    .any(|column| local_columns.contains(column))
+        }) {
+            return Err(Error::Custom(
+                "relationship bindings cannot assign overlapping local columns".into(),
+            ));
+        }
+        let queued_values = binding_column_values(child, &local_columns)?;
+        let setter_local = local_columns.clone();
+        let setter_remote = remote_columns.clone();
+        let binding = PendingRelationshipBinding {
+            child: child_token,
+            parent: parent_token,
+            relationship: relationship.name,
+            local_columns,
+            remote_columns,
+            queued_values,
+            prepare: Arc::new(move |child, parent, row| {
+                prepare_relationship_binding::<Child, Parent>(
+                    child,
+                    parent,
+                    row,
+                    &setter_local,
+                    &setter_remote,
+                    dialect,
+                    &setter,
+                )
+            }),
+        };
+        if let Some(previous) = self.pending_relationships.iter_mut().find(|previous| {
+            previous.child == child_token && previous.relationship == relationship.name
+        }) {
+            *previous = binding;
+        } else {
+            self.pending_relationships.push(binding);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn validate_relationship_endpoints(
+        &self,
+        child_key: &ObjectKey,
+        child: &TrackedObject,
+        parent_key: &ObjectKey,
+        parent: &TrackedObject,
+    ) -> Result<(), Error> {
+        if child.state != ObjectState::New
+            || !self.pending_new.contains(child_key)
+            || !matches!(
+                parent.state,
+                ObjectState::New | ObjectState::Persistent | ObjectState::Expired
+            )
+            || self.pending_dirty.contains(parent_key)
+        {
+            return Err(Error::Custom(
+                "relationship binding requires a pending new child and a new or clean tracked parent"
+                    .into(),
+            ));
+        }
+        for endpoint in [child, parent] {
+            if endpoint.inheritance.strategy.requires_join()
+                && endpoint.inheritance.parent.is_some()
+            {
+                return Err(Error::Custom(
+                    "relationship bindings do not support joined-table participants".into(),
+                ));
+            }
+            if endpoint.pk_columns.is_empty() {
+                return Err(Error::Custom(
+                    "relationship bindings require primary-key identities on both models".into(),
+                ));
+            }
+            let insert = endpoint.insert_statement(self.connection.dialect())?;
+            for column in &endpoint.pk_columns {
+                let value = binding_column_values(endpoint, std::slice::from_ref(column))?;
+                if matches!(value[0], Value::Null | Value::Default)
+                    && (endpoint.state != ObjectState::New
+                        || insert.generated_column != Some(*column))
+                {
+                    return Err(Error::Custom(
+                        "relationship binding requires complete or database-generated primary keys"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        // A validated generated identity does not yet identify any stored row.
+        if parent.state == ObjectState::New
+            && parent
+                .pk_values
+                .iter()
+                .any(|value| matches!(value, Value::Null | Value::Default))
+        {
+            return Ok(());
+        }
+        // Another model view can write the same physical row even though this
+        // token is clean. A joined view also writes/deletes its base table.
+        // Without SQL, non-integer keys may alias through collation/coercion;
+        // only matching complete integer key shapes can prove separation.
+        let dialect = self.connection.dialect();
+        let same_identifier = |left: &str, right: &str| {
+            if dialect == sqlmodel_core::Dialect::Postgres {
+                left == right
+            } else {
+                left.eq_ignore_ascii_case(right)
+            }
+        };
+        let overlaps_parent_table = |table: &str| match (
+            flush_table_parts(table),
+            flush_table_parts(parent.table_name),
+        ) {
+            (Some((left_schema, left)), Some((right_schema, right))) => {
+                same_identifier(left, right)
+                    && match (left_schema, right_schema) {
+                        (Some(left), Some(right)) => same_identifier(left, right),
+                        _ => true,
+                    }
+            }
+            _ => same_identifier(table, parent.table_name),
+        };
+        for alias in self
+            .pending_dirty
+            .iter()
+            .chain(&self.pending_delete)
+            .filter_map(|key| self.identity_map.get(key))
+        {
+            let touches_parent = overlaps_parent_table(alias.table_name)
+                || (alias.inheritance.strategy.requires_join()
+                    && alias.inheritance.parent.is_some_and(overlaps_parent_table));
+            let same_key_columns = parent.pk_columns.len() == alias.pk_columns.len()
+                && parent
+                    .pk_columns
+                    .iter()
+                    .all(|column| alias.pk_columns.contains(column));
+            let provably_separate = same_key_columns
+                && parent.has_integer_identity()
+                && alias.has_integer_identity()
+                && !parent.same_primary_key(alias);
+            if touches_parent && !provably_separate {
+                return Err(Error::Custom(
+                    "relationship binding parent has a pending write through a possibly overlapping model view".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn withdraw_child_bindings(&mut self, key: &ObjectKey) {
+        let token = self
+            .identity_map
+            .get(key)
+            .and_then(|tracked| tracked.insert_tracking)
+            .map_or(*key, |insert| insert.key);
+        self.pending_relationships
+            .retain(|binding| binding.child != token);
+    }
+
     /// Delete an object from the session.
     ///
     /// The object will be DELETEd on the next `flush()` call.
@@ -3801,11 +4340,7 @@ impl<C: Connection> Session<C> {
     /// Session transaction. [`Self::rollback`] can undo those database writes.
     /// As with [`Self::delete`], selecting a still-pending insert withdraws it.
     /// Autoflush, when enabled, can flush earlier work to resolve a cache miss.
-    pub async fn delete_by_pks<M>(
-        &mut self,
-        cx: &Cx,
-        keys: &[Vec<Value>],
-    ) -> Outcome<usize, Error>
+    pub async fn delete_by_pks<M>(&mut self, cx: &Cx, keys: &[Vec<Value>]) -> Outcome<usize, Error>
     where
         M: Model + Clone + Send + Sync + 'static,
     {
@@ -3832,6 +4367,8 @@ impl<C: Connection> Session<C> {
         let Some(key) = self.resolve_tracked_key(key) else {
             return;
         };
+
+        self.withdraw_child_bindings(&key);
 
         if let Some(tracked) = self.identity_map.get_mut(&key) {
             match tracked.state {
@@ -4084,11 +4621,19 @@ impl<C: Connection> Session<C> {
         if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
             return outcome.map(|()| Vec::new());
         }
-        let identities = match keys.iter().map(|pk| ObjectKey::try_from_pk::<M>(pk)).collect::<Result<Vec<_>, _>>() {
+        let identities = match keys
+            .iter()
+            .map(|pk| ObjectKey::try_from_pk::<M>(pk))
+            .collect::<Result<Vec<_>, _>>()
+        {
             Ok(identities) => identities,
             Err(error) => return Outcome::Err(error),
         };
-        if let Some(hits) = identities.iter().map(|key| self.cached_pk_result::<M>(key)).collect::<Option<Vec<_>>>() {
+        if let Some(hits) = identities
+            .iter()
+            .map(|key| self.cached_pk_result::<M>(key))
+            .collect::<Option<Vec<_>>>()
+        {
             return Outcome::Ok(hits.into_iter().map(|hit| hit.cloned()).collect());
         }
         let dialect = self.connection.dialect();
@@ -4104,11 +4649,19 @@ impl<C: Connection> Session<C> {
         // Check the mapped source before an autoflush can write. Re-evaluate
         // cache hits afterwards: a flush can assign keys or invalidate aliases.
         let reserved = inherited.as_ref().map_or(0, |source| source.params.len());
-        if let Err(error) = relationship_batch_capacity(dialect, M::PRIMARY_KEY.len(), reserved, 500) {
+        if let Err(error) =
+            relationship_batch_capacity(dialect, M::PRIMARY_KEY.len(), reserved, 500)
+        {
             return Outcome::Err(error);
         }
         if let Err(error) = build_alternate_batch_select(
-            dialect, M::TABLE_NAME, M::PRIMARY_KEY, &[tuple(&keys[0])], inherited.as_ref(), 0, &slot,
+            dialect,
+            M::TABLE_NAME,
+            M::PRIMARY_KEY,
+            &[tuple(&keys[0])],
+            inherited.as_ref(),
+            0,
+            &slot,
         ) {
             return Outcome::Err(error);
         }
@@ -4126,7 +4679,16 @@ impl<C: Connection> Session<C> {
                 positions.push((index, missing.insert_relationship_lookup(tuple(pk))));
             }
         }
-        let rows = match self.query_indexed_models::<M>(cx, M::PRIMARY_KEY, &missing.values, inherited.as_ref(), &slot).await {
+        let rows = match self
+            .query_indexed_models::<M>(
+                cx,
+                M::PRIMARY_KEY,
+                &missing.values,
+                inherited.as_ref(),
+                &slot,
+            )
+            .await
+        {
             Outcome::Ok(rows) => rows,
             failure => return failure.map(|_| Vec::new()),
         };
@@ -4134,14 +4696,18 @@ impl<C: Connection> Session<C> {
         let mut matches = vec![None; missing.values.len()];
         for row in rows {
             let index = match row.get_named::<i64>(&slot).and_then(|value| {
-                usize::try_from(value).ok().filter(|&index| index < matches.len())
+                usize::try_from(value)
+                    .ok()
+                    .filter(|&index| index < matches.len())
                     .ok_or_else(|| Error::Custom("invalid primary-key batch result index".into()))
             }) {
                 Ok(index) => index,
                 Err(error) => return Outcome::Err(error),
             };
             if matches[index].replace(models.len()).is_some() {
-                return Outcome::Err(Error::Custom("primary-key lookup matched multiple database rows".into()));
+                return Outcome::Err(Error::Custom(
+                    "primary-key lookup matched multiple database rows".into(),
+                ));
             }
             match M::from_row(&row) {
                 Ok(model) => models.push(model),
@@ -4179,7 +4745,9 @@ impl<C: Connection> Session<C> {
         if tracked.state == ObjectState::Deleted {
             return Some(None);
         }
-        if !tracked.shared_row_stale && matches!(tracked.state, ObjectState::New | ObjectState::Persistent) {
+        if !tracked.shared_row_stale
+            && matches!(tracked.state, ObjectState::New | ObjectState::Persistent)
+        {
             return tracked.object.downcast_ref::<M>().map(Some);
         }
         None
@@ -4474,6 +5042,7 @@ impl<C: Connection> Session<C> {
         let Some(key) = self.resolve_tracked_key(key) else {
             return;
         };
+        self.withdraw_child_bindings(&key);
         if let Some(tracked) = self.identity_map.get_mut(&key) {
             tracked.state = ObjectState::Detached;
         }
@@ -4493,6 +5062,7 @@ impl<C: Connection> Session<C> {
         self.pending_new.clear();
         self.pending_delete.clear();
         self.pending_dirty.clear();
+        self.pending_relationships.clear();
     }
 
     // ========================================================================
@@ -5728,6 +6298,20 @@ impl<C: Connection> Session<C> {
                 if child.table_name != table {
                     return None;
                 }
+                if child.state == ObjectState::New
+                    && self.pending_relationships.iter().any(|binding| {
+                        self.resolve_tracked_key(&binding.child) == Some(*key)
+                            && binding
+                                .local_columns
+                                .iter()
+                                .any(|column| columns.contains(column))
+                    })
+                {
+                    // This unsaved row is moving to its explicitly bound
+                    // parent. Its old placeholder FK cannot identify a row
+                    // removed by the database/ORM cascade.
+                    return None;
+                }
                 // Compare the last acknowledged FK. Pre-delete reference saves
                 // have already advanced this snapshot for children that moved.
                 let row = snapshots
@@ -6095,6 +6679,288 @@ impl<C: Connection> Session<C> {
                     | sqlmodel_core::error::QueryErrorKind::Timeout)))
     }
 
+    #[allow(clippy::result_large_err)]
+    fn validate_pending_relationships(&self) -> Result<(), Error> {
+        for binding in &self.pending_relationships {
+            let child_key = self.resolve_tracked_key(&binding.child).ok_or_else(|| {
+                Error::Custom("a relationship binding lost its pending child".into())
+            })?;
+            let parent_key = self.resolve_tracked_key(&binding.parent).ok_or_else(|| {
+                Error::Custom("a relationship binding lost its required parent".into())
+            })?;
+            if child_key == parent_key {
+                return Err(Error::Custom(
+                    "relationship bindings require an acyclic insertion graph".into(),
+                ));
+            }
+            let child = &self.identity_map[&child_key];
+            let parent = &self.identity_map[&parent_key];
+            self.validate_relationship_endpoints(&child_key, child, &parent_key, parent)?;
+            let current = binding_column_values(child, &binding.local_columns)?;
+            if current.len() != binding.queued_values.len()
+                || !current
+                    .iter()
+                    .zip(&binding.queued_values)
+                    .all(|(current, queued)| same_bound_value(current, queued))
+            {
+                return Err(Error::Custom(format!(
+                    "pending values for relationship {} changed after binding; bind it again before flushing",
+                    binding.relationship
+                )));
+            }
+        }
+        if !self.pending_relationships.is_empty() {
+            let nodes: Vec<_> = self
+                .pending_new
+                .iter()
+                .filter_map(|key| {
+                    self.identity_map
+                        .get(key)
+                        .map(|tracked| (*key, tracked.table_name))
+                })
+                .collect();
+            let mut outgoing = vec![Vec::new(); nodes.len()];
+            for binding in &self.pending_relationships {
+                let child = nodes
+                    .iter()
+                    .position(|(key, _)| self.resolve_tracked_key(&binding.child) == Some(*key));
+                let parent = nodes
+                    .iter()
+                    .position(|(key, _)| self.resolve_tracked_key(&binding.parent) == Some(*key));
+                if let (Some(child), Some(parent)) = (child, parent) {
+                    outgoing[parent].push(child);
+                }
+            }
+            let tables: Vec<_> = nodes.iter().map(|(_, table)| *table).collect();
+            if flush::dependency_ranks(&tables, &outgoing).is_err() {
+                return Err(Error::Custom(
+                    "relationship bindings require an acyclic insertion graph".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Deferred callbacks must not invalidate ordering chosen before any SQL.
+    /// Protect local foreign keys and every target column that another pending
+    /// reference uses; ordinary writable payload columns remain hook-editable.
+    #[allow(clippy::result_large_err)]
+    fn binding_dependency_columns(
+        &self,
+        key: &ObjectKey,
+        child: &TrackedObject,
+    ) -> Result<Vec<&'static str>, Error> {
+        let mut columns = HashSet::new();
+        let dialect = self.connection.dialect();
+        let mapped_field = |name: &str| {
+            child
+                .fields
+                .iter()
+                .find(|field| {
+                    !field.computed
+                        && if dialect == sqlmodel_core::Dialect::Postgres {
+                            field.column_name == name
+                        } else {
+                            field.column_name.eq_ignore_ascii_case(name)
+                        }
+                })
+                .or_else(|| {
+                    child
+                        .fields
+                        .iter()
+                        .find(|field| !field.computed && field.name == name)
+                })
+        };
+        for group in foreign_key_groups(child.fields)? {
+            columns.extend(group.fields.iter().map(|field| field.column_name));
+        }
+        for relationship in child.relationships {
+            if matches!(
+                relationship.kind,
+                sqlmodel_core::RelationshipKind::ManyToOne
+                    | sqlmodel_core::RelationshipKind::OneToOne
+            ) {
+                let mapped: Vec<_> = relationship
+                    .local_key_cols()
+                    .iter()
+                    .filter_map(|name| mapped_field(name))
+                    .collect();
+                // OneToOne can also describe the inverse owner of a remote FK.
+                // Its names do not create writable child dependencies. Explicit
+                // bindings contribute their checked columns separately below.
+                if mapped.len() == relationship.local_key_cols().len()
+                    && (relationship.kind == sqlmodel_core::RelationshipKind::ManyToOne
+                        || mapped.iter().all(|field| field.foreign_key.is_some()))
+                {
+                    columns.extend(mapped.into_iter().map(|field| field.column_name));
+                }
+            }
+        }
+        for binding in &self.pending_relationships {
+            if self.resolve_tracked_key(&binding.child) == Some(*key) {
+                columns.extend(&binding.local_columns);
+            }
+            if self.resolve_tracked_key(&binding.parent) == Some(*key) {
+                columns.extend(&binding.remote_columns);
+            }
+        }
+        for pending in self
+            .pending_new
+            .iter()
+            .chain(&self.pending_dirty)
+            .chain(&self.pending_delete)
+        {
+            let Some(other) = self.identity_map.get(pending) else {
+                continue;
+            };
+            // Reuse the same relationship orientation as early-save planning,
+            // including metadata-only references and inverse collections.
+            for reference in other
+                .relationships
+                .iter()
+                .filter_map(|relationship| FlushReference::from_relationship(other, relationship))
+            {
+                if resolve_flush_foreign_table(
+                    dialect,
+                    reference.child_table,
+                    reference.parent_table,
+                    [child.table_name],
+                )? == Some(child.table_name)
+                {
+                    columns.extend(
+                        reference
+                            .parent_columns
+                            .iter()
+                            .filter_map(|name| mapped_field(name).map(|field| field.column_name)),
+                    );
+                }
+            }
+            let parent_fields = other
+                .inheritance
+                .parent_fields_fn
+                .filter(|_| other.inheritance.strategy.requires_join())
+                .map(|fields| fields());
+            for (table, fields) in std::iter::once((other.table_name, other.fields))
+                .chain(other.inheritance.parent.zip(parent_fields))
+            {
+                for group in foreign_key_groups(fields)? {
+                    if resolve_flush_foreign_table(
+                        self.connection.dialect(),
+                        table,
+                        group.foreign_table,
+                        [child.table_name],
+                    )? == Some(child.table_name)
+                    {
+                        columns.extend(
+                            group.foreign_columns.iter().filter_map(|name| {
+                                mapped_field(name).map(|field| field.column_name)
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        let mut columns: Vec<_> = columns.into_iter().collect();
+        columns.sort_unstable();
+        Ok(columns)
+    }
+
+    /// Resolve all setters and the child's deferred event on a private clone.
+    /// A failed later binding cannot publish an earlier assignment to the child.
+    async fn prepare_insert_bindings(&mut self, cx: &Cx, key: &ObjectKey) -> Outcome<(), Error> {
+        let bindings: Vec<_> = self
+            .pending_relationships
+            .iter()
+            .filter(|binding| self.resolve_tracked_key(&binding.child) == Some(*key))
+            .cloned()
+            .collect();
+        if bindings.is_empty() {
+            return Outcome::Ok(());
+        }
+        let Some(child) = self.identity_map.get(key) else {
+            return Outcome::Err(Error::Custom(
+                "relationship binding lost its child before INSERT".into(),
+            ));
+        };
+        if child.state != ObjectState::New {
+            return Outcome::Err(Error::Custom(
+                "relationship binding child was already persisted".into(),
+            ));
+        }
+        let protected = match self.binding_dependency_columns(key, child) {
+            Ok(columns) => columns,
+            Err(error) => return Outcome::Err(error),
+        };
+        let mut candidate = match child.snapshot_clone() {
+            Ok(candidate) => candidate,
+            Err(error) => return Outcome::Err(error),
+        };
+        for binding in bindings {
+            if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                return outcome;
+            }
+            let Some(parent_key) = self.resolve_tracked_key(&binding.parent) else {
+                return Outcome::Err(Error::Custom(
+                    "relationship binding lost its required parent".into(),
+                ));
+            };
+            let parent = &self.identity_map[&parent_key];
+            if !matches!(parent.state, ObjectState::Persistent | ObjectState::Expired)
+                || self.pending_dirty.contains(&parent_key)
+            {
+                return Outcome::Err(Error::Custom(
+                    "relationship parent must be acknowledged before its child INSERT".into(),
+                ));
+            }
+            let dialect = self.connection.dialect();
+            let (mut sql, params) = (parent.snapshot_query)(dialect, &parent.pk_values);
+            if dialect != sqlmodel_core::Dialect::Sqlite {
+                sql.push_str(" FOR UPDATE");
+            }
+            if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
+                return Outcome::Err(error);
+            }
+            let row = match self.connection.query(cx, &sql, &params).await {
+                Outcome::Ok(mut rows) if rows.len() == 1 => rows.swap_remove(0),
+                Outcome::Ok(_) => {
+                    return Outcome::Err(Error::Custom(
+                        "relationship target no longer has one complete stored identity".into(),
+                    ));
+                }
+                failure => return failure.map(|_| ()),
+            };
+            match (binding.prepare)(&candidate, parent, &row) {
+                Ok(prepared) => prepared.publish(&mut candidate),
+                Err(error) => return Outcome::Err(error),
+            }
+        }
+        let before = match binding_column_values(&candidate, &protected) {
+            Ok(values) => values,
+            Err(error) => return Outcome::Err(error),
+        };
+        if let Err(error) =
+            self.model_events
+                .fire(key.type_id, &mut candidate, ModelEvent::BeforeInsert)
+        {
+            return Outcome::Err(error);
+        }
+        let after = match binding_column_values(&candidate, &protected) {
+            Ok(values) => values,
+            Err(error) => return Outcome::Err(error),
+        };
+        if !before
+            .iter()
+            .zip(&after)
+            .all(|(before, after)| same_bound_value(before, after))
+        {
+            return Outcome::Err(Error::Custom(
+                "a dependent before_insert hook cannot change planned relationship columns".into(),
+            ));
+        }
+        self.identity_map.insert(*key, candidate);
+        Outcome::Ok(())
+    }
+
     /// Order actual pending rows, rather than rejecting every schema-level
     /// cycle. NULL references and references to existing rows need no edge;
     /// self-referential trees still require parents before their children.
@@ -6206,10 +7072,17 @@ impl<C: Connection> Session<C> {
             let child = row.object;
             for group in groups {
                 if !children_first
-                    && group
+                    && (group
                         .fields
                         .iter()
                         .any(|field| field.skip_insert || field.computed)
+                        || self.pending_relationships.iter().any(|binding| {
+                            self.resolve_tracked_key(&binding.child) == Some(objects[child].0)
+                                && group
+                                    .fields
+                                    .iter()
+                                    .any(|field| binding.local_columns.contains(&field.column_name))
+                        }))
                 {
                     continue;
                 }
@@ -6277,6 +7150,23 @@ impl<C: Connection> Session<C> {
                 }
             }
         }
+        let mut explicit_edges = false;
+        if !children_first {
+            for binding in &self.pending_relationships {
+                let child = objects
+                    .iter()
+                    .position(|(key, _)| self.resolve_tracked_key(&binding.child) == Some(*key));
+                let parent = objects
+                    .iter()
+                    .position(|(key, _)| self.resolve_tracked_key(&binding.parent) == Some(*key));
+                if let (Some(child), Some(parent)) = (child, parent) {
+                    explicit_edges = true;
+                    if !outgoing[parent].contains(&child) {
+                        outgoing[parent].push(child);
+                    }
+                }
+            }
+        }
         let tables: Vec<_> = objects
             .iter()
             .map(|(_, tracked)| tracked.table_name)
@@ -6287,6 +7177,11 @@ impl<C: Connection> Session<C> {
             flush::dependency_ranks(&tables, &outgoing)
         };
         let Ok(ranks) = ranks else {
+            if explicit_edges {
+                return Err(Error::Custom(
+                    "relationship bindings require an acyclic insertion graph".into(),
+                ));
+            }
             // A cycle can be legal within a caller-managed transaction, so do
             // not reject it or reorder only its independent prefix.
             return Ok(objects.into_iter().map(|(key, _)| key).collect());
@@ -6499,54 +7394,9 @@ impl<C: Connection> Session<C> {
             tracked.flush_table_rows(index, snapshot, &mut before);
             tracked.flush_table_rows(index, tracked.original_state.as_deref(), &mut original);
             tracked.flush_table_rows(index, None, &mut current);
-            for relationship in tracked.relationships {
-                let (child_table, child_columns, parent_table, parent_columns) =
-                    match relationship.kind {
-                        sqlmodel_core::RelationshipKind::OneToMany
-                        | sqlmodel_core::RelationshipKind::OneToOne
-                            if !relationship.remote_key_cols().is_empty() =>
-                        {
-                            (
-                                relationship.related_table,
-                                relationship.remote_key_cols().to_vec(),
-                                tracked.table_name,
-                                if relationship.local_key_cols().is_empty() {
-                                    tracked.pk_columns.clone()
-                                } else {
-                                    relationship.local_key_cols().to_vec()
-                                },
-                            )
-                        }
-                        sqlmodel_core::RelationshipKind::ManyToOne => (
-                            tracked.table_name,
-                            relationship.local_key_cols().to_vec(),
-                            relationship.related_table,
-                            if relationship.remote_key_cols().is_empty() {
-                                let declared = (relationship.related_primary_key_fn)();
-                                if declared.is_empty() {
-                                    (relationship.related_fields_fn)()
-                                        .iter()
-                                        .filter(|field| field.primary_key)
-                                        .map(|field| field.column_name)
-                                        .collect()
-                                } else {
-                                    declared.to_vec()
-                                }
-                            } else {
-                                relationship.remote_key_cols().to_vec()
-                            },
-                        ),
-                        _ => continue,
-                    };
-                if !child_columns.is_empty() && child_columns.len() == parent_columns.len() {
-                    references.insert(FlushReference {
-                        child_table,
-                        child_columns,
-                        parent_table,
-                        parent_columns,
-                    });
-                }
-            }
+            references.extend(tracked.relationships.iter().filter_map(|relationship| {
+                FlushReference::from_relationship(tracked, relationship)
+            }));
         }
         let physical_tables: HashSet<_> = before.iter().map(|row| row.table).collect();
         for row in &mut current {
@@ -6610,6 +7460,19 @@ impl<C: Connection> Session<C> {
                     && let Some(value) = prior.and_then(|prior| prior.value(field.column_name))
                 {
                     row.values.to_mut()[index] = value.clone();
+                }
+            }
+            if tracked.state == ObjectState::New {
+                for binding in self.pending_relationships.iter().filter(|binding| {
+                    self.resolve_tracked_key(&binding.child) == Some(objects[row.object].0)
+                }) {
+                    for column in &binding.local_columns {
+                        if let Some(index) = row.columns.iter().position(|name| name == column) {
+                            // This placeholder is replaced by an explicit edge
+                            // below, not by a guessed match against its old FK.
+                            row.values.to_mut()[index] = Value::Null;
+                        }
+                    }
                 }
             }
         }
@@ -6812,6 +7675,21 @@ impl<C: Connection> Session<C> {
                 }
             }
         }
+        // Early saves need the same explicit generated-key prerequisites as
+        // the main insert pass. Retain the native FK dependency graph above;
+        // adding these edges lets its closure include every bound ancestor.
+        for binding in &self.pending_relationships {
+            let child = objects
+                .iter()
+                .position(|(key, _)| self.resolve_tracked_key(&binding.child) == Some(*key));
+            let parent = objects.iter().position(|(key, tracked)| {
+                tracked.state == ObjectState::New
+                    && self.resolve_tracked_key(&binding.parent) == Some(*key)
+            });
+            if let (Some(child), Some(parent)) = (child, parent) {
+                prerequisites[child].insert(parent);
+            }
+        }
         updates.retain(|index| !still_referenced.contains(index));
         let mut queue: Vec<_> = updates.iter().copied().collect();
         let mut needed = HashSet::new();
@@ -6899,7 +7777,22 @@ impl<C: Connection> Session<C> {
     async fn flush_inserts(&mut self, cx: &Cx, inserts: &[ObjectKey]) -> Outcome<(), Error> {
         let dialect = self.connection.dialect();
         for key in inserts {
+            if self
+                .identity_map
+                .get(key)
+                .is_some_and(|tracked| tracked.state == ObjectState::New)
+            {
+                match self.prepare_insert_bindings(cx, key).await {
+                    Outcome::Ok(()) => {}
+                    failure => return failure,
+                }
+            }
             let mut persisted_key = *key;
+            let insertion_token = self
+                .identity_map
+                .get(key)
+                .and_then(|tracked| tracked.insert_tracking)
+                .map_or(*key, |insert| insert.key);
             if let Some(tracked) = self.identity_map.get_mut(key) {
                 // A prerequisite save may already have inserted this queued row.
                 if tracked.state != ObjectState::New {
@@ -7071,6 +7964,8 @@ impl<C: Connection> Session<C> {
                 self.inserted_in_transaction.insert(persisted_key);
             }
             self.pending_new.retain(|pending| pending != key);
+            self.pending_relationships
+                .retain(|binding| binding.child != insertion_token);
         }
 
         Outcome::Ok(())
@@ -7558,8 +8453,8 @@ impl<C: Connection> Session<C> {
     /// Refresh a model after direct SQL changes its references before submitting
     /// further edits through this Session. Bulk writes and tracked shared-table
     /// views participate in dependency reconciliation automatically.
-    /// Foreign keys must already contain their target values. Flush a parent
-    /// that needs a generated key before assigning its ID to a new child.
+    /// Foreign keys contain their target values or use [`Self::bind_relationship`]
+    /// to resolve an explicitly named relationship after its parent's insert.
     /// After rollback, pending DELETEs reload their database snapshots before
     /// dependency planning. All refreshes must succeed before any write runs.
     /// Cascades to joined models delete both physical rows by locked complete
@@ -7592,6 +8487,9 @@ impl<C: Connection> Session<C> {
         // Hand-written Model metadata is checked as well as derives. Validate
         // every pending physical table before callbacks, BEGIN, or a write
         // prefix can make a malformed composite constraint partially effective.
+        if let Err(error) = self.validate_pending_relationships() {
+            return Outcome::Err(error);
+        }
         for key in self
             .pending_new
             .iter()
@@ -7638,10 +8536,13 @@ impl<C: Connection> Session<C> {
             failure => return failure,
         }
 
-        // Instance hooks may change concrete foreign-key tuples. Prepare the
-        // entire batch before either dependency ordering or cascade planning,
-        // and publish no candidate if any callback rejects the batch.
+        // Independent hooks may change concrete foreign-key tuples. Prepare
+        // their batch before dependency ordering or cascade planning. Bound
+        // children defer their hooks until the parent identities are resolved.
         if let Err(error) = self.prepare_flush_model_events() {
+            return Outcome::Err(error);
+        }
+        if let Err(error) = self.validate_pending_relationships() {
             return Outcome::Err(error);
         }
 
@@ -8303,15 +9204,22 @@ impl<C: Connection> Session<C> {
                 // Check every physical identity after the whole DELETE, before
                 // firing callbacks, detaching aliases or retiring dependents.
                 for table in std::iter::once(tracked.table_name).chain(base) {
-                    if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                    if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx)
+                    {
                         return outcome;
                     }
                     let sql = tracked.physical_identity_query(dialect, table);
-                    match self.connection.query_one(cx, &sql, &tracked.pk_values).await {
+                    match self
+                        .connection
+                        .query_one(cx, &sql, &tracked.pk_values)
+                        .await
+                    {
                         Outcome::Ok(None) => {}
-                        Outcome::Ok(Some(_)) => return Outcome::Err(Error::Custom(format!(
-                            "Session DELETE left the tracked primary key in {table}"
-                        ))),
+                        Outcome::Ok(Some(_)) => {
+                            return Outcome::Err(Error::Custom(format!(
+                                "Session DELETE left the tracked primary key in {table}"
+                            )));
+                        }
                         failure => return failure.map(|_| ()),
                     }
                 }
@@ -8376,6 +9284,11 @@ impl<C: Connection> Session<C> {
         match self.flush_updates(cx, &dirty).await {
             Outcome::Ok(()) => {}
             failure => return failure,
+        }
+        if !self.pending_relationships.is_empty() {
+            return Outcome::Err(Error::Custom(
+                "flush did not acknowledge every explicitly bound child INSERT".into(),
+            ));
         }
 
         // Fire after_flush event
@@ -8469,6 +9382,7 @@ impl<C: Connection> Session<C> {
         self.inserted_in_transaction.clear();
         self.rollback_snapshots.clear();
         self.deleted_in_transaction.clear();
+        self.pending_relationships.clear();
 
         // Expire objects if configured
         if self.config.expire_on_commit {
@@ -8701,6 +9615,7 @@ impl<C: Connection> Session<C> {
             self.pending_new.clear();
             self.pending_delete.clear();
             self.pending_dirty.clear();
+            self.pending_relationships.clear();
         }
         Outcome::Ok(())
     }
@@ -8757,6 +9672,7 @@ impl<C: Connection> Session<C> {
         self.pending_new.clear();
         self.pending_delete.clear();
         self.pending_dirty.clear();
+        self.pending_relationships.clear();
 
         // Objects inserted inside the rolled-back transaction have no row any
         // more: they become transient again (dropped from the map), so adding
@@ -9116,11 +10032,18 @@ impl<C: Connection> Session<C> {
         let mut first = 0;
         self.query_relationship_batches(cx, columns.len(), reserved, 500, values, |chunk| {
             let statement = build_alternate_batch_select(
-                dialect, M::TABLE_NAME, columns, chunk, inherited, first, result_alias,
+                dialect,
+                M::TABLE_NAME,
+                columns,
+                chunk,
+                inherited,
+                first,
+                result_alias,
             );
             first += chunk.len();
             statement
-        }).await
+        })
+        .await
     }
 
     /// Resolve all requested column tuples before publishing any Session
@@ -9621,12 +10544,8 @@ impl<C: Connection> Session<C> {
 
     /// Publish a fully validated database model without losing its insertion
     /// token or the snapshot needed to undo a transactional refresh.
-    fn track_loaded_model<Child>(
-        &mut self,
-        child: &Child,
-        key: ObjectKey,
-        pk_values: Vec<Value>,
-    ) where
+    fn track_loaded_model<Child>(&mut self, child: &Child, key: ObjectKey, pk_values: Vec<Value>)
+    where
         Child: Model + Clone + Send + Sync + 'static,
     {
         let row = child.to_row();
@@ -11813,8 +12732,7 @@ mod tests {
         assert_eq!(missing.calls, ["before_update"]);
         assert!(missing.observed.is_empty());
         assert!(
-            prepare_model_event::<EventProbe>(&model, Some(&[]), ModelEvent::BeforeUpdate)
-                .is_err()
+            prepare_model_event::<EventProbe>(&model, Some(&[]), ModelEvent::BeforeUpdate).is_err()
         );
         assert!(model.calls.is_empty());
     }
@@ -11870,11 +12788,7 @@ mod tests {
     #[test]
     fn model_events_compare_nonfinite_values_before_building_json_payloads() {
         let model = EventProbe::new(1, 0);
-        let values: Vec<Value> = model
-            .to_row()
-            .into_iter()
-            .map(|(_, value)| value)
-            .collect();
+        let values: Vec<Value> = model.to_row().into_iter().map(|(_, value)| value).collect();
         let snapshot = snapshot_values(&values, model.joined_parent_row().as_deref());
         assert!(
             model_event_attribute_changes(&model, Some(&snapshot))
@@ -12734,6 +13648,81 @@ mod tests {
 
         fn primary_key_value(&self) -> Vec<Value> {
             vec![self.id.map_or(Value::Null, Value::Int)]
+        }
+
+        fn is_new(&self) -> bool {
+            self.id.is_none()
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    struct BoundGeneratedChild {
+        id: Option<i64>,
+        team_id: Option<i32>,
+        cached: String,
+    }
+
+    impl Model for BoundGeneratedChild {
+        const TABLE_NAME: &'static str = "bound_generated_children";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+        const RELATIONSHIPS: &'static [sqlmodel_core::RelationshipInfo] = &[
+            sqlmodel_core::RelationshipInfo::new(
+                "team",
+                "generated_teams",
+                sqlmodel_core::RelationshipKind::ManyToOne,
+            )
+            .local_key("stored_team")
+            .related_model::<GeneratedTeam>(),
+            // Older hand-written metadata can retain a Rust field name even
+            // though the binding itself names the mapped physical column.
+            sqlmodel_core::RelationshipInfo::new(
+                "alias_team",
+                "generated_teams",
+                sqlmodel_core::RelationshipKind::ManyToOne,
+            )
+            .local_key("team_id")
+            .related_model::<GeneratedTeam>(),
+        ];
+
+        fn fields() -> &'static [sqlmodel_core::FieldInfo] {
+            static FIELDS: &[sqlmodel_core::FieldInfo] = &[
+                sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
+                    .primary_key(true)
+                    .auto_increment(true),
+                sqlmodel_core::FieldInfo::new(
+                    "team_id",
+                    "stored_team",
+                    sqlmodel_core::SqlType::Integer,
+                )
+                .nullable(true)
+                .foreign_key("generated_teams.id"),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("id", self.id.map_or(Value::Null, Value::BigInt)),
+                ("stored_team", self.team_id.map_or(Value::Null, Value::Int)),
+            ]
+        }
+
+        fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
+            Ok(Self {
+                id: row.get_named("id")?,
+                team_id: row.get_named("stored_team")?,
+                cached: String::new(),
+            })
+        }
+
+        fn set_generated_primary_key(&mut self, column: &str, value: Value) -> Result<(), Error> {
+            assert_eq!(column, "id");
+            self.id = value.try_into()?;
+            Ok(())
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![self.id.map_or(Value::Null, Value::BigInt)]
         }
 
         fn is_new(&self) -> bool {
@@ -13764,7 +14753,8 @@ mod tests {
             sql: &str,
             params: &[Value],
         ) -> impl Future<Output = Outcome<Option<Row>, Error>> + Send {
-            let row = sql.strip_prefix("SELECT 1 AS __sqlmodel_association FROM ")
+            let row = sql
+                .strip_prefix("SELECT 1 AS __sqlmodel_association FROM ")
                 .and_then(|source| source.split_once(" WHERE "))
                 .and_then(|(table, _)| {
                     // Association readbacks see the last write for this full
@@ -13772,11 +14762,15 @@ mod tests {
                     let insert = format!("INSERT INTO {table} (");
                     let delete = format!("DELETE FROM {table} WHERE ");
                     let state = self.state.lock().expect("lock poisoned");
-                    let (statement, _) = state.executed.iter().rev().find(|(statement, values)| {
-                        values.as_slice() == params
-                            && (statement.starts_with(&insert) || statement.starts_with(&delete))
-                    })?;
-                    statement.starts_with(&insert).then(|| Row::new(vec!["membership".into()], vec![1_i64.into()]))
+                    let (statement, _) =
+                        state.executed.iter().rev().find(|(statement, values)| {
+                            values.as_slice() == params
+                                && (statement.starts_with(&insert)
+                                    || statement.starts_with(&delete))
+                        })?;
+                    statement
+                        .starts_with(&insert)
+                        .then(|| Row::new(vec!["membership".into()], vec![1_i64.into()]))
                 });
             async move { Outcome::Ok(row) }
         }
@@ -14789,7 +15783,11 @@ mod tests {
                 state.query_outcomes.push_back(Outcome::Ok(Vec::new()));
                 state.query_outcomes.push_back(Outcome::Ok(vec![Row::new(
                     vec!["id".into(), "name".into(), "__sqlmodel_lookup_index".into()],
-                    vec![Value::BigInt(1), Value::from("returned through alias"), Value::BigInt(500)],
+                    vec![
+                        Value::BigInt(1),
+                        Value::from("returned through alias"),
+                        Value::BigInt(500),
+                    ],
                 )]));
             }
             let rows = unwrap_outcome(session.get_many_by_pk::<Team>(&cx, &keys).await);
@@ -15921,6 +16919,173 @@ mod tests {
         });
         assert!(session.tracked::<GeneratedTeam>(&first).is_none());
         assert!(session.tracked::<GeneratedTeam>(&second).is_none());
+    }
+
+    #[test]
+    fn bound_parents_reject_pending_joined_views_of_their_physical_row() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for delete_alias in [false, true] {
+            let state = Arc::new(Mutex::new(MockState {
+                query_outcomes: [
+                    Outcome::Ok(vec![Row::new(
+                        vec!["id".into(), "name".into()],
+                        vec![7_i64.into(), "parent".into()],
+                    )]),
+                    Outcome::Ok(vec![generated_joined_team_row(7)]),
+                ]
+                .into(),
+                ..MockState::default()
+            }));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            rt.block_on(async {
+                let parent =
+                    unwrap_outcome(session.get::<GeneratedTeam>(&cx, 7_i32).await).unwrap();
+                let mut alias =
+                    unwrap_outcome(session.get::<GeneratedJoinedTeam>(&cx, 7_i32).await).unwrap();
+                let parent = session.add(&parent);
+                let child = session.add(&BoundGeneratedChild {
+                    id: None,
+                    team_id: None,
+                    cached: String::new(),
+                });
+                session
+                    .bind_relationship::<BoundGeneratedChild, GeneratedTeam>(
+                        &child,
+                        "team",
+                        &parent,
+                        |child, parent| {
+                            child.team_id = parent.id;
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                if delete_alias {
+                    session.delete(&alias);
+                } else {
+                    alias.parent.name = "pending base edit".into();
+                    session.mark_dirty(&alias);
+                }
+                assert!(
+                    matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message))
+                    if message.contains("overlapping model view"))
+                );
+                assert!(!session.in_transaction());
+                assert_eq!(state.lock().unwrap().query_calls, 2);
+                assert_eq!(state.lock().unwrap().execute_calls, 0);
+                assert_eq!(
+                    session
+                        .tracked::<BoundGeneratedChild>(&child)
+                        .unwrap()
+                        .team_id,
+                    None
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn dropped_relationship_resolution_and_dependent_insert_restore_the_complete_savepoint() {
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let cx = Cx::for_testing();
+        for drop_during_child in [false, true] {
+            let mut replies = std::collections::VecDeque::from([
+                Outcome::Ok(vec![Row::new(vec!["id".into()], vec![7_i64.into()])]),
+                Outcome::Ok(vec![Row::new(
+                    vec!["__sqlmodel_inserted".into()],
+                    vec![1_i64.into()],
+                )]),
+            ]);
+            if drop_during_child {
+                replies.push_back(Outcome::Ok(vec![Row::new(
+                    vec!["id".into(), "name".into()],
+                    vec![7_i64.into(), "parent".into()],
+                )]));
+            }
+            let state = Arc::new(Mutex::new(MockState {
+                query_outcomes: replies,
+                stall_query: true,
+                ..MockState::default()
+            }));
+            let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+            let child_value = BoundGeneratedChild {
+                id: None,
+                team_id: None,
+                cached: "retained cache".into(),
+            };
+            let child = session.add(&child_value);
+            let parent = session.add(&GeneratedTeam::new("parent"));
+            session
+                .bind_relationship::<BoundGeneratedChild, GeneratedTeam>(
+                    &child,
+                    "team",
+                    &parent,
+                    |child, parent| {
+                        child.team_id = parent.id;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            rt.block_on(async {
+                unwrap_outcome(session.savepoint(&cx, "graph").await);
+            });
+            drop_pending_flush(&mut session, &cx);
+            assert!(session.rollback_required);
+            assert_eq!(session.pending_new_count(), 1);
+            assert_eq!(session.pending_relationships.len(), 1);
+            assert_eq!(
+                session.tracked::<GeneratedTeam>(&parent).unwrap().id,
+                Some(7)
+            );
+            let pending = session.tracked::<BoundGeneratedChild>(&child).unwrap();
+            assert_eq!(pending.id, None);
+            assert_eq!(pending.team_id, drop_during_child.then_some(7));
+            assert_eq!(pending.cached, child_value.cached);
+            let calls = state.lock().unwrap().query_calls;
+            rt.block_on(async {
+                assert!(
+                    matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                    if error.kind == TransactionErrorKind::RollbackRequired)
+                );
+                assert_eq!(state.lock().unwrap().query_calls, calls);
+                state.lock().unwrap().stall_query = false;
+                unwrap_outcome(session.rollback_to(&cx, "graph").await);
+            });
+            assert_eq!(
+                session.tracked::<BoundGeneratedChild>(&child),
+                Some(child_value)
+            );
+            assert_eq!(session.tracked::<GeneratedTeam>(&parent).unwrap().id, None);
+            assert_eq!(session.pending_new_count(), 2);
+            assert_eq!(session.pending_relationships.len(), 1);
+            state.lock().unwrap().query_outcomes = [
+                Outcome::Ok(vec![Row::new(vec!["id".into()], vec![8_i64.into()])]),
+                Outcome::Ok(vec![Row::new(
+                    vec!["__sqlmodel_inserted".into()],
+                    vec![1_i64.into()],
+                )]),
+                Outcome::Ok(vec![Row::new(
+                    vec!["id".into(), "name".into()],
+                    vec![8_i64.into(), "parent".into()],
+                )]),
+                Outcome::Ok(vec![Row::new(vec!["id".into()], vec![9_i64.into()])]),
+                Outcome::Ok(vec![Row::new(
+                    vec!["__sqlmodel_inserted".into()],
+                    vec![1_i64.into()],
+                )]),
+            ]
+            .into();
+            rt.block_on(async {
+                unwrap_outcome(session.flush(&cx).await);
+                let stored = session.tracked::<BoundGeneratedChild>(&child).unwrap();
+                assert_eq!((stored.id, stored.team_id), (Some(9), Some(8)));
+                assert!(session.pending_relationships.is_empty());
+                unwrap_outcome(session.release(&cx, "graph").await);
+                unwrap_outcome(session.rollback(&cx).await);
+            });
+            assert!(session.tracked::<GeneratedTeam>(&parent).is_none());
+            assert!(session.tracked::<BoundGeneratedChild>(&child).is_none());
+        }
     }
 
     #[test]
@@ -23172,7 +24337,10 @@ mod tests {
             assert_commit_outcome_unknown(session.get::<Team>(&cx, 1_i64).await);
             assert_commit_outcome_unknown(session.refresh(&cx, &retry_team(3)).await);
             assert_commit_outcome_unknown(session.merge_without_load(&cx, retry_team(3)).await);
-            let owners = [Hero { id: Some(1), team: Lazy::from_fk(3_i64) }];
+            let owners = [Hero {
+                id: Some(1),
+                team: Lazy::from_fk(3_i64),
+            }];
             assert_commit_outcome_unknown(session.load_many(&cx, &owners, |hero| &hero.team).await);
             assert!(!owners[0].team.is_loaded());
             assert_eq!(state.lock().unwrap().query_calls, reads);

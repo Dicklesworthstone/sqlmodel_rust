@@ -191,6 +191,69 @@ impl GeneratedRecord {
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_session_bound_graph")]
+struct GeneratedGraphNode {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(foreign_key = "e2e_session_bound_graph.id")]
+    parent_id: Option<i64>,
+    #[sqlmodel(unique, sql_type = "VARCHAR(255)")]
+    label: String,
+    payload: i64,
+    #[sqlmodel(relationship(model = "GeneratedGraphNode", foreign_key = "parent_id"))]
+    parent: Lazy<GeneratedGraphNode>,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    needs_parent: bool,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    hook_parent: Option<i64>,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    local_note: String,
+}
+
+impl GeneratedGraphNode {
+    fn new(label: &str, needs_parent: bool) -> Self {
+        Self {
+            id: None,
+            parent_id: None,
+            label: label.into(),
+            payload: 0,
+            parent: Lazy::empty(),
+            needs_parent,
+            hook_parent: None,
+            local_note: format!("local {label}"),
+        }
+    }
+}
+
+impl sqlmodel_core::ModelEvents for GeneratedGraphNode {
+    fn before_insert(&mut self) -> sqlmodel_core::Result<()> {
+        if self.needs_parent && self.parent_id.is_none() {
+            return Err(Error::Custom(
+                "dependent insert hook has no parent key".into(),
+            ));
+        }
+        self.hook_parent = self.parent_id;
+        self.payload += 1;
+        Ok(())
+    }
+}
+
+fn assign_graph_parent(
+    child: &mut GeneratedGraphNode,
+    parent: &GeneratedGraphNode,
+) -> sqlmodel_core::Result<()> {
+    let id = parent
+        .id
+        .ok_or_else(|| Error::Custom("unacknowledged graph parent".into()))?;
+    child.parent_id = Some(id);
+    child.parent = Lazy::from_fk(id);
+    Ok(())
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "e2e_session_model_events")]
 struct LifecycleRecord {
     #[sqlmodel(primary_key, auto_increment)]
@@ -3543,6 +3606,10 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
+    let ran = run_owned_on_every_driver(&cx, &GeneratedRelationshipGraphs);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
     let ran = run_owned_on_every_driver(&cx, &StandaloneUnitOfWork);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
@@ -3558,6 +3625,212 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     let ran = run_owned_on_every_driver(&cx, &SessionSavepoints);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+}
+
+struct GeneratedRelationshipGraphs;
+
+impl OwnedScenario for GeneratedRelationshipGraphs {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = driver.dialect();
+        let table = dialect.quote_table(GeneratedGraphNode::TABLE_NAME);
+        expect_outcome(
+            conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await,
+            d,
+        );
+        if dialect == Dialect::Sqlite {
+            expect_outcome(conn.execute(cx, "PRAGMA foreign_keys = ON", &[]).await, d);
+        }
+        for statement in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<GeneratedGraphNode>()
+            .build()
+        {
+            expect_outcome(conn.execute(cx, &statement, &[]).await, d);
+        }
+        let mut session = Session::new(conn);
+        session.enable_model_events::<GeneratedGraphNode>();
+        let leaf = session.add(&GeneratedGraphNode::new("leaf", true));
+        let middle = session.add(&GeneratedGraphNode::new("middle", true));
+        let root = session.add(&GeneratedGraphNode::new("root", false));
+        session
+            .bind_relationship::<GeneratedGraphNode, GeneratedGraphNode>(
+                &leaf,
+                "parent",
+                &middle,
+                assign_graph_parent,
+            )
+            .unwrap();
+        session
+            .bind_relationship::<GeneratedGraphNode, GeneratedGraphNode>(
+                &middle,
+                "parent",
+                &root,
+                assign_graph_parent,
+            )
+            .unwrap();
+        expect_outcome(session.savepoint(cx, "graph").await, d);
+        expect_outcome(session.flush(cx).await, d);
+        for (child_token, parent_token, label) in
+            [(&middle, &root, "middle"), (&leaf, &middle, "leaf")]
+        {
+            let child = session.tracked::<GeneratedGraphNode>(child_token).unwrap();
+            let parent = session.tracked::<GeneratedGraphNode>(parent_token).unwrap();
+            assert_eq!(child.parent_id, parent.id, "{d}");
+            assert_eq!(
+                child.hook_parent, parent.id,
+                "{d}: deferred hook sees generated FK"
+            );
+            assert_eq!(child.payload, 1, "{d}: hook ran once");
+            assert_eq!(child.local_note, format!("local {label}"), "{d}");
+            let stored = expect_outcome(
+                session
+                    .connection()
+                    .query_one(
+                        cx,
+                        &format!(
+                            "SELECT parent_id FROM {table} WHERE id={}",
+                            dialect.placeholder(1)
+                        ),
+                        &[child.id.unwrap().into()],
+                    )
+                    .await,
+                d,
+            )
+            .unwrap();
+            assert_eq!(
+                stored.get_named::<i64>("parent_id").unwrap(),
+                parent.id.unwrap(),
+                "{d}"
+            );
+        }
+        expect_outcome(session.rollback_to(cx, "graph").await, d);
+        assert_eq!(
+            count(cx, session.connection(), &table, "graph savepoint rollback").await,
+            0,
+            "{d}"
+        );
+        for token in [&root, &middle, &leaf] {
+            let node = session.tracked::<GeneratedGraphNode>(token).unwrap();
+            assert_eq!(
+                (node.id, node.parent_id, node.payload),
+                (None, None, 0),
+                "{d}"
+            );
+        }
+        expect_outcome(session.flush(cx).await, d);
+        expect_outcome(session.release(cx, "graph").await, d);
+        expect_outcome(session.commit(cx).await, d);
+        let later = session.add(&GeneratedGraphNode::new("later", true));
+        session
+            .bind_relationship::<GeneratedGraphNode, GeneratedGraphNode>(
+                &later,
+                "parent",
+                &root,
+                assign_graph_parent,
+            )
+            .unwrap();
+        expect_outcome(session.commit(cx).await, d);
+        assert_eq!(
+            session
+                .tracked::<GeneratedGraphNode>(&later)
+                .unwrap()
+                .parent_id,
+            session.tracked::<GeneratedGraphNode>(&root).unwrap().id,
+            "{d}: stable parent token after commit"
+        );
+
+        let failing_child = session.add(&GeneratedGraphNode::new("leaf", true));
+        let retry_parent = session.add(&GeneratedGraphNode::new("retry parent", false));
+        session
+            .bind_relationship::<GeneratedGraphNode, GeneratedGraphNode>(
+                &failing_child,
+                "parent",
+                &retry_parent,
+                assign_graph_parent,
+            )
+            .unwrap();
+        expect_outcome(session.savepoint(cx, "retry").await, d);
+        assert!(
+            matches!(session.flush(cx).await, Outcome::Err(_)),
+            "{d}: later unique failure"
+        );
+        assert!(
+            matches!(session.commit(cx).await, Outcome::Err(Error::Transaction(error))
+            if error.kind == TransactionErrorKind::RollbackRequired),
+            "{d}"
+        );
+        expect_outcome(session.rollback_to(cx, "retry").await, d);
+        assert_eq!(
+            count(cx, session.connection(), &table, "failed graph rollback").await,
+            4,
+            "{d}"
+        );
+        assert_eq!(
+            session
+                .tracked::<GeneratedGraphNode>(&retry_parent)
+                .unwrap()
+                .id,
+            None,
+            "{d}"
+        );
+        session.delete_tracked(&failing_child);
+        let retry_child = session.add(&GeneratedGraphNode::new("retried child", true));
+        session
+            .bind_relationship::<GeneratedGraphNode, GeneratedGraphNode>(
+                &retry_child,
+                "parent",
+                &retry_parent,
+                assign_graph_parent,
+            )
+            .unwrap();
+        expect_outcome(session.flush(cx).await, d);
+        expect_outcome(session.release(cx, "retry").await, d);
+        expect_outcome(session.commit(cx).await, d);
+        assert_eq!(
+            count(cx, session.connection(), &table, "complete graph commit").await,
+            6,
+            "{d}"
+        );
+
+        let rollback_child = session.add(&GeneratedGraphNode::new("rolled child", true));
+        let rollback_parent = session.add(&GeneratedGraphNode::new("rolled parent", false));
+        session
+            .bind_relationship::<GeneratedGraphNode, GeneratedGraphNode>(
+                &rollback_child,
+                "parent",
+                &rollback_parent,
+                assign_graph_parent,
+            )
+            .unwrap();
+        expect_outcome(session.flush(cx).await, d);
+        expect_outcome(session.rollback(cx).await, d);
+        assert!(
+            session
+                .tracked::<GeneratedGraphNode>(&rollback_child)
+                .is_none(),
+            "{d}"
+        );
+        assert!(
+            session
+                .tracked::<GeneratedGraphNode>(&rollback_parent)
+                .is_none(),
+            "{d}"
+        );
+        assert_eq!(
+            count(cx, session.connection(), &table, "outer graph rollback").await,
+            6,
+            "{d}"
+        );
+        expect_outcome(
+            session
+                .connection()
+                .execute(cx, &format!("DROP TABLE {table}"), &[])
+                .await,
+            d,
+        );
+    }
 }
 
 /// Partial rollback owns both database rows and the heterogeneous unit of work,

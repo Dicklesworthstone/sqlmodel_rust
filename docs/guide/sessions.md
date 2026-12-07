@@ -84,6 +84,7 @@ When models are added to a session or loaded via `session.get`, they are tracked
 | Method | Behavior |
 |--------|----------|
 | `session.add(model)` | Registers a new or updated model in the session's unit of work. |
+| `session.bind_relationship(child, name, parent, setter)` | Connects a new child's declared to-one mapping to a tracked parent, including a parent whose key will be generated on flush. |
 | `session.get(cx, pk)` | Looks up a model by primary key, checking the identity map first. |
 | `session.delete(model)` | Marks an entity for deletion upon the next flush. |
 | `session.flush(cx)` | Executes pending INSERTs, UPDATEs, and DELETEs to the database. |
@@ -91,6 +92,77 @@ When models are added to a session or loaded via `session.get`, they are tracked
 | `session.rollback(cx)` | Discards uncommitted changes and resets the session identity map. |
 | `session.refresh(cx, &mut model)` | Re-reads current column values from the database into the model. |
 | `session.merge(cx, model)` | Incorporates the state of a detached model into the session. |
+
+### Generated keys in pending relationships
+
+Use the insertion tokens returned by `add` to connect new models before their
+database-generated IDs exist. `bind_relationship::<Child, Parent>` takes a
+declared relationship name and a typed setter for its complete local foreign-key
+tuple. A null foreign key alone does not create a binding.
+
+For example, with a `Hero` relationship declared as
+`#[sqlmodel(relationship(model = "Team", foreign_key = "team_id"))]`, both rows
+can be queued and committed together:
+
+```rust,ignore
+let child = session.add(&hero);  // hero.id and hero.team_id are None
+let parent = session.add(&team); // team.id is None
+
+session.bind_relationship::<Hero, Team>(
+    &child,
+    "team",
+    &parent,
+    |hero, team| {
+        hero.team_id = team.id;
+        hero.team = Lazy::from_fk(team.id.expect("acknowledged parent"));
+        Ok(())
+    },
+)?;
+
+assert!(session.commit(cx).await.is_ok());
+let saved_hero = session.tracked::<Hero>(&child).unwrap();
+let saved_team = session.tracked::<Team>(&parent).unwrap();
+assert_eq!(saved_hero.team_id, saved_team.id);
+```
+
+Flush orders explicitly connected rows parent first, including chains with
+several generated identities and multiple parents for one child. The original
+tokens continue to address the tracked models after generated-key assignment
+and commit; a later new child can bind to one of those clean tracked parents.
+The caller's original `hero` and `team` values remain unchanged.
+
+The named mapping supplies column order. An omitted remote key means the
+parent's complete primary key; explicit alternate and composite keys are also
+supported. After the parent insert is acknowledged, the Session reads the
+stored parent before running the setter, so a server default or trigger's
+alternate-key value is used. The setter must assign exactly the declared tuple
+and preserve all other persisted columns. It may initialize skipped fields and
+relationship caches. All setters for one child are staged together; failure of
+a later setter leaves earlier assignments unpublished.
+
+The child must be pending insertion, and the parent must be new or clean and
+tracked. Ordinary and single-table models are supported. Local columns must
+be writable stored columns outside the primary key. Joined-table participants,
+shared-primary-key relationships, incomplete composite mappings, overlapping
+assignments, dirty parents and cycles are rejected before SQL. Pending writes
+through another model view of the parent's table are also rejected unless
+complete integer identities prove they affect a separate row; noninteger keys
+can compare equal under database collation or coercion. If a bound local
+value is edited before flush, register the binding again to acknowledge that
+change. Deleting or expunging a new child withdraws its bindings; removing a
+parent still required by another child causes that child's flush to fail before
+writing.
+
+A bound child's `before_insert` runs after its parents have supplied their
+stored keys. It sees the resolved foreign keys and can change ordinary writable
+payload fields, but cannot change columns used to plan relationship ordering.
+A setter, deferred hook, readback or dependent insert failure requires rollback
+once SQL has begun. A savepoint taken before flushing preserves the original
+models, insertion tokens, and binding intents, so `rollback_to` restores the
+whole queued graph for correction and retry. Outer rollback discards tracked
+inserts under the usual Session contract. Closures must implement `Fn + Send +
+Sync + 'static`; shared interior state and external side effects are outside
+savepoint rollback.
 
 ### Instance lifecycle hooks
 
@@ -133,8 +205,10 @@ session.enable_model_events::<EventfulAccount>();
 ```
 
 Before-insert, attribute-change, and before-update hooks can change writable
-stored non-key fields. The Session stages the complete pending batch before
+stored non-key fields. The Session stages independent pending writes before
 planning foreign-key dependencies, so a hook's new values drive the actual SQL.
+Children registered through `bind_relationship` defer their before-insert hook
+until their parent keys are resolved, as described above.
 `on_attribute_change` receives Rust field names and old/new SQL values as JSON;
 database column mappings and serde aliases do not hide changes. An unchanged
 object does not receive update hooks merely because it was marked dirty.
@@ -155,10 +229,13 @@ identities or caller caches. A rejected child leaves the whole batch
 unpublished. Shared child identities receive one callback per materialization
 batch, even when several parent collections include them.
 
-A failed before hook publishes no prepared candidates. Models must independently
+A failed before hook publishes no candidates from its preparation batch. For a
+bound child, that batch contains its staged setters and before-insert hook;
+prerequisite parent writes can already have succeeded. Models must independently
 clone mutable state changed by hooks; shared interior state and external side
 effects cannot be rolled back. An error after SQL keeps the Session
-rollback-required; call `rollback` before retrying or committing. After-write
+rollback-required; call `rollback` or restore a preceding savepoint with
+`rollback_to` before retrying or committing. After-write
 hooks do not mean that the transaction committed. Use the existing Session
 `on_after_commit` callback when confirmed durability is required.
 

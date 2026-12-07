@@ -154,27 +154,45 @@ fn managed_select_preserves_query_membership_and_local_writes() {
             ok(connection.execute(&cx, sql, &[]).await);
         }
         let mut session = Session::new(connection);
-        let selected = || sqlmodel::select!(ManagedRecord)
-            .filter(Expr::col("name").eq("stored"))
-            .order_by(OrderBy::desc(Expr::col("id")));
+        let selected = || {
+            sqlmodel::select!(ManagedRecord)
+                .filter(Expr::col("name").eq("stored"))
+                .order_by(OrderBy::desc(Expr::col("id")))
+        };
         let mut records = ok(session.exec(&cx, selected()).await);
-        assert_eq!(records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["B", "A"]);
+        assert_eq!(
+            records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["B", "A"]
+        );
         assert_eq!(session.tracked_count(), 2);
         session.delete(&records[0]);
         records[1].name = "local".into();
         session.mark_dirty(&records[1]);
-        let pending = ManagedRecord { id: "D".into(), name: "stored".into() };
+        let pending = ManagedRecord {
+            id: "D".into(),
+            name: "stored".into(),
+        };
         session.add(&pending);
         let visible = ok(session.exec(&cx, selected()).await);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].name, "local");
-        assert_eq!(ok(session.get::<ManagedRecord>(&cx, "a").await).unwrap().name, "local");
+        assert_eq!(
+            ok(session.get::<ManagedRecord>(&cx, "a").await)
+                .unwrap()
+                .name,
+            "local"
+        );
         ok(session.commit(&cx).await);
         let remaining = ok(session.exec(&cx, selected()).await);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, "D");
         assert!(ok(session.get::<ManagedRecord>(&cx, "b").await).is_none());
-        assert_eq!(ok(session.get::<ManagedRecord>(&cx, "A").await).unwrap().name, "local");
+        assert_eq!(
+            ok(session.get::<ManagedRecord>(&cx, "A").await)
+                .unwrap()
+                .name,
+            "local"
+        );
     });
 }
 
@@ -221,17 +239,27 @@ fn managed_eager_select_hydrates_and_enrolls_joined_root_models() {
         let plain = ok(session.exec(&cx, sqlmodel::select!(MappedOwner)).await);
         assert_eq!(plain.len(), 3);
         assert!(plain.iter().all(|owner| !owner.tags.is_loaded()));
-        let eager = ok(session.exec(&cx, sqlmodel::select!(MappedOwner)
-            .eager(EagerLoader::new().include("tags"))
-            .order_by(OrderBy::asc(Expr::qualified(MappedOwner::TABLE_NAME, "id")))
-            .limit(2)).await);
+        let eager = ok(session
+            .exec(
+                &cx,
+                sqlmodel::select!(MappedOwner)
+                    .eager(EagerLoader::new().include("tags"))
+                    .order_by(OrderBy::asc(Expr::qualified(MappedOwner::TABLE_NAME, "id")))
+                    .limit(2),
+            )
+            .await);
         assert_eq!(eager.len(), 2);
         assert_eq!(eager[0].base.owner_code, "Alpha");
         assert_eq!(eager[0].tags.get().unwrap()[0].id, Some(11));
         assert_eq!(eager[1].tags.get().unwrap()[0].id, Some(12));
         assert_eq!(session.tracked_count(), 3);
-        let cached = ok(session.exec(&cx, sqlmodel::select!(MappedOwner)
-            .filter(Expr::qualified(MappedOwner::TABLE_NAME, "id").eq(1))).await);
+        let cached = ok(session
+            .exec(
+                &cx,
+                sqlmodel::select!(MappedOwner)
+                    .filter(Expr::qualified(MappedOwner::TABLE_NAME, "id").eq(1)),
+            )
+            .await);
         assert_eq!(cached[0].tags.get().unwrap()[0].id, Some(11));
     });
 }
@@ -316,17 +344,44 @@ fn batch_get_validates_before_autoflush_and_enrolls_no_prefix_on_late_load_veto(
     let cx = Cx::for_testing();
     runtime.block_on(async {
         let conn = SqliteConnection::open_memory().unwrap();
-        ok(conn.execute(&cx, "CREATE TABLE managed_records (id TEXT PRIMARY KEY, name TEXT)", &[]).await);
-        let mut session = Session::with_config(conn, SessionConfig {
-            auto_flush: true, ..SessionConfig::default()
-        });
-        let pending = ManagedRecord { id: "pending".into(), name: "before".into() };
+        ok(conn
+            .execute(
+                &cx,
+                "CREATE TABLE managed_records (id TEXT PRIMARY KEY, name TEXT)",
+                &[],
+            )
+            .await);
+        let mut session = Session::with_config(
+            conn,
+            SessionConfig {
+                auto_flush: true,
+                ..SessionConfig::default()
+            },
+        );
+        let pending = ManagedRecord {
+            id: "pending".into(),
+            name: "before".into(),
+        };
         session.add(&pending);
         let hot = vec![vec![Value::from("pending")]];
-        assert_eq!(ok(session.get_many_by_pk::<ManagedRecord>(&cx, &hot).await)[0].as_ref().unwrap().name, "before");
-        for invalid in [vec![], vec![Value::Null], vec![Value::Default], vec![1_i64.into(), 2_i64.into()]] {
+        assert_eq!(
+            ok(session.get_many_by_pk::<ManagedRecord>(&cx, &hot).await)[0]
+                .as_ref()
+                .unwrap()
+                .name,
+            "before"
+        );
+        for invalid in [
+            vec![],
+            vec![Value::Null],
+            vec![Value::Default],
+            vec![1_i64.into(), 2_i64.into()],
+        ] {
             let keys = vec![vec![Value::from("cold")], invalid];
-            assert!(matches!(session.get_many_by_pk::<ManagedRecord>(&cx, &keys).await, Outcome::Err(_)));
+            assert!(matches!(
+                session.get_many_by_pk::<ManagedRecord>(&cx, &keys).await,
+                Outcome::Err(_)
+            ));
         }
         assert_eq!(session.pending_new_count(), 1);
         assert!(!session.in_transaction());
@@ -334,11 +389,22 @@ fn batch_get_validates_before_autoflush_and_enrolls_no_prefix_on_late_load_veto(
         assert!(ok(session.get_many_by_pk::<ManagedRecord>(&cx, &misses).await)[1].is_some());
         assert_eq!(session.pending_new_count(), 0);
         ok(session.rollback(&cx).await);
-        ok(session.connection().execute(&cx, "INSERT INTO managed_records VALUES ('0','good'),('501','veto')", &[]).await);
+        ok(session
+            .connection()
+            .execute(
+                &cx,
+                "INSERT INTO managed_records VALUES ('0','good'),('501','veto')",
+                &[],
+            )
+            .await);
         session.enable_model_events::<ManagedRecord>();
-        let keys: Vec<_> = (0..502).map(|id| vec![Value::from(id.to_string())]).collect();
-        assert!(matches!(session.get_many_by_pk::<ManagedRecord>(&cx, &keys).await,
-            Outcome::Err(Error::Custom(message)) if message == "rejected managed row"));
+        let keys: Vec<_> = (0..502)
+            .map(|id| vec![Value::from(id.to_string())])
+            .collect();
+        assert!(
+            matches!(session.get_many_by_pk::<ManagedRecord>(&cx, &keys).await,
+            Outcome::Err(Error::Custom(message)) if message == "rejected managed row")
+        );
         assert_eq!(session.tracked_count(), 0);
     });
 }
@@ -704,7 +770,10 @@ struct CollatedRecord {
 
 impl sqlmodel_core::ModelEvents for CollatedRecord {
     fn after_delete(&mut self) -> sqlmodel_core::Result<()> {
-        assert_ne!(self.id, "victim", "unverified deletion invoked after_delete");
+        assert_ne!(
+            self.id, "victim",
+            "unverified deletion invoked after_delete"
+        );
         Ok(())
     }
 }
@@ -849,6 +918,673 @@ fn bulk_insert_returning_hydrates_generated_values_and_recovers_failed_suffixes(
             let count = ok(session.connection().query_one(&cx, "SELECT count(*) AS n FROM bulk_receipts", &[]).await)
                 .unwrap().get_named::<i64>("n").unwrap();
             assert_eq!(count, 2);
+        }
+    });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_nodes")]
+struct BoundNode {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(foreign_key = "bound_nodes.id")]
+    parent_id: Option<i64>,
+    label: String,
+    payload: String,
+    #[sqlmodel(relationship(model = "BoundNode", foreign_key = "parent_id"))]
+    parent: Lazy<BoundNode>,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    local_notes: Vec<String>,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    before_calls: usize,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    after_calls: usize,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    hook_mode: u8,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_nodes")]
+struct BoundCascadeOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(model = "BoundNode", foreign_key = "parent_id", cascade_delete))]
+    children: RelatedMany<BoundNode>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_nodes")]
+struct BoundPassiveCascadeOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(relationship(
+        model = "BoundNode",
+        foreign_key = "parent_id",
+        cascade_delete,
+        passive_deletes
+    ))]
+    children: RelatedMany<BoundNode>,
+}
+
+impl BoundNode {
+    fn new(label: &str) -> Self {
+        Self {
+            id: None,
+            parent_id: None,
+            label: label.into(),
+            payload: "pending payload".into(),
+            parent: Lazy::empty(),
+            local_notes: vec![format!("local {label}")],
+            before_calls: 0,
+            after_calls: 0,
+            hook_mode: 0,
+        }
+    }
+}
+
+impl sqlmodel_core::ModelEvents for BoundNode {
+    fn before_insert(&mut self) -> sqlmodel_core::Result<()> {
+        self.before_calls += 1;
+        if self.hook_mode != 0 && self.parent_id.is_none() {
+            return Err(Error::Custom(
+                "dependent hook needs its generated foreign key".into(),
+            ));
+        }
+        if self.hook_mode == 2 {
+            return Err(Error::Custom("dependent hook veto".into()));
+        }
+        if self.hook_mode == 3 {
+            self.parent_id = Some(999);
+        }
+        self.payload.push_str("|before");
+        Ok(())
+    }
+
+    fn after_insert(&mut self) -> sqlmodel_core::Result<()> {
+        assert!(self.id.is_some());
+        self.after_calls += 1;
+        Ok(())
+    }
+}
+
+async fn bound_connection(cx: &Cx) -> SqliteConnection {
+    let connection = SqliteConnection::open_memory().unwrap();
+    for sql in [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE bound_nodes (id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER REFERENCES bound_nodes(id), label TEXT NOT NULL, payload TEXT NOT NULL)",
+    ] {
+        ok(connection.execute(cx, sql, &[]).await);
+    }
+    connection
+}
+
+#[allow(clippy::result_large_err)]
+fn assign_bound_parent(child: &mut BoundNode, parent: &BoundNode) -> sqlmodel_core::Result<()> {
+    let id = parent
+        .id
+        .ok_or_else(|| Error::Custom("missing parent ID".into()))?;
+    child.parent_id = Some(id);
+    child.parent = Lazy::from_fk(id);
+    Ok(())
+}
+
+#[test]
+fn cascades_preserve_new_children_whose_bound_foreign_keys_replace_old_values() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for passive in [false, true] {
+            for generated_target in [false, true] {
+                let connection = SqliteConnection::open_memory().unwrap();
+                for sql in [
+                    "PRAGMA foreign_keys = ON",
+                    "CREATE TABLE bound_nodes (id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER REFERENCES bound_nodes(id) ON DELETE CASCADE, label TEXT NOT NULL, payload TEXT NOT NULL)",
+                ] {
+                    ok(connection.execute(&cx, sql, &[]).await);
+                }
+                let mut session = Session::new(connection);
+                let old = session.add(&BoundNode::new("old"));
+                let existing = (!generated_target).then(|| session.add(&BoundNode::new("target")));
+                ok(session.commit(&cx).await);
+                let old_id = session.tracked::<BoundNode>(&old).unwrap().id.unwrap();
+                if passive {
+                    let owner = ok(session.get::<BoundPassiveCascadeOwner>(&cx, old_id).await).unwrap();
+                    session.delete(&owner);
+                } else {
+                    let owner = ok(session.get::<BoundCascadeOwner>(&cx, old_id).await).unwrap();
+                    session.delete(&owner);
+                }
+                let mut value = BoundNode::new("child");
+                value.parent_id = Some(old_id);
+                value.parent = Lazy::from_fk(old_id);
+                let child = session.add(&value);
+                let target = existing.unwrap_or_else(|| session.add(&BoundNode::new("target")));
+                session.bind_relationship::<BoundNode, BoundNode>(&child, "parent", &target, assign_bound_parent).unwrap();
+                ok(session.savepoint(&cx, "move_child").await);
+                ok(session.flush(&cx).await);
+                let stored = session.tracked::<BoundNode>(&child).expect("cascade must retain the pending bound child");
+                assert_eq!(stored.parent_id, session.tracked::<BoundNode>(&target).unwrap().id);
+                assert_ne!(stored.parent_id, Some(old_id));
+                ok(session.rollback_to(&cx, "move_child").await);
+                let pending = session.tracked::<BoundNode>(&child).unwrap();
+                assert_eq!((pending.id, pending.parent_id), (None, Some(old_id)));
+                ok(session.flush(&cx).await);
+                ok(session.release(&cx, "move_child").await);
+                ok(session.commit(&cx).await);
+                let rows = ok(session.connection().query(&cx,
+                    "SELECT child.label AS child_label, parent.label AS parent_label FROM bound_nodes child JOIN bound_nodes parent ON parent.id=child.parent_id", &[],
+                ).await);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get_named::<String>("child_label").unwrap(), "child");
+                assert_eq!(rows[0].get_named::<String>("parent_label").unwrap(), "target");
+                assert_eq!(ok(session.connection().query(&cx, "SELECT id FROM bound_nodes", &[]).await).len(), 2);
+            }
+        }
+    });
+}
+
+#[test]
+fn explicit_bindings_insert_reverse_ordered_generated_graphs_and_reuse_tokens() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let mut session = Session::new(bound_connection(&cx).await);
+        session.enable_model_events::<BoundNode>();
+        let mut leaf = BoundNode::new("leaf");
+        leaf.hook_mode = 1;
+        let mut middle = BoundNode::new("middle");
+        middle.hook_mode = 1;
+        let root = BoundNode::new("same root");
+        let leaf_token = session.add(&leaf);
+        let middle_token = session.add(&middle);
+        let first_root = session.add(&root);
+        let second_root = session.add(&root);
+        let other_leaf = session.add(&leaf);
+        session.bind_relationship::<BoundNode, BoundNode>(
+            &leaf_token, "parent", &middle_token, assign_bound_parent,
+        ).unwrap();
+        session.bind_relationship::<BoundNode, BoundNode>(
+            &middle_token, "parent", &first_root, assign_bound_parent,
+        ).unwrap();
+        session.bind_relationship::<BoundNode, BoundNode>(
+            &other_leaf, "parent", &second_root, assign_bound_parent,
+        ).unwrap();
+        ok(session.flush(&cx).await);
+        let saved_root = session.tracked::<BoundNode>(&first_root).unwrap();
+        let other_root = session.tracked::<BoundNode>(&second_root).unwrap();
+        let saved_middle = session.tracked::<BoundNode>(&middle_token).unwrap();
+        let saved_leaf = session.tracked::<BoundNode>(&leaf_token).unwrap();
+        assert_ne!(saved_root.id, other_root.id);
+        assert_eq!(saved_middle.parent_id, saved_root.id);
+        assert_eq!(saved_leaf.parent_id, saved_middle.id);
+        assert_eq!(session.tracked::<BoundNode>(&other_leaf).unwrap().parent_id, other_root.id);
+        assert_eq!(saved_leaf.local_notes, leaf.local_notes);
+        assert_eq!((saved_leaf.before_calls, saved_leaf.after_calls), (1, 1));
+        assert_eq!(saved_leaf.payload, "pending payload|before");
+        assert_eq!(saved_leaf.parent.fk(), Some(&Value::BigInt(saved_middle.id.unwrap())));
+        assert_eq!((root.id, middle.id, leaf.id, leaf.parent_id), (None, None, None, None));
+        let row = ok(session.connection().query_one(&cx,
+            "SELECT child.parent_id AS direct_parent, parent.parent_id AS grandparent FROM bound_nodes child JOIN bound_nodes parent ON parent.id=child.parent_id WHERE child.id=?1",
+            &[saved_leaf.id.unwrap().into()],
+        ).await).unwrap();
+        assert_eq!(row.get_named::<i64>("direct_parent").unwrap(), saved_middle.id.unwrap());
+        assert_eq!(row.get_named::<i64>("grandparent").unwrap(), saved_root.id.unwrap());
+        ok(session.flush(&cx).await);
+        assert_eq!(session.tracked::<BoundNode>(&leaf_token).unwrap().before_calls, 1);
+        ok(session.commit(&cx).await);
+
+        // The original token still resolves after generated rekeying and expiry.
+        let later = session.add(&BoundNode::new("later child"));
+        session.bind_relationship::<BoundNode, BoundNode>(
+            &later, "parent", &middle_token, assign_bound_parent,
+        ).unwrap();
+        ok(session.commit(&cx).await);
+        assert_eq!(session.tracked::<BoundNode>(&later).unwrap().parent_id, saved_middle.id);
+        let rows = ok(session.connection().query(&cx, "SELECT id FROM bound_nodes", &[]).await);
+        assert_eq!(rows.len(), 6);
+    });
+}
+
+#[test]
+fn bound_graph_savepoints_restore_pending_assignments_after_a_failed_child() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let mut session = Session::new(bound_connection(&cx).await);
+        session.enable_model_events::<BoundNode>();
+        ok(session.connection().execute(&cx,
+            "CREATE TRIGGER reject_bound_child BEFORE INSERT ON bound_nodes WHEN NEW.label='reject' BEGIN SELECT RAISE(ABORT, 'rejected dependent'); END", &[],
+        ).await);
+        let leaf = session.add(&BoundNode::new("reject"));
+        let middle = session.add(&BoundNode::new("middle"));
+        let root = session.add(&BoundNode::new("root"));
+        session.bind_relationship::<BoundNode, BoundNode>(&leaf, "parent", &middle, assign_bound_parent).unwrap();
+        session.bind_relationship::<BoundNode, BoundNode>(&middle, "parent", &root, assign_bound_parent).unwrap();
+        ok(session.savepoint(&cx, "graph").await);
+        ok(session.savepoint(&cx, "inner").await);
+        assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+        assert!(session.tracked::<BoundNode>(&root).unwrap().id.is_some());
+        assert!(session.tracked::<BoundNode>(&middle).unwrap().id.is_some());
+        assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+            if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+        ok(session.rollback_to(&cx, "inner").await);
+        for token in [&root, &middle, &leaf] {
+            let restored = session.tracked::<BoundNode>(token).unwrap();
+            assert_eq!((restored.id, restored.parent_id, restored.before_calls), (None, None, 0));
+        }
+        assert_eq!(ok(session.connection().query(&cx, "SELECT id FROM bound_nodes", &[]).await).len(), 0);
+        ok(session.connection().execute(&cx, "DROP TRIGGER reject_bound_child", &[]).await);
+        ok(session.release(&cx, "inner").await);
+        ok(session.flush(&cx).await);
+        assert_eq!(session.pending_new_count(), 0);
+        ok(session.rollback_to(&cx, "graph").await);
+        assert_eq!(session.pending_new_count(), 3);
+        assert_eq!(session.tracked::<BoundNode>(&leaf).unwrap().parent_id, None);
+        // The trigger was dropped after graph; rollback restores it as well.
+        ok(session.connection().execute(&cx, "DROP TRIGGER reject_bound_child", &[]).await);
+        ok(session.flush(&cx).await);
+        ok(session.release(&cx, "graph").await);
+        ok(session.rollback(&cx).await);
+        assert!(session.tracked::<BoundNode>(&root).is_none());
+        assert!(session.tracked::<BoundNode>(&leaf).is_none());
+        assert!(ok(session.connection().query(&cx, "SELECT id FROM bound_nodes", &[]).await).is_empty());
+    });
+}
+
+#[test]
+fn invalid_graphs_fail_before_begin_and_removed_children_withdraw_bindings() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for removal in ["cycle", "delete parent", "expunge parent"] {
+            let mut session = Session::new(bound_connection(&cx).await);
+            let child = session.add(&BoundNode::new("child"));
+            let parent = session.add(&BoundNode::new("parent"));
+            session
+                .bind_relationship::<BoundNode, BoundNode>(
+                    &child,
+                    "parent",
+                    &parent,
+                    assign_bound_parent,
+                )
+                .unwrap();
+            match removal {
+                "cycle" => session
+                    .bind_relationship::<BoundNode, BoundNode>(
+                        &parent,
+                        "parent",
+                        &child,
+                        assign_bound_parent,
+                    )
+                    .unwrap(),
+                "delete parent" => session.delete_tracked(&parent),
+                _ => session.expunge_tracked(&parent),
+            }
+            assert!(
+                matches!(session.flush(&cx).await, Outcome::Err(_)),
+                "{removal}"
+            );
+            assert!(
+                !session.in_transaction(),
+                "{removal}: no BEGIN for invalid graph"
+            );
+            assert!(
+                ok(session
+                    .connection()
+                    .query(&cx, "SELECT id FROM bound_nodes", &[])
+                    .await)
+                .is_empty()
+            );
+            session.delete_tracked(&child);
+            session.expunge_tracked(&parent);
+            session.add(&BoundNode::new("independent"));
+            ok(session.commit(&cx).await);
+            assert_eq!(
+                ok(session
+                    .connection()
+                    .query(&cx, "SELECT id FROM bound_nodes", &[])
+                    .await)
+                .len(),
+                1
+            );
+        }
+
+        let mut session = Session::new(bound_connection(&cx).await);
+        let mut child = BoundNode::new("edited child");
+        child.id = Some(900);
+        let child_token = session.add(&child);
+        let parent = session.add(&BoundNode::new("parent"));
+        session
+            .bind_relationship::<BoundNode, BoundNode>(
+                &child_token,
+                "parent",
+                &parent,
+                assign_bound_parent,
+            )
+            .unwrap();
+        child.parent_id = Some(77);
+        session.add(&child);
+        assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+        assert!(!session.in_transaction());
+        session
+            .bind_relationship::<BoundNode, BoundNode>(
+                &child_token,
+                "parent",
+                &parent,
+                assign_bound_parent,
+            )
+            .unwrap();
+        ok(session.commit(&cx).await);
+        assert_eq!(
+            session
+                .tracked::<BoundNode>(&child_token)
+                .unwrap()
+                .parent_id,
+            session.tracked::<BoundNode>(&parent).unwrap().id
+        );
+    });
+}
+
+#[test]
+fn bound_setter_and_deferred_hook_errors_keep_the_child_unpublished_and_recoverable() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for mode in 0..4 {
+            let mut session = Session::new(bound_connection(&cx).await);
+            session.enable_model_events::<BoundNode>();
+            let mut child = BoundNode::new("child");
+            child.hook_mode = if mode >= 2 { mode } else { 1 };
+            let child_token = session.add(&child);
+            let parent = session.add(&BoundNode::new("parent"));
+            session
+                .bind_relationship::<BoundNode, BoundNode>(
+                    &child_token,
+                    "parent",
+                    &parent,
+                    move |child, parent| {
+                        assign_bound_parent(child, parent)?;
+                        if mode == 0 {
+                            child.payload = "unrelated setter edit".into();
+                        } else if mode == 1 {
+                            child.parent_id = Some(1234);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(
+                matches!(session.flush(&cx).await, Outcome::Err(_)),
+                "{mode}"
+            );
+            let pending = session.tracked::<BoundNode>(&child_token).unwrap();
+            assert_eq!((pending.id, pending.parent_id), (None, None));
+            assert_eq!(pending.payload, child.payload);
+            assert_eq!(
+                pending.before_calls, 0,
+                "failed candidates must not publish"
+            );
+            assert_eq!(
+                ok(session
+                    .connection()
+                    .query(&cx, "SELECT id FROM bound_nodes", &[])
+                    .await)
+                .len(),
+                1
+            );
+            assert!(
+                matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired)
+            );
+            ok(session.rollback(&cx).await);
+            assert!(
+                ok(session
+                    .connection()
+                    .query(&cx, "SELECT id FROM bound_nodes", &[])
+                    .await)
+                .is_empty()
+            );
+        }
+    });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_pairs")]
+struct BoundPair {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(foreign_key = "bound_nodes.id")]
+    left_id: Option<i64>,
+    #[sqlmodel(foreign_key = "bound_nodes.ID")]
+    right_id: Option<i64>,
+    #[sqlmodel(relationship(model = "BoundNode", foreign_key = "left_id"))]
+    left: Lazy<BoundNode>,
+    #[sqlmodel(relationship(model = "BoundNode", foreign_key = "right_id"))]
+    right: Lazy<BoundNode>,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    assignments: Vec<String>,
+}
+
+#[test]
+fn multiple_parent_bindings_publish_together_and_restore_for_retry() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = bound_connection(&cx).await;
+        ok(connection.execute(&cx,
+            "CREATE TABLE bound_pairs (id INTEGER PRIMARY KEY, left_id INTEGER REFERENCES bound_nodes(id), right_id INTEGER REFERENCES bound_nodes(id))", &[],
+        ).await);
+        let mut session = Session::new(connection);
+        let child = session.add(&BoundPair {
+            id: None, left_id: None, right_id: None,
+            left: Lazy::empty(), right: Lazy::empty(), assignments: Vec::new(),
+        });
+        let left = session.add(&BoundNode::new("left"));
+        let right = session.add(&BoundNode::new("right"));
+        session.bind_relationship::<BoundPair, BoundNode>(&child, "left", &left,
+            |child, parent| {
+                child.left_id = parent.id;
+                child.left = Lazy::from_fk(parent.id.unwrap());
+                child.assignments.push("left".into());
+                Ok(())
+            },
+        ).unwrap();
+        session.bind_relationship::<BoundPair, BoundNode>(&child, "right", &right,
+            |_, _| Err(Error::Custom("second setter veto".into())),
+        ).unwrap();
+        ok(session.savepoint(&cx, "pair").await);
+        assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+        let pending = session.tracked::<BoundPair>(&child).unwrap();
+        assert_eq!((pending.left_id, pending.right_id), (None, None));
+        assert!(pending.assignments.is_empty(), "earlier setter's local cache is unpublished");
+        assert_eq!(ok(session.connection().query(&cx, "SELECT id FROM bound_nodes", &[]).await).len(), 2);
+        assert!(ok(session.connection().query(&cx, "SELECT id FROM bound_pairs", &[]).await).is_empty());
+        ok(session.rollback_to(&cx, "pair").await);
+        session.bind_relationship::<BoundPair, BoundNode>(&child, "right", &right,
+            |child, parent| {
+                child.right_id = parent.id;
+                child.right = Lazy::from_fk(parent.id.unwrap());
+                child.assignments.push("right".into());
+                Ok(())
+            },
+        ).unwrap();
+        ok(session.flush(&cx).await);
+        ok(session.release(&cx, "pair").await);
+        ok(session.commit(&cx).await);
+        let saved = session.tracked::<BoundPair>(&child).unwrap();
+        assert_eq!(saved.assignments, ["left", "right"]);
+        let row = ok(session.connection().query_one(&cx,
+            "SELECT l.label AS left_label, r.label AS right_label FROM bound_pairs p JOIN bound_nodes l ON l.id=p.left_id JOIN bound_nodes r ON r.id=p.right_id WHERE p.id=?1",
+            &[saved.id.unwrap().into()],
+        ).await).unwrap();
+        assert_eq!(row.get_named::<String>("left_label").unwrap(), "left");
+        assert_eq!(row.get_named::<String>("right_label").unwrap(), "right");
+    });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_accounts")]
+struct BoundAccount {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(unique_group = "bound_account_key")]
+    tenant: i64,
+    #[sqlmodel(column = "account_code", unique_group = "bound_account_key")]
+    code: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_accounts")]
+struct BoundAccountAlias {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    tenant: i64,
+    #[sqlmodel(column = "account_code")]
+    code: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_account_entry_notes")]
+struct BoundAccountEntryNote {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(unique, foreign_key = "bound_account_entries.id")]
+    entry_id: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_account_entries")]
+struct BoundAccountEntry {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(
+        column = "owner_ref",
+        foreign_key = "bound_accounts.account_code",
+        foreign_key_group = "bound_entry_owner"
+    )]
+    owner_code: Option<String>,
+    #[sqlmodel(
+        foreign_key = "bound_accounts.tenant",
+        foreign_key_group = "bound_entry_owner"
+    )]
+    owner_tenant: Option<i64>,
+    #[sqlmodel(relationship(model = "BoundAccount", local_keys = ["owner_ref", "owner_tenant"], remote_keys = ["account_code", "tenant"]))]
+    owner: Lazy<BoundAccount>,
+    #[sqlmodel(relationship(model = "BoundAccount", local_keys = ["owner_ref"], remote_keys = ["account_code"]))]
+    incomplete_owner: Lazy<BoundAccount>,
+    #[sqlmodel(relationship(
+        model = "BoundAccountEntryNote",
+        one_to_one,
+        remote_key = "entry_id"
+    ))]
+    inverse_note: Related<BoundAccountEntryNote>,
+}
+
+#[test]
+fn bound_parent_alias_updates_and_deletes_are_rejected_before_sql() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for delete_alias in [false, true] {
+            let connection = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE bound_accounts (id INTEGER PRIMARY KEY, tenant INTEGER NOT NULL, account_code TEXT NOT NULL, UNIQUE(tenant, account_code))",
+                "CREATE TABLE bound_account_entries (id INTEGER PRIMARY KEY, owner_ref TEXT, owner_tenant INTEGER, FOREIGN KEY(owner_ref, owner_tenant) REFERENCES bound_accounts(account_code, tenant))",
+            ] {
+                ok(connection.execute(&cx, sql, &[]).await);
+            }
+            let mut session = Session::new(connection);
+            let parent = session.add(&BoundAccount { id: None, tenant: 1, code: "original".into() });
+            ok(session.commit(&cx).await);
+            let id = session.tracked::<BoundAccount>(&parent).unwrap().id.unwrap();
+            let mut alias = ok(session.get::<BoundAccountAlias>(&cx, id).await).unwrap();
+            let child = session.add(&BoundAccountEntry {
+                id: None, owner_code: None, owner_tenant: None,
+                owner: Lazy::empty(), incomplete_owner: Lazy::empty(), inverse_note: Related::empty(),
+            });
+            session.bind_relationship::<BoundAccountEntry, BoundAccount>(&child, "owner", &parent,
+                |child, parent| {
+                    child.owner_code = Some(parent.code.clone());
+                    child.owner_tenant = Some(parent.tenant);
+                    Ok(())
+                },
+            ).unwrap();
+            if delete_alias {
+                session.delete(&alias);
+            } else {
+                alias.code = "pending alias change".into();
+                session.mark_dirty(&alias);
+            }
+            assert!(session.bind_relationship::<BoundAccountEntry, BoundAccount>(&child, "owner", &parent, |_, _| Ok(())).is_err());
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message))
+                if message.contains("overlapping model view")));
+            assert!(!session.in_transaction(), "alias conflicts are preflight errors");
+            assert_eq!(session.tracked::<BoundAccountEntry>(&child).unwrap().owner_code, None);
+            let rows = ok(session.connection().query(&cx, "SELECT account_code FROM bound_accounts", &[]).await);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<String>("account_code").unwrap(), "original");
+            assert!(ok(session.connection().query(&cx, "SELECT id FROM bound_account_entries", &[]).await).is_empty());
+        }
+    });
+}
+
+#[test]
+fn relationship_bindings_use_complete_mapped_alternate_keys_from_the_stored_parent() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE bound_accounts (id INTEGER PRIMARY KEY, tenant INTEGER NOT NULL, account_code TEXT COLLATE NOCASE NOT NULL, UNIQUE(tenant, account_code))",
+            "CREATE TABLE bound_account_entries (id INTEGER PRIMARY KEY, owner_ref TEXT, owner_tenant INTEGER, FOREIGN KEY(owner_ref, owner_tenant) REFERENCES bound_accounts(account_code, tenant))",
+            "CREATE TRIGGER normalize_bound_account AFTER INSERT ON bound_accounts BEGIN UPDATE bound_accounts SET account_code=upper(NEW.account_code) WHERE id=NEW.id; END",
+        ] {
+            ok(connection.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(connection);
+        let entry = || BoundAccountEntry {
+            id: None, owner_code: None, owner_tenant: None,
+            owner: Lazy::empty(), incomplete_owner: Lazy::empty(), inverse_note: Related::empty(),
+        };
+        let second_child = session.add(&entry());
+        let first_child = session.add(&entry());
+        let first = session.add(&BoundAccount { id: None, tenant: 1, code: "alpha".into() });
+        let second = session.add(&BoundAccount { id: None, tenant: 2, code: "alpha".into() });
+        assert!(session.bind_relationship::<BoundAccountEntry, BoundAccount>(
+            &first_child, "incomplete_owner", &first, |_, _| Ok(()),
+        ).is_err(), "a scalar subset cannot replace the declared composite FK");
+        assert!(!session.in_transaction());
+        for (child, parent) in [(&first_child, &first), (&second_child, &second)] {
+            session.bind_relationship::<BoundAccountEntry, BoundAccount>(child, "owner", parent,
+                |child, parent| {
+                    child.owner_code = Some(parent.code.clone());
+                    child.owner_tenant = Some(parent.tenant);
+                    child.owner = Lazy::from_fk_columns(
+                        Value::Array(vec![parent.code.clone().into(), parent.tenant.into()]),
+                        &["account_code", "tenant"],
+                    );
+                    Ok(())
+                },
+            ).unwrap();
+        }
+        ok(session.commit(&cx).await);
+        for (child_token, parent_token, tenant) in [(&first_child, &first, 1), (&second_child, &second, 2)] {
+            let child = session.tracked::<BoundAccountEntry>(child_token).unwrap();
+            let parent = session.tracked::<BoundAccount>(parent_token).unwrap();
+            assert_eq!(child.owner_code.as_deref(), Some("ALPHA"), "stored trigger value, not the queued lowercase value");
+            assert_eq!(child.owner_tenant, Some(tenant));
+            let row = ok(session.connection().query_one(&cx,
+                "SELECT parent.id FROM bound_account_entries child JOIN bound_accounts parent ON parent.account_code=child.owner_ref AND parent.tenant=child.owner_tenant WHERE child.id=?1",
+                &[child.id.unwrap().into()],
+            ).await).unwrap();
+            assert_eq!(row.get_named::<i64>("id").unwrap(), parent.id.unwrap());
         }
     });
 }
@@ -1431,20 +2167,42 @@ fn batch_delete_rejects_invalid_suffix_and_withdraws_only_selected_new_rows() {
     let cx = Cx::for_testing();
     runtime.block_on(async {
         let conn = SqliteConnection::open_memory().unwrap();
-        ok(conn.execute(&cx, "CREATE TABLE managed_records (id TEXT PRIMARY KEY, name TEXT)", &[]).await);
+        ok(conn
+            .execute(
+                &cx,
+                "CREATE TABLE managed_records (id TEXT PRIMARY KEY, name TEXT)",
+                &[],
+            )
+            .await);
         let mut session = Session::new(conn);
         for id in ["keep", "withdraw"] {
-            session.add(&ManagedRecord { id: id.into(), name: id.into() });
+            session.add(&ManagedRecord {
+                id: id.into(),
+                name: id.into(),
+            });
         }
         let target = vec![Value::from("withdraw")];
-        assert!(matches!(session.delete_by_pks::<ManagedRecord>(&cx, &[target.clone(), vec![]]).await, Outcome::Err(_)));
+        assert!(matches!(
+            session
+                .delete_by_pks::<ManagedRecord>(&cx, &[target.clone(), vec![]])
+                .await,
+            Outcome::Err(_)
+        ));
         assert_eq!(session.pending_new_count(), 2);
         assert_eq!(session.pending_delete_count(), 0);
-        assert_eq!(ok(session.delete_by_pks::<ManagedRecord>(&cx, &[target.clone(), target]).await), 1);
+        assert_eq!(
+            ok(session
+                .delete_by_pks::<ManagedRecord>(&cx, &[target.clone(), target])
+                .await),
+            1
+        );
         assert_eq!(session.pending_new_count(), 1);
         assert_eq!(session.pending_delete_count(), 0);
         ok(session.commit(&cx).await);
-        let rows = ok(session.connection().query(&cx, "SELECT id FROM managed_records", &[]).await);
+        let rows = ok(session
+            .connection()
+            .query(&cx, "SELECT id FROM managed_records", &[])
+            .await);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get_named::<String>("id").unwrap(), "keep");
     });
@@ -3015,6 +3773,165 @@ fn explicit_insert_verification_uses_complete_native_keys_and_subtype_ownership(
                 "SELECT name FROM temp.insert_ack_composites", &[],
             ).await).unwrap();
             assert_eq!(shadow.get_named::<String>("name").unwrap(), "shadow");
+        }
+    });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_early_targets")]
+struct BoundEarlyTarget {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "bound_nodes.id")]
+    region_id: Option<i64>,
+    #[sqlmodel(unique)]
+    code: i64,
+    #[sqlmodel(relationship(model = "BoundNode", foreign_key = "region_id"))]
+    region: Lazy<BoundNode>,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    change_code: bool,
+    #[sqlmodel(skip)]
+    #[serde(skip)]
+    before_calls: usize,
+}
+
+impl sqlmodel_core::ModelEvents for BoundEarlyTarget {
+    fn before_insert(&mut self) -> sqlmodel_core::Result<()> {
+        self.before_calls += 1;
+        if self.change_code {
+            self.code = 30;
+        }
+        Ok(())
+    }
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_early_movers")]
+struct BoundEarlyFieldMover {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "bound_early_targets.code")]
+    owner_code: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_early_movers")]
+struct BoundEarlyRelationshipMover {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    owner_code: i64,
+    #[sqlmodel(relationship(
+        model = "BoundEarlyTarget",
+        local_keys = ["owner_code"],
+        remote_keys = ["code"]
+    ))]
+    owner: Lazy<BoundEarlyTarget>,
+}
+
+#[test]
+fn deferred_hooks_preserve_alternate_keys_needed_by_dirty_predelete_moves() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for relationship_only in [false, true] {
+            let connection = bound_connection(&cx).await;
+            for sql in [
+                "CREATE TABLE bound_early_targets (id INTEGER PRIMARY KEY, region_id INTEGER REFERENCES bound_nodes(id), code INTEGER NOT NULL UNIQUE)",
+                "CREATE TABLE bound_early_movers (id INTEGER PRIMARY KEY, owner_code INTEGER NOT NULL REFERENCES bound_early_targets(code) ON DELETE CASCADE)",
+                "INSERT INTO bound_early_targets VALUES (1,NULL,10)",
+                "INSERT INTO bound_early_movers VALUES (100,10)",
+            ] {
+                ok(connection.execute(&cx, sql, &[]).await);
+            }
+            let mut session = Session::new(connection);
+            session.enable_model_events::<BoundEarlyTarget>();
+            let old = ok(session.get::<BoundEarlyTarget>(&cx, 1_i64).await).unwrap();
+            if relationship_only {
+                let mut mover = ok(session
+                    .get::<BoundEarlyRelationshipMover>(&cx, 100_i64)
+                    .await)
+                .unwrap();
+                mover.owner_code = 20;
+                session.mark_dirty(&mover);
+            } else {
+                let mut mover = ok(session
+                    .get::<BoundEarlyFieldMover>(&cx, 100_i64)
+                    .await)
+                .unwrap();
+                mover.owner_code = 20;
+                session.mark_dirty(&mover);
+            }
+            let mut target = BoundEarlyTarget {
+                id: 2,
+                region_id: None,
+                code: 20,
+                region: Lazy::empty(),
+                change_code: true,
+                before_calls: 0,
+            };
+            let target_token = session.add(&target);
+            let region_token = session.add(&BoundNode::new("early region"));
+            session
+                .bind_relationship::<BoundEarlyTarget, BoundNode>(
+                    &target_token,
+                    "region",
+                    &region_token,
+                    |target, region| {
+                        target.region_id = region.id;
+                        target.region = Lazy::from_fk(region.id.unwrap());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            session.delete(&old);
+            ok(session.savepoint(&cx, "early_graph").await);
+            assert!(
+                matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message))
+                    if message.contains("cannot change planned relationship columns")),
+                "relationship-only mapping: {relationship_only}"
+            );
+            let pending = session.tracked::<BoundEarlyTarget>(&target_token).unwrap();
+            assert_eq!((pending.region_id, pending.code, pending.before_calls), (None, 20, 0));
+            assert!(session.tracked::<BoundNode>(&region_token).unwrap().id.is_some());
+            assert_eq!(session.pending_new_count(), 1);
+            let mover = ok(session.connection().query_one(
+                &cx,
+                "SELECT owner_code FROM bound_early_movers WHERE id=100",
+                &[],
+            ).await).unwrap();
+            assert_eq!(mover.get_named::<i64>("owner_code").unwrap(), 10);
+            assert!(ok(session.connection().query(
+                &cx,
+                "SELECT id FROM bound_early_targets WHERE id=2",
+                &[],
+            ).await).is_empty());
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+
+            ok(session.rollback_to(&cx, "early_graph").await);
+            assert_eq!(session.pending_new_count(), 2);
+            assert_eq!(session.tracked::<BoundNode>(&region_token).unwrap().id, None);
+            target.change_code = false;
+            assert_eq!(session.add(&target), target_token);
+            ok(session.flush(&cx).await);
+            let saved = session.tracked::<BoundEarlyTarget>(&target_token).unwrap();
+            assert_eq!((saved.code, saved.before_calls), (20, 1));
+            assert_eq!(saved.region_id, session.tracked::<BoundNode>(&region_token).unwrap().id);
+            let mover = ok(session.connection().query_one(
+                &cx,
+                "SELECT owner_code FROM bound_early_movers WHERE id=100",
+                &[],
+            ).await).unwrap();
+            assert_eq!(mover.get_named::<i64>("owner_code").unwrap(), 20);
+            assert!(ok(session.connection().query(
+                &cx,
+                "SELECT id FROM bound_early_targets WHERE id=1",
+                &[],
+            ).await).is_empty());
+            ok(session.release(&cx, "early_graph").await);
+            ok(session.commit(&cx).await);
+            assert!(ok(session.connection().query(&cx, "PRAGMA foreign_key_check", &[]).await).is_empty());
         }
     });
 }
