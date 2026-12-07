@@ -1563,6 +1563,44 @@ fn primary_key_assignment_keeps_joined_models_consistent() {
 }
 
 #[test]
+fn joined_delete_checks_both_physical_identities_after_the_last_trigger() {
+    let rt = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    rt.block_on(async {
+        for (surviving_table, trigger) in [
+            ("members", "CREATE TRIGGER restore_base AFTER DELETE ON members BEGIN INSERT INTO members VALUES (OLD.id, 'replacement', OLD.office_id); END"),
+            ("staff", "CREATE TRIGGER restore_child AFTER DELETE ON members BEGIN INSERT INTO staff VALUES (OLD.id); END"),
+        ] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            // The two legacy tables have no physical FK. Either half of an
+            // entity can survive even when its joined projection is empty.
+            for sql in [
+                "CREATE TABLE members (id INTEGER PRIMARY KEY, badge TEXT, office_id INTEGER)",
+                "CREATE TABLE staff (id INTEGER PRIMARY KEY)",
+                "INSERT INTO members VALUES (2, 'original', 1)",
+                "INSERT INTO staff VALUES (2)",
+                trigger,
+            ] {
+                ok(conn.execute(&cx, sql, &[]).await);
+            }
+            let mut session = Session::new(conn);
+            let staff = ok(session.get::<Staff>(&cx, 2_i64).await).unwrap();
+            let member = ok(session.get::<Member>(&cx, 2_i64).await).unwrap();
+            session.delete(&staff);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message))
+                if message.contains("left the tracked primary key") && message.contains(surviving_table)));
+            assert_eq!(session.pending_delete_count(), 1);
+            assert!(session.contains(&member));
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            ok(session.rollback(&cx).await);
+            let restored = ok(session.get::<Staff>(&cx, 2_i64).await).unwrap();
+            assert_eq!(restored.member.badge, "original");
+        }
+    });
+}
+
+#[test]
 fn joined_base_columns_order_pending_inserts_and_deletes() {
     let rt = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();

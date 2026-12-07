@@ -2530,6 +2530,33 @@ impl TrackedObject {
         parts.join(" AND ")
     }
 
+    /// Probe a physical row even if a trigger replaced it with another subtype.
+    /// Use a current read on transactional network drivers.
+    fn physical_identity_query(&self, dialect: sqlmodel_core::Dialect, table: &str) -> String {
+        let predicate = self
+            .pk_columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                format!(
+                    "{} = {}",
+                    dialect.quote_identifier(column),
+                    dialect.placeholder(index + 1)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let lock = if dialect == sqlmodel_core::Dialect::Sqlite {
+            ""
+        } else {
+            " FOR UPDATE"
+        };
+        format!(
+            "SELECT 1 FROM {} WHERE {predicate}{lock}",
+            dialect.quote_table(table)
+        )
+    }
+
     #[allow(clippy::result_large_err)]
     fn validate_discriminator(&self) -> Result<(), Error> {
         if let Some((column, expected)) = self.discriminator()
@@ -5079,28 +5106,7 @@ impl<C: Connection> Session<C> {
             {
                 return Outcome::Err(error);
             }
-            let predicate = tracked
-                .pk_columns
-                .iter()
-                .enumerate()
-                .map(|(index, column)| {
-                    format!(
-                        "{} = {}",
-                        dialect.quote_identifier(column),
-                        dialect.placeholder(index + 1)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            let lock = if dialect == sqlmodel_core::Dialect::Sqlite {
-                ""
-            } else {
-                " FOR UPDATE"
-            };
-            let sql = format!(
-                "SELECT 1 FROM {} WHERE {predicate}{lock}",
-                dialect.quote_table(tracked.table_name)
-            );
+            let sql = tracked.physical_identity_query(dialect, tracked.table_name);
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
@@ -5281,31 +5287,10 @@ impl<C: Connection> Session<C> {
                     "cascade reconciliation requires a complete stored primary key".into(),
                 ));
             }
-            let predicate = tracked
-                .pk_columns
-                .iter()
-                .enumerate()
-                .map(|(index, column)| {
-                    format!(
-                        "{} = {}",
-                        dialect.quote_identifier(column),
-                        dialect.placeholder(index + 1)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" AND ");
             // Check the physical row, without a subtype or joined projection:
             // a surviving sibling/half-row must still reach the normal write
             // guard instead of being mistaken for an acknowledged deletion.
-            let lock = if dialect == sqlmodel_core::Dialect::Sqlite {
-                ""
-            } else {
-                " FOR UPDATE"
-            };
-            let sql = format!(
-                "SELECT 1 FROM {} WHERE {predicate}{lock}",
-                dialect.quote_table(table)
-            );
+            let sql = tracked.physical_identity_query(dialect, table);
             let rows = match self.connection.query(cx, &sql, &tracked.pk_values).await {
                 Outcome::Ok(rows) => rows,
                 failure => return failure.map(|_| ()),
@@ -7564,9 +7549,9 @@ impl<C: Connection> Session<C> {
                         Outcome::Ok(0) if tracked.discriminator().is_some() => {
                             return Outcome::Err(tracked.missing_subtype());
                         }
-                        Outcome::Ok(count) if base.is_some() && count != 1 => {
+                        Outcome::Ok(count) if count != 1 => {
                             return Outcome::Err(Error::Custom(format!(
-                                "joined DELETE expected one row in {table}, affected {count}"
+                                "Session DELETE expected one row in {table}, affected {count}"
                             )));
                         }
                         Outcome::Ok(_) => {}
@@ -7576,8 +7561,22 @@ impl<C: Connection> Session<C> {
                     }
                 }
 
-                // For joined children, both rows must be gone before a tracked
-                // identity or its passive dependents can be detached.
+                // A trigger on the last table can recreate an earlier row.
+                // Check every physical identity after the whole DELETE, before
+                // firing callbacks, detaching aliases or retiring dependents.
+                for table in std::iter::once(tracked.table_name).chain(base) {
+                    if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                        return outcome;
+                    }
+                    let sql = tracked.physical_identity_query(dialect, table);
+                    match self.connection.query_one(cx, &sql, &tracked.pk_values).await {
+                        Outcome::Ok(None) => {}
+                        Outcome::Ok(Some(_)) => return Outcome::Err(Error::Custom(format!(
+                            "Session DELETE left the tracked primary key in {table}"
+                        ))),
+                        failure => return failure.map(|_| ()),
+                    }
+                }
                 if let Err(error) =
                     self.model_events
                         .fire(key.type_id, tracked, ModelEvent::AfterDelete)
@@ -12944,10 +12943,13 @@ mod tests {
             let sql = sql.to_string();
             let params = params.to_vec();
             async move {
-                // Unscripted INSERTs/UPDATEs represent a successful write to one row.
+                // Unscripted DML represents a successful write to one row.
                 // Explicit outcomes exercise zero-row and failed writes.
-                let default_affected =
-                    u64::from(sql.starts_with("UPDATE ") || sql.starts_with("INSERT "));
+                let default_affected = u64::from(
+                    sql.starts_with("UPDATE ")
+                        || sql.starts_with("INSERT ")
+                        || sql.starts_with("DELETE "),
+                );
                 let stall = {
                     let mut guard = state.lock().expect("lock poisoned");
                     guard.execute_calls += 1;

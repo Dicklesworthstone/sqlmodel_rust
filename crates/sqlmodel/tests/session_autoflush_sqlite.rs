@@ -240,6 +240,13 @@ struct CollatedRecord {
     name: String,
 }
 
+impl sqlmodel_core::ModelEvents for CollatedRecord {
+    fn after_delete(&mut self) -> sqlmodel_core::Result<()> {
+        assert_ne!(self.id, "victim", "unverified deletion invoked after_delete");
+        Ok(())
+    }
+}
+
 #[derive(sqlmodel::Model, Debug, Clone)]
 #[sqlmodel(table = "collated_owners")]
 struct CollatedOwner {
@@ -816,6 +823,46 @@ fn plain_model_views_share_reference_invalidation_before_a_parent_delete() {
         assert_eq!(ok(session.get::<Child>(&cx, 10_i64).await).unwrap().parent_id, 1);
         assert_eq!(ok(session.get::<ChildView>(&cx, 10_i64).await).unwrap().parent_id, 1);
         assert!(ok(session.get::<Parent>(&cx, 2_i64).await).is_some());
+    });
+}
+
+#[test]
+fn unacknowledged_deletes_keep_callbacks_and_commit_behind_rollback() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for (setup, expected) in [
+            ("DELETE FROM collated_records WHERE id='victim'", "affected 0"),
+            ("CREATE TRIGGER suppress_delete BEFORE DELETE ON collated_records WHEN OLD.id='victim' BEGIN SELECT RAISE(IGNORE); END", "affected 0"),
+            ("CREATE TRIGGER resurrect_delete AFTER DELETE ON collated_records WHEN OLD.id='victim' BEGIN INSERT INTO collated_records VALUES ('VICTIM', 'trigger replacement'); END", "left the tracked primary key"),
+        ] {
+            let connection = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE collated_records (id TEXT PRIMARY KEY COLLATE NOCASE, name TEXT NOT NULL)",
+                "INSERT INTO collated_records VALUES ('prefix','first row'), ('victim','original')",
+            ] {
+                ok(connection.execute(&cx, sql, &[]).await);
+            }
+            let mut session = Session::new(connection);
+            session.enable_model_events::<CollatedRecord>();
+            let prefix = ok(session.get::<CollatedRecord>(&cx, "prefix").await).unwrap();
+            let victim = ok(session.get::<CollatedRecord>(&cx, "victim").await).unwrap();
+            ok(session.connection().execute(&cx, setup, &[]).await);
+
+            session.delete(&prefix);
+            ok(session.flush(&cx).await);
+            session.delete(&victim);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message))
+                if message.contains(expected)));
+            assert_eq!(session.pending_delete_count(), 1);
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+
+            ok(session.rollback(&cx).await);
+            assert_eq!(ok(session.get::<CollatedRecord>(&cx, "prefix").await), Some(prefix));
+            assert_eq!(ok(session.get::<CollatedRecord>(&cx, "victim").await),
+                (!setup.starts_with("DELETE")).then_some(victim));
+        }
     });
 }
 
