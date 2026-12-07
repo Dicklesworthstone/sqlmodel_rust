@@ -1125,6 +1125,130 @@ impl Scenario for BulkValueSemantics {
         names.sort();
         assert_eq!(names, ["explicit-returning", "generated-returning"], "{d}");
         assert_eq!(bulk_values(cx, conn).await.len(), before.len() + 4, "{d}");
+
+        // Generated identities and multi-shape RETURNING must remain part of
+        // the caller's transaction, including work preceding the insert.
+        let before_borrowed = bulk_values(cx, conn).await;
+        let dialect = driver.dialect();
+        let tx = if dialect == Dialect::Mysql {
+            expect_outcome(
+                conn.begin_with(cx, IsolationLevel::RepeatableRead).await,
+                "begin caller-owned insert RETURNING",
+            )
+        } else {
+            expect_outcome(conn.begin(cx).await, "begin caller-owned insert RETURNING")
+        };
+        expect_outcome(
+            UpdateBuilder::<BulkValue>::empty()
+                .set("note", "caller-prefix")
+                .filter(Expr::col("id").eq(3000_i64))
+                .execute_in_transaction(cx, &tx, dialect)
+                .await,
+            "write before returning inserts",
+        );
+        let generated = bulk_value(None, "borrowed-single", None);
+        let row = expect_outcome(
+            insert!(&generated)
+                .execute_returning_in_transaction(cx, &tx, dialect)
+                .await,
+            "return caller-owned generated identity",
+        )
+        .expect("inserted row");
+        let saved = BulkValue::from_row(&row).expect("complete generated row");
+        assert!(saved.id.is_some_and(|id| id > 0), "{d}");
+        assert_eq!(saved.name, "borrowed-single", "{d}");
+        assert_eq!(saved.note, None, "{d}: explicit NULL overrides the default");
+        let mixed = [
+            bulk_value(Some(7000), "borrowed-explicit", None),
+            bulk_value(None, "borrowed-generated", Some("present")),
+        ];
+        let rows = expect_outcome(
+            insert_many!(&mixed)
+                .execute_returning_in_transaction(cx, &tx, dialect)
+                .await,
+            "return every caller-owned insert batch",
+        );
+        let mut saved = rows
+            .iter()
+            .map(|row| BulkValue::from_row(row).expect("complete bulk row"))
+            .collect::<Vec<_>>();
+        saved.sort_by(|left, right| left.name.cmp(&right.name));
+        assert_eq!(saved.len(), 2, "{d}");
+        assert_eq!(saved[0], mixed[0], "{d}");
+        assert!(saved[1].id.is_some_and(|id| id > 0), "{d}");
+        assert_eq!(saved[1].name, "borrowed-generated", "{d}");
+        assert_eq!(saved[1].note.as_deref(), Some("present"), "{d}");
+        let skipped = bulk_value(Some(3000), "ignored-candidate", None);
+        assert!(
+            expect_outcome(
+                insert!(&skipped)
+                    .on_conflict_do_nothing()
+                    .execute_returning_in_transaction(cx, &tx, dialect)
+                    .await,
+                "single skipped insert returns no row",
+            )
+            .is_none(),
+            "{d}"
+        );
+        let ignored = [skipped, bulk_value(None, "borrowed-after-skip", None)];
+        let rows = expect_outcome(
+            insert_many!(&ignored)
+                .on_conflict_do_nothing()
+                .execute_returning_in_transaction(cx, &tx, dialect)
+                .await,
+            "bulk skipped insert omits only the conflicting input",
+        );
+        assert_eq!(rows.len(), 1, "{d}");
+        assert_eq!(
+            rows[0].get_named::<String>("name").unwrap(),
+            "borrowed-after-skip",
+            "{d}"
+        );
+        let prefix = expect_outcome(
+            tx.query_one(
+                cx,
+                &format!("SELECT note FROM {table} WHERE id = 3000"),
+                &[],
+            )
+            .await,
+            "insert RETURNING leaves the caller transaction active",
+        )
+        .expect("preceding write is visible");
+        assert_eq!(
+            prefix.get_named::<String>("note").unwrap(),
+            "caller-prefix",
+            "{d}"
+        );
+        if dialect == Dialect::Mysql {
+            let repeated = [
+                bulk_value(None, "explicit-returning", Some("borrowed-first")),
+                bulk_value(None, "explicit-returning", Some("borrowed-last")),
+            ];
+            let rows = expect_outcome(
+                insert_many!(&repeated)
+                    .on_conflict_target_do_update(&["name"], &["note"])
+                    .execute_returning_in_transaction(cx, &tx, dialect)
+                    .await,
+                "caller-owned MySQL upserts preserve each immediate post-image",
+            );
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.get_named::<String>("note").unwrap())
+                    .collect::<Vec<_>>(),
+                ["borrowed-first", "borrowed-last"],
+                "{d}"
+            );
+            assert!(
+                rows.iter()
+                    .all(|row| row.get_named::<i64>("id").unwrap() == 3000)
+            );
+        }
+        expect_outcome(
+            tx.rollback(cx).await,
+            "roll back all caller-owned insert work",
+        );
+        assert_eq!(bulk_values(cx, conn).await, before_borrowed, "{d}");
+
         if driver.dialect() == sqlmodel_core::Dialect::Mysql {
             let upserts = [
                 bulk_value(Some(3000), "unused-name", Some("updated")),
@@ -3746,6 +3870,86 @@ impl Scenario for JoinedModelReturning {
             insert_many!(&seed).execute(cx, conn).await,
             "seed joined composite rows",
         );
+
+        let tx = if dialect == Dialect::Mysql {
+            expect_outcome(
+                conn.begin_with(cx, IsolationLevel::RepeatableRead).await,
+                "begin joined caller-owned insert RETURNING",
+            )
+        } else {
+            expect_outcome(
+                conn.begin(cx).await,
+                "begin joined caller-owned insert RETURNING",
+            )
+        };
+        expect_outcome(
+            UpdateBuilder::<JoinedReturningLeaf>::empty()
+                .set("name", "caller-prefix")
+                .filter(Expr::qualified(JoinedReturningLeaf::TABLE_NAME, "tenant").eq(7_i64))
+                .filter(Expr::qualified(JoinedReturningLeaf::TABLE_NAME, "id").eq(2_i64))
+                .execute_in_transaction(cx, &tx, dialect)
+                .await,
+            "write joined caller prefix",
+        );
+        let new_leaf = leaf(7, 3, "caller-insert", 30);
+        let row = expect_outcome(
+            insert!(&new_leaf)
+                .execute_returning_in_transaction(cx, &tx, dialect)
+                .await,
+            "return complete caller-owned joined insert",
+        )
+        .expect("inserted joined row");
+        let saved = JoinedReturningLeaf::from_row(&row).expect("complete joined insert");
+        assert_eq!((saved.tenant, saved.id), (7, 3));
+        assert_eq!((saved.base.tenant, saved.base.id), (7, 3));
+        assert_eq!(
+            (saved.base.name.as_str(), saved.score),
+            ("caller-insert", 30)
+        );
+        let repeated = [leaf(7, 1, "first image", 21), leaf(7, 1, "last image", 22)];
+        let rows = expect_outcome(
+            insert_many!(&repeated)
+                .on_conflict_do_update(&["name", "score"])
+                .execute_returning_in_transaction(cx, &tx, dialect)
+                .await,
+            "preserve each complete joined upsert post-image",
+        );
+        assert_eq!(rows.len(), 2);
+        joined_returned_model(&rows[..1], "first image", 21);
+        joined_returned_model(&rows[1..], "last image", 22);
+        let skipped = [leaf(7, 1, "ignored", 99), leaf(7, 4, "after skip", 40)];
+        let rows = expect_outcome(
+            insert_many!(&skipped)
+                .on_conflict_do_nothing()
+                .execute_returning_in_transaction(cx, &tx, dialect)
+                .await,
+            "omit skipped joined inserts without losing later rows",
+        );
+        assert_eq!(rows.len(), 1);
+        let saved = JoinedReturningLeaf::from_row(&rows[0]).expect("complete unskipped row");
+        assert_eq!((saved.tenant, saved.id), (7, 4));
+        assert_eq!((saved.base.name.as_str(), saved.score), ("after skip", 40));
+        expect_outcome(
+            tx.rollback(cx).await,
+            "roll back joined insert RETURNING and prefix",
+        );
+        let restored = expect_outcome(
+            select!(JoinedReturningLeaf)
+                .order_by(Expr::qualified(JoinedReturningLeaf::TABLE_NAME, "tenant").asc())
+                .order_by(Expr::qualified(JoinedReturningLeaf::TABLE_NAME, "id").asc())
+                .all(cx, conn)
+                .await,
+            "joined caller rollback restores both tables",
+        );
+        assert_eq!(restored.len(), 3);
+        assert_eq!(
+            restored
+                .iter()
+                .map(|model| model.base.name.as_str())
+                .collect::<Vec<_>>(),
+            ["target", "neighbor", "other tenant"]
+        );
+
         let mut input = leaf(7, 1, "full update", 20);
         let rows = expect_outcome(
             update!(&input).execute_returning(cx, conn).await,

@@ -193,12 +193,20 @@ async fn create_item(cx: &Cx, conn: &impl Connection) -> Outcome<Option<Row>, Er
 
 ## Mutations Inside an Existing Transaction
 
-Use `execute_returning_in_transaction(cx, &tx, dialect)` for UPDATE or DELETE
-when your application already owns the transaction. These methods return rows
+Use `execute_returning_in_transaction(cx, &tx, dialect)` for single or bulk
+INSERT, UPDATE, or DELETE when your application already owns the transaction.
+These methods return rows
 without starting, committing, or rolling back that transaction. Joined models
 return complete parent and child projections that can be decoded with
 `Model::from_row`; ordinary models retain the database's native RETURNING
 semantics. UPDATE also accepts SQL expression assignments and `set_only`.
+
+Single INSERT returns `Option<Row>`: `None` means `ON CONFLICT DO NOTHING`
+skipped the insert. Bulk INSERT returns `Vec<Row>` and omits skipped inputs.
+Generated primary keys are included in the returned rows. Joined inserts and
+MySQL upserts capture each input's complete post-image before another input can
+change that identity; ordinary native bulk RETURNING retains the database's
+row order. An empty batch returns an empty vector without issuing SQL.
 
 ```rust,no_run
 use sqlmodel::prelude::*;

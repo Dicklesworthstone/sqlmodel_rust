@@ -1114,6 +1114,25 @@ impl MysqlReturningInsert {
     }
 }
 
+async fn run_mysql_insert_returning<E: DmlExecutor, M: Model>(
+    cx: &Cx,
+    executor: &E,
+    plans: Vec<MysqlReturningPlan>,
+    conflict: Option<&OnConflict>,
+) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+    let mut rows = Vec::with_capacity(plans.len());
+    for plan in plans {
+        match plan.run::<_, M>(cx, executor, conflict).await {
+            Outcome::Ok(Some(row)) => rows.push(row),
+            Outcome::Ok(None) => {}
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
+    }
+    Outcome::Ok(rows)
+}
+
 async fn mysql_insert_returning<C: Connection, M: Model>(
     cx: &Cx,
     conn: &C,
@@ -1142,20 +1161,7 @@ async fn mysql_insert_returning<C: Connection, M: Model>(
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(info) => return Outcome::Panicked(info),
     };
-    let result = async {
-        let mut rows = Vec::with_capacity(models.len());
-        for plan in plans {
-            match plan.run::<_, M>(cx, &tx, conflict).await {
-                Outcome::Ok(Some(row)) => rows.push(row),
-                Outcome::Ok(None) => {}
-                Outcome::Err(error) => return Outcome::Err(error),
-                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                Outcome::Panicked(info) => return Outcome::Panicked(info),
-            }
-        }
-        Outcome::Ok(rows)
-    }
-    .await;
+    let result = run_mysql_insert_returning::<_, M>(cx, &tx, plans, conflict).await;
     finish_dml_transaction(tx, cx, result).await
 }
 
@@ -1540,6 +1546,24 @@ impl NativeSubtypeUpsert {
     }
 }
 
+async fn run_native_subtype_upsert_returning<E: DmlExecutor, M: Model>(
+    cx: &Cx,
+    executor: &E,
+    dialect: Dialect,
+    plans: Vec<NativeSubtypeUpsert>,
+) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+    let mut rows = Vec::with_capacity(plans.len());
+    for plan in plans {
+        match plan.run::<_, M>(cx, executor, dialect).await {
+            Outcome::Ok(row) => rows.push(row),
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
+        }
+    }
+    Outcome::Ok(rows)
+}
+
 async fn native_subtype_upsert_returning<C: Connection, M: Model>(
     cx: &Cx,
     conn: &C,
@@ -1564,19 +1588,7 @@ async fn native_subtype_upsert_returning<C: Connection, M: Model>(
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(info) => return Outcome::Panicked(info),
     };
-    let result = async {
-        let mut rows = Vec::with_capacity(models.len());
-        for plan in plans {
-            match plan.run::<_, M>(cx, &tx, dialect).await {
-                Outcome::Ok(row) => rows.push(row),
-                Outcome::Err(error) => return Outcome::Err(error),
-                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                Outcome::Panicked(info) => return Outcome::Panicked(info),
-            }
-        }
-        Outcome::Ok(rows)
-    }
-    .await;
+    let result = run_native_subtype_upsert_returning::<_, M>(cx, &tx, dialect, plans).await;
     finish_dml_transaction(tx, cx, result).await
 }
 
@@ -2668,7 +2680,15 @@ async fn write_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
             None,
         )
         .await
-        .map(|_| (1, Some(JoinedInsertIdentity { parent: identity.clone(), child: identity })));
+        .map(|_| {
+            (
+                1,
+                Some(JoinedInsertIdentity {
+                    parent: identity.clone(),
+                    child: identity,
+                }),
+            )
+        });
     }
 
     let (child_sql, child_params, _cols) = build_insert_sql_for_table_with_columns(
@@ -2686,7 +2706,13 @@ async fn write_joined_model_in_tx<Tx: DmlExecutor, M: Model>(
         "joined DML statement"
     );
     match tx.execute_dml(cx, &child_sql, &child_params).await {
-        Outcome::Ok(1) => Outcome::Ok((1, Some(JoinedInsertIdentity { parent: identity.clone(), child: identity }))),
+        Outcome::Ok(1) => Outcome::Ok((
+            1,
+            Some(JoinedInsertIdentity {
+                parent: identity.clone(),
+                child: identity,
+            }),
+        )),
         Outcome::Ok(_) => Outcome::Err(sqlmodel_core::Error::Custom(
             "joined insert did not write one child".into(),
         )),
@@ -2928,9 +2954,11 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
             )
             .await
             .map(|(_, key)| {
-                let key = key.map_or_else(|| self.model.primary_key_value(), |identity| identity.parent);
-                extract_single_pk_i64(&key)
-                    .unwrap_or(0)
+                let key = key.map_or_else(
+                    || self.model.primary_key_value(),
+                    |identity| identity.parent,
+                );
+                extract_single_pk_i64(&key).unwrap_or(0)
             });
             return finish_dml_transaction(tx, cx, result).await;
         }
@@ -3020,6 +3048,43 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
             }
         }
         conn.insert(cx, &sql, &params).await
+    }
+
+    /// Insert and return the written row inside the caller's active transaction.
+    ///
+    /// This supports generated keys, joined inheritance and conflict handling.
+    /// A skipped DO NOTHING insert returns `None`; joined rows include both
+    /// physical tables' prefixed columns. MySQL requires REPEATABLE READ or
+    /// SERIALIZABLE so key lookups protect absent keys until readback finishes.
+    ///
+    /// The executor must use the supplied dialect and an active transaction.
+    /// Returned rows describe uncommitted changes. The caller owns commit and
+    /// must roll back after an error, cancellation, panic, or dropped future.
+    pub async fn execute_returning_in_transaction<E: DmlExecutor>(
+        mut self,
+        cx: &Cx,
+        executor: &E,
+        dialect: Dialect,
+    ) -> Outcome<Option<Row>, sqlmodel_core::Error> {
+        self.returning = true;
+        if is_joined_inheritance_child::<M>()
+            || dialect == Dialect::Mysql
+            || requires_native_subtype_upsert::<M>(dialect, self.on_conflict.as_ref())
+        {
+            return InsertManyBuilder {
+                models: std::slice::from_ref(self.model),
+                returning: true,
+                on_conflict: self.on_conflict,
+            }
+            .execute_returning_in_transaction(cx, executor, dialect)
+            .await
+            .map(|mut rows| rows.pop());
+        }
+
+        // Preserve the single-model row shape, including hand-written Model
+        // implementations whose to_row() differs from bulk field metadata.
+        let (sql, params) = self.build_with_dialect(dialect);
+        executor.query_one_dml(cx, &sql, &params).await
     }
 
     /// Execute the INSERT with RETURNING and get the inserted row.
@@ -3502,6 +3567,117 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         tx.commit(cx).await.map(|()| total_inserted)
     }
 
+    /// Insert and return rows inside the caller's active transaction.
+    ///
+    /// All physical INSERTs, conflict updates and readbacks use the supplied
+    /// executor. Joined models return complete prefixed parent/child rows,
+    /// including generated parent keys. Non-joined MySQL inserts and native
+    /// subtype upserts validate every input plan before the first statement.
+    /// Their post-images, and joined post-images, are captured in input order
+    /// before a later input can update the same row. DO NOTHING omits skipped
+    /// rows. Native bulk RETURNING retains the database's row order.
+    ///
+    /// The executor must use the supplied dialect and an active transaction.
+    /// MySQL requires REPEATABLE READ or SERIALIZABLE for absent-key locking.
+    /// Returned rows are provisional until the caller commits. On an error,
+    /// cancellation, panic, or dropped future, the caller must roll back all
+    /// writes, including earlier inputs and work preceding this operation.
+    pub async fn execute_returning_in_transaction<E: DmlExecutor>(
+        mut self,
+        cx: &Cx,
+        executor: &E,
+        dialect: Dialect,
+    ) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+        self.returning = true;
+        if self.models.is_empty() {
+            return Outcome::Ok(Vec::new());
+        }
+
+        if is_joined_inheritance_child::<M>() {
+            let (parent_table, parent_fields) = match joined_parent_meta::<M>() {
+                Ok(metadata) => metadata,
+                Err(error) => return Outcome::Err(error),
+            };
+            let pk_cols = M::PRIMARY_KEY;
+            if pk_cols.is_empty() {
+                return Outcome::Err(sqlmodel_core::Error::Custom(
+                    "joined-table inheritance returning requires a primary key".into(),
+                ));
+            }
+            let mut rows = Vec::with_capacity(self.models.len());
+            for model in self.models {
+                let key = match insert_joined_model_in_tx::<_, M>(
+                    executor,
+                    cx,
+                    dialect,
+                    model,
+                    parent_table,
+                    parent_fields,
+                    self.on_conflict.as_ref(),
+                )
+                .await
+                {
+                    Outcome::Ok((_, None)) => continue,
+                    Outcome::Ok((_, Some(identity))) => identity.child,
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(info) => return Outcome::Panicked(info),
+                };
+                if key.len() != pk_cols.len() || key.iter().any(Value::is_null) {
+                    return Outcome::Err(sqlmodel_core::Error::Custom(
+                        "joined-table inheritance bulk insert returning requires non-null primary key values"
+                            .into(),
+                    ));
+                }
+                // Capture each input's complete post-image before the next
+                // input can upsert that identity. MySQL uses a current read.
+                match read_joined_rows::<_, M>(executor, cx, dialect, std::slice::from_ref(&key))
+                    .await
+                {
+                    Outcome::Ok(mut found) => rows.append(&mut found),
+                    failure => return failure,
+                }
+            }
+            return Outcome::Ok(rows);
+        }
+
+        if dialect == Dialect::Mysql {
+            let plans = match self
+                .models
+                .iter()
+                .map(|model| MysqlReturningPlan::plan(model, self.on_conflict.as_ref()))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(plans) => plans,
+                Err(error) => return Outcome::Err(error),
+            };
+            return run_mysql_insert_returning::<_, M>(
+                cx,
+                executor,
+                plans,
+                self.on_conflict.as_ref(),
+            )
+            .await;
+        }
+        if requires_native_subtype_upsert::<M>(dialect, self.on_conflict.as_ref())
+            && let Some(conflict) = self.on_conflict.as_ref()
+        {
+            let plans = match self
+                .models
+                .iter()
+                .map(|model| NativeSubtypeUpsert::plan(model, dialect, conflict))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(plans) => plans,
+                Err(error) => return Outcome::Err(error),
+            };
+            return run_native_subtype_upsert_returning::<_, M>(cx, executor, dialect, plans).await;
+        }
+
+        let batches = self.build_batches_with_dialect(dialect);
+        query_insert_returning_batches(cx, executor, &batches).await
+    }
+
     /// Execute the bulk INSERT with RETURNING and get the inserted rows.
     ///
     /// Multiple statements use one transaction, with the same rollback and
@@ -3523,154 +3699,78 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         conn: &C,
     ) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
         self.returning = true;
+        if self.models.is_empty() {
+            return Outcome::Ok(Vec::new());
+        }
+        let dialect = conn.dialect();
         if is_joined_inheritance_child::<M>() {
-            let dialect = conn.dialect();
-            let (parent_table, parent_fields) = match joined_parent_meta::<M>() {
-                Ok(v) => v,
-                Err(e) => return Outcome::Err(e),
-            };
-            let pk_cols = M::PRIMARY_KEY;
-            if pk_cols.is_empty() {
+            if let Err(error) = joined_parent_meta::<M>() {
+                return Outcome::Err(error);
+            }
+            if M::PRIMARY_KEY.is_empty() {
                 return Outcome::Err(sqlmodel_core::Error::Custom(
-                    "joined-table inheritance returning requires a primary key".to_string(),
+                    "joined-table inheritance returning requires a primary key".into(),
                 ));
             }
-
-            let tx_out = if dialect == Dialect::Mysql {
+            let start = if dialect == Dialect::Mysql {
                 conn.begin_with(cx, sqlmodel_core::IsolationLevel::RepeatableRead)
                     .await
             } else {
                 conn.begin(cx).await
             };
-            let tx = match tx_out {
-                Outcome::Ok(t) => t,
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
+            let tx = match start {
+                Outcome::Ok(tx) => tx,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-
-            let mut rows = Vec::with_capacity(self.models.len());
-            for model in self.models {
-                match insert_joined_model_in_tx::<_, M>(
-                    &tx,
-                    cx,
-                    dialect,
-                    model,
-                    parent_table,
-                    parent_fields,
-                    self.on_conflict.as_ref(),
-                )
-                .await
-                {
-                    Outcome::Ok((_, None)) => continue,
-                    Outcome::Ok((_, Some(identity))) => {
-                        let pk_vals = identity.child;
-                        if pk_vals.len() != pk_cols.len() || pk_vals.iter().any(Value::is_null) {
-                            tx_rollback_best_effort(tx, cx).await;
-                            return Outcome::Err(sqlmodel_core::Error::Custom(
-                                "joined-table inheritance bulk insert returning requires non-null primary key values"
-                                    .to_string(),
-                            ));
-                        }
-                        // Capture this input's post-image before a later
-                        // input can upsert the same key again.
-                        let (sql, params) = match build_joined_child_select_sql_by_pk_in::<M>(
-                            dialect,
-                            pk_cols,
-                            std::slice::from_ref(&pk_vals),
-                        ) {
-                            Ok(statement) => statement,
-                            Err(error) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(error);
-                            }
-                        };
-                        match tx.query_one(cx, &sql, &params).await {
-                            Outcome::Ok(Some(row)) => rows.push(row),
-                            Outcome::Ok(None) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(sqlmodel_core::Error::Custom(
-                                    "could not re-read joined insert".into(),
-                                ));
-                            }
-                            Outcome::Err(e) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Err(e);
-                            }
-                            Outcome::Cancelled(r) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Cancelled(r);
-                            }
-                            Outcome::Panicked(p) => {
-                                tx_rollback_best_effort(tx, cx).await;
-                                return Outcome::Panicked(p);
-                            }
-                        }
-                    }
-                    Outcome::Err(e) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Err(e);
-                    }
-                    Outcome::Cancelled(r) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Cancelled(r);
-                    }
-                    Outcome::Panicked(p) => {
-                        tx_rollback_best_effort(tx, cx).await;
-                        return Outcome::Panicked(p);
-                    }
-                }
-            }
-
-            return tx.commit(cx).await.map(|()| rows);
+            let result = self
+                .execute_returning_in_transaction(cx, &tx, dialect)
+                .await;
+            return finish_dml_transaction(tx, cx, result).await;
         }
-
-        if conn.dialect() == Dialect::Mysql {
+        if dialect == Dialect::Mysql {
             return mysql_insert_returning(cx, conn, self.models, self.on_conflict.as_ref()).await;
         }
-        if requires_native_subtype_upsert::<M>(conn.dialect(), self.on_conflict.as_ref())
+        if requires_native_subtype_upsert::<M>(dialect, self.on_conflict.as_ref())
             && let Some(conflict) = self.on_conflict.as_ref()
         {
             return native_subtype_upsert_returning(cx, conn, self.models, conflict).await;
         }
 
-        let batches = self.build_batches_with_dialect(conn.dialect());
+        let batches = self.build_batches_with_dialect(dialect);
         if batches.is_empty() {
             return Outcome::Ok(Vec::new());
         }
 
-        if batches.len() == 1 {
-            let (sql, params) = &batches[0];
+        if let [(sql, params)] = batches.as_slice() {
             return conn.query(cx, sql, params).await;
         }
 
         let tx = match conn.begin(cx).await {
             Outcome::Ok(tx) => tx,
-            Outcome::Err(e) => return Outcome::Err(e),
-            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-            Outcome::Panicked(p) => return Outcome::Panicked(p),
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(info) => return Outcome::Panicked(info),
         };
-        let mut all_rows = Vec::new();
-        for (sql, params) in &batches {
-            match tx.query(cx, sql, params).await {
-                Outcome::Ok(mut rows) => all_rows.append(&mut rows),
-                Outcome::Err(e) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Err(e);
-                }
-                Outcome::Cancelled(r) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Cancelled(r);
-                }
-                Outcome::Panicked(p) => {
-                    tx_rollback_best_effort(tx, cx).await;
-                    return Outcome::Panicked(p);
-                }
-            }
-        }
-
-        tx.commit(cx).await.map(|()| all_rows)
+        let result = query_insert_returning_batches(cx, &tx, &batches).await;
+        finish_dml_transaction(tx, cx, result).await
     }
+}
+
+async fn query_insert_returning_batches<E: DmlExecutor>(
+    cx: &Cx,
+    executor: &E,
+    batches: &[(String, Vec<Value>)],
+) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+    let mut all_rows = Vec::new();
+    for (sql, params) in batches {
+        match executor.query_dml(cx, sql, params).await {
+            Outcome::Ok(mut rows) => all_rows.append(&mut rows),
+            failure => return failure,
+        }
+    }
+    Outcome::Ok(all_rows)
 }
 
 /// A column assignment for explicit UPDATE SET operations.
@@ -6938,6 +7038,208 @@ mod tests {
                 )
             );
             assert_eq!(params, [Value::Int(1)]);
+        }
+    }
+
+    fn insert_returned_row(id: i64) -> Row {
+        Row::new(vec!["id".into()], vec![Value::BigInt(id)])
+    }
+
+    #[test]
+    fn caller_owned_insert_returning_keeps_native_single_row_semantics() {
+        let model = TestHero {
+            id: None,
+            name: "native".into(),
+            age: 7,
+        };
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            let cx = Cx::for_testing();
+            let executor =
+                RecordingDml::new([DmlResponse::Rows(Outcome::Ok(vec![insert_returned_row(
+                    41,
+                )]))]);
+            let result = ready_dml(
+                InsertBuilder::new(&model)
+                    .execute_returning_in_transaction(&cx, &executor, dialect),
+            );
+            let Outcome::Ok(Some(row)) = result else {
+                panic!("expected the inserted row, got {result:?}");
+            };
+            assert_eq!(row.get_named::<i64>("id").unwrap(), 41);
+            let calls = executor.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "query_one");
+            assert!(calls[0].1.ends_with(" RETURNING *"));
+            assert_eq!(calls[0].2, [Value::from("native"), Value::Int(7)]);
+            drop(calls);
+
+            let skipped = RecordingDml::new([DmlResponse::Rows(Outcome::Ok(Vec::new()))]);
+            assert!(matches!(
+                ready_dml(
+                    InsertBuilder::new(&model)
+                        .on_conflict_do_nothing()
+                        .execute_returning_in_transaction(&cx, &skipped, dialect),
+                ),
+                Outcome::Ok(None)
+            ));
+            let calls = skipped.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].1.ends_with(" ON CONFLICT DO NOTHING RETURNING *"));
+        }
+    }
+
+    #[test]
+    fn caller_owned_insert_returning_empty_batch_never_dispatches() {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let cx = Cx::for_testing();
+            let executor = RecordingDml::new([]);
+            let result = ready_dml(
+                InsertManyBuilder::<TestHero>::new(&[])
+                    .execute_returning_in_transaction(&cx, &executor, dialect),
+            );
+            assert!(matches!(result, Outcome::Ok(rows) if rows.is_empty()));
+            assert!(executor.calls.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn caller_owned_insert_returning_collects_distinct_native_shapes() {
+        let models = [
+            TestDefaulted {
+                id: 1,
+                note: Value::Default,
+            },
+            TestDefaulted {
+                id: 2,
+                note: Value::Null,
+            },
+            TestDefaulted {
+                id: 3,
+                note: Value::Default,
+            },
+        ];
+        let executor = RecordingDml::new(
+            [101, 202, 303].map(|id| DmlResponse::Rows(Outcome::Ok(vec![insert_returned_row(id)]))),
+        );
+        let cx = Cx::for_testing();
+        let result = ready_dml(
+            InsertManyBuilder::new(&models).execute_returning_in_transaction(
+                &cx,
+                &executor,
+                Dialect::Sqlite,
+            ),
+        );
+        let Outcome::Ok(rows) = result else {
+            panic!("expected all returned batches, got {result:?}");
+        };
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.get_named::<i64>("id").unwrap())
+                .collect::<Vec<_>>(),
+            [101, 202, 303]
+        );
+        let calls = executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(
+            calls
+                .iter()
+                .all(|(kind, sql, _)| *kind == "query" && sql.ends_with(" RETURNING *"))
+        );
+        assert_eq!(calls[0].2, [Value::BigInt(1)]);
+        assert_eq!(calls[1].2, [Value::BigInt(2), Value::Null]);
+        assert_eq!(calls[2].2, [Value::BigInt(3)]);
+        assert!(executor.responses.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn caller_owned_insert_returning_stops_after_failure_without_partial_results() {
+        let models = [
+            TestDefaulted {
+                id: 1,
+                note: Value::Default,
+            },
+            TestDefaulted {
+                id: 2,
+                note: Value::Null,
+            },
+            TestDefaulted {
+                id: 3,
+                note: Value::Default,
+            },
+        ];
+        for cancelled in [false, true] {
+            let failure = if cancelled {
+                let cancelled_cx = Cx::for_testing();
+                cancelled_cx.set_cancel_requested(true);
+                Outcome::Cancelled(
+                    sqlmodel_core::cancel_requested(&cancelled_cx).expect("cancel reason"),
+                )
+            } else {
+                Outcome::Err(sqlmodel_core::Error::Custom("second batch failed".into()))
+            };
+            let executor = RecordingDml::new([
+                DmlResponse::Rows(Outcome::Ok(vec![insert_returned_row(1)])),
+                DmlResponse::Rows(failure),
+                DmlResponse::Rows(Outcome::Ok(vec![insert_returned_row(3)])),
+            ]);
+            let cx = Cx::for_testing();
+            let result = ready_dml(
+                InsertManyBuilder::new(&models).execute_returning_in_transaction(
+                    &cx,
+                    &executor,
+                    Dialect::Sqlite,
+                ),
+            );
+            if cancelled {
+                assert!(matches!(result, Outcome::Cancelled(_)));
+            } else {
+                assert!(matches!(result, Outcome::Err(_)));
+            }
+            assert_eq!(executor.calls.lock().unwrap().len(), 2);
+            assert_eq!(executor.responses.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn caller_owned_insert_returning_preflights_every_upsert_input() {
+        let models = [
+            TestHero {
+                id: Some(9),
+                name: "valid first".into(),
+                age: 7,
+            },
+            TestHero {
+                id: Some(0),
+                name: "ambiguous auto key".into(),
+                age: 8,
+            },
+        ];
+        let cx = Cx::for_testing();
+        let executor = RecordingDml::new([]);
+        assert!(matches!(
+            ready_dml(
+                InsertManyBuilder::new(&models)
+                    .on_conflict_do_update(&["age"])
+                    .execute_returning_in_transaction(&cx, &executor, Dialect::Mysql),
+            ),
+            Outcome::Err(_)
+        ));
+        assert!(executor.calls.lock().unwrap().is_empty());
+
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            let mut invalid = subtype(2, "invalid second");
+            invalid.kind = Value::from("another subtype");
+            let models = [subtype(1, "valid first"), invalid];
+            let executor = RecordingDml::new([]);
+            assert!(matches!(
+                ready_dml(
+                    InsertManyBuilder::new(&models)
+                        .on_conflict_do_update(&["name"])
+                        .execute_returning_in_transaction(&cx, &executor, dialect),
+                ),
+                Outcome::Err(_)
+            ));
+            assert!(executor.calls.lock().unwrap().is_empty());
         }
     }
 

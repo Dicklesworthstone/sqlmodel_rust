@@ -803,6 +803,85 @@ fn cancellation_sweep_transaction_and_inheritance_ops_on_c_sqlite_memory() {
         )
         .await;
 
+        // The caller's earlier write, generated identity retrieval and every
+        // mixed-shape batch share one transaction. Cancellation at any of those
+        // checkpoints must leave cleanup to the owner and restore its prefix.
+        for bulk in [false, true] {
+            sweep(
+                &format!("caller-owned INSERT RETURNING with generated identity, bulk={bulk}"),
+                &items,
+                Oracle::Snapshot,
+                items_state,
+                async |cx, conn| {
+                    let tx = match conn.begin(cx).await {
+                        Outcome::Ok(tx) => tx,
+                        Outcome::Err(error) => return Outcome::Err(error),
+                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                        Outcome::Panicked(info) => return Outcome::Panicked(info),
+                    };
+                    let result = match tx
+                        .execute(
+                            cx,
+                            "UPDATE e2e_cancel_items SET name = 'application prefix' WHERE id = 1",
+                            &[],
+                        )
+                        .await
+                    {
+                        Outcome::Ok(_) => {
+                            let inputs = [
+                                item_of(99, "explicit identity"),
+                                Item {
+                                    id: None,
+                                    name: "generated identity".to_owned(),
+                                    owner: Some(20),
+                                },
+                            ];
+                            if bulk {
+                                insert_many!(&inputs)
+                                    .execute_returning_in_transaction(cx, &tx, conn.dialect())
+                                    .await
+                                    .map(|rows| {
+                                        assert_eq!(rows.len(), 2);
+                                        let explicit = Item::from_row(&rows[0])
+                                            .expect("explicit identity post-image");
+                                        let generated = Item::from_row(&rows[1])
+                                            .expect("generated identity post-image");
+                                        assert_eq!(explicit.id, Some(99));
+                                        assert_eq!(explicit.name, "explicit identity");
+                                        assert_eq!(explicit.owner, None);
+                                        assert!(generated.id.is_some_and(|id| id > 99));
+                                        assert_eq!(generated.name, "generated identity");
+                                        assert_eq!(generated.owner, Some(20));
+                                    })
+                            } else {
+                                insert!(&inputs[1])
+                                    .execute_returning_in_transaction(cx, &tx, conn.dialect())
+                                    .await
+                                    .map(|row| {
+                                        let inserted = Item::from_row(
+                                            &row.expect("generated identity row"),
+                                        )
+                                        .expect("generated identity post-image");
+                                        assert!(inserted.id.is_some_and(|id| id > 2));
+                                        assert_eq!(inserted.name, "generated identity");
+                                        assert_eq!(inserted.owner, Some(20));
+                                    })
+                            }
+                        }
+                        failure => failure.map(|_| ()),
+                    };
+                    match result {
+                        Outcome::Ok(()) => tx.commit(cx).await,
+                        failure => {
+                            let _ = tx.rollback(&Cx::for_testing()).await;
+                            failure
+                        }
+                    }
+                },
+            )
+            .await;
+        }
+
         let people = inheritance_fixture();
 
         sweep(
@@ -905,6 +984,96 @@ fn cancellation_sweep_transaction_and_inheritance_ops_on_c_sqlite_memory() {
             .await;
         }
 
+        // Joined returning-upserts add parent/child writes, verification and
+        // complete-model readback to the same owner-controlled boundary. A
+        // completed input must also disappear when a later input is cancelled.
+        for bulk in [false, true] {
+            sweep(
+                &format!("caller-owned joined INSERT RETURNING upsert, bulk={bulk}"),
+                &people,
+                Oracle::Snapshot,
+                inheritance_state,
+                async |cx, conn| {
+                    let tx = match conn.begin(cx).await {
+                        Outcome::Ok(tx) => tx,
+                        Outcome::Err(error) => return Outcome::Err(error),
+                        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                        Outcome::Panicked(info) => return Outcome::Panicked(info),
+                    };
+                    let result = match tx
+                        .execute(
+                            cx,
+                            "UPDATE people SET name = 'application prefix' WHERE id = 1",
+                            &[],
+                        )
+                        .await
+                    {
+                        Outcome::Ok(_) => {
+                            let inputs = [
+                                Student {
+                                    person: Person {
+                                        id: 2,
+                                        name: "updated parent".to_owned(),
+                                    },
+                                    id: 2,
+                                    grade: "updated child".to_owned(),
+                                },
+                                Student {
+                                    person: Person {
+                                        id: 9,
+                                        name: "new parent".to_owned(),
+                                    },
+                                    id: 9,
+                                    grade: "new child".to_owned(),
+                                },
+                            ];
+                            if bulk {
+                                insert_many!(&inputs)
+                                    .on_conflict_do_update(&[])
+                                    .execute_returning_in_transaction(cx, &tx, conn.dialect())
+                                    .await
+                                    .map(|rows| {
+                                        assert_eq!(rows.len(), inputs.len());
+                                        for (row, expected) in rows.iter().zip(&inputs) {
+                                            let returned = Student::from_row(row)
+                                                .expect("complete joined upsert post-image");
+                                            assert_eq!(returned.id, expected.id);
+                                            assert_eq!(returned.person.id, expected.person.id);
+                                            assert_eq!(returned.person.name, expected.person.name);
+                                            assert_eq!(returned.grade, expected.grade);
+                                        }
+                                    })
+                            } else {
+                                insert!(&inputs[0])
+                                    .on_conflict_do_update(&[])
+                                    .execute_returning_in_transaction(cx, &tx, conn.dialect())
+                                    .await
+                                    .map(|row| {
+                                        let returned = Student::from_row(
+                                            &row.expect("joined upsert returned row"),
+                                        )
+                                        .expect("complete joined upsert post-image");
+                                        assert_eq!(returned.id, 2);
+                                        assert_eq!(returned.person.id, 2);
+                                        assert_eq!(returned.person.name, "updated parent");
+                                        assert_eq!(returned.grade, "updated child");
+                                    })
+                            }
+                        }
+                        failure => failure.map(|_| ()),
+                    };
+                    match result {
+                        Outcome::Ok(()) => tx.commit(cx).await,
+                        failure => {
+                            let _ = tx.rollback(&Cx::for_testing()).await;
+                            failure
+                        }
+                    }
+                },
+            )
+            .await;
+        }
+
         // The application owns this transaction and has already made a write.
         // A cancelled bulk joined UPDATE must leave that entire transaction
         // recoverable, including cancellation at its post-write identity check.
@@ -922,7 +1091,7 @@ fn cancellation_sweep_transaction_and_inheritance_ops_on_c_sqlite_memory() {
                     Outcome::Panicked(info) => return Outcome::Panicked(info),
                 };
                 let result = match tx
-                    .execute(cx, "UPDATE person SET name = 'application prefix' WHERE id = 1", &[])
+                    .execute(cx, "UPDATE people SET name = 'application prefix' WHERE id = 1", &[])
                     .await
                 {
                     Outcome::Ok(_) => {
