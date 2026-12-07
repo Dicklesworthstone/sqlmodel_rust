@@ -2209,6 +2209,24 @@ fn relationship_batch_predicate(
     Ok((predicate, params))
 }
 
+fn lookup_index_alias<M: Model>(
+    dialect: sqlmodel_core::Dialect,
+    inherited: Option<&InheritedRelationshipSource>,
+) -> String {
+    let mut alias = collection_parent_alias::<M>("__sqlmodel_lookup_index".into());
+    while inherited.is_some_and(|source| {
+        let expression = format!(
+            "{}.{}",
+            dialect.quote_identifier("__sqlmodel_related"),
+            dialect.quote_identifier(&alias)
+        );
+        source.projection.iter().any(|column| column.eq_ignore_ascii_case(&expression))
+    }) {
+        alias.push('_');
+    }
+    alias
+}
+
 fn collection_parent_alias<M: Model>(mut alias: String) -> String {
     while M::fields()
         .iter()
@@ -3765,46 +3783,58 @@ impl<C: Connection> Session<C> {
             Err(error) => return Outcome::Err(error),
         };
 
+        let refresh_clean = plan.loads_relationships() || plan.locks_rows();
+        match self.reconcile_selected_models(models, refresh_clean) {
+            Ok(results) => Outcome::Ok(results.into_iter().flatten().collect()),
+            Err(error) => Outcome::Err(error),
+        }
+    }
+
+    /// Stage every load hook and complete stored identity before publishing
+    /// any row. Preserve one slot per input, including pending deletions.
+    #[allow(clippy::result_large_err)]
+    fn reconcile_selected_models<M>(
+        &mut self,
+        models: Vec<M>,
+        refresh_clean: bool,
+    ) -> Result<Vec<Option<M>>, Error>
+    where
+        M: Model + Clone + Send + Sync + 'static,
+    {
         let mut staged = HashMap::<ObjectKey, (M, Vec<Value>)>::new();
         let mut results = Vec::with_capacity(models.len());
         for model in models {
             let pk = model.primary_key_value();
-            let key = match ObjectKey::try_from_pk::<M>(&pk) {
-                Ok(key) => key,
-                Err(error) => return Outcome::Err(error),
-            };
+            let key = ObjectKey::try_from_pk::<M>(&pk)?;
             if let Some(tracked) = self.identity_map.get(&key) {
                 if tracked.state == ObjectState::Deleted {
+                    results.push(None);
                     continue;
                 }
                 if (tracked.state == ObjectState::New
                     || self.pending_dirty.contains(&key)
                     || (tracked.state == ObjectState::Persistent
                         && !tracked.shared_row_stale
-                        && !plan.loads_relationships()
-                        && !plan.locks_rows()))
+                        && !refresh_clean))
                     && let Some(local) = tracked.object.downcast_ref::<M>()
                 {
-                    results.push(local.clone());
+                    results.push(Some(local.clone()));
                     continue;
                 }
             }
             let entry = match staged.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let model = match self.prepare_loaded_model(model, ModelEvent::Load) {
-                        Ok(model) => model,
-                        Err(error) => return Outcome::Err(error),
-                    };
+                    let model = self.prepare_loaded_model(model, ModelEvent::Load)?;
                     entry.insert((model, pk))
                 }
             };
-            results.push(entry.0.clone());
+            results.push(Some(entry.0.clone()));
         }
         for (key, (model, pk)) in staged {
             self.track_loaded_model(&model, key, pk);
         }
-        Outcome::Ok(results)
+        Ok(results)
     }
 
     /// Get an object by primary key.
@@ -3845,6 +3875,124 @@ impl<C: Connection> Session<C> {
     ) -> Outcome<Option<M>, Error> {
         self.get_with_options::<M>(cx, pk_values, &GetOptions::default())
             .await
+    }
+
+    /// Read many primary keys in bounded batches. Each output position matches
+    /// the input tuple at that position, including duplicates and missing rows.
+    /// Supply a one-element tuple for a scalar key. Composite components follow
+    /// the model's primary-key order.
+    ///
+    /// Exact cache hits behave like [`Self::get_by_pk`]. When there are misses,
+    /// autoflush runs before the database read and the database resolves aliases
+    /// using each column's native comparison rules. All fetched rows must decode
+    /// and pass load hooks before the Session publishes any new identity.
+    pub async fn get_many_by_pk<M>(
+        &mut self,
+        cx: &Cx,
+        keys: &[Vec<Value>],
+    ) -> Outcome<Vec<Option<M>>, Error>
+    where
+        M: Model + Clone + Send + Sync + 'static,
+    {
+        if let Some(error) = self.rollback_required_error() {
+            return Outcome::Err(error);
+        }
+        if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+            return outcome.map(|()| Vec::new());
+        }
+        let identities = match keys.iter().map(|pk| ObjectKey::try_from_pk::<M>(pk)).collect::<Result<Vec<_>, _>>() {
+            Ok(identities) => identities,
+            Err(error) => return Outcome::Err(error),
+        };
+        if let Some(hits) = identities.iter().map(|key| self.cached_pk_result::<M>(key)).collect::<Option<Vec<_>>>() {
+            return Outcome::Ok(hits.into_iter().map(|hit| hit.cloned()).collect());
+        }
+        let dialect = self.connection.dialect();
+        let inherited = match InheritedRelationshipSource::for_model::<M>(dialect) {
+            Ok(source) => source,
+            Err(error) => return Outcome::Err(error),
+        };
+        let slot = lookup_index_alias::<M>(dialect, inherited.as_ref());
+        let tuple = |pk: &[Value]| match pk {
+            [value] => value.clone(),
+            values => Value::Array(values.to_vec()),
+        };
+        // Check the mapped source before an autoflush can write. Re-evaluate
+        // cache hits afterwards: a flush can assign keys or invalidate aliases.
+        let reserved = inherited.as_ref().map_or(0, |source| source.params.len());
+        if let Err(error) = relationship_batch_capacity(dialect, M::PRIMARY_KEY.len(), reserved, 500) {
+            return Outcome::Err(error);
+        }
+        if let Err(error) = build_alternate_batch_select(
+            dialect, M::TABLE_NAME, M::PRIMARY_KEY, &[tuple(&keys[0])], inherited.as_ref(), 0, &slot,
+        ) {
+            return Outcome::Err(error);
+        }
+        match self.flush_before_query(cx).await {
+            Outcome::Ok(()) => {}
+            failure => return failure.map(|()| Vec::new()),
+        }
+        let mut results = vec![None; keys.len()];
+        let mut missing = CollectionBatchKeys::default();
+        let mut positions = Vec::new();
+        for (index, (key, pk)) in identities.iter().zip(keys).enumerate() {
+            if let Some(hit) = self.cached_pk_result::<M>(key) {
+                results[index] = hit.cloned();
+            } else {
+                positions.push((index, missing.insert_relationship_lookup(tuple(pk))));
+            }
+        }
+        let rows = match self.query_indexed_models::<M>(cx, M::PRIMARY_KEY, &missing.values, inherited.as_ref(), &slot).await {
+            Outcome::Ok(rows) => rows,
+            failure => return failure.map(|_| Vec::new()),
+        };
+        let mut models = Vec::with_capacity(rows.len());
+        let mut matches = vec![None; missing.values.len()];
+        for row in rows {
+            let index = match row.get_named::<i64>(&slot).and_then(|value| {
+                usize::try_from(value).ok().filter(|&index| index < matches.len())
+                    .ok_or_else(|| Error::Custom("invalid primary-key batch result index".into()))
+            }) {
+                Ok(index) => index,
+                Err(error) => return Outcome::Err(error),
+            };
+            if matches[index].replace(models.len()).is_some() {
+                return Outcome::Err(Error::Custom("primary-key lookup matched multiple database rows".into()));
+            }
+            match M::from_row(&row) {
+                Ok(model) => models.push(model),
+                Err(error) => return Outcome::Err(error),
+            }
+        }
+        let selected = match self.reconcile_selected_models(models, false) {
+            Ok(selected) => selected,
+            Err(error) => return Outcome::Err(error),
+        };
+        for (index, request) in positions {
+            if let Some(position) = matches[request] {
+                results[index] = selected[position].clone();
+            } else {
+                let key = &identities[index];
+                if !self.pending_dirty.contains(key)
+                    && self.identity_map.get(key).is_some_and(|tracked| tracked.shared_row_stale)
+                {
+                    self.forget_deleted_object(key);
+                }
+            }
+        }
+        Outcome::Ok(results)
+    }
+
+    // None needs a database read; Some(None) is a known pending deletion.
+    fn cached_pk_result<M: Model + 'static>(&self, key: &ObjectKey) -> Option<Option<&M>> {
+        let tracked = self.identity_map.get(key)?;
+        if tracked.state == ObjectState::Deleted {
+            return Some(None);
+        }
+        if !tracked.shared_row_stale && matches!(tracked.state, ObjectState::New | ObjectState::Persistent) {
+            return tracked.object.downcast_ref::<M>().map(Some);
+        }
+        None
     }
 
     /// Get an object by primary key with options.
@@ -5576,7 +5724,7 @@ impl<C: Connection> Session<C> {
         reserved_bindings: usize,
         max_batch_keys: usize,
         keys: &[Value],
-        build: impl Fn(&[Value]) -> Result<(String, Vec<Value>), Error>,
+        mut build: impl FnMut(&[Value]) -> Result<(String, Vec<Value>), Error>,
     ) -> Outcome<Vec<sqlmodel_core::Row>, Error> {
         let per_batch = match relationship_batch_capacity(
             self.connection.dialect(),
@@ -8583,6 +8731,26 @@ impl<C: Connection> Session<C> {
         Outcome::Ok(loaded_count)
     }
 
+    async fn query_indexed_models<M: Model>(
+        &mut self,
+        cx: &Cx,
+        columns: &[&str],
+        values: &[Value],
+        inherited: Option<&InheritedRelationshipSource>,
+        result_alias: &str,
+    ) -> Outcome<Vec<sqlmodel_core::Row>, Error> {
+        let dialect = self.connection.dialect();
+        let reserved = inherited.map_or(0, |source| source.params.len());
+        let mut first = 0;
+        self.query_relationship_batches(cx, columns.len(), reserved, 500, values, |chunk| {
+            let statement = build_alternate_batch_select(
+                dialect, M::TABLE_NAME, columns, chunk, inherited, first, result_alias,
+            );
+            first += chunk.len();
+            statement
+        }).await
+    }
+
     /// Resolve all requested column tuples before publishing any Session
     /// identity. A returned request index preserves database equality semantics
     /// (including case-insensitive collations) without a Rust-side key guess.
@@ -8635,20 +8803,7 @@ impl<C: Connection> Session<C> {
             Err(error) => return Outcome::Err(error),
         };
         let reserved = inherited.as_ref().map_or(0, |source| source.params.len());
-        let mut result_alias = collection_parent_alias::<T>("__sqlmodel_lookup_index".into());
-        while inherited.as_ref().is_some_and(|source| {
-            let expression = format!(
-                "{}.{}",
-                dialect.quote_identifier("__sqlmodel_related"),
-                dialect.quote_identifier(&result_alias)
-            );
-            source
-                .projection
-                .iter()
-                .any(|column| column.eq_ignore_ascii_case(&expression))
-        }) {
-            result_alias.push('_');
-        }
+        let result_alias = lookup_index_alias::<T>(dialect, inherited.as_ref());
 
         // Validate every source/mapping before an optional autoflush can write.
         // Capture pending identities afterwards: a generated-ID flush replaces
@@ -8745,31 +8900,12 @@ impl<C: Connection> Session<C> {
         let mut batches = Vec::with_capacity(groups.len());
         for group in &groups {
             let rows = match self
-                .query_relationship_batches(
+                .query_indexed_models::<T>(
                     cx,
-                    group.columns.len(),
-                    reserved,
-                    500,
+                    group.columns,
                     &group.keys.values,
-                    |keys| {
-                        // Use the borrowed chunk position, not value equality:
-                        // SQL may accept non-reflexive Rust values such as NaN.
-                        let first = group
-                            .keys
-                            .values
-                            .iter()
-                            .position(|key| std::ptr::eq(key, &keys[0]))
-                            .expect("batch borrows requested keys");
-                        build_alternate_batch_select(
-                            dialect,
-                            T::TABLE_NAME,
-                            group.columns,
-                            keys,
-                            inherited.as_ref(),
-                            first,
-                            &result_alias,
-                        )
-                    },
+                    inherited.as_ref(),
+                    &result_alias,
                 )
                 .await
             {

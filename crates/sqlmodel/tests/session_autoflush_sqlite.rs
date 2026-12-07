@@ -245,6 +245,88 @@ struct Parent {
     children: RelatedMany<Child>,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "batch_records")]
+struct BatchRecord {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    code: String,
+    label: String,
+}
+
+#[test]
+fn batch_get_aligns_native_composite_aliases_and_preserves_tracked_edits() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE batch_records (tenant INTEGER, code TEXT COLLATE NOCASE, label TEXT, PRIMARY KEY(tenant,code))",
+            "INSERT INTO batch_records VALUES (7,'Alpha','stored'),(8,'ALPHA','other tenant')",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let key = |tenant: i64, code: &str| vec![tenant.into(), Value::from(code)];
+        let keys = vec![
+            key(8, "alpha"), key(7, "missing"), key(7, "ALPHA"),
+            key(7, "ALPHA"), vec![Value::from("007"), Value::from("alpha")],
+        ];
+        let rows = ok(session.get_many_by_pk::<BatchRecord>(&cx, &keys).await);
+        assert_eq!(rows.len(), keys.len());
+        assert_eq!(rows[0].as_ref().unwrap().label, "other tenant");
+        assert!(rows[1].is_none());
+        assert!(rows[2..].iter().all(|row| row.as_ref().unwrap().code == "Alpha"));
+        assert_eq!(session.tracked_count(), 2);
+        let mut edited = rows[2].clone().unwrap();
+        edited.label = "local edit".into();
+        session.mark_dirty(&edited);
+        session.delete(rows[0].as_ref().unwrap());
+        let local = ok(session.get_many_by_pk::<BatchRecord>(&cx, &keys).await);
+        assert!(local[..2].iter().all(Option::is_none));
+        assert!(local[2..].iter().all(|row| row.as_ref().unwrap().label == "local edit"));
+        ok(session.flush(&cx).await);
+        ok(session.rollback(&cx).await);
+        let restored = ok(session.get_many_by_pk::<BatchRecord>(&cx, &keys).await);
+        assert_eq!(restored[0].as_ref().unwrap().label, "other tenant");
+        assert_eq!(restored[2].as_ref().unwrap().label, "stored");
+    });
+}
+
+#[test]
+fn batch_get_validates_before_autoflush_and_enrolls_no_prefix_on_late_load_veto() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        ok(conn.execute(&cx, "CREATE TABLE managed_records (id TEXT PRIMARY KEY, name TEXT)", &[]).await);
+        let mut session = Session::with_config(conn, SessionConfig {
+            auto_flush: true, ..SessionConfig::default()
+        });
+        let pending = ManagedRecord { id: "pending".into(), name: "before".into() };
+        session.add(&pending);
+        let hot = vec![vec![Value::from("pending")]];
+        assert_eq!(ok(session.get_many_by_pk::<ManagedRecord>(&cx, &hot).await)[0].as_ref().unwrap().name, "before");
+        for invalid in [vec![], vec![Value::Null], vec![Value::Default], vec![1_i64.into(), 2_i64.into()]] {
+            let keys = vec![vec![Value::from("cold")], invalid];
+            assert!(matches!(session.get_many_by_pk::<ManagedRecord>(&cx, &keys).await, Outcome::Err(_)));
+        }
+        assert_eq!(session.pending_new_count(), 1);
+        assert!(!session.in_transaction());
+        let misses = vec![vec![Value::from("absent")], hot[0].clone()];
+        assert!(ok(session.get_many_by_pk::<ManagedRecord>(&cx, &misses).await)[1].is_some());
+        assert_eq!(session.pending_new_count(), 0);
+        ok(session.rollback(&cx).await);
+        ok(session.connection().execute(&cx, "INSERT INTO managed_records VALUES ('0','good'),('501','veto')", &[]).await);
+        session.enable_model_events::<ManagedRecord>();
+        let keys: Vec<_> = (0..502).map(|id| vec![Value::from(id.to_string())]).collect();
+        assert!(matches!(session.get_many_by_pk::<ManagedRecord>(&cx, &keys).await,
+            Outcome::Err(Error::Custom(message)) if message == "rejected managed row"));
+        assert_eq!(session.tracked_count(), 0);
+    });
+}
+
 #[derive(sqlmodel::Model, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[sqlmodel(table = "children")]
 struct Child {
