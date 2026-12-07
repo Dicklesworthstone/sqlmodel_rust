@@ -5194,17 +5194,12 @@ impl<C: Connection> Session<C> {
             ObjectState::Deleted => true,
 
             ObjectState::Detached => false,
-            ObjectState::Expired => self.pending_dirty.contains(&key),
+            ObjectState::Expired if !self.pending_dirty.contains(&key) => false,
 
-            // For persistent objects, compare current values to original
-            ObjectState::Persistent => {
-                // Check if explicitly marked dirty
-                if self.pending_dirty.contains(&key) {
-                    return true;
-                }
-
-                let current_state = tracked.row_snapshot();
-                tracked.original_state.as_ref() != Some(&current_state)
+            // The queue keeps the whole batch until flush completes. A verified
+            // UPDATE advances its own snapshot even if a later write fails.
+            ObjectState::Persistent | ObjectState::Expired => {
+                tracked.original_state.as_ref() != Some(&tracked.row_snapshot())
             }
         }
     }

@@ -2800,9 +2800,19 @@ fn primary_key_collation_aliases_share_tracking_edits_and_refresh_history() {
         ok(session.rollback(&cx).await);
         assert_eq!(ok(session.get::<CollatedRecord>(&cx, "ALPHA").await), Some(record.clone()));
 
+        // A detached identity with a baseline reattaches as a pending UPDATE.
         session.expunge(&record);
+        session.add(&CollatedRecord { id: record.id.clone(), name: "reattached".into() });
+        assert_eq!(session.pending_new_count(), 0);
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(ok(session.refresh(&cx, &alias).await), Some(record.clone()));
+        assert_eq!(session.pending_dirty_count(), 0);
+
+        // The stored row is visible to SQLite, but new to this Session.
+        let mut session = Session::new(session.into_connection());
         let new = CollatedRecord { id: "Alpha".into(), name: "unflushed replacement".into() };
         let token = session.add(&new);
+        assert_eq!(session.pending_new_count(), 1);
         assert_eq!(ok(session.get::<CollatedRecord>(&cx, "ALPHA").await), Some(new.clone()));
         assert!(matches!(session.refresh(&cx, &alias).await, Outcome::Err(Error::Custom(message)) if message.contains("pending INSERT")));
         assert_eq!(session.tracked::<CollatedRecord>(&token), Some(new));
