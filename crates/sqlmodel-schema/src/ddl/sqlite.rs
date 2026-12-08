@@ -87,7 +87,8 @@ impl DdlGenerator for SqliteDdlGenerator {
             SchemaOperation::UnsupportedSqliteColumn { .. } => {
                 vec![super::UNSUPPORTED_SQLITE_COLUMN.to_owned()]
             }
-            SchemaOperation::UnsupportedPostgresColumn { .. } => {
+            SchemaOperation::UnsupportedPostgresColumn { .. }
+            | SchemaOperation::AlterPostgresColumn { .. } => {
                 vec![super::UNSUPPORTED_POSTGRES_COLUMN.to_owned()]
             }
             SchemaOperation::UnsupportedMysqlColumn { .. }
@@ -408,15 +409,20 @@ impl DdlGenerator for SqliteDdlGenerator {
                 }
             }
             SchemaOperation::AddUnique {
-                table, constraint, table_info,
+                table,
+                constraint,
+                table_info,
             } => {
                 // With no snapshot SQLite must check the key names. Its
                 // legacy double-quoted string fallback can silently index a
                 // constant for an unknown name; backticks are identifiers only.
                 let cols = if table_info.is_none() {
-                    constraint.columns.iter()
+                    constraint
+                        .columns
+                        .iter()
                         .map(|name| format!("`{}`", name.replace('`', "``")))
-                        .collect::<Vec<_>>().join(", ")
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 } else {
                     super::format_key_columns(&constraint.columns, &[], Dialect::Sqlite)
                 };

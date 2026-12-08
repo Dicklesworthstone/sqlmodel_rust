@@ -406,6 +406,9 @@ pub struct ColumnInfo {
     pub mysql: Option<MysqlColumnInfo>,
     /// Native PostgreSQL generation, identity and collation attributes.
     /// Model-derived snapshots leave this unset to preserve the live definition.
+    /// Explicit ordinary-column collations/comments and existing identity
+    /// options are reversible. Generation and ownership transitions require
+    /// an explicit migration; changed collations must be namespace-qualified.
     pub postgres: Option<PostgresColumnInfo>,
     /// Whether the column is nullable
     pub nullable: bool,
@@ -456,6 +459,8 @@ pub struct PostgresGeneratedColumn {
 }
 
 /// Definition of the sequence owned by a PostgreSQL identity column.
+/// Altering these options retains the sequence and its current allocation
+/// state. `start` configures a future restart; it does not request one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostgresIdentityInfo {
     /// ALWAYS rejects explicit values unless the statement overrides the policy.

@@ -40,7 +40,8 @@ impl DdlGenerator for MysqlDdlGenerator {
                 SchemaOperation::UnsupportedSqliteColumn { .. } => {
                     vec![super::UNSUPPORTED_SQLITE_COLUMN.to_owned()]
                 }
-                SchemaOperation::UnsupportedPostgresColumn { .. } => {
+                SchemaOperation::UnsupportedPostgresColumn { .. }
+                | SchemaOperation::AlterPostgresColumn { .. } => {
                     vec![super::UNSUPPORTED_POSTGRES_COLUMN.to_owned()]
                 }
                 SchemaOperation::UnsupportedMysqlColumn { .. } => {

@@ -29,7 +29,8 @@ fn unique_effective_name(table: &str, constraint: &UniqueConstraintInfo) -> Stri
 
 /// A single schema modification operation.
 #[derive(Debug, Clone)]
-pub enum SchemaOperation {    // Tables
+pub enum SchemaOperation {
+    // Tables
     /// Namespace metadata is missing, duplicated or malformed; automatic
     /// migration must stop before exposing potentially destructive SQL.
     UnsupportedTableIdentity { name: String },
@@ -38,8 +39,7 @@ pub enum SchemaOperation {    // Tables
     /// An explicit SQLite column-collation change requires a hand-written
     /// migration; ordinary column rebuilds preserve the existing declaration.
     UnsupportedSqliteColumn { table: String, column: String },
-    /// An explicit native PostgreSQL column-policy change needs a hand-written
-    /// migration; silently ignoring it would falsely report schema convergence.
+    /// A PostgreSQL column policy cannot be safely reconstructed or reversed.
     UnsupportedPostgresColumn { table: String, column: String },
     /// A MySQL column definition cannot be changed without losing native
     /// semantics; portable snapshots omit the policy to preserve it instead.
@@ -110,6 +110,14 @@ pub enum SchemaOperation {    // Tables
     /// together with type, nullability and default edits in one MODIFY COLUMN.
     /// Generation and allocator transitions require an explicit migration.
     AlterMysqlColumn {
+        from: Box<ColumnInfo>,
+        to: Box<ColumnInfo>,
+        table_info: TableInfo,
+    },
+    /// Change an ordinary PostgreSQL column's native definition, folding
+    /// type/default/nullability edits into the same reversible operation.
+    /// Existing identity options change without restarting the sequence.
+    AlterPostgresColumn {
         from: Box<ColumnInfo>,
         to: Box<ColumnInfo>,
         table_info: TableInfo,
@@ -242,11 +250,50 @@ fn mysql_column_conversion(from: &ColumnInfo, to: &ColumnInfo) -> bool {
         || !mysql_identifier_matches(before.collation.as_deref(), after.collation.as_deref())
 }
 
+pub(crate) fn postgres_collation_matches(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => match (
+            crate::introspect::identifier_parts(left, Dialect::Postgres),
+            crate::introspect::identifier_parts(right, Dialect::Postgres),
+        ) {
+            (Some(left), Some(right)) => left == right,
+            _ => left == right,
+        },
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn postgres_policy_matches(
+    left: &crate::PostgresColumnInfo,
+    right: &crate::PostgresColumnInfo,
+) -> bool {
+    postgres_collation_matches(left.collation.as_deref(), right.collation.as_deref())
+        && left.generated == right.generated
+        && left.identity == right.identity
+}
+
+pub(crate) fn postgres_column_conversion(from: &ColumnInfo, to: &ColumnInfo) -> bool {
+    normalize_type(&from.sql_type, Dialect::Postgres)
+        != normalize_type(&to.sql_type, Dialect::Postgres)
+        || !postgres_collation_matches(
+            from.postgres
+                .as_ref()
+                .and_then(|native| native.collation.as_deref()),
+            to.postgres
+                .as_ref()
+                .and_then(|native| native.collation.as_deref()),
+        )
+}
+
 impl SchemaOperation {
     /// Check if this operation potentially loses data.
     pub fn is_destructive(&self) -> bool {
         if let Self::AlterMysqlColumn { from, to, .. } = self {
             return mysql_column_conversion(from, to);
+        }
+        if let Self::AlterPostgresColumn { from, to, .. } = self {
+            return postgres_column_conversion(from, to);
         }
         matches!(
             self,
@@ -266,6 +313,7 @@ impl SchemaOperation {
             | SchemaOperation::AddSqliteColumns { table_info, .. }
             | SchemaOperation::DropSqliteColumns { table_info, .. }
             | SchemaOperation::AlterMysqlColumn { table_info, .. }
+            | SchemaOperation::AlterPostgresColumn { table_info, .. }
             | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
             | SchemaOperation::ReorderPrimaryKey { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. }
@@ -392,6 +440,13 @@ impl SchemaOperation {
             }),
             SchemaOperation::AlterMysqlColumn { from, to, .. } => {
                 Some(SchemaOperation::AlterMysqlColumn {
+                    from: to.clone(),
+                    to: from.clone(),
+                    table_info: self.table_info_after()?,
+                })
+            }
+            SchemaOperation::AlterPostgresColumn { from, to, .. } => {
+                Some(SchemaOperation::AlterPostgresColumn {
                     from: to.clone(),
                     to: from.clone(),
                     table_info: self.table_info_after()?,
@@ -580,6 +635,7 @@ impl SchemaOperation {
             | SchemaOperation::AddSqliteColumns { table_info, .. }
             | SchemaOperation::DropSqliteColumns { table_info, .. }
             | SchemaOperation::AlterMysqlColumn { table_info, .. }
+            | SchemaOperation::AlterPostgresColumn { table_info, .. }
             | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
             | SchemaOperation::ReorderPrimaryKey { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. }
@@ -642,7 +698,9 @@ impl SchemaOperation {
             SchemaOperation::DropUnique { .. } => 3,
             SchemaOperation::DropPrimaryKey { .. } => 4,
             SchemaOperation::DropColumn { .. } | SchemaOperation::DropSqliteColumns { .. } => 5,
-            SchemaOperation::AlterColumnType { .. } | SchemaOperation::AlterMysqlColumn { .. } => 6,
+            SchemaOperation::AlterColumnType { .. }
+            | SchemaOperation::AlterMysqlColumn { .. }
+            | SchemaOperation::AlterPostgresColumn { .. } => 6,
             SchemaOperation::AlterColumnNullable { .. } => 7,
             SchemaOperation::AlterColumnDefault { .. } => 8,
             SchemaOperation::AddColumn { column, .. } if column.sqlite_generated.is_some() => 13,
@@ -784,7 +842,8 @@ impl SchemaDiff {
                 }
                 SchemaOperation::RenameTable { from, to } => {
                     let alias = HashMap::from([(
-                        crate::introspect::quote_table_reference(from, current.dialect), to.clone()
+                        crate::introspect::quote_table_reference(from, current.dialect),
+                        to.clone(),
                     )]);
                     for table in state.values_mut() {
                         follow_table_renames(table, &alias, current.dialect);
@@ -809,6 +868,7 @@ impl SchemaDiff {
                 | SchemaOperation::AddSqliteColumns { table_info, .. }
                 | SchemaOperation::DropSqliteColumns { table_info, .. }
                 | SchemaOperation::AlterMysqlColumn { table_info, .. }
+                | SchemaOperation::AlterPostgresColumn { table_info, .. }
                 | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
                 | SchemaOperation::ReorderPrimaryKey { table_info, .. }
                 | SchemaOperation::SetCompositeForeignKey { table_info, .. }
@@ -1273,9 +1333,9 @@ impl SchemaDiffer {
             let first = diff.operations.len();
             for column in &renamed.columns {
                 if let Some(target) = expected.tables[to].column(&column.name) {
-                    // Native MODIFY runs before RENAME TABLE. Its source and
+                    // Native column edits run before RENAME TABLE. Their source and
                     // FK dependencies must therefore use the current identity.
-                    let source = if expected.dialect == Dialect::Mysql {
+                    let source = if expected.dialect != Dialect::Sqlite {
                         before
                     } else {
                         &renamed
@@ -1283,14 +1343,18 @@ impl SchemaDiffer {
                     diff_column_details(source, column, target, expected.dialect, &mut diff);
                 }
             }
-            if expected.dialect == Dialect::Mysql {
+            if expected.dialect != Dialect::Sqlite {
                 let changed = diff.operations[first..]
                     .iter()
                     .filter_map(|op| match op {
-                        SchemaOperation::AlterMysqlColumn { from, .. } => Some(from.name.clone()),
+                        SchemaOperation::AlterMysqlColumn { from, .. }
+                        | SchemaOperation::AlterPostgresColumn { from, .. } => {
+                            Some(from.name.clone())
+                        }
                         _ => None,
                     })
                     .collect();
+                let checks_start = diff.operations.len();
                 diff_check_constraints(
                     before,
                     &expected.tables[to],
@@ -1298,6 +1362,17 @@ impl SchemaDiffer {
                     &changed,
                     &mut diff,
                 );
+                if expected.dialect == Dialect::Postgres {
+                    for operation in &mut diff.operations[checks_start..] {
+                        if let SchemaOperation::AlterCheckConstraints {
+                            table_info, add, ..
+                        } = operation
+                            && !add.is_empty()
+                        {
+                            table_info.name.clone_from(to);
+                        }
+                    }
+                }
             }
             if expected.dialect == Dialect::Sqlite {
                 // A native UNIQUE policy is not part of the portable rename
@@ -1418,9 +1493,15 @@ impl SchemaDiffer {
         }
 
         // Incoming references already follow their targets during a native rename.
-        let aliases: HashMap<_, _> = renames.iter().map(|(from, to)| {
-            (crate::introspect::quote_table_reference(from, expected.dialect), to.clone())
-        }).collect();
+        let aliases: HashMap<_, _> = renames
+            .iter()
+            .map(|(from, to)| {
+                (
+                    crate::introspect::quote_table_reference(from, expected.dialect),
+                    to.clone(),
+                )
+            })
+            .collect();
         // Compare existing tables
         for (name, expected_table) in &expected.tables {
             if let Some(current_table) = current.tables.get(name) {
@@ -1462,6 +1543,11 @@ fn prepare_native_foreign_key_type_changes(current: &DatabaseSchema, diff: &mut 
                 to,
                 table_info,
             } if mysql_column_conversion(from, to) => Some((&table_info.name, &from.name)),
+            SchemaOperation::AlterPostgresColumn {
+                from,
+                to,
+                table_info,
+            } if postgres_column_conversion(from, to) => Some((&table_info.name, &from.name)),
             _ => None,
         };
         if let Some((table, column)) = affected {
@@ -1666,7 +1752,8 @@ fn ambiguous_native_identity(
 
 fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
     match op {
-        SchemaOperation::AlterMysqlColumn { from, to, .. } => {
+        SchemaOperation::AlterMysqlColumn { from, to, .. }
+        | SchemaOperation::AlterPostgresColumn { from, to, .. } => {
             if let Some(column) = table
                 .columns
                 .iter_mut()
@@ -1887,7 +1974,8 @@ fn diff_table(current: &TableInfo, expected: &TableInfo, dialect: Dialect, diff:
             SchemaOperation::AlterColumnNullable { column, .. } => Some(column.name.clone()),
             SchemaOperation::RenameColumn { from, .. } => Some(from.clone()),
             SchemaOperation::AlterSqliteGeneratedColumn { from, .. }
-            | SchemaOperation::AlterMysqlColumn { from, .. } => Some(from.name.clone()),
+            | SchemaOperation::AlterMysqlColumn { from, .. }
+            | SchemaOperation::AlterPostgresColumn { from, .. } => Some(from.name.clone()),
             _ => None,
         })
         .collect();
@@ -2847,17 +2935,61 @@ fn diff_column_details(
         return;
     }
 
-    if dialect == Dialect::Postgres
-        && let Some(native) = &expected.postgres
-        && current.postgres.as_ref().unwrap_or(&Default::default()) != native
-    {
-        let index = diff.add_op(SchemaOperation::UnsupportedPostgresColumn {
-            table: table.to_owned(),
-            column: col.clone(),
-        });
-        diff.warn(WarningSeverity::Warning,
-            format!("Changing native PostgreSQL generation, identity or collation on '{table}.{col}' requires an explicit migration"),
-            Some(index));
+    let postgres_policy_changed = dialect == Dialect::Postgres
+        && ((expected.auto_increment && !current.auto_increment)
+            || (expected.comment.is_some() && comments_differ)
+            || expected.postgres.as_ref().is_some_and(|native| {
+                !postgres_policy_matches(
+                    current.postgres.as_ref().unwrap_or(&Default::default()),
+                    native,
+                ) || current.auto_increment != expected.auto_increment
+                    || comments_differ
+            }));
+    if postgres_policy_changed {
+        let mut target = expected.clone();
+        target.name.clone_from(&current.name);
+        target.primary_key = current.primary_key;
+        target.parsed_type = ParsedSqlType::parse(&target.sql_type);
+        if expected.postgres.is_none() {
+            target.postgres.clone_from(&current.postgres);
+            target.auto_increment |= current.auto_increment;
+            if expected.comment.is_none() {
+                target.comment.clone_from(&current.comment);
+            }
+            if current.auto_increment
+                && expected.default.is_none()
+                && current
+                    .default
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("nextval("))
+            {
+                target.default.clone_from(&current.default);
+            }
+        }
+        let operation = SchemaOperation::AlterPostgresColumn {
+            from: Box::new(current.clone()),
+            to: Box::new(target),
+            table_info: current_table.clone(),
+        };
+        if !crate::ddl::postgres_column_operation_is_supported(&operation) {
+            let index = diff.add_op(SchemaOperation::UnsupportedPostgresColumn {
+                table: table.to_owned(),
+                column: col.clone(),
+            });
+            diff.warn(WarningSeverity::Warning,
+                format!("Changing PostgreSQL generation/allocation ownership or reconstructing incomplete native attributes on '{table}.{col}' requires an explicit migration"),
+                Some(index));
+        } else if operation.is_destructive() {
+            diff.add_destructive_op(operation, WarningSeverity::Warning,
+                format!("Changing the PostgreSQL type or collation of '{table}.{col}' may convert stored values or change comparison semantics"));
+        } else {
+            let index = diff.add_op(operation);
+            if current.nullable && !expected.nullable {
+                diff.warn(WarningSeverity::Warning,
+                    format!("Making '{table}.{col}' NOT NULL may fail if the column contains NULL values"),
+                    Some(index));
+            }
+        }
         return;
     }
 
@@ -3570,7 +3702,11 @@ fn detect_column_renames(
     renames
 }
 
-fn table_signature(table: &TableInfo, dialect: Dialect, renames: &HashMap<String, String>) -> String {
+fn table_signature(
+    table: &TableInfo,
+    dialect: Dialect,
+    renames: &HashMap<String, String>,
+) -> String {
     let mut parts = Vec::new();
 
     let mut cols: Vec<String> = table
@@ -3681,7 +3817,11 @@ fn foreign_target_identity(target: &str, source: &str, dialect: Dialect) -> Stri
     crate::introspect::quote_table_reference(&resolved, dialect)
 }
 
-fn follow_table_renames(table: &mut TableInfo, renames: &HashMap<String, String>, dialect: Dialect) {
+fn follow_table_renames(
+    table: &mut TableInfo,
+    renames: &HashMap<String, String>,
+    dialect: Dialect,
+) {
     for fk in &mut table.foreign_keys {
         let target = foreign_target_identity(&fk.foreign_table, &table.name, dialect);
         if let Some(name) = renames.get(&target) {
@@ -3709,7 +3849,10 @@ fn detect_table_renames(
     let mut expected_by_sig: HashMap<String, Vec<&TableInfo>> = HashMap::new();
     let empty = HashMap::new();
     for table in expected_only {
-        expected_by_sig.entry(table_signature(table, dialect, &empty)).or_default().push(table);
+        expected_by_sig
+            .entry(table_signature(table, dialect, &empty))
+            .or_default()
+            .push(table);
     }
 
     // Each confirmed rename can disambiguate its dependents on the next pass.
@@ -3719,14 +3862,20 @@ fn detect_table_renames(
     while !remaining.is_empty() && !expected_by_sig.is_empty() {
         let mut candidates: HashMap<String, Vec<&TableInfo>> = HashMap::new();
         for &table in &remaining {
-            candidates.entry(table_signature(table, dialect, &aliases)).or_default().push(table);
+            candidates
+                .entry(table_signature(table, dialect, &aliases))
+                .or_default()
+                .push(table);
         }
         let count = renames.len();
         for (signature, old) in candidates {
             if let [before] = old.as_slice()
                 && let Some([after]) = expected_by_sig.get(&signature).map(Vec::as_slice)
             {
-                aliases.insert(crate::introspect::quote_table_reference(&before.name, dialect), after.name.clone());
+                aliases.insert(
+                    crate::introspect::quote_table_reference(&before.name, dialect),
+                    after.name.clone(),
+                );
                 renames.push((before.name.clone(), after.name.clone()));
                 expected_by_sig.remove(&signature);
             }
@@ -3734,7 +3883,12 @@ fn detect_table_renames(
         if renames.len() == count {
             break;
         }
-        remaining.retain(|table| !aliases.contains_key(&crate::introspect::quote_table_reference(&table.name, dialect)));
+        remaining.retain(|table| {
+            !aliases.contains_key(&crate::introspect::quote_table_reference(
+                &table.name,
+                dialect,
+            ))
+        });
     }
 
     renames.sort_by(|a, b| a.0.cmp(&b.0));
@@ -3976,6 +4130,247 @@ mod tests {
         assert_eq!(
             ddl.generate_all(&diff.operations),
             [crate::ddl::UNSUPPORTED_POSTGRES_COLUMN]
+        );
+    }
+
+    #[test]
+    fn postgres_native_edits_fold_portable_fields_and_restore_complete_snapshots() {
+        let mut column = make_column("label", "VARCHAR(12)", false);
+        column.default = Some("'draft'".into());
+        column.comment = Some("original".into());
+        column.postgres = Some(crate::PostgresColumnInfo {
+            collation: Some("pg_catalog.C".into()),
+            ..Default::default()
+        });
+        let mut current = DatabaseSchema::new(Dialect::Postgres);
+        current.tables.insert(
+            "tenant.items".into(),
+            make_table("tenant.items", vec![column]),
+        );
+        let mut expected = current.clone();
+        let target = &mut expected.tables.get_mut("tenant.items").unwrap().columns[0];
+        target.sql_type = "VARCHAR(40)".into();
+        target.nullable = true;
+        target.default = Some("'ready'".into());
+        target.comment = Some("owner's label\\path".into());
+        target.postgres.as_mut().unwrap().collation = Some("tenant.\"Fold.Case\"".into());
+        let diff = schema_diff(&current, &expected);
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [SchemaOperation::AlterPostgresColumn { .. }]
+        ));
+        assert!(diff.has_destructive());
+        assert!(schema_diff_with_policy(&current, &expected, DestructivePolicy::Skip).is_empty());
+        let ddl = crate::generator_for_dialect(Dialect::Postgres);
+        assert_eq!(
+            ddl.generate_all(&diff.operations),
+            [
+                "ALTER TABLE \"tenant\".\"items\" ALTER COLUMN \"label\" DROP DEFAULT, ALTER COLUMN \"label\" TYPE VARCHAR(40) COLLATE \"tenant\".\"Fold.Case\", ALTER COLUMN \"label\" SET DEFAULT 'ready', ALTER COLUMN \"label\" DROP NOT NULL",
+                "COMMENT ON COLUMN \"tenant\".\"items\".\"label\" IS E'owner''s label\\\\path'",
+            ]
+        );
+        assert_eq!(
+            ddl.generate_rollback(&diff.operations),
+            [
+                "ALTER TABLE \"tenant\".\"items\" ALTER COLUMN \"label\" DROP DEFAULT, ALTER COLUMN \"label\" TYPE VARCHAR(12) COLLATE \"pg_catalog\".\"C\", ALTER COLUMN \"label\" SET DEFAULT 'draft', ALTER COLUMN \"label\" SET NOT NULL",
+                "COMMENT ON COLUMN \"tenant\".\"items\".\"label\" IS E'original'",
+            ]
+        );
+        let mut state = current.clone();
+        state.tables.insert(
+            "tenant.items".into(),
+            diff.operations[0].table_info_after().unwrap(),
+        );
+        assert!(schema_diff(&state, &expected).is_empty());
+        state.tables.insert(
+            "tenant.items".into(),
+            diff.operations[0]
+                .inverse()
+                .unwrap()
+                .table_info_after()
+                .unwrap(),
+        );
+        assert!(schema_diff(&state, &current).is_empty());
+    }
+
+    #[test]
+    fn postgres_comments_and_quoted_collation_aliases_preserve_omitted_native_policy() {
+        let mut source = make_column("label", "TEXT", true);
+        source.postgres = Some(crate::PostgresColumnInfo {
+            collation: Some("pg_catalog.C".into()),
+            ..Default::default()
+        });
+        source.comment = Some("preserved".into());
+        let mut current = DatabaseSchema::new(Dialect::Postgres);
+        current
+            .tables
+            .insert("items".into(), make_table("items", vec![source]));
+        let mut expected = current.clone();
+        expected.tables.get_mut("items").unwrap().columns[0]
+            .postgres
+            .as_mut()
+            .unwrap()
+            .collation = Some("\"pg_catalog\".\"C\"".into());
+        assert!(schema_diff(&current, &expected).is_empty());
+        let target = &mut expected.tables.get_mut("items").unwrap().columns[0];
+        target.postgres = None;
+        target.comment = None;
+        assert!(schema_diff(&current, &expected).is_empty());
+        expected.tables.get_mut("items").unwrap().columns[0].comment =
+            Some("declared by model".into());
+        let diff = schema_diff_with_policy(&current, &expected, DestructivePolicy::Skip);
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [SchemaOperation::AlterPostgresColumn { .. }]
+        ));
+        let ddl = crate::generator_for_dialect(Dialect::Postgres);
+        assert_eq!(
+            ddl.generate_all(&diff.operations),
+            ["COMMENT ON COLUMN \"items\".\"label\" IS E'declared by model'"]
+        );
+        expected = current.clone();
+        expected.tables.get_mut("items").unwrap().columns[0].comment = None;
+        assert_eq!(
+            ddl.generate_all(&schema_diff(&current, &expected).operations),
+            ["COMMENT ON COLUMN \"items\".\"label\" IS NULL"]
+        );
+    }
+
+    #[test]
+    fn postgres_identity_definition_changes_preserve_ownership_and_have_exact_inverses() {
+        let mut source = make_column("id", "BIGINT", false);
+        source.auto_increment = true;
+        source.postgres = Some(crate::PostgresColumnInfo {
+            identity: Some(crate::PostgresIdentityInfo {
+                always: true,
+                start: 41,
+                increment: 7,
+                minimum: 3,
+                maximum: 100_000,
+                cache: 1,
+                cycle: false,
+            }),
+            ..Default::default()
+        });
+        let mut current = DatabaseSchema::new(Dialect::Postgres);
+        current
+            .tables
+            .insert("items".into(), make_table("items", vec![source]));
+        let mut expected = current.clone();
+        let target = &mut expected.tables.get_mut("items").unwrap().columns[0];
+        target.sql_type = "SMALLINT".into();
+        *target.postgres.as_mut().unwrap().identity.as_mut().unwrap() =
+            crate::PostgresIdentityInfo {
+                always: false,
+                start: 60,
+                increment: 5,
+                minimum: 1,
+                maximum: 1000,
+                cache: 4,
+                cycle: true,
+            };
+        let diff = schema_diff(&current, &expected);
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [SchemaOperation::AlterPostgresColumn { .. }]
+        ));
+        let ddl = crate::generator_for_dialect(Dialect::Postgres);
+        let up = ddl.generate_all(&diff.operations);
+        assert_eq!(up.len(), 2, "{up:?}");
+        assert!(
+            up[0].contains(
+                "SET MINVALUE 1 SET MAXVALUE 1000 SET START WITH 60 SET CACHE 4 SET CYCLE"
+            )
+        );
+        assert!(!up[0].contains(" TYPE "));
+        assert!(up[1].contains("ALTER COLUMN \"id\" TYPE SMALLINT"));
+        assert!(up[1].contains("SET GENERATED BY DEFAULT"));
+        let down = ddl.generate_rollback(&diff.operations);
+        assert_eq!(down.len(), 1, "{down:?}");
+        assert!(down[0].contains("TYPE BIGINT"));
+        assert!(down[0].contains("SET GENERATED ALWAYS SET INCREMENT BY 7 SET MINVALUE 3 SET MAXVALUE 100000 SET START WITH 41 SET CACHE 1 SET NO CYCLE"));
+        for sql in up.iter().chain(&down) {
+            assert!(
+                !sql.contains("RESTART")
+                    && !sql.contains("setval")
+                    && !sql.contains("DROP IDENTITY")
+                    && !sql.contains("CREATE SEQUENCE"),
+                "{sql}"
+            );
+        }
+        let mut state = current.clone();
+        state.tables.insert(
+            "items".into(),
+            diff.operations[0].table_info_after().unwrap(),
+        );
+        assert!(schema_diff(&state, &expected).is_empty());
+        state.tables.insert(
+            "items".into(),
+            diff.operations[0]
+                .inverse()
+                .unwrap()
+                .table_info_after()
+                .unwrap(),
+        );
+        assert!(schema_diff(&state, &current).is_empty());
+        for policy in [None, Some(Default::default())] {
+            let mut portable = current.clone();
+            let column = &mut portable.tables.get_mut("items").unwrap().columns[0];
+            column.postgres = policy;
+            column.auto_increment = false;
+            if column.postgres.is_none() {
+                assert!(schema_diff(&current, &portable).is_empty());
+            } else {
+                assert!(matches!(
+                    schema_diff(&current, &portable).operations.as_slice(),
+                    [SchemaOperation::UnsupportedPostgresColumn { .. }]
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn postgres_native_policy_and_checks_survive_table_rename_ordering() {
+        let mut column = make_column("label", "TEXT", true);
+        column.postgres = Some(crate::PostgresColumnInfo {
+            collation: Some("pg_catalog.C".into()),
+            ..Default::default()
+        });
+        let mut table = make_table("tenant.before", vec![column]);
+        table.check_constraints.push(CheckConstraintInfo {
+            name: Some("nonempty".into()),
+            expression: "label <> ''".into(),
+        });
+        let mut current = DatabaseSchema::new(Dialect::Postgres);
+        current.tables.insert(table.name.clone(), table.clone());
+        table.name = "tenant.after".into();
+        table.columns[0].postgres.as_mut().unwrap().collation = Some("tenant.fold".into());
+        let mut expected = DatabaseSchema::new(Dialect::Postgres);
+        expected.tables.insert(table.name.clone(), table);
+        let diff = schema_diff(&current, &expected);
+        assert!(matches!(diff.operations.as_slice(), [
+            SchemaOperation::AlterCheckConstraints { table_info: before, .. },
+            SchemaOperation::AlterPostgresColumn { table_info: source, .. },
+            SchemaOperation::RenameTable { .. },
+            SchemaOperation::AlterCheckConstraints { table_info: after, .. },
+        ] if before.name == "tenant.before" && source.name == "tenant.before" && after.name == "tenant.after"));
+        let ddl = crate::generator_for_dialect(Dialect::Postgres);
+        assert!(
+            ddl.generate_all(&diff.operations)
+                .last()
+                .unwrap()
+                .starts_with("ALTER TABLE \"tenant\".\"after\" ADD CONSTRAINT")
+        );
+        let down = ddl.generate_rollback(&diff.operations);
+        assert!(
+            down.first()
+                .unwrap()
+                .starts_with("ALTER TABLE \"tenant\".\"after\" DROP CONSTRAINT")
+        );
+        assert!(
+            down.last()
+                .unwrap()
+                .starts_with("ALTER TABLE \"tenant\".\"before\" ADD CONSTRAINT")
         );
     }
 
@@ -4318,7 +4713,12 @@ mod tests {
                         ..Default::default()
                     })
                 }
-                Dialect::Postgres => column.postgres = Some(Default::default()),
+                Dialect::Postgres => {
+                    column.postgres = Some(crate::PostgresColumnInfo {
+                        collation: Some("pg_catalog.default".into()),
+                        ..Default::default()
+                    })
+                }
                 Dialect::Sqlite => unreachable!(),
             }
             let mut current = DatabaseSchema::new(dialect);
@@ -4364,7 +4764,17 @@ mod tests {
                     );
                     assert!(!down[1].contains("INVISIBLE"));
                 } else {
-                    assert_eq!(sql, [crate::ddl::UNSUPPORTED_POSTGRES_COLUMN]);
+                    assert_eq!(sql.len(), 2, "{sql:?}");
+                    assert_eq!(
+                        sql[0],
+                        "ALTER TABLE \"items\" ALTER COLUMN \"old_name\" TYPE TEXT COLLATE \"pg_catalog\".\"C\""
+                    );
+                    let down = ddl.generate_rollback(&diff.operations);
+                    assert_eq!(down.len(), 2, "{down:?}");
+                    assert_eq!(
+                        down[1],
+                        "ALTER TABLE \"items\" ALTER COLUMN \"old_name\" TYPE TEXT COLLATE \"pg_catalog\".\"default\""
+                    );
                 }
                 assert!(diff.operations.iter().any(|op| matches!(
                     op,
@@ -4381,6 +4791,7 @@ mod tests {
             Some("pg_catalog.default".into()),
             Some("pg_catalog.C".into()),
         ] {
+            let complete = collation.is_some();
             let mut column = make_column("old_name", "TEXT", true);
             column.postgres = Some(crate::PostgresColumnInfo {
                 collation,
@@ -4404,15 +4815,31 @@ mod tests {
                     ..Default::default()
                 });
             let diff = schema_diff(&current, &expected);
-            assert!(
-                diff.operations
-                    .iter()
-                    .any(|op| matches!(op, SchemaOperation::UnsupportedPostgresColumn { .. }))
-            );
-            assert_eq!(
-                crate::generator_for_dialect(Dialect::Postgres).generate_all(&diff.operations),
-                [crate::ddl::UNSUPPORTED_POSTGRES_COLUMN]
-            );
+            if complete {
+                assert!(matches!(
+                    diff.operations.as_slice(),
+                    [
+                        SchemaOperation::AlterPostgresColumn { .. },
+                        SchemaOperation::RenameColumn { .. }
+                    ]
+                ));
+                assert_eq!(
+                    crate::generator_for_dialect(Dialect::Postgres)
+                        .generate_all(&diff.operations)
+                        .len(),
+                    2
+                );
+            } else {
+                assert!(
+                    diff.operations
+                        .iter()
+                        .any(|op| matches!(op, SchemaOperation::UnsupportedPostgresColumn { .. }))
+                );
+                assert_eq!(
+                    crate::generator_for_dialect(Dialect::Postgres).generate_all(&diff.operations),
+                    [crate::ddl::UNSUPPORTED_POSTGRES_COLUMN]
+                );
+            }
         }
     }
 
@@ -5144,6 +5571,71 @@ mod tests {
             [SchemaOperation::AlterMysqlColumn { .. }]
         ));
         assert!(!comment.has_destructive());
+    }
+
+    #[test]
+    fn postgres_collation_changes_stage_complete_foreign_keys_and_honor_skip() {
+        let mut current = linked_type_change_schema(Dialect::Postgres);
+        for (table, names) in [
+            ("tenant.parents", ["a", "self_a"]),
+            ("tenant.children", ["y", "scalar_a"]),
+        ] {
+            for column in &mut current.tables.get_mut(table).unwrap().columns {
+                if names.contains(&column.name.as_str()) {
+                    column.sql_type = "VARCHAR(20)".into();
+                    column.parsed_type = ParsedSqlType::parse(&column.sql_type);
+                    column.postgres = Some(crate::PostgresColumnInfo {
+                        collation: Some("pg_catalog.C".into()),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        let mut expected = current.clone();
+        for table in expected.tables.values_mut() {
+            for column in &mut table.columns {
+                if let Some(native) = &mut column.postgres {
+                    native.collation = Some("pg_catalog.POSIX".into());
+                }
+            }
+        }
+        let diff = schema_diff(&current, &expected);
+        assert_eq!(diff.operations.len(), 10, "{:?}", diff.operations);
+        assert!(
+            diff.operations[..3]
+                .iter()
+                .all(|op| matches!(op, SchemaOperation::DropForeignKey { .. }))
+        );
+        assert!(
+            diff.operations[3..7]
+                .iter()
+                .all(|op| matches!(op, SchemaOperation::AlterPostgresColumn { .. }))
+        );
+        assert!(diff.operations[7..].iter().all(|op| matches!(
+            op,
+            SchemaOperation::AddForeignKey { .. }
+                | SchemaOperation::SetCompositeForeignKey { replaces: None, .. }
+        )));
+        assert!(schema_diff_with_policy(&current, &expected, DestructivePolicy::Skip).is_empty());
+        let ddl = crate::generator_for_dialect(Dialect::Postgres);
+        for statements in [
+            ddl.generate_all(&diff.operations),
+            ddl.generate_rollback(&diff.operations),
+        ] {
+            let sql = statements.join("\n");
+            assert!(!sql.contains("__sqlmodel_unsupported"), "{sql}");
+            assert_eq!(sql.matches(" COLLATE ").count(), 4);
+            assert_eq!(sql.matches("DEFERRABLE INITIALLY DEFERRED").count(), 3);
+        }
+        let mut state = current.clone();
+        for op in &diff.operations {
+            apply_op_to_table_info(state.tables.get_mut(op.table().unwrap()).unwrap(), op);
+        }
+        assert!(schema_diff(&state, &expected).is_empty());
+        for op in diff.operations.iter().rev().map(|op| op.inverse().unwrap()) {
+            apply_op_to_table_info(state.tables.get_mut(op.table().unwrap()).unwrap(), &op);
+        }
+        assert!(schema_diff(&state, &current).is_empty());
     }
 
     #[test]
@@ -7625,8 +8117,12 @@ mod tests {
             let table = |name: &str, target: &str| {
                 let mut table = make_table(name, vec![make_column("parent", "INTEGER", true)]);
                 table.foreign_keys.push(ForeignKeyInfo {
-                    name: None, column: "parent".into(), foreign_table: target.into(),
-                    foreign_column: "parent".into(), on_delete: None, on_update: None,
+                    name: None,
+                    column: "parent".into(),
+                    foreign_table: target.into(),
+                    foreign_column: "parent".into(),
+                    on_delete: None,
+                    on_update: None,
                     deferrability: Default::default(),
                 });
                 table
@@ -7635,7 +8131,10 @@ mod tests {
             let mut after = DatabaseSchema::new(dialect);
             before.tables.insert("old".into(), table("old", "old"));
             after.tables.insert("new".into(), table("new", "new"));
-            assert_eq!(detect_table_renames(&before, &after, dialect), [("old".to_owned(), "new".to_owned())]);
+            assert_eq!(
+                detect_table_renames(&before, &after, dialect),
+                [("old".to_owned(), "new".to_owned())]
+            );
             before.tables.insert("peer".into(), table("peer", "peer"));
             assert!(detect_table_renames(&before, &after, dialect).is_empty());
             before.tables.remove("peer");

@@ -45,6 +45,103 @@ fn generate_rename_table(from: &str, to: &str) -> Vec<String> {
     statements
 }
 
+fn identity_options(column: &str, identity: &crate::PostgresIdentityInfo) -> String {
+    let generation = if identity.always {
+        "ALWAYS"
+    } else {
+        "BY DEFAULT"
+    };
+    let cycle = if identity.cycle { "CYCLE" } else { "NO CYCLE" };
+    // SET START changes the restart default, never the live counter. Keep
+    // ownership and state: do not emit RESTART, setval, or sequence replacement.
+    format!(
+        "ALTER COLUMN {column} SET GENERATED {generation} SET INCREMENT BY {} SET MINVALUE {} SET MAXVALUE {} SET START WITH {} SET CACHE {} SET {cycle}",
+        identity.increment, identity.minimum, identity.maximum, identity.start, identity.cache
+    )
+}
+
+fn alter_native_column(
+    table: &str,
+    from: &crate::ColumnInfo,
+    to: &crate::ColumnInfo,
+) -> Vec<String> {
+    let table = quote_table_reference(table, Dialect::Postgres);
+    let column = quote_identifier(&from.name, Dialect::Postgres);
+    let before = from.postgres.clone().unwrap_or_default();
+    let after = to.postgres.clone().unwrap_or_default();
+    let conversion = crate::diff::postgres_column_conversion(from, to);
+    let mut statements = Vec::new();
+    // Narrowing an identity type may need tighter bounds before TYPE. Server
+    // validation checks the live value; MigrationRunner rolls back these
+    // options too if a later type conversion or constraint validation fails.
+    if from.sql_type != to.sql_type
+        && let Some(identity) = &after.identity
+        && super::postgres_identity_type_range(&from.sql_type).is_some_and(|(minimum, maximum)| {
+            identity.minimum >= minimum && identity.maximum <= maximum
+        })
+    {
+        statements.push(format!(
+            "ALTER TABLE {table} {}",
+            identity_options(&column, identity)
+        ));
+    }
+    let mut clauses = Vec::new();
+    if conversion && from.default.is_some() {
+        clauses.push(format!("ALTER COLUMN {column} DROP DEFAULT"));
+    }
+    if conversion {
+        let collation = after.collation.as_ref().map_or_else(String::new, |name| {
+            format!(
+                " COLLATE {}",
+                quote_table_reference(name, Dialect::Postgres)
+            )
+        });
+        // Preserve PostgreSQL's assignment-cast validation. Arbitrary USING
+        // expressions are application decisions and are never inferred.
+        clauses.push(format!(
+            "ALTER COLUMN {column} TYPE {}{collation}",
+            to.sql_type
+        ));
+    }
+    if from.default != to.default || conversion && from.default.is_some() {
+        if let Some(default) = &to.default {
+            clauses.push(format!("ALTER COLUMN {column} SET DEFAULT {default}"));
+        } else if !conversion && from.default.is_some() {
+            clauses.push(format!("ALTER COLUMN {column} DROP DEFAULT"));
+        }
+    }
+    if from.nullable != to.nullable {
+        let action = if to.nullable { "DROP" } else { "SET" };
+        clauses.push(format!("ALTER COLUMN {column} {action} NOT NULL"));
+    }
+    if (before.identity != after.identity || conversion)
+        && let Some(identity) = &after.identity
+    {
+        // TYPE can adjust implicit sequence bounds; restore the complete
+        // requested definition instead of silently accepting that drift.
+        clauses.push(identity_options(&column, identity));
+    }
+    if !clauses.is_empty() {
+        statements.push(format!("ALTER TABLE {table} {}", clauses.join(", ")));
+    }
+    if from.comment.as_deref().unwrap_or_default() != to.comment.as_deref().unwrap_or_default() {
+        let comment = to
+            .comment
+            .as_deref()
+            .filter(|comment| !comment.is_empty())
+            .map_or_else(
+                || "NULL".to_owned(),
+                |comment| {
+                    // Explicit E strings retain backslashes with either setting
+                    // of standard_conforming_strings.
+                    format!("E'{}'", comment.replace('\\', "\\\\").replace('\'', "''"))
+                },
+            );
+        statements.push(format!("COMMENT ON COLUMN {table}.{column} IS {comment}"));
+    }
+    statements
+}
+
 impl DdlGenerator for PostgresDdlGenerator {
     fn dialect(&self) -> &'static str {
         "postgres"
@@ -74,6 +171,11 @@ impl DdlGenerator for PostgresDdlGenerator {
             SchemaOperation::UnsupportedPostgresColumn { .. } => {
                 vec![super::UNSUPPORTED_POSTGRES_COLUMN.to_owned()]
             }
+            SchemaOperation::AlterPostgresColumn {
+                from,
+                to,
+                table_info,
+            } => alter_native_column(&table_info.name, from, to),
             SchemaOperation::UnsupportedMysqlColumn { .. }
             | SchemaOperation::AlterMysqlColumn { .. } => {
                 vec![super::UNSUPPORTED_MYSQL_COLUMN.to_owned()]
@@ -739,6 +841,92 @@ mod tests {
                 r#"ALTER TABLE "app"."records" ALTER COLUMN "display_name" TYPE TEXT COLLATE "app"."Case.Sensitive""#
             ]
         );
+    }
+
+    #[test]
+    fn native_column_edits_require_complete_reversible_source_and_target_definitions() {
+        let mut source = make_column("label", "TEXT", true);
+        source.postgres = Some(PostgresColumnInfo {
+            collation: Some("pg_catalog.C".into()),
+            ..Default::default()
+        });
+        source.comment = Some("original".into());
+        let mut target = source.clone();
+        target.comment = None;
+        let operation = SchemaOperation::AlterPostgresColumn {
+            from: Box::new(source.clone()),
+            to: Box::new(target),
+            table_info: make_table("tenant.items", vec![source], vec![]),
+        };
+        assert_eq!(
+            PostgresDdlGenerator.generate(&operation),
+            ["COMMENT ON COLUMN \"tenant\".\"items\".\"label\" IS NULL"]
+        );
+        for case in [
+            "stale_source",
+            "default_drift",
+            "unknown_collation",
+            "unqualified_collation",
+            "generated",
+            "allocator",
+            "rename",
+            "comment_nul",
+        ] {
+            let mut invalid = operation.clone();
+            let SchemaOperation::AlterPostgresColumn {
+                from,
+                to,
+                table_info,
+            } = &mut invalid
+            else {
+                unreachable!()
+            };
+            match case {
+                "stale_source" => table_info.columns[0].comment = Some("changed".into()),
+                "default_drift" => from.default = Some("'absent'".into()),
+                "unknown_collation" => to.postgres.as_mut().unwrap().collation = None,
+                "unqualified_collation" => {
+                    to.postgres.as_mut().unwrap().collation = Some("POSIX".into())
+                }
+                "generated" => {
+                    to.postgres.as_mut().unwrap().generated = Some(PostgresGeneratedColumn {
+                        expression: "'generated'".into(),
+                        stored: true,
+                    })
+                }
+                "allocator" => to.auto_increment = true,
+                "rename" => to.name = "renamed".into(),
+                "comment_nul" => to.comment = Some("a\0b".into()),
+                _ => unreachable!(),
+            }
+            assert_column_plan_refused(case, invalid);
+        }
+        for dialect in [Dialect::Mysql, Dialect::Sqlite] {
+            assert_eq!(
+                super::super::generator_for_dialect(dialect)
+                    .generate_all(std::slice::from_ref(&operation)),
+                [crate::ddl::UNSUPPORTED_POSTGRES_COLUMN]
+            );
+        }
+        for remove in [false, true] {
+            let source = identity_column(true, false);
+            let mut target = source.clone();
+            target.postgres.as_mut().unwrap().identity = None;
+            target.auto_increment = false;
+            let (source, target) = if remove {
+                (source, target)
+            } else {
+                (target, source)
+            };
+            assert_column_plan_refused(
+                "identity ownership transition",
+                SchemaOperation::AlterPostgresColumn {
+                    from: Box::new(source.clone()),
+                    to: Box::new(target),
+                    table_info: make_table("items", vec![source], vec![]),
+                },
+            );
+        }
     }
 
     #[test]

@@ -97,6 +97,12 @@ pub trait DdlGenerator {
         }) {
             return vec![UNSUPPORTED_MYSQL_COLUMN.to_owned()];
         }
+        if ops.iter().any(|op| {
+            matches!(op, SchemaOperation::AlterPostgresColumn { .. })
+                && (dialect != Dialect::Postgres || !postgres_column_operation_is_supported(op))
+        }) {
+            return vec![UNSUPPORTED_POSTGRES_COLUMN.to_owned()];
+        }
         // MySQL commits each ALTER independently. Keep a checked column
         // change in one statement, including constraint removal/restoration,
         // so invalid existing data cannot leave the old validation removed.
@@ -664,6 +670,11 @@ pub(crate) fn postgres_column_is_supported(column: &ColumnInfo) -> bool {
 pub(crate) fn postgres_column_operation_is_supported(op: &SchemaOperation) -> bool {
     match op {
         SchemaOperation::UnsupportedPostgresColumn { .. } => false,
+        SchemaOperation::AlterPostgresColumn {
+            from,
+            to,
+            table_info,
+        } => postgres_column_change_is_supported(from, to, table_info),
         SchemaOperation::CreateTable(table) => {
             table.columns.iter().all(postgres_column_is_supported)
         }
@@ -711,6 +722,65 @@ pub(crate) fn postgres_column_operation_is_supported(op: &SchemaOperation) -> bo
             }),
         _ => true,
     }
+}
+
+fn postgres_column_change_is_supported(
+    from: &ColumnInfo,
+    to: &ColumnInfo,
+    table: &TableInfo,
+) -> bool {
+    let Some(source) = table.column(&from.name) else {
+        return false;
+    };
+    let native = |column: &ColumnInfo| column.postgres.clone().unwrap_or_default();
+    let before = native(from);
+    let after = native(to);
+    if from.name != to.name
+        || from.primary_key != to.primary_key
+        || source.sql_type != from.sql_type
+        || source.nullable != from.nullable
+        || source.default != from.default
+        || source.auto_increment != from.auto_increment
+        || source.comment.as_deref().unwrap_or_default()
+            != from.comment.as_deref().unwrap_or_default()
+        || native(source) != before
+        || from.auto_increment != to.auto_increment
+        || before.generated.is_some()
+        || after.generated.is_some()
+        || before.identity.is_some() != after.identity.is_some()
+        || [from, to].iter().any(|column| {
+            !postgres_column_is_supported(column)
+                || column
+                    .comment
+                    .as_ref()
+                    .is_some_and(|value| value.contains('\0'))
+                || column
+                    .default
+                    .as_ref()
+                    .is_some_and(|value| value.contains('\0'))
+        })
+    {
+        return false;
+    }
+    // A serial column owns an opaque nextval default. Preserve that allocator;
+    // exchanging/removing sequences requires live ownership/state handling.
+    if from.auto_increment && before.identity.is_none() && from.default != to.default {
+        return false;
+    }
+    if !crate::diff::postgres_collation_matches(
+        before.collation.as_deref(),
+        after.collation.as_deref(),
+    ) {
+        // None describes a noncollatable type, not a request to guess its
+        // default. Explicit changes require two complete catalog identities.
+        return [before.collation, after.collation].iter().all(|name| {
+            name.as_ref().is_some_and(|name| {
+                crate::introspect::identifier_parts(name, Dialect::Postgres)
+                    .is_some_and(|parts| parts.len() == 2)
+            })
+        });
+    }
+    true
 }
 
 fn mysql_character_type(sql_type: &str) -> bool {
@@ -1077,7 +1147,10 @@ fn unique_operation_is_supported(op: &SchemaOperation, dialect: Dialect) -> bool
         return false;
     }
     table.is_none_or(|table| {
-        table.unique_constraints.iter().all(|unique| unique.supported_on(dialect, Some(table)))
+        table
+            .unique_constraints
+            .iter()
+            .all(|unique| unique.supported_on(dialect, Some(table)))
     })
 }
 

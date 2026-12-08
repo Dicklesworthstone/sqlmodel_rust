@@ -4553,6 +4553,506 @@ impl Scenario for PostgresNativeIndexLifecycle {
     }
 }
 
+async fn postgres_policy_schema<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    tables: &[&str],
+    label: &str,
+) -> DatabaseSchema {
+    let mut schema = DatabaseSchema::new(Dialect::Postgres);
+    for table in tables {
+        let info = expect_outcome(
+            Introspector::new(Dialect::Postgres)
+                .table_info(cx, conn, table)
+                .await,
+            label,
+        );
+        schema.tables.insert((*table).to_owned(), info);
+    }
+    schema
+}
+
+async fn postgres_identity_state<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    table: &str,
+    label: &str,
+) -> (i64, Option<i64>) {
+    let rows = expect_outcome(conn.query(cx,
+        "SELECT pg_get_serial_sequence($1, 'id')::regclass::oid::bigint AS sequence_id, pg_sequence_last_value(pg_get_serial_sequence($1, 'id')::regclass) AS last_value",
+        &[table.into()],
+    ).await, label);
+    assert_eq!(rows.len(), 1);
+    (
+        rows[0].get_named("sequence_id").unwrap(),
+        rows[0].get_named("last_value").unwrap(),
+    )
+}
+
+struct PostgresNativeColumnPolicies;
+
+impl Scenario for PostgresNativeColumnPolicies {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let q = |name: &str| Dialect::Postgres.quote_identifier(name);
+        let namespace = format!("{}.data", unique_table("e2e_pg_policy"));
+        let parent = format!("{}.{}", q(&namespace), q("select"));
+        let moved = format!("{}.{}", q(&namespace), q("moved.items"));
+        let child = format!("{}.{}", q(&namespace), q("children"));
+        let allocator = format!("{}.{}", q(&namespace), q("allocator"));
+        let history = format!("{}.{}", q(&namespace), q("history"));
+        let collation = format!("{}.{}", q(&namespace), q("Fold.Case"));
+        expect_outcome(
+            conn.execute(cx, &format!("CREATE SCHEMA {}", q(&namespace)), &[])
+                .await,
+            d,
+        );
+        let capabilities = expect_outcome(
+            conn.query(
+                cx,
+                "SELECT EXISTS (SELECT 1 FROM pg_collation WHERE collprovider = 'i') AS has_icu",
+                &[],
+            )
+            .await,
+            d,
+        );
+        let has_icu = capabilities[0].get_named::<bool>("has_icu").unwrap();
+        let create_collation = if has_icu {
+            format!(
+                "CREATE COLLATION {collation} (provider = icu, locale = 'und-u-ks-level2', deterministic = false)"
+            )
+        } else {
+            eprintln!(
+                "{d}: ICU unavailable; testing qualified native collation lifecycle with a C-derived collation, without case-insensitive comparison assertions"
+            );
+            format!("CREATE COLLATION {collation} FROM pg_catalog.\"C\"")
+        };
+        for sql in [
+            create_collation,
+            format!(
+                "CREATE TABLE {parent} (\"key.part\" VARCHAR(20) COLLATE pg_catalog.\"C\" NOT NULL PRIMARY KEY DEFAULT 'alpha', CONSTRAINT nonempty CHECK (length(\"key.part\") > 0))"
+            ),
+            format!(
+                "CREATE TABLE {child} (id INTEGER PRIMARY KEY, parent_code VARCHAR(20) COLLATE pg_catalog.\"C\" NOT NULL, CONSTRAINT linked_code FOREIGN KEY (parent_code) REFERENCES {parent}(\"key.part\") ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED)"
+            ),
+            format!("COMMENT ON COLUMN {parent}.\"key.part\" IS 'original parent'"),
+            format!("COMMENT ON COLUMN {child}.parent_code IS 'original child'"),
+            format!("INSERT INTO {parent} VALUES ('alpha')"),
+            format!("INSERT INTO {child} VALUES (1, 'alpha')"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let original = postgres_policy_schema(cx, conn, &[&parent, &child], d).await;
+        let ddl = generator_for_dialect(Dialect::Postgres);
+        for rename in [false, true] {
+            let mut desired = original.clone();
+            for (table_name, column_name) in [(&parent, "key.part"), (&child, "parent_code")] {
+                let column = desired
+                    .tables
+                    .get_mut(table_name)
+                    .unwrap()
+                    .columns
+                    .iter_mut()
+                    .find(|column| column.name == column_name)
+                    .unwrap();
+                column.postgres.as_mut().unwrap().collation = Some(collation.clone());
+                column.comment = if table_name == &parent {
+                    Some("owner's revised\\path".into())
+                } else {
+                    None
+                };
+                if !rename {
+                    column.sql_type = "VARCHAR(40)".into();
+                    if table_name == &parent {
+                        column.default = Some("'ready'".into());
+                    } else {
+                        column.nullable = true;
+                    }
+                }
+            }
+            let live_parent = if rename { &moved } else { &parent };
+            if rename {
+                let mut table = desired.tables.remove(&parent).unwrap();
+                table.name.clone_from(&moved);
+                desired.tables.insert(moved.clone(), table);
+                for fk in &mut desired.tables.get_mut(&child).unwrap().foreign_keys {
+                    fk.foreign_table.clone_from(&moved);
+                }
+            }
+            let diff = schema_diff(&original, &desired);
+            assert_eq!(
+                diff.operations
+                    .iter()
+                    .filter(|op| matches!(op, SchemaOperation::AlterPostgresColumn { .. }))
+                    .count(),
+                2,
+                "{d}: {:?}",
+                diff.operations
+            );
+            assert_eq!(
+                diff.operations
+                    .iter()
+                    .any(|op| matches!(op, SchemaOperation::RenameTable { .. })),
+                rename
+            );
+            let mut migration = Migration::from_operations(
+                &diff.operations,
+                &*ddl,
+                "change native PostgreSQL collation and comments",
+            );
+            migration.id = if rename {
+                "0002_renamed_policy".into()
+            } else {
+                "0001_column_policy".into()
+            };
+            let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+            expect_outcome(runner.migrate(cx, conn).await, d);
+            let applied = postgres_policy_schema(cx, conn, &[live_parent, &child], d).await;
+            let remaining = schema_diff(&applied, &desired);
+            assert!(
+                remaining.is_empty(),
+                "{d}: collation/comment fixpoint: {:?}",
+                remaining.operations
+            );
+            if has_icu {
+                expect_outcome(
+                    conn.execute(
+                        cx,
+                        &format!("UPDATE {child} SET parent_code='ALPHA' WHERE id=1"),
+                        &[],
+                    )
+                    .await,
+                    "new FK collation must match uppercase alias",
+                );
+                assert!(
+                    matches!(
+                        conn.execute(
+                            cx,
+                            &format!("INSERT INTO {live_parent} VALUES ('ALPHA')"),
+                            &[]
+                        )
+                        .await,
+                        Outcome::Err(_)
+                    ),
+                    "{d}: case-insensitive primary key must reject an alias"
+                );
+                expect_outcome(
+                    conn.execute(
+                        cx,
+                        &format!("UPDATE {child} SET parent_code='alpha' WHERE id=1"),
+                        &[],
+                    )
+                    .await,
+                    d,
+                );
+            }
+            assert!(
+                matches!(
+                    conn.execute(
+                        cx,
+                        &format!("INSERT INTO {child} VALUES (2, 'orphan')"),
+                        &[]
+                    )
+                    .await,
+                    Outcome::Err(_)
+                ),
+                "{d}: FK checking must survive native ALTER"
+            );
+            assert!(
+                matches!(
+                    conn.execute(cx, &format!("INSERT INTO {live_parent} VALUES ('')"), &[])
+                        .await,
+                    Outcome::Err(_)
+                ),
+                "{d}: CHECK must survive column/table changes"
+            );
+            if !rename {
+                let rows = expect_outcome(
+                    conn.query(
+                        cx,
+                        &format!("INSERT INTO {parent} DEFAULT VALUES RETURNING \"key.part\""),
+                        &[],
+                    )
+                    .await,
+                    d,
+                );
+                assert_eq!(rows[0].get_as::<String>(0).unwrap(), "ready");
+                expect_outcome(
+                    conn.execute(
+                        cx,
+                        &format!("DELETE FROM {parent} WHERE \"key.part\"='ready'"),
+                        &[],
+                    )
+                    .await,
+                    d,
+                );
+            }
+            expect_outcome(runner.rollback(cx, conn).await, d);
+            let restored = postgres_policy_schema(cx, conn, &[&parent, &child], d).await;
+            let remaining = schema_diff(&restored, &original);
+            assert!(
+                remaining.is_empty(),
+                "{d}: policy rollback: {:?}",
+                remaining.operations
+            );
+            assert_eq!(count(cx, conn, &history, d).await, 0);
+            assert!(
+                matches!(
+                    conn.execute(
+                        cx,
+                        &format!("UPDATE {child} SET parent_code='ALPHA' WHERE id=1"),
+                        &[]
+                    )
+                    .await,
+                    Outcome::Err(_)
+                ),
+                "{d}: rollback restores binary FK comparisons"
+            );
+            if has_icu {
+                // A unique-index validation error must roll back preceding
+                // FK/CHECK removals and leave the original table identity.
+                expect_outcome(
+                    conn.execute(cx, &format!("INSERT INTO {parent} VALUES ('ALPHA')"), &[])
+                        .await,
+                    d,
+                );
+                assert!(
+                    matches!(runner.migrate(cx, conn).await, Outcome::Err(_)),
+                    "{d}: colliding existing values must reject ALTER"
+                );
+                let failed = postgres_policy_schema(cx, conn, &[&parent, &child], d).await;
+                assert!(schema_diff(&failed, &original).is_empty());
+                assert_eq!(count(cx, conn, &history, d).await, 0);
+                assert!(
+                    matches!(
+                        conn.execute(
+                            cx,
+                            &format!("INSERT INTO {child} VALUES (2, 'orphan')"),
+                            &[]
+                        )
+                        .await,
+                        Outcome::Err(_)
+                    ),
+                    "{d}: failed migration must restore its earlier FK removal"
+                );
+                expect_outcome(
+                    conn.execute(
+                        cx,
+                        &format!("DELETE FROM {parent} WHERE \"key.part\"='ALPHA'"),
+                        &[],
+                    )
+                    .await,
+                    d,
+                );
+            }
+            expect_outcome(runner.migrate(cx, conn).await, d);
+            expect_outcome(runner.rollback(cx, conn).await, d);
+        }
+
+        expect_outcome(conn.execute(cx, &format!("CREATE TABLE {allocator} (id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 41 INCREMENT BY 7 MINVALUE 3 MAXVALUE 100000 CACHE 1 NO CYCLE) PRIMARY KEY, note TEXT NOT NULL)"), &[]).await, d);
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {allocator}(note) VALUES ('first'), ('second')"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        let original = postgres_policy_schema(cx, conn, &[&allocator], d).await;
+        let mut desired = original.clone();
+        let id = &mut desired.tables.get_mut(&allocator).unwrap().columns[0];
+        id.sql_type = "SMALLINT".into();
+        *id.postgres.as_mut().unwrap().identity.as_mut().unwrap() =
+            sqlmodel_schema::PostgresIdentityInfo {
+                always: false,
+                start: 60,
+                increment: 5,
+                minimum: 1,
+                maximum: 1000,
+                cache: 4,
+                cycle: true,
+            };
+        let diff = schema_diff(&original, &desired);
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [SchemaOperation::AlterPostgresColumn { .. }]
+        ));
+        let mut migration = Migration::from_operations(
+            &diff.operations,
+            &*ddl,
+            "change identity definition without restarting allocation",
+        );
+        migration.id = "0003_identity_policy".into();
+        assert!(!migration.up.contains("RESTART") && !migration.down.contains("RESTART"));
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        let before = postgres_identity_state(cx, conn, &allocator, d).await;
+        assert_eq!(before.1, Some(48));
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        assert_eq!(
+            postgres_identity_state(cx, conn, &allocator, d).await,
+            before,
+            "{d}: ALTER must retain sequence identity and current allocation state"
+        );
+        let applied = postgres_policy_schema(cx, conn, &[&allocator], d).await;
+        let remaining = schema_diff(&applied, &desired);
+        assert!(
+            remaining.is_empty(),
+            "{d}: identity policy fixpoint: {:?}",
+            remaining.operations
+        );
+        expect_outcome(
+            conn.execute(
+                cx,
+                &format!("INSERT INTO {allocator}(id,note) VALUES (900, 'explicit')"),
+                &[],
+            )
+            .await,
+            "BY DEFAULT permits explicit identity values",
+        );
+        let rows = expect_outcome(
+            conn.query(
+                cx,
+                &format!("INSERT INTO {allocator}(note) VALUES ('allocated') RETURNING id"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        assert_eq!(
+            rows[0].get_named::<i64>("id").unwrap(),
+            53,
+            "{d}: SET START must not restart the live sequence"
+        );
+        let before_down = postgres_identity_state(cx, conn, &allocator, d).await;
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        assert_eq!(
+            postgres_identity_state(cx, conn, &allocator, d).await,
+            before_down,
+            "{d}: rollback restores options without rewinding reserved IDs"
+        );
+        let restored = postgres_policy_schema(cx, conn, &[&allocator], d).await;
+        assert!(schema_diff(&restored, &original).is_empty());
+        assert!(
+            matches!(
+                conn.execute(
+                    cx,
+                    &format!("INSERT INTO {allocator}(id,note) VALUES (950, 'forbidden')"),
+                    &[]
+                )
+                .await,
+                Outcome::Err(_)
+            ),
+            "{d}: ALWAYS must return on rollback"
+        );
+        let rows = expect_outcome(
+            conn.query(
+                cx,
+                &format!("INSERT INTO {allocator}(note) VALUES ('after rollback') RETURNING id"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        assert_eq!(
+            rows[0].get_named::<i64>("id").unwrap(),
+            before_down.1.unwrap() + 7
+        );
+
+        let mut invalid_bounds = original.clone();
+        invalid_bounds.tables.get_mut(&allocator).unwrap().columns[0]
+            .postgres
+            .as_mut()
+            .unwrap()
+            .identity
+            .as_mut()
+            .unwrap()
+            .maximum = 50;
+        let guarded = Migration::from_operations(
+            &schema_diff(&original, &invalid_bounds).operations,
+            &*ddl,
+            "reject bounds outside current sequence value",
+        );
+        let migration = Migration::new(
+            "0004_bad_bounds",
+            "retain live allocation state",
+            format!(
+                "UPDATE {allocator} SET note='must rollback';\n{}",
+                guarded.up
+            ),
+            guarded.down,
+        );
+        let failed_runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        let before_failure = postgres_identity_state(cx, conn, &allocator, d).await;
+        assert!(matches!(
+            failed_runner.migrate(cx, conn).await,
+            Outcome::Err(_)
+        ));
+        assert_eq!(
+            postgres_identity_state(cx, conn, &allocator, d).await,
+            before_failure
+        );
+        assert!(
+            schema_diff(
+                &postgres_policy_schema(cx, conn, &[&allocator], d).await,
+                &original
+            )
+            .is_empty()
+        );
+        let changed = expect_outcome(
+            conn.query(
+                cx,
+                &format!("SELECT COUNT(*) AS n FROM {allocator} WHERE note='must rollback'"),
+                &[],
+            )
+            .await,
+            d,
+        );
+        assert_eq!(changed[0].get_named::<i64>("n").unwrap(), 0);
+        assert_eq!(count(cx, conn, &history, d).await, 0);
+
+        // The preliminary identity-bound update must also roll back if the
+        // following type conversion rejects an existing large stored ID.
+        expect_outcome(conn.execute(cx, &format!("INSERT INTO {allocator}(id,note) OVERRIDING SYSTEM VALUE VALUES (80000, 'too large')"), &[]).await, d);
+        assert!(matches!(runner.migrate(cx, conn).await, Outcome::Err(_)));
+        assert_eq!(
+            postgres_identity_state(cx, conn, &allocator, d).await,
+            before_failure
+        );
+        assert!(
+            schema_diff(
+                &postgres_policy_schema(cx, conn, &[&allocator], d).await,
+                &original
+            )
+            .is_empty()
+        );
+        assert_eq!(count(cx, conn, &history, d).await, 0);
+        expect_outcome(
+            conn.execute(cx, &format!("DELETE FROM {allocator} WHERE id=80000"), &[])
+                .await,
+            d,
+        );
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        expect_outcome(runner.rollback(cx, conn).await, d);
+        for table in [&child, &parent, &allocator, &history] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                d,
+            );
+        }
+        expect_outcome(
+            conn.execute(cx, &format!("DROP COLLATION {collation}"), &[])
+                .await,
+            d,
+        );
+        expect_outcome(
+            conn.execute(cx, &format!("DROP SCHEMA {}", q(&namespace)), &[])
+                .await,
+            d,
+        );
+    }
+}
+
 struct MysqlCompleteColumnMigrations;
 
 impl Scenario for MysqlCompleteColumnMigrations {
@@ -5752,6 +6252,7 @@ fn postgres_native_indexes_preserve_semantics_and_rollback() {
         return;
     }
     run_on_drivers(&Cx::for_testing(), &drivers, &PostgresNativeIndexLifecycle);
+    run_on_drivers(&Cx::for_testing(), &drivers, &PostgresNativeColumnPolicies);
 }
 
 #[test]
