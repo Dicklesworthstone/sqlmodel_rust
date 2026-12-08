@@ -42,6 +42,7 @@ use sqlmodel_core::{
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_int};
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -259,6 +260,7 @@ impl Drop for StatementUse<'_> {
 struct SqliteInner {
     db: *mut ffi::sqlite3,
     prepared: HashMap<u64, (PreparedStatement, NativeStatement)>,
+    cursor: Option<NativeStatement>,
     next_statement_id: u64,
     transaction_owner: Option<Arc<()>>,
     cleanup_failed: bool,
@@ -312,6 +314,16 @@ impl SqliteInner {
     }
 
     fn ensure_access(&self, owner: Option<&Arc<()>>) -> Result<(), Error> {
+        self.ensure_transaction_access(owner)?;
+        if self.cursor.is_some() {
+            return Err(Error::Custom(
+                "SQLite read cursor is active on this connection".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_transaction_access(&self, owner: Option<&Arc<()>>) -> Result<(), Error> {
         self.ensure_usable()?;
         self.ensure_owner(owner)?;
         if owner.is_some() && !self.in_transaction() {
@@ -490,6 +502,7 @@ impl SqliteConnection {
             inner: Mutex::new(SqliteInner {
                 db,
                 prepared: HashMap::new(),
+                cursor: None,
                 next_statement_id: 0,
                 transaction_owner: None,
                 cleanup_failed: false,
@@ -759,6 +772,68 @@ impl SqliteConnection {
         self.query_with_owner(sql, params, None, None)
     }
 
+    /// Bind one SELECT, WITH query, or VALUES statement for incremental reading.
+    /// The cursor reserves this connection until exhausted, closed, or dropped.
+    /// The first fetch starts the SQLite read snapshot.
+    pub async fn query_cursor(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> Outcome<SqliteReadCursor<'_>, Error> {
+        self.open_cursor(cx, sql, params, None)
+    }
+
+    fn open_cursor(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+        owner: Option<&Arc<()>>,
+    ) -> Outcome<SqliteReadCursor<'_>, Error> {
+        statement_outcome(cx, || {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.ensure_access(owner)?;
+            // Some PRAGMAs take effect at prepare time. Admit query forms before
+            // preparing, then let SQLite distinguish WITH ... SELECT from DML.
+            let mut input = sql.as_bytes();
+            let first = std::iter::from_fn(|| sqlite_token(&mut input)).find(|t| *t != b";");
+            let read_error = || {
+                Error::Custom(
+                    "SQLite cursor requires a read-only SELECT, WITH query, or VALUES statement"
+                        .into(),
+                )
+            };
+            if !first.is_some_and(|t| {
+                [b"SELECT".as_slice(), b"WITH", b"VALUES"]
+                    .iter()
+                    .any(|word| t.eq_ignore_ascii_case(word))
+            }) {
+                return Err(read_error());
+            }
+            let vm = {
+                let _progress = StatementProgress::install(&inner, Some(cx))?;
+                let vm = NativeStatement(prepare_stmt(inner.db, sql)?);
+                // SAFETY: vm owns the prepared statement under the connection mutex.
+                if unsafe {
+                    ffi::sqlite3_stmt_readonly(vm.0) == 0 || ffi::sqlite3_column_count(vm.0) == 0
+                } {
+                    return Err(read_error());
+                }
+                bind_stmt(inner.db, sql, vm.0, params)?;
+                vm
+            };
+            inner.cursor = Some(vm);
+            Ok(SqliteReadCursor {
+                conn: self,
+                owner: owner.cloned(),
+                sql: sql.to_owned(),
+                columns: None,
+                closed: false,
+            })
+        })
+    }
+
     fn query_with_owner(
         &self,
         sql: &str,
@@ -793,25 +868,10 @@ impl SqliteConnection {
         if !matches!(rc, ffi::SQLITE_ROW | ffi::SQLITE_DONE) {
             return Err(step_error(inner.db, sql, rc));
         }
-        let col_names = statement_columns(stmt);
-        let columns = Arc::new(ColumnInfo::new(col_names.clone()));
+        let columns = Arc::new(ColumnInfo::new(statement_columns(stmt)));
         let mut rows = Vec::new();
         while rc == ffi::SQLITE_ROW {
-            let mut values = Vec::with_capacity(col_names.len());
-            for (index, name) in col_names.iter().enumerate() {
-                // SAFETY: we are on a row, within its current column count.
-                let value =
-                    unsafe { types::try_read_column(stmt, index as c_int) }.map_err(|error| {
-                        Error::Type(TypeError {
-                            expected: "valid UTF-8 text",
-                            actual: format!("SQLite TEXT: {}", error.utf8_error()),
-                            column: Some(name.clone()),
-                            rust_type: Some("String"),
-                        })
-                    })?;
-                values.push(value);
-            }
-            rows.push(Row::with_columns(Arc::clone(&columns), values));
+            rows.push(read_current_row(stmt, &columns)?);
             // SAFETY: the VM stays exclusively borrowed for the full iteration.
             rc = unsafe { ffi::sqlite3_step(stmt) };
         }
@@ -823,7 +883,7 @@ impl SqliteConnection {
         #[cfg(feature = "console")]
         {
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-            self.emit_query_result(sql, &col_names, &rows, elapsed_ms);
+            self.emit_query_result(sql, columns.names(), &rows, elapsed_ms);
         }
 
         Ok(rows)
@@ -988,6 +1048,7 @@ impl SqliteConnection {
     ) -> Result<(), Error> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_owner(Some(owner))?;
+        inner.cursor.take();
         let result = if commit {
             execute_raw_locked(inner.db, "COMMIT")
         } else {
@@ -1007,6 +1068,15 @@ impl SqliteConnection {
     fn finish_transaction_sync(&self, commit: bool, owner: Option<&Arc<()>>) -> Result<(), Error> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ensure_owner(owner)?;
+        // A consumed typed transaction may contain a forgotten cursor. Finalize
+        // it before ending the transaction and releasing the connection.
+        if owner.is_some() {
+            inner.cursor.take();
+        } else if inner.cursor.is_some() {
+            return Err(Error::Custom(
+                "SQLite read cursor is active on this connection".into(),
+            ));
+        }
         let result = if commit {
             if inner.in_transaction() {
                 execute_raw_locked(inner.db, "COMMIT")
@@ -1032,6 +1102,7 @@ impl SqliteConnection {
 impl Drop for SqliteConnection {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        inner.cursor.take();
         inner.prepared.clear();
         if !inner.db.is_null() {
             // SAFETY: db is valid
@@ -1039,6 +1110,73 @@ impl Drop for SqliteConnection {
                 ffi::sqlite3_close_v2(inner.db);
             }
         }
+    }
+}
+
+/// A single native result set. Batches share a SQLite read snapshot from
+/// the first step. Dropping this handle releases the statement synchronously.
+pub struct SqliteReadCursor<'conn> {
+    conn: &'conn SqliteConnection,
+    owner: Option<Arc<()>>,
+    sql: String,
+    columns: Option<Arc<ColumnInfo>>,
+    closed: bool,
+}
+
+impl SqliteReadCursor<'_> {
+    /// Read up to `limit` rows. An empty batch indicates exhaustion. A short
+    /// final batch, a decoding error, or cancellation releases the connection.
+    pub async fn fetch_many(&mut self, cx: &Cx, limit: NonZeroUsize) -> Outcome<Vec<Row>, Error> {
+        let result = statement_outcome(cx, || {
+            let mut rows = Vec::new();
+            if self.closed {
+                return Ok((rows, true));
+            }
+            let inner = self.conn.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.ensure_transaction_access(self.owner.as_ref())?;
+            let _progress = StatementProgress::install(&inner, Some(cx))?;
+            let stmt = inner.cursor.as_ref().expect("live cursor owns its VM").0;
+            while rows.len() < limit.get() {
+                if cx.is_cancel_requested() {
+                    return Err(Error::Cancelled);
+                }
+                // SAFETY: the connection is reserved by the cursor and locked.
+                match unsafe { ffi::sqlite3_step(stmt) } {
+                    ffi::SQLITE_ROW => {
+                        let columns = self.columns.get_or_insert_with(|| {
+                            Arc::new(ColumnInfo::new(statement_columns(stmt)))
+                        });
+                        rows.push(read_current_row(stmt, columns)?);
+                    }
+                    ffi::SQLITE_DONE => return Ok((rows, true)),
+                    rc => return Err(step_error(inner.db, &self.sql, rc)),
+                }
+            }
+            Ok((rows, false))
+        });
+        if !matches!(result, Outcome::Ok((_, false))) {
+            self.close();
+        }
+        result.map(|(rows, _)| rows)
+    }
+
+    /// Finish reading immediately and release the connection. Safe to repeat.
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.conn
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cursor
+                .take();
+            self.closed = true;
+        }
+    }
+}
+
+impl Drop for SqliteReadCursor<'_> {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -1078,6 +1216,16 @@ impl<'conn> SqliteTransaction<'conn> {
     /// belongs to the connection and can also be used after finalization.
     pub async fn prepare(&self, cx: &Cx, sql: &str) -> Outcome<PreparedStatement, Error> {
         self.conn.prepare_statement(cx, sql, Some(&self.owner))
+    }
+
+    /// Read in batches under this transaction, including its uncommitted changes.
+    pub async fn query_cursor(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> Outcome<SqliteReadCursor<'_>, Error> {
+        self.conn.open_cursor(cx, sql, params, Some(&self.owner))
     }
 
     /// Query a statement prepared on this connection under the transaction's ownership.
@@ -1936,6 +2084,23 @@ fn statement_columns(stmt: *mut ffi::sqlite3_stmt) -> Vec<String> {
         .collect()
 }
 
+fn read_current_row(stmt: *mut ffi::sqlite3_stmt, columns: &Arc<ColumnInfo>) -> Result<Row, Error> {
+    let mut values = Vec::with_capacity(columns.names().len());
+    for (index, name) in columns.names().iter().enumerate() {
+        // SAFETY: callers hold the mutex on a current row with this column count.
+        let value = unsafe { types::try_read_column(stmt, index as c_int) }.map_err(|error| {
+            Error::Type(TypeError {
+                expected: "valid UTF-8 text",
+                actual: format!("SQLite TEXT: {}", error.utf8_error()),
+                column: Some(name.clone()),
+                rust_type: Some("String"),
+            })
+        })?;
+        values.push(value);
+    }
+    Ok(Row::with_columns(Arc::clone(columns), values))
+}
+
 fn bind_stmt(
     db: *mut ffi::sqlite3,
     sql: &str,
@@ -2420,6 +2585,111 @@ mod tests {
     }
 
     #[test]
+    fn cursor_reads_a_single_wal_snapshot_in_bounded_batches() {
+        let path = unique_temp_db_path("cursor_snapshot");
+        let config = SqliteConfig::file(path.to_string_lossy().into_owned());
+        let reader = SqliteConnection::open(&config).unwrap();
+        let writer = SqliteConnection::open(&config).unwrap();
+        reader.execute_raw("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1),(2),(3)").unwrap();
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        rt.block_on(async {
+            let mut rows = reader
+                .query_cursor(
+                    &cx,
+                    "SELECT id FROM t WHERE id >= ? ORDER BY id",
+                    &[Value::BigInt(1)],
+                )
+                .await
+                .expect("open cursor");
+            let one = NonZeroUsize::MIN;
+            assert_eq!(
+                rows.fetch_many(&cx, one).await.expect("first")[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                1
+            );
+            assert!(reader.execute_sync("DELETE FROM t", &[]).is_err());
+            assert!(matches!(reader.begin(&cx).await, Outcome::Err(_)));
+            writer
+                .execute_raw("DELETE FROM t WHERE id = 2; INSERT INTO t VALUES (4)")
+                .unwrap();
+            let rest = rows
+                .fetch_many(&cx, NonZeroUsize::new(20).unwrap())
+                .await
+                .expect("remaining snapshot");
+            assert_eq!(
+                rest.iter()
+                    .map(|row| row.get_as::<i64>(0).unwrap())
+                    .collect::<Vec<_>>(),
+                [2, 3]
+            );
+            let mut next = reader
+                .query_cursor(&cx, "VALUES (10),(20)", &[])
+                .await
+                .expect("connection released at EOF");
+            assert!(
+                rows.fetch_many(&cx, one)
+                    .await
+                    .expect("exhausted")
+                    .is_empty()
+            );
+            drop(rows);
+            assert_eq!(
+                next.fetch_many(&cx, one).await.expect("new cursor")[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                10
+            );
+            next.close();
+            assert_eq!(
+                reader.query_sync("SELECT max(id) FROM t", &[]).unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                4
+            );
+        });
+        drop(writer);
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cursor_releases_transaction_on_error_cancel_and_early_drop() {
+        let db = SqliteConnection::open_memory().unwrap();
+        db.execute_raw("CREATE TABLE t(id INTEGER)").unwrap();
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        rt.block_on(async {
+            for sql in ["; /*x*/ PRAGMA user_version=77", "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x RETURNING id", "SELECT 1; DELETE FROM t"] {
+                assert!(matches!(db.query_cursor(&cx, sql, &[]).await, Outcome::Err(_)));
+            }
+            assert_eq!(db.query_sync("PRAGMA user_version", &[]).unwrap()[0].get_as::<i64>(0).unwrap(), 0);
+            let tx = db.begin(&cx).await.expect("begin");
+            tx.execute(&cx, "INSERT INTO t VALUES (5)", &[]).await.expect("insert");
+            let one = NonZeroUsize::MIN;
+            let mut c = tx.query_cursor(&cx, "SELECT id FROM t UNION ALL SELECT CAST(x'ff' AS TEXT)", &[]).await.expect("open");
+            assert_eq!(c.fetch_many(&cx, one).await.expect("uncommitted row")[0].get_as::<i64>(0).unwrap(), 5);
+            assert!(matches!(c.fetch_many(&cx, one).await, Outcome::Err(Error::Type(_))));
+            drop(c);
+            let mut c = tx.query_cursor(&cx, "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n) SELECT i FROM n", &[]).await.expect("open unbounded input");
+            assert_eq!(c.fetch_many(&cx, NonZeroUsize::new(7).unwrap()).await.expect("bounded")[6].get_as::<i64>(0).unwrap(), 7);
+            let cancelled = Cx::for_testing();
+            cancelled.set_cancel_requested(true);
+            assert!(matches!(c.fetch_many(&cancelled, one).await, Outcome::Cancelled(_)));
+            let partial = tx.query_cursor(&cx, "SELECT id FROM t", &[]).await.expect("released after cancellation");
+            drop(partial);
+            drop(c);
+            tx.rollback(&cx).await.expect("connection available");
+            assert!(db.query_sync("SELECT * FROM t", &[]).unwrap().is_empty());
+        });
+    }
+
+    #[test]
     fn running_statements_observe_cancellation_and_release_the_progress_handler() {
         use libsqlite3_sys as native;
         unsafe extern "C" fn cancel(
@@ -2516,9 +2786,7 @@ mod tests {
         rt.block_on(async {
             let prepared = conn
                 .prepare(&cx, "INSERT INTO owned VALUES (?1)")
-                .await
-                .into_result()
-                .unwrap();
+                .await.into_result().unwrap();
             let tx = conn.begin(&cx).await.into_result().unwrap();
             tx.execute(&cx, "INSERT INTO owned VALUES (1), (3)", &[])
                 .await
@@ -2627,7 +2895,9 @@ mod tests {
             assert!(matches!(tx.execute(&cx, "COMMIT; INSERT INTO t VALUES (4)", &[]).await, Outcome::Err(_)));
             assert!(matches!(tx.query(&cx, script, &[Value::Int(5)]).await, Outcome::Err(_)));
             tx.execute(&cx, "INSERT INTO t VALUES (6); ; /* ; */ -- trailing", &[])
-                .await.into_result().unwrap();
+                .await
+                .into_result()
+                .unwrap();
             tx.rollback(&cx).await.into_result().unwrap();
             assert!(conn.query_sync("SELECT * FROM t", &[]).unwrap().is_empty());
             assert!(conn.query_sync("SELECT * FROM events", &[]).unwrap().is_empty());

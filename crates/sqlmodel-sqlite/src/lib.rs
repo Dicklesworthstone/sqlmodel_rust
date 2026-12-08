@@ -76,7 +76,7 @@ pub mod ffi;
 pub mod types;
 
 pub use connection::{
-    OpenFlags, SqliteConfig, SqliteConnection, SqliteErrorCode, SqliteTransaction,
+    OpenFlags, SqliteConfig, SqliteConnection, SqliteErrorCode, SqliteReadCursor, SqliteTransaction,
     sqlite_error_code,
 };
 

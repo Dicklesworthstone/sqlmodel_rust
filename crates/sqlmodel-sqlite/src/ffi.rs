@@ -213,6 +213,9 @@ unsafe extern "C" {
 
     // Result column information
     pub fn sqlite3_column_count(pStmt: *mut sqlite3_stmt) -> c_int;
+
+    /// Return nonzero if the prepared statement makes no direct database changes.
+    pub fn sqlite3_stmt_readonly(pStmt: *mut sqlite3_stmt) -> c_int;
     pub fn sqlite3_column_name(pStmt: *mut sqlite3_stmt, index: c_int) -> *const c_char;
     pub fn sqlite3_column_type(pStmt: *mut sqlite3_stmt, index: c_int) -> c_int;
     pub fn sqlite3_column_decltype(pStmt: *mut sqlite3_stmt, index: c_int) -> *const c_char;
