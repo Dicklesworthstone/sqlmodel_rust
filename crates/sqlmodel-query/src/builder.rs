@@ -3898,6 +3898,7 @@ fn validate_assignment_expression(
         | Expr::JsonHasAllKeys { expr, .. }
         | Expr::JsonArrayLength { expr }
         | Expr::JsonTypeof { expr } => visit(expr),
+        Expr::Aggregate(aggregate) => aggregate.operands().try_for_each(visit),
         Expr::Tuple(fields) | Expr::Function { args: fields, .. } => {
             fields.iter().try_for_each(visit)
         }

@@ -185,7 +185,7 @@ pub struct ReadmeDoctests;
 pub mod guide;
 
 pub use sqlmodel_query::{
-    BinaryOp, CompoundSelect, Cte, CteDefinition, CteRef, DeleteBuilder, DerivedSelect,
+    Aggregate, BinaryOp, CompoundSelect, Cte, CteDefinition, CteRef, DeleteBuilder, DerivedSelect,
     EagerLoader, Expr, IncludePath, InsertBuilder, InsertManyBuilder, InsertSelect, Join, JoinType, JoinedSelect,
     KeysetPage, Limit, Offset, OnConflict, OrderBy, OrderDirection, PolymorphicConcrete,
     PolymorphicConcrete2, PolymorphicConcrete3, PolymorphicConcreteSelect,
@@ -688,6 +688,7 @@ mod shard_key_tests {
 /// ```
 pub mod prelude {
     pub use crate::{
+        Aggregate,
         AttributeChange,
         // asupersync
         Budget,

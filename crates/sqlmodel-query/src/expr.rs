@@ -75,6 +75,9 @@ pub enum Expr {
     /// Function call (e.g., COUNT(*), UPPER(name))
     Function { name: String, args: Vec<Expr> },
 
+    /// An aggregate with per-measure DISTINCT or FILTER modifiers.
+    Aggregate(Box<crate::Aggregate>),
+
     /// CASE WHEN ... THEN ... ELSE ... END
     Case {
         /// List of (condition, result) pairs
@@ -1297,6 +1300,16 @@ impl Expr {
             name: "COUNT".to_string(),
             args: vec![self],
         }
+    }
+
+    /// Count distinct non-NULL values of this expression.
+    pub fn count_distinct(self) -> Self {
+        crate::Aggregate::count(self).distinct().build()
+    }
+
+    /// Count rows matching a predicate, including rows whose columns are NULL.
+    pub fn count_where(predicate: Expr) -> Self {
+        crate::Aggregate::count_where(predicate)
     }
 
     /// SUM(expr) aggregate function.
@@ -2597,6 +2610,7 @@ impl Expr {
             }
 
             Expr::CountStar => "COUNT(*)".to_string(),
+            Expr::Aggregate(aggregate) => aggregate.render(dialect, params, offset),
 
             Expr::Window {
                 function,
@@ -2604,6 +2618,10 @@ impl Expr {
                 order_by,
                 frame,
             } => {
+                assert!(
+                    !matches!(function.as_ref(), Expr::Aggregate(a) if a.is_distinct()),
+                    "DISTINCT window aggregates are unsupported; group the distinct values before applying a window"
+                );
                 let func_sql = function.build_with_dialect(dialect, params, offset);
                 let mut over_parts: Vec<String> = Vec::new();
 

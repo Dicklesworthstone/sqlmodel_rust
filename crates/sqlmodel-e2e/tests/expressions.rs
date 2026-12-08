@@ -405,6 +405,58 @@ async fn assert_derived_queries<C: Connection>(cx: &Cx, conn: &C, driver: &Drive
     );
 }
 
+async fn assert_filtered_aggregates<C: Connection>(cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+    let d = driver.name();
+    let rows = expect_outcome(
+        select!(Item)
+            .project("categories", Expr::col("category").count_distinct())
+            .project(
+                "premium categories",
+                Aggregate::count(Expr::col("category"))
+                    .distinct()
+                    .filter(Expr::col("price").gt(100))
+                    .build(),
+            )
+            .project("unweighed", Expr::count_where(Expr::col("weight").is_null()))
+            .project(
+                "nonnull weights",
+                Aggregate::count(Expr::col("weight"))
+                    .filter(Expr::col("weight").is_null())
+                    .build(),
+            )
+            .project(
+                "empty total",
+                Aggregate::sum(Expr::col("price"))
+                    .filter(Expr::col("price").gt(1000))
+                    .build(),
+            )
+            .all(cx, conn)
+            .await,
+        &format!("{d}: independent filtered and distinct measures"),
+    );
+    let row = &rows[0];
+    assert_eq!(row.get_named::<i64>("categories").unwrap(), 3);
+    assert_eq!(row.get_named::<i64>("premium categories").unwrap(), 2);
+    assert_eq!(row.get_named::<i64>("unweighed").unwrap(), 2);
+    assert_eq!(row.get_named::<i64>("nonnull weights").unwrap(), 0);
+    assert!(row.get_named::<Option<i64>>("empty total").unwrap().is_none());
+
+    let running = Expr::count_where(Expr::col("weight").is_not_null())
+        .over()
+        .partition_by(Expr::col("category"))
+        .order_by(Expr::col("id").asc())
+        .build();
+    let totals = expect_outcome(
+        select!(Item)
+            .order_by(Expr::col("id").asc())
+            .project("weighed so far", running)
+            .values::<i64>(cx, conn)
+            .await,
+        &format!("{d}: running filtered aggregate"),
+    );
+    assert_eq!(totals, [1, 1, 1, 1, 1, 2]);
+}
+
 struct Expressions;
 
 impl Scenario for Expressions {
@@ -432,6 +484,7 @@ impl Scenario for Expressions {
         }
 
         assert_json_extraction(cx, conn, driver).await;
+        assert_filtered_aggregates(cx, conn, driver).await;
         assert_derived_queries(cx, conn, driver).await;
 
         // A window result becomes a filterable column in a new SELECT scope.

@@ -12,6 +12,7 @@
 //! The resulting queries execute through the `Connection` trait from `sqlmodel-core`.
 //! Most users access these builders via the `sqlmodel` facade crate.
 
+pub mod aggregate;
 pub mod builder;
 pub mod cache;
 pub mod clause;
@@ -25,6 +26,7 @@ pub mod select;
 pub mod set_ops;
 pub mod subquery;
 
+pub use aggregate::Aggregate;
 pub use builder::{
     DeleteBuilder, InsertBuilder, InsertManyBuilder, OnConflict, QueryBuilder, SetClause,
     UpdateBuilder,
