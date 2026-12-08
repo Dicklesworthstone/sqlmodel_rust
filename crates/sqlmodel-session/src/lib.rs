@@ -43,6 +43,7 @@ pub mod change_tracker;
 pub mod flush;
 pub mod identity_map;
 pub mod n1_detection;
+mod tracked_link;
 pub mod unit_of_work;
 
 pub use change_tracker::{ChangeTracker, ObjectSnapshot};
@@ -3554,6 +3555,7 @@ pub struct Session<C: Connection> {
     pending_dirty: Vec<ObjectKey>,
     /// Explicit foreign-key assignments awaiting acknowledged parent inserts.
     pending_relationships: Vec<PendingRelationshipBinding>,
+    pending_links: Vec<tracked_link::PendingLink>,
     /// Objects whose INSERT ran inside the current transaction. A rollback
     /// makes them transient again (their rows are gone); a commit forgets them.
     inserted_in_transaction: std::collections::HashSet<ObjectKey>,
@@ -3595,6 +3597,7 @@ struct SessionSnapshot {
     pending_delete: Vec<ObjectKey>,
     pending_dirty: Vec<ObjectKey>,
     pending_relationships: Vec<PendingRelationshipBinding>,
+    pending_links: Vec<tracked_link::PendingLink>,
     inserted_in_transaction: HashSet<ObjectKey>,
     rollback_snapshots: HashMap<ObjectKey, RowSnapshot>,
     rollback_expired_snapshots: HashSet<ObjectKey>,
@@ -3620,6 +3623,7 @@ impl SessionSnapshot {
             pending_delete: session.pending_delete.clone(),
             pending_dirty: session.pending_dirty.clone(),
             pending_relationships: session.pending_relationships.clone(),
+            pending_links: session.pending_links.clone(),
             inserted_in_transaction: session.inserted_in_transaction.clone(),
             rollback_snapshots: session.rollback_snapshots.clone(),
             rollback_expired_snapshots: session.rollback_expired_snapshots.clone(),
@@ -3634,6 +3638,7 @@ impl SessionSnapshot {
             pending_delete: self.pending_delete.clone(),
             pending_dirty: self.pending_dirty.clone(),
             pending_relationships: self.pending_relationships.clone(),
+            pending_links: self.pending_links.clone(),
             inserted_in_transaction: self.inserted_in_transaction.clone(),
             rollback_snapshots: self.rollback_snapshots.clone(),
             rollback_expired_snapshots: self.rollback_expired_snapshots.clone(),
@@ -3647,6 +3652,7 @@ impl SessionSnapshot {
         session.pending_delete = self.pending_delete;
         session.pending_dirty = self.pending_dirty;
         session.pending_relationships = self.pending_relationships;
+        session.pending_links = self.pending_links;
         session.inserted_in_transaction = self.inserted_in_transaction;
         session.rollback_snapshots = self.rollback_snapshots;
         session.rollback_expired_snapshots = self.rollback_expired_snapshots;
@@ -3693,6 +3699,7 @@ impl<C: Connection> Session<C> {
             pending_delete: Vec::new(),
             pending_dirty: Vec::new(),
             pending_relationships: Vec::new(),
+            pending_links: Vec::new(),
             inserted_in_transaction: std::collections::HashSet::new(),
             rollback_snapshots: HashMap::new(),
             rollback_expired_snapshots: std::collections::HashSet::new(),
@@ -4404,7 +4411,7 @@ impl<C: Connection> Session<C> {
         Ok(())
     }
 
-    fn withdraw_child_bindings(&mut self, key: &ObjectKey) {
+    fn withdraw_relationships_for(&mut self, key: &ObjectKey) {
         let token = self
             .identity_map
             .get(key)
@@ -4412,6 +4419,7 @@ impl<C: Connection> Session<C> {
             .map_or(*key, |insert| insert.key);
         self.pending_relationships
             .retain(|binding| binding.child != token);
+        self.pending_links.retain(|link| !link.involves(&token));
     }
 
     /// Delete an object from the session.
@@ -4462,7 +4470,7 @@ impl<C: Connection> Session<C> {
             return;
         };
 
-        self.withdraw_child_bindings(&key);
+        self.withdraw_relationships_for(&key);
 
         if let Some(tracked) = self.identity_map.get_mut(&key) {
             match tracked.state {
@@ -5210,7 +5218,7 @@ impl<C: Connection> Session<C> {
         let Some(key) = self.resolve_tracked_key(key) else {
             return;
         };
-        self.withdraw_child_bindings(&key);
+        self.withdraw_relationships_for(&key);
         if let Some(tracked) = self.identity_map.get_mut(&key) {
             tracked.state = ObjectState::Detached;
         }
@@ -5231,6 +5239,7 @@ impl<C: Connection> Session<C> {
         self.pending_delete.clear();
         self.pending_dirty.clear();
         self.pending_relationships.clear();
+        self.pending_links.clear();
     }
 
     // ========================================================================
@@ -6629,6 +6638,7 @@ impl<C: Connection> Session<C> {
         if !self.pending_new.is_empty()
             || !self.pending_dirty.is_empty()
             || !self.pending_delete.is_empty()
+            || !self.pending_links.is_empty()
         {
             match self.flush(cx).await {
                 Outcome::Ok(()) => {}
@@ -9454,10 +9464,14 @@ impl<C: Connection> Session<C> {
             Outcome::Ok(()) => {}
             failure => return failure,
         }
+        match self.flush_tracked_links(cx).await {
+            Outcome::Ok(()) => {}
+            failure => return failure,
+        }
         // A later sibling INSERT, UPDATE or cascade can undo an earlier
         // binding even when each individual INSERT acknowledged its identity.
         match self.verify_insert_bindings(cx).await {
-            Outcome::Ok(()) => self.pending_relationships.clear(),
+            Outcome::Ok(()) => {}
             failure => return failure,
         }
 
@@ -9466,6 +9480,8 @@ impl<C: Connection> Session<C> {
             return Outcome::Err(e);
         }
 
+        self.pending_relationships.clear();
+        self.pending_links.clear();
         self.rollback_required = false;
         Outcome::Ok(())
     }
@@ -9553,6 +9569,7 @@ impl<C: Connection> Session<C> {
         self.rollback_snapshots.clear();
         self.deleted_in_transaction.clear();
         self.pending_relationships.clear();
+        self.pending_links.clear();
 
         // Expire objects if configured
         if self.config.expire_on_commit {
@@ -9786,6 +9803,7 @@ impl<C: Connection> Session<C> {
             self.pending_delete.clear();
             self.pending_dirty.clear();
             self.pending_relationships.clear();
+            self.pending_links.clear();
         }
         Outcome::Ok(())
     }
@@ -9843,6 +9861,7 @@ impl<C: Connection> Session<C> {
         self.pending_delete.clear();
         self.pending_dirty.clear();
         self.pending_relationships.clear();
+        self.pending_links.clear();
 
         // Objects inserted inside the rolled-back transaction have no row any
         // more: they become transient again (dropped from the map), so adding
