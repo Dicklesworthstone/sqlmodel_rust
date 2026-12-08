@@ -1754,6 +1754,7 @@ fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
             }
         }
         SchemaOperation::RenameColumn { from, to, .. } => {
+            table.sqlite_conflict_policies.rename_column(from, to);
             if let Some(col) = table.columns.iter_mut().find(|c| c.name == *from) {
                 col.name.clone_from(to);
             }
@@ -4885,6 +4886,7 @@ mod tests {
             sqlite_strict: false,
             sqlite_without_rowid: false,
             sqlite_inline_desc_pk: None,
+            sqlite_conflict_policies: Default::default(),
         }
     }
 

@@ -241,6 +241,68 @@ async fn recorded_ids(cx: &Cx, conn: &SqliteConnection, table: &str) -> Vec<Stri
 }
 
 #[test]
+fn sqlite_rebuild_preserves_native_conflict_actions_and_refuses_lossy_copies() {
+    use sqlmodel_schema::{Introspector, SqliteDdlGenerator, diff::SchemaOperation};
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw(
+            "CREATE TABLE jobs (
+               id INTEGER PRIMARY KEY ON CONFLICT REPLACE,
+               tenant TEXT COLLATE NOCASE NOT NULL ON CONFLICT REPLACE DEFAULT 'unknown',
+               code TEXT, state TEXT DEFAULT 'before',
+               CONSTRAINT natural_key UNIQUE(tenant COLLATE NOCASE, code) ON CONFLICT IGNORE
+             );
+             INSERT INTO jobs VALUES(1, 'Town', '01', 'first'),(2, 'Town', '1', 'second');"
+        ).unwrap();
+        let source = unwrap_outcome(Introspector::new(Dialect::Sqlite).table_info(&cx, &conn, "jobs").await);
+        let change = SchemaOperation::AlterColumnDefault {
+            table: "jobs".into(), column: "state".into(),
+            from_default: Some("'before'".into()), to_default: Some("'after'".into()),
+            table_info: Some(source.clone()),
+        };
+        let migration = Migration::from_operations(&[change], &SqliteDdlGenerator, "change job default");
+        assert!(migration.up.contains("ON CONFLICT IGNORE"), "{}", migration.up);
+        assert!(migration.down.contains("ON CONFLICT IGNORE"), "{}", migration.down);
+
+        // Previously exported SQL could omit the catalog policy. The runner
+        // must roll such a rebuild back even after it has copied the rows.
+        let old = Migration::new("stale", "old script", migration.up.replace(" ON CONFLICT IGNORE", ""), "");
+        let stale = MigrationRunner::new(vec![old]).migrate(&cx, &conn).await;
+        assert!(matches!(&stale, Outcome::Err(error) if error.to_string().contains("ON CONFLICT")), "{stale:?}");
+
+        let runner = MigrationRunner::new(vec![migration]);
+        for state in ["after", "before"] {
+            if state == "after" { unwrap_outcome(runner.migrate(&cx, &conn).await); }
+            else { unwrap_outcome(runner.rollback(&cx, &conn).await); }
+            conn.execute_raw(
+                "SAVEPOINT probe;
+                 INSERT INTO jobs VALUES(3, 'town', '01', 'ignored');
+                 INSERT INTO jobs(id,tenant,code) VALUES(1, NULL, 'replaced')"
+            ).unwrap();
+            let rows = unwrap_outcome(conn.query(&cx, "SELECT id,tenant,code,state FROM jobs ORDER BY id", &[]).await);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].get_as::<String>(1).unwrap(), "unknown");
+            assert_eq!(rows[0].get_as::<String>(2).unwrap(), "replaced");
+            assert_eq!(rows[0].get_as::<String>(3).unwrap(), state);
+            conn.execute_raw("ROLLBACK TO probe; RELEASE probe").unwrap();
+        }
+
+        let cast = SchemaOperation::AlterColumnType {
+            table: "jobs".into(), column: "code".into(), from_type: "TEXT".into(), to_type: "INTEGER".into(),
+            table_info: Some(source),
+        };
+        let collision = Migration::from_operations(&[cast], &SqliteDdlGenerator, "convert job code");
+        let result = MigrationRunner::new(vec![collision]).migrate(&cx, &conn).await;
+        assert!(matches!(&result, Outcome::Err(error) if error.to_string().contains("UNIQUE")), "{result:?}");
+        let rows = unwrap_outcome(conn.query(&cx, "SELECT code FROM jobs ORDER BY id", &[]).await);
+        assert_eq!(rows.iter().map(|row| row.get_as::<String>(0).unwrap()).collect::<Vec<_>>(), ["01", "1"]);
+        assert!(recorded_ids(&cx, &conn, "_sqlmodel_migrations").await.is_empty());
+    });
+}
+
+#[test]
 fn ordinary_migrations_preserve_searchable_fts5_tables_and_their_storage() {
     use sqlmodel_schema::{Dialect, Introspector, SqliteDdlGenerator, SqliteModuleTable, diff::{schema_diff, SchemaOperation}};
 

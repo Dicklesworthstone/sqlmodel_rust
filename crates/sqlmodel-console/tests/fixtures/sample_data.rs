@@ -68,6 +68,7 @@ pub fn user_table_info() -> TableInfo {
         sqlite_strict: false,
         sqlite_without_rowid: false,
         sqlite_inline_desc_pk: None,
+        sqlite_conflict_policies: Default::default(),
     }
 }
 
@@ -108,6 +109,7 @@ pub fn posts_table_info() -> TableInfo {
         sqlite_strict: false,
         sqlite_without_rowid: false,
         sqlite_inline_desc_pk: None,
+        sqlite_conflict_policies: Default::default(),
     }
 }
 

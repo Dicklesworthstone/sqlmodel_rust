@@ -6,6 +6,8 @@
 mod mysql;
 mod postgres;
 mod sqlite;
+mod sqlite_conflicts;
+pub use sqlite_conflicts::SqliteConflictPolicies;
 
 pub use mysql::MysqlDdlGenerator;
 pub use postgres::PostgresDdlGenerator;
@@ -40,6 +42,8 @@ pub(crate) const UNSUPPORTED_SQLITE_GENERATED_KEY: &str =
     "SELECT __sqlmodel_unsupported_sqlite_generated_key__()";
 pub(crate) const UNSUPPORTED_SQLITE_COLUMN: &str =
     "SELECT __sqlmodel_unsupported_sqlite_column_definition__()";
+pub(crate) const UNSUPPORTED_SQLITE_CONFLICT: &str =
+    "SELECT __sqlmodel_unsupported_sqlite_conflict_policy__()";
 pub(crate) const SQLITE_COLUMN_REBUILD_ONLY: &str =
     "SELECT __sqlmodel_sqlite_column_rebuild_requires_sqlite__()";
 
@@ -126,6 +130,7 @@ pub trait DdlGenerator {
                         | UNSUPPORTED_PK_REORDER
                         | UNSUPPORTED_SQLITE_GENERATED_KEY
                         | UNSUPPORTED_SQLITE_COLUMN
+                        | UNSUPPORTED_SQLITE_CONFLICT
                         | SQLITE_COLUMN_REBUILD_ONLY
                         | UNSUPPORTED_MYSQL_COLUMN
                         | UNSUPPORTED_POSTGRES_COLUMN
@@ -1218,6 +1223,10 @@ fn generate_create_table_with_if_not_exists(
     );
 
     tracing::trace!(sql = %sql, "Generated CREATE TABLE statement");
+    if dialect == Dialect::Sqlite {
+        return table.sqlite_conflict_policies.apply(&sql)
+            .unwrap_or_else(|_| UNSUPPORTED_SQLITE_CONFLICT.to_owned());
+    }
     sql
 }
 
@@ -1310,7 +1319,7 @@ fn preflight_index_statements(statements: Vec<String>) -> Vec<String> {
     if let Some(refusal) = statements.iter().find(|sql| {
         matches!(
             sql.as_str(),
-            UNSUPPORTED_INDEX_DEFINITION | UNSUPPORTED_UNIQUE_DEFINITION
+            UNSUPPORTED_INDEX_DEFINITION | UNSUPPORTED_UNIQUE_DEFINITION | UNSUPPORTED_SQLITE_CONFLICT
         )
     }) {
         vec![refusal.clone()]
@@ -1752,6 +1761,7 @@ mod tests {
             sqlite_strict: false,
             sqlite_without_rowid: false,
             sqlite_inline_desc_pk: None,
+            sqlite_conflict_policies: Default::default(),
         }
     }
 

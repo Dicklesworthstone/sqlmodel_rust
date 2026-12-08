@@ -498,6 +498,12 @@ pub(super) fn is_inline_unique(constraint: &UniqueConstraintInfo) -> bool {
 
 fn keep_inline_uniques(table: &mut TableInfo) {
     table.unique_constraints.retain(is_inline_unique);
+    // SQLite numbers catalog autoindexes in declaration order. Preserve
+    // that order when conflicts with different actions compete for a row.
+    table.unique_constraints.sort_by_key(|key| key.name.as_deref()
+        .and_then(|name| name.rsplit_once('_'))
+        .and_then(|(_, suffix)| suffix.parse::<usize>().ok())
+        .unwrap_or(usize::MAX));
     for constraint in &mut table.unique_constraints {
         // The autoindex name identifies the backing index, not the SQL constraint.
         constraint.name = None;
@@ -567,7 +573,7 @@ fn sqlite_recreate_table(
         sources = format!("{source}, {sources}");
     }
     stmts.push(format!(
-        "INSERT INTO main.{} ({}) SELECT {} FROM main.{}",
+        "INSERT OR ABORT INTO main.{} ({}) SELECT {} FROM main.{}",
         quote_identifier(replacement_name, Dialect::Sqlite),
         targets,
         sources,
@@ -960,6 +966,7 @@ mod tests {
             sqlite_strict: false,
             sqlite_without_rowid: false,
             sqlite_inline_desc_pk: None,
+            sqlite_conflict_policies: Default::default(),
         }
     }
 
@@ -1126,7 +1133,7 @@ mod tests {
         assert!(
             stmts
                 .iter()
-                .any(|s| s.contains("INSERT INTO") && s.contains("SELECT"))
+                .any(|s| s.contains("INSERT OR ABORT INTO") && s.contains("SELECT"))
         );
         // Index on dropped column should be omitted; remaining index should be recreated.
         assert!(
@@ -1170,7 +1177,7 @@ mod tests {
         assert!(
             stmts
                 .iter()
-                .any(|s| s.contains("INSERT INTO") && s.contains("CAST"))
+                .any(|s| s.contains("INSERT OR ABORT INTO") && s.contains("CAST"))
         );
     }
 

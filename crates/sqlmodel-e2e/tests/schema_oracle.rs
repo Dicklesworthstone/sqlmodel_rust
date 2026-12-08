@@ -663,6 +663,7 @@ fn generate_table(rng: &mut Lcg, _case: usize, name: &str) -> TableInfo {
         sqlite_strict: false,
         sqlite_without_rowid: false,
         sqlite_inline_desc_pk: None,
+        sqlite_conflict_policies: Default::default(),
     }
 }
 

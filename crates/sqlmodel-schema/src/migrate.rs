@@ -1031,6 +1031,26 @@ async fn execute_migration_group<T: TransactionOps>(
 
     let catalog_sql = "SELECT type, name, sql FROM main.sqlite_master \
                        WHERE type IN ('view', 'trigger') ORDER BY rowid";
+    // A saved migration or a model-only snapshot may predate a live native
+    // conflict policy. Verify every affected source while rollback is possible.
+    let mut live_conflicts = Vec::new();
+    let declaration_sql = "SELECT sql FROM main.sqlite_master WHERE type='table' AND name = ?1 COLLATE NOCASE";
+    for &(_, statement) in &group.statements {
+        let tokens: Vec<_> = crate::introspect::sqlite_tokens(statement).take(6).map(|(_, t)| t).collect();
+        if let [drop, table, main, ".", name] = tokens.as_slice()
+            && drop.eq_ignore_ascii_case("DROP") && table.eq_ignore_ascii_case("TABLE") && main.eq_ignore_ascii_case("main")
+        {
+            let name = crate::introspect::sqlite_constraint_name(name);
+            let args = [Value::Text(name.clone())];
+            let rows = checked_outcome!(first_index, declaration_sql, tx.query(cx, declaration_sql, &args).await);
+            if let Some(row) = rows.first() {
+                let sql: String = checked_result!(declaration_sql, row.get_named("sql"));
+                let policy = checked_result!(declaration_sql, crate::ddl::SqliteConflictPolicies::from_sql(&sql)
+                    .map_err(|why| Error::Custom(format!("Cannot read SQLite ON CONFLICT policies on {name:?}: {why}"))));
+                if !policy.is_empty() { live_conflicts.push((name, policy)); }
+            }
+        }
+    }
     let catalog = checked_outcome!(
         first_index,
         catalog_sql,
@@ -1093,6 +1113,18 @@ async fn execute_migration_group<T: TransactionOps>(
     }
     for &(index, sql) in &group.statements {
         checked_outcome!(index, sql, tx.execute(cx, sql, &[]).await);
+    }
+    for (name, policy) in live_conflicts {
+        let args = [Value::Text(name.clone())];
+        let rows = checked_outcome!(first_index, declaration_sql, tx.query(cx, declaration_sql, &args).await);
+        let definition: String = checked_result!(declaration_sql, rows.first()
+            .ok_or_else(|| Error::Custom(format!("Missing rebuilt table {name:?}")))
+            .and_then(|row| row.get_named("sql")));
+        if !matches!(policy.apply(&definition), Ok(sql) if sql == definition) {
+            return Outcome::Err(migration_error(id, direction, first_index, declaration_sql, Error::Custom(format!(
+                "SQLite rebuild would change an ON CONFLICT policy on {name:?}; generate the migration from the live schema"
+            ))));
+        }
     }
     if let Some(before) = before_layouts {
         let after = match sqlite_table_layouts(cx, tx, id, direction, first_index).await {
@@ -2035,6 +2067,13 @@ impl MigrationRunner {
             )));
         }
         if statements.iter().any(|statement| {
+            without_leading_comments(statement, dialect).trim() == crate::ddl::UNSUPPORTED_SQLITE_CONFLICT
+        }) {
+            return Outcome::Err(Error::Custom(format!(
+                "migration `{id}` {direction} cannot preserve a SQLite ON CONFLICT constraint; provide an explicit migration"
+            )));
+        }
+        if statements.iter().any(|statement| {
             without_leading_comments(statement, dialect).trim() == UNSUPPORTED_SQLITE_COLUMN
         }) {
             return Outcome::Err(Error::Custom(format!(
@@ -2831,6 +2870,7 @@ mod tests {
             sqlite_strict: false,
             sqlite_without_rowid: false,
             sqlite_inline_desc_pk: None,
+            sqlite_conflict_policies: Default::default(),
         };
 
         let ops = vec![crate::diff::SchemaOperation::CreateTable(table)];

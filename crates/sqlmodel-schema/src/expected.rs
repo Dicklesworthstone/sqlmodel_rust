@@ -267,6 +267,7 @@ pub fn try_table_schema_from_fields(
         sqlite_strict: false,
         sqlite_without_rowid: false,
         sqlite_inline_desc_pk: None,
+        sqlite_conflict_policies: Default::default(),
     })
 }
 

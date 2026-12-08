@@ -335,6 +335,8 @@ pub struct TableInfo {
     /// Column whose PRIMARY KEY was declared inline with DESC. SQLite's
     /// historical exception makes even INTEGER a separate key in this form.
     pub sqlite_inline_desc_pk: Option<String>,
+    /// Constraint-level write policies omitted by SQLite's schema PRAGMAs.
+    pub sqlite_conflict_policies: crate::ddl::SqliteConflictPolicies,
 }
 
 impl TableInfo {
@@ -819,6 +821,10 @@ impl Introspector {
         };
         let (sqlite_strict, sqlite_without_rowid) = sqlite_table_options(sqlite_sql);
         let sqlite_inline_desc_pk = sqlite_inline_desc_primary_key(sqlite_sql);
+        let sqlite_conflict_policies = match crate::ddl::SqliteConflictPolicies::from_sql(sqlite_sql) {
+            Ok(policies) => policies,
+            Err(error) => return Outcome::Err(Error::Custom(format!("Cannot read SQLite ON CONFLICT policies on {table_name:?}: {error}"))),
+        };
         if self.dialect == Dialect::Sqlite {
             set_sqlite_column_collations(sqlite_sql, &mut columns);
             if !sqlite_without_rowid && sqlite_inline_desc_pk.is_none() {
@@ -950,6 +956,7 @@ impl Introspector {
             sqlite_strict,
             sqlite_without_rowid,
             sqlite_inline_desc_pk,
+            sqlite_conflict_policies,
         })
     }
 
@@ -5682,6 +5689,7 @@ mod tests {
             sqlite_strict: false,
             sqlite_without_rowid: false,
             sqlite_inline_desc_pk: None,
+            sqlite_conflict_policies: Default::default(),
         };
 
         assert!(table.column("id").is_some());
