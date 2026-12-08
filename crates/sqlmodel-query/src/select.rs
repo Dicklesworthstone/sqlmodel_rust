@@ -4107,28 +4107,69 @@ mod tests {
     }
 
     #[test]
-    fn test_select_eager_generates_join() {
-        let loader = EagerLoader::<EagerHero>::new().include("team");
-        let query = Select::<EagerHero>::new().eager(loader);
+    fn eager_join_uses_the_issued_alias_for_matching_filtering_and_hydration() {
+        // An explicit lookup occupies the physical table name. The eager
+        // relationship needs its own qualifier for both the SQL and its decoder.
+        let query = Select::<EagerHero>::new()
+            .eager(EagerLoader::new().include("team"))
+            .join(Join::inner("teams", Expr::qualified("teams", "id").eq(7)));
+        let team = query.eager_alias("team").unwrap();
+        assert_ne!(team, "teams");
+        let query = query.filter(Expr::qualified(&team, "name").eq("Blue"));
 
-        let (sql, params, join_info) = query.build_eager_with_dialect(Dialect::default()).unwrap();
-
-        // Should have LEFT JOIN for team relationship
-        assert!(sql.contains("LEFT JOIN \"teams\""));
-        assert!(sql.contains("\"heroes\".\"team_id\" = \"teams\".\"id\""));
-
-        // Should have aliased columns for parent table
-        assert!(sql.contains("\"heroes\".\"id\" AS \"heroes__id\""));
-        assert!(sql.contains("\"heroes\".\"name\" AS \"heroes__name\""));
-        assert!(sql.contains("\"heroes\".\"team_id\" AS \"heroes__team_id\""));
-
-        // Should have aliased columns for related table (so subset_by_prefix works)
-        assert!(sql.contains("\"teams\".\"id\" AS \"teams__id\""));
-        assert!(sql.contains("\"teams\".\"name\" AS \"teams__name\""));
-
-        // Should have join info
-        assert_eq!(join_info.len(), 1);
-        assert!(params.is_empty());
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let (sql, params, plan) = query.build_eager_with_dialect(dialect).unwrap();
+            let q = |name: &str| dialect.quote_identifier(name);
+            assert_eq!(plan.len(), 1);
+            assert_eq!(plan[0].qualifier(), team);
+            assert!(
+                sql.contains(&format!(
+                    "LEFT JOIN {} AS {} ON {}.{} = {}",
+                    q("teams"),
+                    q(&team),
+                    q(&team),
+                    q("id"),
+                    foreign_key_column(dialect, "heroes", "team_id"),
+                )),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "INNER JOIN {} ON {}.{} = {}",
+                    q("teams"),
+                    q("teams"),
+                    q("id"),
+                    dialect.placeholder(1),
+                )),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "WHERE {}.{} = {}",
+                    q(&team),
+                    q("name"),
+                    dialect.placeholder(2),
+                )),
+                "{sql}"
+            );
+            assert_eq!(params, [Value::Int(7), Value::from("Blue")]);
+            for (qualifier, fields) in [
+                ("heroes", &["id", "name", "team_id"][..]),
+                (team.as_str(), &["id", "name"][..]),
+            ] {
+                for field in fields {
+                    assert!(
+                        sql.contains(&format!(
+                            "{}.{} AS {}",
+                            q(qualifier),
+                            q(field),
+                            q(&format!("{qualifier}__{field}")),
+                        )),
+                        "{sql}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

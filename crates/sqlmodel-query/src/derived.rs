@@ -3,6 +3,7 @@
 use crate::clause::{Limit, Offset, OrderBy, Where, append_pagination};
 use crate::expr::{Dialect, Expr, adjust_placeholder_indices};
 use crate::select::{SelectExecutor, render_named_projection};
+use crate::set_ops::fetch_operand_rows;
 use crate::{Join, JoinType, SetQuery};
 use asupersync::{Cx, Outcome};
 use sqlmodel_core::{Error, Row, Value};
@@ -483,23 +484,7 @@ impl<T: 'static> DerivedSelect<T> {
     /// Execute on a connection or a caller-owned transaction reader, retaining
     /// the source query's row decoder.
     pub async fn all(&self, cx: &Cx, reader: &impl SelectExecutor) -> Outcome<Vec<T>, Error> {
-        let (sql, params) = match self.build_with_dialect(reader.select_dialect()) {
-            Ok(query) => query,
-            Err(error) => return Outcome::Err(error),
-        };
-        reader
-            .select_rows(cx, &sql, &params)
-            .await
-            .and_then(|rows| {
-                match rows
-                    .into_iter()
-                    .map(|row| self.source.decode_operand_row(row))
-                    .collect::<sqlmodel_core::Result<_>>()
-                {
-                    Ok(values) => Outcome::Ok(values),
-                    Err(error) => Outcome::Err(error),
-                }
-            })
+        fetch_operand_rows(self, cx, reader).await
     }
 }
 
@@ -789,13 +774,7 @@ impl<L: 'static, O: 'static> JoinedSelect<L, O> {
 
     /// Execute the join and decode each pair using the two source decoders.
     pub async fn all(&self, cx: &Cx, reader: &impl SelectExecutor) -> Outcome<Vec<O>, Error> {
-        self.query.all(cx, reader).await.and_then(|rows| {
-            Outcome::from(
-                rows.into_iter()
-                    .map(&self.decode)
-                    .collect::<sqlmodel_core::Result<_>>(),
-            )
-        })
+        fetch_operand_rows(self, cx, reader).await
     }
 }
 

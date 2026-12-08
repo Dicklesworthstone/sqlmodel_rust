@@ -155,3 +155,81 @@ fn outer_join_distinguishes_absent_rows_from_matching_all_null_projections() {
             assert!(invalid.build_with_dialect(Dialect::Sqlite).is_err());
         });
 }
+
+#[test]
+fn all_stops_decoding_and_discards_results_when_an_operand_cancels() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CancelOnRow {
+        cx: Arc<Cx>,
+        reads: Arc<AtomicUsize>,
+        cancel_at: usize,
+    }
+    impl SetQuery for CancelOnRow {
+        type Output = i64;
+
+        fn render_operand(&self, dialect: Dialect) -> Result<(String, Vec<Value>)> {
+            select!(Employee)
+                .project("id", Expr::col("id"))
+                .render_operand(dialect)
+        }
+
+        fn projection_labels(&self) -> Option<Vec<String>> {
+            Some(vec!["id".into()])
+        }
+
+        fn decode_operand_row(&self, row: Row) -> Result<i64> {
+            if self.reads.fetch_add(1, Ordering::Relaxed) + 1 == self.cancel_at {
+                self.cx.set_cancel_requested(true);
+            }
+            row.get_as(0)
+        }
+    }
+
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = employees();
+            // Cancel once with unread rows, then with only the final result pending.
+            for cancel_at in [2, 5] {
+                for shape in ["derived", "joined", "compound"] {
+                    let cx = Arc::new(Cx::for_testing());
+                    let reads = Arc::new(AtomicUsize::new(0));
+                    let operand = CancelOnRow {
+                        cx: Arc::clone(&cx),
+                        reads: Arc::clone(&reads),
+                        cancel_at,
+                    };
+                    let result = match shape {
+                        "derived" => operand
+                            .derived("employee")
+                            .all(&cx, &db)
+                            .await
+                            .map(|rows| rows.len()),
+                        "joined" => select!(Employee)
+                            .filter(Expr::col("id").eq(1))
+                            .derived("employee")
+                            .inner_join_rows(operand, "all_ids", Expr::lit(true))
+                            .unwrap()
+                            .all(&cx, &db)
+                            .await
+                            .map(|rows| rows.len()),
+                        _ => operand
+                            .into_compound()
+                            .all(&cx, &db)
+                            .await
+                            .map(|rows| rows.len()),
+                    };
+                    assert!(
+                        matches!(result, Outcome::Cancelled(_)),
+                        "{shape} at {cancel_at}"
+                    );
+                    assert_eq!(reads.load(Ordering::Relaxed), cancel_at, "{shape}");
+                }
+            }
+        });
+}

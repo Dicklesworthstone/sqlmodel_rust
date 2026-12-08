@@ -589,6 +589,40 @@ async fn query_cardinality<Q: SetQuery, V: sqlmodel_core::row::FromValue + Defau
     })
 }
 
+/// Execute an operand and decode each result row while the read is active.
+pub(crate) async fn fetch_operand_rows<Q: SetQuery>(
+    query: &Q,
+    cx: &Cx,
+    reader: &impl SelectExecutor,
+) -> Outcome<Vec<Q::Output>, sqlmodel_core::Error> {
+    if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+        return Outcome::Cancelled(reason);
+    }
+    let (sql, params) = match query.render_operand(reader.select_dialect()) {
+        Ok(statement) => statement,
+        Err(error) => return Outcome::Err(error),
+    };
+    reader
+        .select_rows(cx, &sql, &params)
+        .await
+        .and_then(|rows| {
+            let mut output = Vec::with_capacity(rows.len());
+            let mut rows = rows.into_iter();
+            loop {
+                if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+                    return Outcome::Cancelled(reason);
+                }
+                let Some(row) = rows.next() else {
+                    return Outcome::Ok(output);
+                };
+                match query.decode_operand_row(row) {
+                    Ok(value) => output.push(value),
+                    Err(error) => return Outcome::Err(error),
+                }
+            }
+        })
+}
+
 /// A dialect-independent compound SELECT. Operators accumulate from the left.
 /// Combining an already ordered or paginated result keeps its clauses local
 /// to that operand. A compound right operand always keeps its grouping.
@@ -713,23 +747,7 @@ impl<T: 'static> CompoundSelect<T> {
         cx: &Cx,
         reader: &impl SelectExecutor,
     ) -> Outcome<Vec<T>, sqlmodel_core::Error> {
-        let (sql, params) = match self.build_with_dialect(reader.select_dialect()) {
-            Ok(query) => query,
-            Err(error) => return Outcome::Err(error),
-        };
-        reader
-            .select_rows(cx, &sql, &params)
-            .await
-            .and_then(|rows| {
-                match rows
-                    .into_iter()
-                    .map(|row| self.first.decode_operand_row(row))
-                    .collect::<sqlmodel_core::Result<_>>()
-                {
-                    Ok(values) => Outcome::Ok(values),
-                    Err(error) => Outcome::Err(error),
-                }
-            })
+        fetch_operand_rows(self, cx, reader).await
     }
 }
 
