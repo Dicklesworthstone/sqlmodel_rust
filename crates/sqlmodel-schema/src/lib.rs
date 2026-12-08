@@ -77,6 +77,9 @@ pub async fn create_all<C: Connection>(
     for sql in schemas {
         let statement = migrate::without_leading_comments(sql, conn.dialect()).trim_end();
         let error = match statement.trim_end_matches(';').trim_end() {
+            ddl::UNSUPPORTED_SQLITE_CONFLICT => {
+                "CREATE TABLE batch cannot preserve a SQLite ON CONFLICT constraint"
+            }
             ddl::UNSUPPORTED_UNIQUE_DEFINITION => {
                 "CREATE TABLE batch contains an invalid or unsupported UNIQUE constraint definition"
             }

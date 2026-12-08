@@ -321,7 +321,7 @@ fn sqlite_rebuild_preserves_native_conflict_actions_and_refuses_lossy_copies() {
 
         // Previously exported SQL could omit the catalog policy. The runner
         // must roll such a rebuild back even after it has copied the rows.
-        let old = Migration::new("stale", "old script", migration.up.replace(" ON CONFLICT IGNORE", ""), "");
+        let old = Migration::new("stale", "old script", migration.up.replace(" ON CONFLICT IGNORE", "").replace("DROP TABLE main.", "DROP TABLE "), "");
         let stale = MigrationRunner::new(vec![old]).migrate(&cx, &conn).await;
         assert!(matches!(&stale, Outcome::Err(error) if error.to_string().contains("ON CONFLICT")), "{stale:?}");
 
@@ -347,8 +347,12 @@ fn sqlite_rebuild_preserves_native_conflict_actions_and_refuses_lossy_copies() {
             table_info: Some(source),
         };
         let collision = Migration::from_operations(&[cast], &SqliteDdlGenerator, "convert job code");
-        let result = MigrationRunner::new(vec![collision]).migrate(&cx, &conn).await;
-        assert!(matches!(&result, Outcome::Err(error) if error.to_string().contains("UNIQUE")), "{result:?}");
+        let legacy = Migration::new("old_copy", "legacy conflict copy",
+            collision.up.replace("INSERT OR ABORT INTO", "INSERT INTO").replace("DROP TABLE main.", "DROP TABLE "), "");
+        for migration in [collision, legacy] {
+            let result = MigrationRunner::new(vec![migration]).migrate(&cx, &conn).await;
+            assert!(matches!(&result, Outcome::Err(error) if error.to_string().contains("UNIQUE")), "{result:?}");
+        }
         let rows = unwrap_outcome(conn.query(&cx, "SELECT code FROM jobs ORDER BY id", &[]).await);
         assert_eq!(rows.iter().map(|row| row.get_as::<String>(0).unwrap()).collect::<Vec<_>>(), ["01", "1"]);
         assert!(recorded_ids(&cx, &conn, "_sqlmodel_migrations").await.is_empty());

@@ -614,6 +614,23 @@ struct ScriptGroup<'a> {
     sqlite_rebuild: bool,
 }
 
+/// Older generator envelopes used plain INSERT INTO ... SELECT for table
+/// copies. The destination's IGNORE/REPLACE policy must never discard rows.
+/// This is applied only inside a generator-marked rebuild.
+fn sqlite_rebuild_copy(sql: &str) -> std::borrow::Cow<'_, str> {
+    let mut tokens = crate::introspect::sqlite_tokens(sql);
+    if let Some((offset, insert)) = tokens.next()
+        && insert.eq_ignore_ascii_case("INSERT")
+        && tokens.next().is_some_and(|(_, word)| word.eq_ignore_ascii_case("INTO"))
+        && tokens.any(|(_, word)| word.eq_ignore_ascii_case("SELECT"))
+    {
+        let mut statement = sql.to_owned();
+        statement.insert_str(offset + insert.len(), " OR ABORT");
+        return statement.into();
+    }
+    sql.into()
+}
+
 impl<'a> ScriptGroup<'a> {
     fn statement(index: usize, sql: &'a str) -> Self {
         Self {
@@ -1033,22 +1050,16 @@ async fn execute_migration_group<T: TransactionOps>(
                        WHERE type IN ('view', 'trigger') ORDER BY rowid";
     // A saved migration or a model-only snapshot may predate a live native
     // conflict policy. Verify every affected source while rollback is possible.
+    // Older scripts sometimes rename the original first or use unqualified
+    // DROP TABLE. Observe the catalog, independent of the script's spelling.
+    let candidates = "SELECT name, sql FROM main.sqlite_master WHERE type='table' AND instr(upper(sql),'CONFLICT') > 0";
     let mut live_conflicts = Vec::new();
-    let declaration_sql = "SELECT sql FROM main.sqlite_master WHERE type='table' AND name = ?1 COLLATE NOCASE";
-    for &(_, statement) in &group.statements {
-        let tokens: Vec<_> = crate::introspect::sqlite_tokens(statement).take(6).map(|(_, t)| t).collect();
-        if let [drop, table, main, ".", name] = tokens.as_slice()
-            && drop.eq_ignore_ascii_case("DROP") && table.eq_ignore_ascii_case("TABLE") && main.eq_ignore_ascii_case("main")
-        {
-            let name = crate::introspect::sqlite_constraint_name(name);
-            let args = [Value::Text(name.clone())];
-            let rows = checked_outcome!(first_index, declaration_sql, tx.query(cx, declaration_sql, &args).await);
-            if let Some(row) = rows.first() {
-                let sql: String = checked_result!(declaration_sql, row.get_named("sql"));
-                let policy = checked_result!(declaration_sql, crate::ddl::SqliteConflictPolicies::from_sql(&sql)
-                    .map_err(|why| Error::Custom(format!("Cannot read SQLite ON CONFLICT policies on {name:?}: {why}"))));
-                if !policy.is_empty() { live_conflicts.push((name, policy)); }
-            }
+    for row in checked_outcome!(first_index, candidates, tx.query(cx, candidates, &[]).await) {
+        let definition: String = checked_result!(candidates, row.get_named("sql"));
+        let policy = crate::ddl::SqliteConflictPolicies::capture(&definition);
+        if !policy.is_empty() {
+            let name: String = checked_result!(candidates, row.get_named("name"));
+            live_conflicts.push((name, definition, policy));
         }
     }
     let catalog = checked_outcome!(
@@ -1112,15 +1123,17 @@ async fn execute_migration_group<T: TransactionOps>(
         }
     }
     for &(index, sql) in &group.statements {
-        checked_outcome!(index, sql, tx.execute(cx, sql, &[]).await);
+        let copy = sqlite_rebuild_copy(sql);
+        checked_outcome!(index, sql, tx.execute(cx, &copy, &[]).await);
     }
-    for (name, policy) in live_conflicts {
+    for (name, original, policy) in live_conflicts {
+        let declaration_sql = "SELECT sql FROM main.sqlite_master WHERE type='table' AND name = ?1 COLLATE NOCASE";
         let args = [Value::Text(name.clone())];
         let rows = checked_outcome!(first_index, declaration_sql, tx.query(cx, declaration_sql, &args).await);
         let definition: String = checked_result!(declaration_sql, rows.first()
             .ok_or_else(|| Error::Custom(format!("Missing rebuilt table {name:?}")))
             .and_then(|row| row.get_named("sql")));
-        if !matches!(policy.apply(&definition), Ok(sql) if sql == definition) {
+        if original != definition && !matches!(policy.apply(&definition), Ok(sql) if sql == definition) {
             return Outcome::Err(migration_error(id, direction, first_index, declaration_sql, Error::Custom(format!(
                 "SQLite rebuild would change an ON CONFLICT policy on {name:?}; generate the migration from the live schema"
             ))));

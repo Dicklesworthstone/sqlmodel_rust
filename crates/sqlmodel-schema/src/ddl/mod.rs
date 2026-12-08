@@ -168,6 +168,16 @@ pub trait DdlGenerator {
         }
         let mut inverses = Vec::new();
         for op in ops.iter().rev() {
+            let table = match op {
+                SchemaOperation::CreateTable(table) => Some(table),
+                _ => op.table_info_before(),
+            };
+            if dialect == Dialect::Sqlite
+                && table.is_some_and(|table| !table.sqlite_conflict_policies.is_empty())
+                && self.generate(op).iter().any(|sql| sql == UNSUPPORTED_SQLITE_CONFLICT)
+            {
+                return vec![UNSUPPORTED_SQLITE_CONFLICT.to_owned()];
+            }
             let inverse = match self.dialect() {
                 "postgres" => op.inverse_with_dialect(Dialect::Postgres),
                 "mysql" => op.inverse_with_dialect(Dialect::Mysql),

@@ -23,11 +23,18 @@ const ACTIONS: [&str; 5] = ["ABORT", "FAIL", "IGNORE", "REPLACE", "ROLLBACK"];
 #[derive(Debug, Clone, Default)]
 pub struct SqliteConflictPolicies {
     constraints: Vec<(Target, Option<&'static str>)>,
+    unreadable: Option<&'static str>,
 }
 
 impl SqliteConflictPolicies {
     pub(crate) fn is_empty(&self) -> bool {
-        self.constraints.is_empty()
+        self.constraints.is_empty() && self.unreadable.is_none()
+    }
+    pub(crate) fn capture(sql: &str) -> Self {
+        Self::from_sql(sql).unwrap_or_else(|why| Self {
+            unreadable: Some(why),
+            ..Self::default()
+        })
     }
     pub(crate) fn from_sql(sql: &str) -> Result<Self, &'static str> {
         if !sqlite_tokens(sql).any(|(_, word)| word.eq_ignore_ascii_case("CONFLICT")) {
@@ -49,10 +56,16 @@ impl SqliteConflictPolicies {
         } else {
             Vec::new()
         };
-        Ok(Self { constraints })
+        Ok(Self {
+            constraints,
+            unreadable: None,
+        })
     }
 
     pub(crate) fn apply(&self, sql: &str) -> Result<String, &'static str> {
+        if let Some(reason) = self.unreadable {
+            return Err(reason);
+        }
         if self.constraints.is_empty() {
             return Ok(sql.to_owned());
         }
@@ -154,11 +167,12 @@ fn slots(sql: &str) -> Result<Vec<Slot>, &'static str> {
     for slot in &mut slots {
         if let Target::Primary(terms) | Target::Unique(terms) = &mut slot.target {
             for (name, collation) in terms {
-                if collation.as_deref()
-                    == Some(collations.get(name).map_or("binary", String::as_str))
-                {
-                    *collation = None;
-                }
+                collation.get_or_insert_with(|| {
+                    collations
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| "binary".to_owned())
+                });
             }
         }
     }
@@ -167,6 +181,45 @@ fn slots(sql: &str) -> Result<Vec<Slot>, &'static str> {
 
 fn identifier(token: &str) -> String {
     sqlite_constraint_name(token).to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_constraints_bind_only_to_their_own_columns_and_keys() {
+        for action in ACTIONS {
+            let old = format!(
+                r#"CREATE TABLE t(
+                "odd,key" TEXT COLLATE NOCASE CONSTRAINT "PRIMARY KEY" NOT NULL ON CONFLICT {action},
+                b INT NULL ON CONFLICT IGNORE, note TEXT DEFAULT 'UNIQUE ON CONFLICT REPLACE',
+                CONSTRAINT "check)" CHECK(b IS NOT NULL) ON CONFLICT FAIL,
+                CONSTRAINT "key," PRIMARY KEY(b, "odd,key") ON /* clause */ CONFLICT ROLLBACK,
+                CONSTRAINT "NOT NULL" UNIQUE("odd,key" COLLATE NOCASE, b) ON CONFLICT IGNORE)"#
+            );
+            let generated = r#"CREATE TABLE copy("odd,key" TEXT COLLATE NOCASE NOT NULL, b INT,
+                note TEXT, PRIMARY KEY(b, "odd,key"), UNIQUE("odd,key", b), CHECK(b IS NOT NULL))"#;
+            let policies = SqliteConflictPolicies::from_sql(&old).unwrap();
+            let sql = policies.apply(generated).unwrap();
+            assert!(sql.contains(&format!("NOT NULL ON CONFLICT {action},")));
+            assert!(sql.contains(r#"PRIMARY KEY(b, "odd,key") ON CONFLICT ROLLBACK"#));
+            assert!(sql.contains(r#"UNIQUE("odd,key", b) ON CONFLICT IGNORE"#));
+            assert_eq!(sql.matches(" ON CONFLICT ").count(), 3);
+            assert_eq!(policies.apply(&sql).unwrap(), sql);
+            for changed in [
+                generated.replace("COLLATE NOCASE", "COLLATE BINARY"),
+                generated.replace(
+                    r#"PRIMARY KEY(b, "odd,key")"#,
+                    r#"PRIMARY KEY("odd,key", b)"#,
+                ),
+                generated.replace(r#"UNIQUE("odd,key", b)"#, r#"UNIQUE(b, "odd,key")"#),
+                generated.replace("NOT NULL,", "NULL,"),
+            ] {
+                assert!(policies.apply(&changed).is_err(), "{changed}");
+            }
+        }
+    }
 }
 
 fn declaration_slots(
@@ -265,7 +318,14 @@ fn declaration_slots(
         }
         // SQLite accepts a table CHECK conflict-clause for historical
         // compatibility; CHECK always uses ABORT regardless of this clause.
-        if depth == 0 && !table_check && is(i, "ON") && is(i + 1, "CONFLICT") {
+        // Explicit NULL is also syntactically permitted with a conflict
+        // clause. It installs no constraint and accepts every NULL.
+        if depth == 0
+            && is(i, "ON")
+            && is(i + 1, "CONFLICT")
+            && !table_check
+            && !is(i.saturating_sub(1), "NULL")
+        {
             return Err("unrecognized SQLite conflict clause");
         }
         i += 1;
