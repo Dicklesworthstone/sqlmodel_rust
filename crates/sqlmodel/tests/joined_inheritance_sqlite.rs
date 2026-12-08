@@ -1240,7 +1240,12 @@ fn schema_qualified_inheritance_and_eager_queries_omit_computed_columns() {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, 10);
         assert_eq!(
-            unwrap_outcome(update!(ActiveTeam).set("name", "Renamed").execute(&cx, &conn).await),
+            unwrap_outcome(
+                sqlmodel_query::UpdateBuilder::<ActiveTeam>::empty()
+                    .set("name", "Renamed")
+                    .execute(&cx, &conn)
+                    .await,
+            ),
             1
         );
         let teams = unwrap_outcome(

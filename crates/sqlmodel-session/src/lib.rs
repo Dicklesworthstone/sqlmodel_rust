@@ -4673,9 +4673,7 @@ impl<C: Connection> Session<C> {
     /// Composite keys require [`Self::get_by_pk`] with all components.
     /// An object scheduled for deletion returns `None` until rollback or an
     /// explicit [`Self::add`] restores it, even before the DELETE is flushed.
-    pub async fn get<
-        M: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
-    >(
+    pub async fn get<M: Model + Clone + 'static>(
         &mut self,
         cx: &Cx,
         pk: impl Into<Value>,
@@ -4696,9 +4694,7 @@ impl<C: Connection> Session<C> {
     ///     Value::BigInt(product_id),
     /// ]).await?;
     /// ```
-    pub async fn get_by_pk<
-        M: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
-    >(
+    pub async fn get_by_pk<M: Model + Clone + 'static>(
         &mut self,
         cx: &Cx,
         pk_values: &[Value],
@@ -4950,9 +4946,7 @@ impl<C: Connection> Session<C> {
     /// let options = GetOptions::default().with_for_update(true);
     /// let user = session.get_with_options::<User>(&[Value::BigInt(1)], &options).await?;
     /// ```
-    pub async fn get_with_options<
-        M: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
-    >(
+    pub async fn get_with_options<M: Model + Clone + 'static>(
         &mut self,
         cx: &Cx,
         pk_values: &[Value],
@@ -4962,9 +4956,7 @@ impl<C: Connection> Session<C> {
             .await
     }
 
-    async fn get_with_options_impl<
-        M: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
-    >(
+    async fn get_with_options_impl<M: Model + Clone + 'static>(
         &mut self,
         cx: &Cx,
         pk_values: &[Value],
@@ -5539,9 +5531,7 @@ impl<C: Connection> Session<C> {
     /// - An object pending deletion cannot be refreshed; rollback or re-add it first.
     /// - If the object no longer exists in the database, it is removed from the session.
     #[tracing::instrument(level = "debug", skip(self, cx, obj), fields(table = M::TABLE_NAME))]
-    pub async fn refresh<
-        M: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
-    >(
+    pub async fn refresh<M: Model + Clone + 'static>(
         &mut self,
         cx: &Cx,
         obj: &M,
@@ -9920,9 +9910,7 @@ impl<C: Connection> Session<C> {
     /// let team = hero.team.get(); // Now available
     /// ```
     #[tracing::instrument(level = "debug", skip(self, lazy, cx))]
-    pub async fn load_lazy<
-        T: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
-    >(
+    pub async fn load_lazy<T: Model + Clone + 'static>(
         &mut self,
         lazy: &Lazy<T>,
         cx: &Cx,
@@ -10013,7 +10001,7 @@ impl<C: Connection> Session<C> {
     ) -> Outcome<usize, Error>
     where
         P: Model + 'static,
-        T: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
+        T: Model + Clone + 'static,
         F: Fn(&P) -> &Lazy<T>,
     {
         // A batch load is one load however many objects it covers.
@@ -10245,7 +10233,7 @@ impl<C: Connection> Session<C> {
         lookups: &[RelationshipLookup<T>],
     ) -> Outcome<Vec<Option<T>>, Error>
     where
-        T: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
+        T: Model + Clone + 'static,
     {
         struct Group {
             columns: &'static [&'static str],
@@ -10808,7 +10796,7 @@ impl<C: Connection> Session<C> {
     ) -> Outcome<usize, Error>
     where
         P: Model + 'static,
-        Child: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
+        Child: Model + Clone + 'static,
         FA: Fn(&mut P) -> &mut sqlmodel_core::RelatedMany<Child>,
         FP: Fn(&P) -> Value,
     {
@@ -10845,7 +10833,7 @@ impl<C: Connection> Session<C> {
     ) -> Outcome<usize, Error>
     where
         P: Model + 'static,
-        Child: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
+        Child: Model + Clone + 'static,
         FA: Fn(&mut P) -> &mut sqlmodel_core::RelatedMany<Child>,
         FP: Fn(&P) -> Vec<Value>,
     {
@@ -11117,7 +11105,7 @@ impl<C: Connection> Session<C> {
     ) -> Outcome<usize, Error>
     where
         P: Model + 'static,
-        Child: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
+        Child: Model + Clone + 'static,
         FA: Fn(&mut P) -> &mut sqlmodel_core::RelatedMany<Child>,
         FP: Fn(&P) -> Value,
     {
@@ -12605,7 +12593,7 @@ impl<C: Connection> Session<C> {
 impl<C, M> LazyLoader<M> for Session<C>
 where
     C: Connection,
-    M: Model + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
+    M: Model + Clone + 'static,
 {
     async fn get(&mut self, cx: &Cx, pk: Value) -> Outcome<Option<M>, Error> {
         match pk {

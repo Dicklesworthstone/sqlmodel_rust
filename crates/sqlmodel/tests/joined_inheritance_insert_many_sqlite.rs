@@ -778,16 +778,22 @@ fn joined_writes_reconcile_shared_keys_and_reject_contradictory_identities() {
 
         let mut wrong_edit = from_child;
         wrong_edit.person.id = Some(70);
-        assert!(matches!(
-            update!(&wrong_edit).execute(&cx, &conn).await,
-            Outcome::Err(_)
-        ));
-        assert!(matches!(
-            sqlmodel_query::DeleteBuilder::from_model(&wrong_edit)
-                .execute_returning(&cx, &conn)
-                .await,
-            Outcome::Err(_)
-        ));
+        wrong_edit.person.name = "must not be written".into();
+        wrong_edit.grade = "must not be written".into();
+        // Updates and deletes match both keys against the same stored pair.
+        // A crossed pair is an empty selection even when both rows exist.
+        assert_eq!(
+            unwrap_outcome(update!(&wrong_edit).execute(&cx, &conn).await),
+            0
+        );
+        assert!(
+            unwrap_outcome(
+                sqlmodel_query::DeleteBuilder::from_model(&wrong_edit)
+                    .execute_returning(&cx, &conn)
+                    .await
+            )
+            .is_empty()
+        );
 
         // A caller-supplied condition guards an instance write; it cannot
         // transfer that write to a different student matching the condition.
@@ -814,14 +820,25 @@ fn joined_writes_reconcile_shared_keys_and_reject_contradictory_identities() {
             )
             .is_empty()
         );
+        let stored = unwrap_outcome(conn.query(
+            &cx,
+            &format!("SELECT s.id, p.name, s.grade FROM {child} s JOIN {parent} p ON p.id=s.id ORDER BY s.id"),
+            &[],
+        ).await);
+        let contents: Vec<_> = stored
+            .iter()
+            .map(|row| (
+                row.get_as::<i64>(0).unwrap(),
+                row.get_as::<String>(1).unwrap(),
+                row.get_as::<String>(2).unwrap(),
+            ))
+            .collect();
         assert_eq!(
-            unwrap_outcome(
-                conn.query(&cx, &format!("SELECT COUNT(*) FROM {child}"), &[])
-                    .await
-            )[0]
-            .get_as::<i64>(0)
-            .unwrap(),
-            2
+            contents,
+            [
+                (60, "Child supplied".into(), "A".into()),
+                (70, "Parent supplied".into(), "B".into()),
+            ]
         );
     });
 }
