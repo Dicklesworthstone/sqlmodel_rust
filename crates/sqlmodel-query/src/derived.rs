@@ -135,6 +135,134 @@ impl<T: 'static> DerivedSelect<T> {
         self
     }
 
+    /// Join a typed source and decode both sides of each matching row.
+    /// Use the two table aliases in `on`, filters and ordering. Each source
+    /// keeps its own projection, pagination and row decoder.
+    ///
+    /// ```ignore
+    /// let matches = select!(Employee).derived("employee").inner_join_rows(
+    ///     select!(Employee), "manager",
+    ///     Expr::qualified("employee", "manager_id").eq(Expr::qualified("manager", "id")),
+    /// )?.all(cx, &reader).await?;
+    /// ```
+    #[allow(clippy::result_large_err)]
+    pub fn inner_join_rows<Q: SetQuery>(
+        self,
+        right: Q,
+        alias: impl Into<String>,
+        on: Expr,
+    ) -> sqlmodel_core::Result<JoinedSelect<T, (T, Q::Output)>> {
+        self.join_rows(right, alias.into(), on, JoinType::Inner, |left, right| {
+            right
+                .map(|right| (left, right))
+                .ok_or_else(|| Error::Custom("missing inner join row".into()))
+        })
+    }
+
+    /// Decode a left outer join into `(left, Option<right>)`. A matching
+    /// right row decodes to `Some` even if every selected column is SQL NULL.
+    /// Both inputs must expose named columns, as models and named projections do.
+    #[allow(clippy::result_large_err)]
+    pub fn left_join_rows<Q: SetQuery>(
+        self,
+        right: Q,
+        alias: impl Into<String>,
+        on: Expr,
+    ) -> sqlmodel_core::Result<JoinedSelect<T, (T, Option<Q::Output>)>> {
+        self.join_rows(right, alias.into(), on, JoinType::Left, |left, right| {
+            Ok((left, right))
+        })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn join_rows<Q: SetQuery, O: 'static>(
+        mut self,
+        right: Q,
+        alias: String,
+        on: Expr,
+        kind: JoinType,
+        finish: fn(T, Option<Q::Output>) -> sqlmodel_core::Result<O>,
+    ) -> sqlmodel_core::Result<JoinedSelect<T, O>> {
+        let named = |labels: Option<Vec<String>>| {
+            labels
+                .filter(|names| !names.is_empty())
+                .ok_or_else(|| Error::Custom("typed row joins require named source columns".into()))
+        };
+        let left_names = named(self.source.projection_labels())?;
+        let right_names = named(right.projection_labels())?;
+        let mut items = Vec::new();
+        for (side, qualifier, names) in [
+            ("left", &self.alias, &left_names),
+            ("right", &alias, &right_names),
+        ] {
+            for (index, name) in names.iter().enumerate() {
+                items.push((format!("{side}_{index}"), Expr::qualified(qualifier, name)));
+            }
+        }
+        let marker = (kind == JoinType::Left).then(|| {
+            // Keep the marker in the right input, so the outer join itself
+            // nulls it for an unmatched row. Never inspect user data as a proxy.
+            let mut index = 0;
+            loop {
+                let name = format!("__sqlmodel_match_{index}");
+                if !right_names
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(&name))
+                {
+                    break name;
+                }
+                index += 1;
+            }
+        });
+        if let Some(name) = &marker {
+            items.push(("right_present".into(), Expr::qualified(&alias, name)));
+        }
+        let left = Arc::clone(&self.source);
+        let right = Arc::new(right);
+        self.joins.push(DerivedJoin::Query {
+            kind,
+            alias,
+            on,
+            source: Arc::new(PairJoinSource {
+                source: Arc::clone(&right),
+                marker,
+            }),
+        });
+        let left_columns = Arc::new(sqlmodel_core::row::ColumnInfo::new(left_names));
+        let right_columns = Arc::new(sqlmodel_core::row::ColumnInfo::new(right_names));
+        let decode = move |row: Row| {
+            let right_end = left_columns.len() + right_columns.len();
+            if row.len() != right_end + usize::from(kind == JoinType::Left) {
+                return Err(Error::Custom(
+                    "unexpected result width for typed row join".into(),
+                ));
+            }
+            let mut values = row.values().cloned();
+            let left_row = Row::with_columns(
+                Arc::clone(&left_columns),
+                values.by_ref().take(left_columns.len()).collect(),
+            );
+            let left = left.decode_operand_row(left_row)?;
+            let right = if kind == JoinType::Left && row.get(right_end) == Some(&Value::Null) {
+                None
+            } else {
+                let right_row = Row::with_columns(
+                    Arc::clone(&right_columns),
+                    values.take(right_columns.len()).collect(),
+                );
+                Some(right.decode_operand_row(right_row)?)
+            };
+            finish(left, right)
+        };
+        Ok(JoinedSelect {
+            query: ProjectedDerivedSelect {
+                select: self,
+                items,
+            },
+            decode: Box::new(decode),
+        })
+    }
+
     /// Add an outer WHERE predicate. Repeated filters are joined with AND.
     pub fn filter(mut self, expression: Expr) -> Self {
         self.filter = Some(match self.filter {
@@ -586,6 +714,115 @@ impl<T: 'static> SetQuery for ProjectedDerivedSelect<T> {
 
     fn projection_labels(&self) -> Option<Vec<String>> {
         Some(self.items.iter().map(|(alias, _)| alias.clone()).collect())
+    }
+}
+
+struct PairJoinSource<Q> {
+    source: Arc<Q>,
+    marker: Option<String>,
+}
+
+impl<Q: SetQuery> DerivedJoinSource for PairJoinSource<Q> {
+    fn render(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        let (sql, params) = self.source.render_operand(dialect)?;
+        if let Some(marker) = &self.marker {
+            Ok((
+                format!(
+                    "SELECT matched_rows.*, 1 AS {} FROM ({sql}) AS matched_rows",
+                    dialect.quote_identifier(marker)
+                ),
+                params,
+            ))
+        } else {
+            Ok((sql, params))
+        }
+    }
+
+    fn labels(&self) -> Option<Vec<String>> {
+        self.source.projection_labels()
+    }
+}
+
+/// A joined result with independent left and right row decoders. Its SQL
+/// aliases remain available to outer filters and ordering. As a set operand
+/// its output labels are `left_0`, `left_1`, …, `right_0`, `right_1`, …
+/// in each source's projection order, plus `right_present` for left joins.
+pub struct JoinedSelect<L: 'static, O: 'static> {
+    query: ProjectedDerivedSelect<L>,
+    decode: Box<dyn Fn(Row) -> sqlmodel_core::Result<O> + Send + Sync>,
+}
+
+impl<L: 'static, O: 'static> JoinedSelect<L, O> {
+    /// Filter the joined rows. A predicate on a right column in a left join
+    /// belongs in `on` when unmatched left rows should survive.
+    pub fn filter(mut self, predicate: Expr) -> Self {
+        self.query = self.query.filter(predicate);
+        self
+    }
+
+    /// Order joined pairs using either table alias.
+    pub fn order_by(mut self, order: OrderBy) -> Self {
+        self.query = self.query.order_by(order);
+        self
+    }
+
+    /// Limit the joined result after matching rows.
+    pub fn limit(mut self, n: u64) -> Self {
+        self.query = self.query.limit(n);
+        self
+    }
+
+    /// Skip rows of the joined result.
+    pub fn offset(mut self, n: u64) -> Self {
+        self.query = self.query.offset(n);
+        self
+    }
+
+    /// Render for the chosen backend.
+    #[allow(clippy::result_large_err)]
+    pub fn build_with_dialect(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.query.build_with_dialect(dialect)
+    }
+
+    /// Execute the join and decode each pair using the two source decoders.
+    pub async fn all(&self, cx: &Cx, reader: &impl SelectExecutor) -> Outcome<Vec<O>, Error> {
+        self.query.all(cx, reader).await.and_then(|rows| {
+            Outcome::from(
+                rows.into_iter()
+                    .map(&self.decode)
+                    .collect::<sqlmodel_core::Result<_>>(),
+            )
+        })
+    }
+}
+
+impl<L: 'static, O: 'static> SetQuery for JoinedSelect<L, O> {
+    type Output = O;
+
+    fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.build_with_dialect(dialect)
+    }
+
+    fn render_row_cap(
+        &mut self,
+        dialect: Dialect,
+        cap: u64,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.query.render_row_cap(dialect, cap)
+    }
+
+    fn decode_operand_row(&self, row: Row) -> sqlmodel_core::Result<O> {
+        (self.decode)(row)
+    }
+
+    fn projection_width(&self) -> Option<usize> {
+        self.query.projection_width()
+    }
+    fn projection_labels(&self) -> Option<Vec<String>> {
+        self.query.projection_labels()
     }
 }
 

@@ -32,7 +32,7 @@ pub use builder::{
 pub use cache::{StatementCache, cache_key};
 pub use clause::{Limit, Offset, OrderBy, OrderDirection, Where};
 pub use cte::{Cte, CteDefinition, CteRef, TypedCte, WithQuery};
-pub use derived::{DerivedSelect, ProjectedDerivedSelect};
+pub use derived::{DerivedSelect, JoinedSelect, ProjectedDerivedSelect};
 pub use eager::{EagerLoader, IncludePath};
 pub use expr::{
     BinaryOp, Dialect, Expr, UnaryOp, WindowBuilder, WindowFrame, WindowFrameBound, WindowFrameType,
