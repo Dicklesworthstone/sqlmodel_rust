@@ -215,6 +215,11 @@ impl Drop for NativeStatement {
     }
 }
 
+enum ResultRows {
+    All,
+    First,
+}
+
 enum StatementSource<'a> {
     Sql(&'a str),
     Prepared(&'a PreparedStatement),
@@ -769,7 +774,7 @@ impl SqliteConnection {
     /// This is a blocking operation suitable for simple use cases.
     /// For async usage, use the `Connection` trait methods instead.
     pub fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, Error> {
-        self.query_with_owner(sql, params, None, None)
+        self.query_statement(StatementSource::Sql(sql), params, None, None, ResultRows::All)
     }
 
     /// Bind one SELECT, WITH query, or VALUES statement for incremental reading.
@@ -834,22 +839,13 @@ impl SqliteConnection {
         })
     }
 
-    fn query_with_owner(
-        &self,
-        sql: &str,
-        params: &[Value],
-        owner: Option<&Arc<()>>,
-        cx: Option<&Cx>,
-    ) -> Result<Vec<Row>, Error> {
-        self.query_statement(StatementSource::Sql(sql), params, owner, cx)
-    }
-
     fn query_statement(
         &self,
         source: StatementSource<'_>,
         params: &[Value],
         owner: Option<&Arc<()>>,
         cx: Option<&Cx>,
+        result_rows: ResultRows,
     ) -> Result<Vec<Row>, Error> {
         let sql = source.sql();
         #[cfg(feature = "console")]
@@ -869,15 +865,25 @@ impl SqliteConnection {
             return Err(step_error(inner.db, sql, rc));
         }
         let columns = Arc::new(ColumnInfo::new(statement_columns(stmt)));
-        let mut rows = Vec::new();
+        let mut decoded = Ok(Vec::new());
         while rc == ffi::SQLITE_ROW {
-            rows.push(read_current_row(stmt, &columns)?);
+            if let Ok(rows) = &mut decoded
+                && (matches!(result_rows, ResultRows::All) || rows.is_empty())
+            {
+                match read_current_row(stmt, &columns) {
+                    Ok(row) => rows.push(row),
+                    Err(error) => decoded = Err(error),
+                }
+            }
+            // A row, even one we cannot decode, does not complete a statement.
+            // RETURNING can still fail at commit and SELECT can fail on a later row.
             // SAFETY: the VM stays exclusively borrowed for the full iteration.
             rc = unsafe { ffi::sqlite3_step(stmt) };
         }
         if rc != ffi::SQLITE_DONE {
             return Err(step_error(inner.db, sql, rc));
         }
+        let rows = decoded?;
 
         // Emit console output for PRAGMA queries and timing
         #[cfg(feature = "console")]
@@ -1241,6 +1247,7 @@ impl<'conn> SqliteTransaction<'conn> {
                 params,
                 Some(&self.owner),
                 Some(cx),
+                ResultRows::All,
             )
         })
     }
@@ -1312,7 +1319,9 @@ impl Connection for SqliteConnection {
         sql: &str,
         params: &[Value],
     ) -> Outcome<Vec<Row>, Error> {
-        statement_outcome(cx, || self.query_with_owner(sql, params, None, Some(cx)))
+        statement_outcome(cx, || {
+            self.query_statement(StatementSource::Sql(sql), params, None, Some(cx), ResultRows::All)
+        })
     }
 
     async fn query_one(
@@ -1321,9 +1330,10 @@ impl Connection for SqliteConnection {
         sql: &str,
         params: &[Value],
     ) -> Outcome<Option<Row>, Error> {
-        self.query(cx, sql, params)
-            .await
-            .map(|rows| rows.into_iter().next())
+        statement_outcome(cx, || {
+            self.query_statement(StatementSource::Sql(sql), params, None, Some(cx), ResultRows::First)
+                .map(|mut rows| rows.pop())
+        })
     }
 
     async fn execute(
@@ -1437,7 +1447,7 @@ impl Connection for SqliteConnection {
         params: &[Value],
     ) -> Outcome<Vec<Row>, Error> {
         statement_outcome(cx, || {
-            self.query_statement(StatementSource::Prepared(stmt), params, None, Some(cx))
+            self.query_statement(StatementSource::Prepared(stmt), params, None, Some(cx), ResultRows::All)
         })
     }
 
@@ -1501,8 +1511,9 @@ impl TransactionOps for SqliteTransaction<'_> {
         params: &[Value],
     ) -> Outcome<Vec<Row>, Error> {
         statement_outcome(cx, || {
-            self.conn
-                .query_with_owner(sql, params, Some(&self.owner), Some(cx))
+            self.conn.query_statement(
+                StatementSource::Sql(sql), params, Some(&self.owner), Some(cx), ResultRows::All,
+            )
         })
     }
 
@@ -1512,9 +1523,12 @@ impl TransactionOps for SqliteTransaction<'_> {
         sql: &str,
         params: &[Value],
     ) -> Outcome<Option<Row>, Error> {
-        self.query(cx, sql, params)
-            .await
-            .map(|rows| rows.into_iter().next())
+        statement_outcome(cx, || {
+            self.conn.query_statement(
+                StatementSource::Sql(sql), params, Some(&self.owner), Some(cx), ResultRows::First,
+            )
+            .map(|mut rows| rows.pop())
+        })
     }
 
     async fn execute(
@@ -3592,6 +3606,46 @@ mod tests {
     }
 
     #[test]
+    fn query_one_decodes_only_the_first_row_and_finishes_the_statement() {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE items (id INTEGER PRIMARY KEY)").unwrap();
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        rt.block_on(async {
+            let mixed = "SELECT 'first' AS label UNION ALL SELECT CAST(X'FF' AS TEXT)";
+            let first = conn.query_one(&cx, mixed, &[]).await.into_result().unwrap().unwrap();
+            assert_eq!(first.get_named::<String>("label").unwrap(), "first");
+            assert!(matches!(conn.query(&cx, mixed, &[]).await, Outcome::Err(Error::Type(_))));
+            assert!(matches!(conn.query_one(&cx, "SELECT 1 WHERE 0", &[]).await, Outcome::Ok(None)));
+            assert!(matches!(
+                conn.query_one(&cx, "SELECT CAST(X'FF' AS TEXT) AS label", &[]).await,
+                Outcome::Err(Error::Type(error)) if error.column.as_deref() == Some("label")
+            ));
+
+            // A later native error must win even if the first row was valid
+            // or its text could not be represented by the Rust value type.
+            for first in ["1", "CAST(X'FF' AS TEXT)"] {
+                let sql = format!("SELECT {first} UNION ALL SELECT abs(-9223372036854775808)");
+                let Outcome::Err(error) = conn.query_one(&cx, &sql, &[]).await else {
+                    panic!("expected the native integer overflow");
+                };
+                assert_eq!(sqlite_error_code(&error).unwrap().primary(), ffi::SQLITE_ERROR);
+            }
+
+            let tx = conn.begin(&cx).await.into_result().unwrap();
+            let sql = "INSERT INTO items VALUES (1), (2) RETURNING
+                       CASE id WHEN 1 THEN 'first' ELSE CAST(X'FF' AS TEXT) END AS label";
+            let row = tx.query_one(&cx, sql, &[]).await.into_result().unwrap().unwrap();
+            assert_eq!(row.get_named::<String>("label").unwrap(), "first");
+            let count = tx.query_one(&cx, "SELECT count(*) FROM items", &[]).await
+                .into_result().unwrap().unwrap();
+            assert_eq!(count.get_as::<i64>(0).unwrap(), 2);
+            tx.rollback(&cx).await.into_result().unwrap();
+            assert!(conn.query_sync("SELECT id FROM items", &[]).unwrap().is_empty());
+        });
+    }
+
+    #[test]
     fn test_execute_returning_steps_until_done_and_retains_late_busy() {
         let path = unique_temp_db_path("returning_busy");
         let _ = std::fs::remove_file(&path);
@@ -3625,6 +3679,22 @@ mod tests {
             sqlite_error_code(&error).unwrap().primary(),
             ffi::SQLITE_BUSY
         );
+
+        // The first result row contains malformed TEXT. Its conversion error
+        // must not mask the writer's later failed commit, for either VM lifetime.
+        let sql = "INSERT INTO returning_rows VALUES (9) RETURNING CAST(X'FF' AS TEXT)";
+        let error = writer.query_sync(sql, &[]).unwrap_err();
+        assert_eq!(sqlite_error_code(&error).unwrap().primary(), ffi::SQLITE_BUSY);
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        rt.block_on(async {
+            let handle = writer.prepare(&cx, sql).await.into_result().unwrap();
+            let Outcome::Err(error) = writer.query_prepared(&cx, &handle, &[]).await else {
+                panic!("expected a late SQLITE_BUSY from the prepared write");
+            };
+            assert_eq!(sqlite_error_code(&error).unwrap().primary(), ffi::SQLITE_BUSY);
+            writer.close_prepared(&cx, &handle).await.into_result().unwrap();
+        });
 
         reader.execute_raw("ROLLBACK").unwrap();
         let rows = writer
