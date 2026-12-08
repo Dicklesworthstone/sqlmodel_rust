@@ -536,6 +536,14 @@ enum LookupPurpose {
     Merge,
 }
 
+/// How a decoded database row reconciles with an existing Session identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectedRowMode {
+    Reuse,
+    ReloadClean,
+    Refresh,
+}
+
 impl LookupPurpose {
     fn deleted<T>(self) -> Outcome<Option<T>, Error> {
         let operation = match self {
@@ -4591,7 +4599,8 @@ impl<C: Connection> Session<C> {
         };
 
         let refresh_clean = plan.loads_relationships() || plan.locks_rows();
-        match self.reconcile_selected_models(models, refresh_clean) {
+        let mode = if refresh_clean { SelectedRowMode::ReloadClean } else { SelectedRowMode::Reuse };
+        match self.reconcile_selected_models(models, mode) {
             Ok(results) => Outcome::Ok(results.into_iter().flatten().collect()),
             Err(error) => Outcome::Err(error),
         }
@@ -4603,7 +4612,7 @@ impl<C: Connection> Session<C> {
     fn reconcile_selected_models<M>(
         &mut self,
         models: Vec<M>,
-        refresh_clean: bool,
+        mode: SelectedRowMode,
     ) -> Result<Vec<Option<M>>, Error>
     where
         M: Model + Clone + Send + Sync + 'static,
@@ -4613,7 +4622,9 @@ impl<C: Connection> Session<C> {
         for model in models {
             let pk = model.primary_key_value();
             let key = ObjectKey::try_from_pk::<M>(&pk)?;
-            if let Some(tracked) = self.identity_map.get(&key) {
+            if mode == SelectedRowMode::Refresh {
+                self.validate_refresh_key(&key)?;
+            } else if let Some(tracked) = self.identity_map.get(&key) {
                 if tracked.state == ObjectState::Deleted {
                     results.push(None);
                     continue;
@@ -4622,7 +4633,7 @@ impl<C: Connection> Session<C> {
                     || self.pending_dirty.contains(&key)
                     || (tracked.state == ObjectState::Persistent
                         && !tracked.shared_row_stale
-                        && !refresh_clean))
+                        && mode == SelectedRowMode::Reuse))
                     && let Some(local) = tracked.object.downcast_ref::<M>()
                 {
                     results.push(Some(local.clone()));
@@ -4632,11 +4643,15 @@ impl<C: Connection> Session<C> {
             let entry = match staged.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let model = self.prepare_loaded_model(model, ModelEvent::Load)?;
+                    let event = if mode == SelectedRowMode::Refresh { ModelEvent::Refresh } else { ModelEvent::Load };
+                    let model = self.prepare_loaded_model(model, event)?;
                     entry.insert((model, pk))
                 }
             };
             results.push(Some(entry.0.clone()));
+        }
+        if mode == SelectedRowMode::Refresh {
+            self.pending_dirty.retain(|key| !staged.contains_key(key));
         }
         for (key, (model, pk)) in staged {
             self.track_loaded_model(&model, key, pk);
@@ -4701,6 +4716,53 @@ impl<C: Connection> Session<C> {
     where
         M: Model + Clone + Send + Sync + 'static,
     {
+        self.read_many_by_pk(cx, keys, SelectedRowMode::Reuse).await
+    }
+
+    /// Refresh a batch of complete primary keys directly from the database.
+    ///
+    /// Returns one slot per input in the original order. Duplicate keys and
+    /// native aliases of a stored row reuse its refreshed model and run its
+    /// refresh hook once. A confirmed missing row returns `None` and retires
+    /// its tracked copy. Refresh discards pending edits to selected identities.
+    /// Unrelated work stays queued, even with autoflush enabled.
+    ///
+    /// Pending inserts and deletions cannot be refreshed. Every statement,
+    /// decode, and refresh hook must succeed before any tracked row or dirty
+    /// queue is changed. Visibility across chunks follows transaction isolation.
+    pub async fn refresh_many_by_pk<M>(
+        &mut self,
+        cx: &Cx,
+        keys: &[Vec<Value>],
+    ) -> Outcome<Vec<Option<M>>, Error>
+    where
+        M: Model + Clone + Send + Sync + 'static,
+    {
+        self.read_many_by_pk(cx, keys, SelectedRowMode::Refresh).await
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn validate_refresh_key(&self, key: &ObjectKey) -> Result<(), Error> {
+        match self.identity_map.get(key).map(|row| row.state) {
+            Some(ObjectState::New) => Err(Error::Custom(
+                "flush a pending INSERT before refreshing its row".into(),
+            )),
+            Some(ObjectState::Deleted) => Err(Error::Custom(
+                "cannot refresh an object pending deletion; rollback or re-add it first".into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    async fn read_many_by_pk<M>(
+        &mut self,
+        cx: &Cx,
+        keys: &[Vec<Value>],
+        mode: SelectedRowMode,
+    ) -> Outcome<Vec<Option<M>>, Error>
+    where
+        M: Model + Clone + Send + Sync + 'static,
+    {
         if let Some(error) = self.rollback_required_error() {
             return Outcome::Err(error);
         }
@@ -4715,7 +4777,17 @@ impl<C: Connection> Session<C> {
             Ok(identities) => identities,
             Err(error) => return Outcome::Err(error),
         };
-        if let Some(hits) = identities
+        if keys.is_empty() {
+            return Outcome::Ok(Vec::new());
+        }
+        let refresh = mode == SelectedRowMode::Refresh;
+        if refresh {
+            for key in &identities {
+                if let Err(error) = self.validate_refresh_key(key) {
+                    return Outcome::Err(error);
+                }
+            }
+        } else if let Some(hits) = identities
             .iter()
             .map(|key| self.cached_pk_result::<M>(key))
             .collect::<Option<Vec<_>>>()
@@ -4751,15 +4823,17 @@ impl<C: Connection> Session<C> {
         ) {
             return Outcome::Err(error);
         }
-        match self.flush_before_query(cx).await {
-            Outcome::Ok(()) => {}
-            failure => return failure.map(|()| Vec::new()),
+        if !refresh {
+            match self.flush_before_query(cx).await {
+                Outcome::Ok(()) => {}
+                failure => return failure.map(|()| Vec::new()),
+            }
         }
         let mut results = vec![None; keys.len()];
         let mut missing = CollectionBatchKeys::default();
         let mut positions = Vec::new();
         for (index, (key, pk)) in identities.iter().zip(keys).enumerate() {
-            if let Some(hit) = self.cached_pk_result::<M>(key) {
+            if !refresh && let Some(hit) = self.cached_pk_result::<M>(key) {
                 results[index] = hit.cloned();
             } else {
                 positions.push((index, missing.insert_relationship_lookup(tuple(pk))));
@@ -4772,6 +4846,7 @@ impl<C: Connection> Session<C> {
                 &missing.values,
                 inherited.as_ref(),
                 &slot,
+                false,
             )
             .await
         {
@@ -4800,7 +4875,7 @@ impl<C: Connection> Session<C> {
                 Err(error) => return Outcome::Err(error),
             }
         }
-        let selected = match self.reconcile_selected_models(models, false) {
+        let selected = match self.reconcile_selected_models(models, mode) {
             Ok(selected) => selected,
             Err(error) => return Outcome::Err(error),
         };
@@ -4818,8 +4893,15 @@ impl<C: Connection> Session<C> {
             for model in selected.iter().flatten() {
                 absent.remove(&ObjectKey::from_model(model));
             }
+            if refresh {
+                self.pending_dirty.retain(|key| !absent.contains(key));
+            }
             for key in absent {
-                self.forget_missing_clean_object(&key);
+                if refresh {
+                    self.forget_deleted_object(&key);
+                } else {
+                    self.forget_missing_clean_object(&key);
+                }
             }
         }
         Outcome::Ok(results)
@@ -6563,18 +6645,12 @@ impl<C: Connection> Session<C> {
     async fn query_relationship_batches(
         &mut self,
         cx: &Cx,
-        width: usize,
-        reserved_bindings: usize,
-        max_batch_keys: usize,
+        capacity: Result<usize, Error>,
+        autoflush: bool,
         keys: &[Value],
         mut build: impl FnMut(&[Value]) -> Result<(String, Vec<Value>), Error>,
     ) -> Outcome<Vec<sqlmodel_core::Row>, Error> {
-        let per_batch = match relationship_batch_capacity(
-            self.connection.dialect(),
-            width,
-            reserved_bindings,
-            max_batch_keys,
-        ) {
+        let per_batch = match capacity {
             Ok(capacity) => capacity,
             Err(error) => return Outcome::Err(error),
         };
@@ -6584,7 +6660,7 @@ impl<C: Connection> Session<C> {
                 Ok(statement) => statement,
                 Err(error) => return Outcome::Err(error),
             };
-            let ready = if index == 0 {
+            let ready = if index == 0 && autoflush {
                 self.flush_before_query(cx).await
             } else {
                 enforce_budget(cx)
@@ -10006,9 +10082,8 @@ impl<C: Connection> Session<C> {
         let rows = match self
             .query_relationship_batches(
                 cx,
-                T::PRIMARY_KEY.len(),
-                reserved,
-                usize::MAX,
+                relationship_batch_capacity(dialect, T::PRIMARY_KEY.len(), reserved, usize::MAX),
+                true,
                 &fk_values.values,
                 |keys| match &inherited {
                     Some(source) => {
@@ -10120,11 +10195,13 @@ impl<C: Connection> Session<C> {
         values: &[Value],
         inherited: Option<&InheritedRelationshipSource>,
         result_alias: &str,
+        autoflush: bool,
     ) -> Outcome<Vec<sqlmodel_core::Row>, Error> {
         let dialect = self.connection.dialect();
         let reserved = inherited.map_or(0, |source| source.params.len());
         let mut first = 0;
-        self.query_relationship_batches(cx, columns.len(), reserved, 500, values, |chunk| {
+        let capacity = relationship_batch_capacity(dialect, columns.len(), reserved, 500);
+        self.query_relationship_batches(cx, capacity, autoflush, values, |chunk| {
             let statement = build_alternate_batch_select(
                 dialect,
                 M::TABLE_NAME,
@@ -10295,6 +10372,7 @@ impl<C: Connection> Session<C> {
                     &group.keys.values,
                     inherited.as_ref(),
                     &result_alias,
+                    true,
                 )
                 .await
             {
@@ -10895,9 +10973,8 @@ impl<C: Connection> Session<C> {
             let rows = match self
                 .query_relationship_batches(
                     cx,
-                    link_columns.len(),
-                    source_params.len(),
-                    500,
+                    relationship_batch_capacity(dialect, link_columns.len(), source_params.len(), 500),
+                    true,
                     &keys.values,
                     |chunk| {
                         let first = keys
@@ -11251,9 +11328,8 @@ impl<C: Connection> Session<C> {
         let rows = match self
             .query_relationship_batches(
                 cx,
-                columns.len(),
-                reserved,
-                if exact_integer { usize::MAX } else { 500 },
+                relationship_batch_capacity(dialect, columns.len(), reserved, if exact_integer { usize::MAX } else { 500 }),
+                true,
                 &keys.values[..requested_count],
                 |chunk| {
                     if !exact_integer {

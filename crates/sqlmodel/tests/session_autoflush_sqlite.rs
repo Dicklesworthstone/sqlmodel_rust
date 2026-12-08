@@ -141,6 +141,130 @@ impl sqlmodel_core::ModelEvents for ManagedRecord {
     }
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "refresh_rows")]
+struct BatchRefreshRow {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    code: String,
+    label: String,
+    #[sqlmodel(skip)]
+    refresh_call: usize,
+}
+
+thread_local! {
+    static BATCH_REFRESH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl sqlmodel_core::ModelEvents for BatchRefreshRow {
+    fn on_refresh(&mut self) -> sqlmodel_core::Result<()> {
+        if self.label == "veto" {
+            return Err(Error::Custom("veto batch refresh".into()));
+        }
+        self.refresh_call = BATCH_REFRESH_CALLS.with(|calls| {
+            let next = calls.get() + 1;
+            calls.set(next);
+            next
+        });
+        Ok(())
+    }
+}
+
+fn refresh_row_key(code: &str) -> Vec<Value> {
+    vec![1_i64.into(), code.into()]
+}
+
+async fn batch_refresh_fixture(cx: &Cx) -> Session<SqliteConnection> {
+    let connection = SqliteConnection::open_memory().unwrap();
+    for sql in [
+        "CREATE TABLE refresh_rows (tenant INTEGER, code TEXT COLLATE NOCASE, label TEXT NOT NULL, PRIMARY KEY(tenant, code))",
+        "INSERT INTO refresh_rows VALUES (1,'Alpha','first'), (1,'Beta','second'), (1,'Gone','original')",
+    ] {
+        ok(connection.execute(cx, sql, &[]).await);
+    }
+    let mut session = Session::with_config(connection, SessionConfig {
+        auto_flush: true,
+        ..SessionConfig::default()
+    });
+    session.enable_model_events::<BatchRefreshRow>();
+    session
+}
+
+#[test]
+fn batch_refresh_discards_only_selected_edits_and_preserves_native_aliases() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let mut session = batch_refresh_fixture(&cx).await;
+        let originals = ok(session.get_many_by_pk::<BatchRefreshRow>(&cx, &[
+            refresh_row_key("Alpha"), refresh_row_key("Beta"), refresh_row_key("Gone"),
+        ]).await);
+        for row in originals.iter().flatten() {
+            let mut edit = row.clone();
+            edit.label = "local".into();
+            session.mark_dirty(&edit);
+        }
+        ok(session.begin(&cx).await);
+        ok(session.connection().execute(&cx, "UPDATE refresh_rows SET label='database value' WHERE code='alpha'", &[]).await);
+        ok(session.connection().execute(&cx, "DELETE FROM refresh_rows WHERE code='Gone'", &[]).await);
+        BATCH_REFRESH_CALLS.with(|calls| calls.set(0));
+        let rows = ok(session.refresh_many_by_pk::<BatchRefreshRow>(&cx, &[
+            refresh_row_key("aLpHa"), refresh_row_key("missing"), refresh_row_key("ALPHA"),
+            refresh_row_key("ALPHA"), refresh_row_key("Gone"),
+        ]).await);
+        assert_eq!(rows.len(), 5);
+        for index in [0, 2, 3] {
+            let row = rows[index].as_ref().unwrap();
+            assert_eq!((row.code.as_str(), row.label.as_str(), row.refresh_call), ("Alpha", "database value", 1));
+        }
+        assert!(rows[1].is_none() && rows[4].is_none());
+        assert_eq!(BATCH_REFRESH_CALLS.with(|calls| calls.get()), 1);
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(session.tracked_count(), 2);
+        let beta = ok(session.connection().query_one(&cx, "SELECT label FROM refresh_rows WHERE code='Beta'", &[]).await).unwrap();
+        assert_eq!(beta.get_named::<String>("label").unwrap(), "second");
+        let cached = ok(session.get_by_pk::<BatchRefreshRow>(&cx, &refresh_row_key("Alpha")).await).unwrap();
+        assert_eq!((cached.label.as_str(), cached.refresh_call), ("database value", 1));
+        ok(session.rollback(&cx).await);
+        let restored = ok(session.get_many_by_pk::<BatchRefreshRow>(&cx, &[refresh_row_key("Alpha"), refresh_row_key("Gone")]).await);
+        assert_eq!(restored[0].as_ref().unwrap().label, "first");
+        assert_eq!(restored[1].as_ref().unwrap().label, "original");
+    });
+}
+
+#[test]
+fn batch_refresh_late_veto_and_pending_alias_leave_all_edits_intact() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let mut session = batch_refresh_fixture(&cx).await;
+        let mut alpha = ok(session.get_by_pk::<BatchRefreshRow>(&cx, &refresh_row_key("Alpha")).await).unwrap();
+        let beta = ok(session.get_by_pk::<BatchRefreshRow>(&cx, &refresh_row_key("Beta")).await).unwrap();
+        alpha.label = "still pending".into();
+        session.mark_dirty(&alpha);
+        ok(session.connection().execute(&cx, "UPDATE refresh_rows SET label='veto' WHERE code='Beta'", &[]).await);
+        let mut keys = vec![refresh_row_key("Alpha"), refresh_row_key("Gone")];
+        keys.extend((0..500).map(|i| refresh_row_key(&format!("missing-{i}"))));
+        keys.push(refresh_row_key("Beta"));
+        let result = session.refresh_many_by_pk::<BatchRefreshRow>(&cx, &keys).await;
+        assert!(matches!(result, Outcome::Err(Error::Custom(message)) if message == "veto batch refresh"));
+        assert_eq!(session.tracked_count(), 2);
+        assert_eq!(session.pending_dirty_count(), 1);
+        assert_eq!(ok(session.get_by_pk::<BatchRefreshRow>(&cx, &refresh_row_key("Alpha")).await).unwrap().label, "still pending");
+
+        session.delete(&beta);
+        assert!(matches!(session.refresh_many_by_pk::<BatchRefreshRow>(&cx, &[refresh_row_key("Alpha"), refresh_row_key("bETA")]).await, Outcome::Err(_)));
+        assert_eq!((session.pending_dirty_count(), session.pending_delete_count()), (1, 1));
+        let mut new = alpha.clone();
+        new.code = "New".into();
+        session.add(&new);
+        assert!(matches!(session.refresh_many_by_pk::<BatchRefreshRow>(&cx, &[refresh_row_key("New")]).await, Outcome::Err(_)));
+        assert_eq!(session.pending_new_count(), 1);
+        assert!(!session.in_transaction());
+    });
+}
+
 #[test]
 fn managed_select_preserves_query_membership_and_local_writes() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
