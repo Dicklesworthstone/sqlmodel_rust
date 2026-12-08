@@ -1599,11 +1599,19 @@ fn parse_relationship_content(
                     "expected string literal for foreign_key",
                 ));
             }
-        } else if path.is_ident("local_keys") {
+        } else if path.is_ident("local_key") || path.is_ident("local_keys") {
             if local_keys.is_some() {
-                return Err(nested.error("duplicate relationship local_keys"));
+                return Err(nested.error("duplicate relationship local_keys or local_key"));
             }
-            local_keys = Some(parse_relationship_keys(&nested, "local_keys")?);
+            local_keys = Some(if path.is_ident("local_key") {
+                let column: syn::LitStr = nested.value()?.parse()?;
+                if column.value().trim().is_empty() {
+                    return Err(Error::new_spanned(column, "local_key contains an empty column"));
+                }
+                vec![column.value()]
+            } else {
+                parse_relationship_keys(&nested, "local_keys")?
+            });
         } else if path.is_ident("remote_key") {
             let value: Lit = nested.value()?.parse()?;
             if let Lit::Str(lit_str) = value {
@@ -1840,7 +1848,7 @@ fn parse_relationship_content(
             return Err(Error::new_spanned(
                 path,
                 "unknown relationship attribute. \
-                 Valid: model, foreign_key, local_keys, remote_key, remote_keys, back_populates, lazy, \
+                 Valid: model, foreign_key, local_key, local_keys, remote_key, remote_keys, back_populates, lazy, \
                  cascade_delete, passive_deletes, one_to_one, many_to_many, link_table, \
                  order_by, lazy_strategy, cascade, uselist",
             ));
@@ -2896,6 +2904,9 @@ mod tests {
     fn composite_relationship_tuples_reject_empty_invalid_and_repeated_columns() {
         for (attrs, expected) in [
             (quote::quote!(local_keys = []), "at least one column"),
+            (quote::quote!(local_key = " "), "empty column"),
+            (quote::quote!(local_key = "id", local_keys = ["id"]), "duplicate relationship local_keys"),
+            (quote::quote!(local_keys = ["id"], local_key = "id"), "duplicate relationship local_keys"),
             (quote::quote!(remote_keys = []), "at least one column"),
             (quote::quote!(local_keys = ["tenant", ""]), "empty column"),
             (
