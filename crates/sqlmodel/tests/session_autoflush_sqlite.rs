@@ -233,6 +233,135 @@ fn batch_refresh_discards_only_selected_edits_and_preserves_native_aliases() {
     });
 }
 
+async fn refresh_spelling(
+    session: &mut Session<SqliteConnection>,
+    cx: &Cx,
+    scalar: bool,
+    input: &BatchRefreshRow,
+) -> Outcome<Option<BatchRefreshRow>, Error> {
+    if scalar {
+        session.refresh(cx, input).await
+    } else {
+        session
+            .refresh_many_by_pk::<BatchRefreshRow>(cx, &[refresh_row_key(&input.code)])
+            .await
+            .map(|mut results| results.pop().unwrap())
+    }
+}
+
+#[test]
+fn refresh_retires_rekeyed_aliases_and_restores_the_original_identity_on_rollback() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for scalar in [false, true] {
+            for requested in ["ALPHA", "alpha"] {
+                let connection = SqliteConnection::open_memory().unwrap();
+                ok(connection.execute(&cx, "CREATE TABLE refresh_rows (tenant INTEGER, code TEXT COLLATE NOCASE, label TEXT, PRIMARY KEY(tenant, code))", &[]).await);
+                let mut session = Session::with_config(connection, SessionConfig {
+                    auto_flush: true, expire_on_commit: false, ..SessionConfig::default()
+                });
+                let original = BatchRefreshRow {
+                    tenant: 1, code: "ALPHA".into(), label: "durable".into(), refresh_call: 0,
+                };
+                let token = session.add(&original);
+                ok(session.commit(&cx).await);
+                session.enable_model_events::<BatchRefreshRow>();
+                let mut input = original.clone();
+                input.label = "local".into();
+                session.mark_dirty(&input);
+                input.code = requested.into();
+
+                ok(session.begin(&cx).await);
+                ok(session.connection().execute(&cx, "UPDATE refresh_rows SET code='Alpha', label='veto'", &[]).await);
+                assert!(matches!(refresh_spelling(&mut session, &cx, scalar, &input).await,
+                    Outcome::Err(Error::Custom(message)) if message == "veto batch refresh"));
+                assert_eq!(session.pending_dirty_count(), 1);
+                assert_eq!(session.tracked::<BatchRefreshRow>(&token).unwrap().label, "local");
+
+                ok(session.connection().execute(&cx, "UPDATE refresh_rows SET label='fresh'", &[]).await);
+                let row = ok(refresh_spelling(&mut session, &cx, scalar, &input).await).unwrap();
+                assert_eq!((row.code.as_str(), row.label.as_str()), ("Alpha", "fresh"));
+                assert_eq!((session.tracked_count(), session.pending_dirty_count()), (1, 0));
+                assert!(!session.contains(&original));
+                ok(session.flush(&cx).await);
+                let stored = ok(session.connection().query_one(&cx, "SELECT code, label FROM refresh_rows", &[]).await).unwrap();
+                assert_eq!(stored.get_named::<String>("code").unwrap(), "Alpha");
+                assert_eq!(stored.get_named::<String>("label").unwrap(), "fresh");
+
+                ok(session.rollback(&cx).await);
+                assert_eq!(session.tracked::<BatchRefreshRow>(&token).unwrap().code, "ALPHA");
+                // Compare to the restored snapshot before a database reload can replace it.
+                session.add(&original);
+                assert_eq!((session.pending_new_count(), session.pending_dirty_count()), (0, 0));
+                let restored = ok(session.get_by_pk::<BatchRefreshRow>(&cx, &refresh_row_key("ALPHA")).await).unwrap();
+                assert_eq!((restored.code.as_str(), restored.label.as_str()), ("ALPHA", "durable"));
+
+                if requested == "alpha" {
+                    ok(session.begin(&cx).await);
+                    ok(session.connection().execute(&cx, "UPDATE refresh_rows SET code='Alpha'", &[]).await);
+                    session.delete(&original);
+                    assert!(matches!(refresh_spelling(&mut session, &cx, scalar, &input).await, Outcome::Err(_)));
+                    assert_eq!(session.pending_delete_count(), 1);
+                    ok(session.rollback(&cx).await);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn refresh_preserves_edits_to_binary_distinct_keys() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for scalar in [false, true] {
+            let connection = SqliteConnection::open_memory().unwrap();
+            ok(connection.execute(&cx, "CREATE TABLE refresh_rows (tenant INTEGER, code TEXT COLLATE BINARY, label TEXT, PRIMARY KEY(tenant, code))", &[]).await);
+            ok(connection.execute(&cx, "INSERT INTO refresh_rows VALUES (1,'ALPHA','old'), (1,'alpha','selected')", &[]).await);
+            let mut session = Session::with_config(connection, SessionConfig { auto_flush: true, ..SessionConfig::default() });
+            let mut old = ok(session.get_by_pk::<BatchRefreshRow>(&cx, &refresh_row_key("ALPHA")).await).unwrap();
+            old.label = "edited".into();
+            session.mark_dirty(&old);
+            let mut input = old.clone();
+            input.code = "alpha".into();
+            let result = ok(refresh_spelling(&mut session, &cx, scalar, &input).await).unwrap();
+            assert_eq!(result.label, "selected");
+            assert_eq!(session.pending_dirty_count(), 1);
+            assert!(session.contains(&old));
+            ok(session.commit(&cx).await);
+            let rows = ok(session.connection().query(&cx, "SELECT label FROM refresh_rows ORDER BY code COLLATE BINARY", &[]).await);
+            assert_eq!(rows[0].get_named::<String>("label").unwrap(), "edited");
+            assert_eq!(rows[1].get_named::<String>("label").unwrap(), "selected");
+        }
+    });
+}
+
+#[test]
+fn refresh_rejects_a_native_match_to_two_binary_primary_keys() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for scalar in [false, true] {
+            let connection = SqliteConnection::open_memory().unwrap();
+            ok(connection.execute(&cx, "CREATE TABLE refresh_rows (tenant INTEGER, code TEXT COLLATE NOCASE, label TEXT, PRIMARY KEY(tenant, code COLLATE BINARY))", &[]).await);
+            ok(connection.execute(&cx, "INSERT INTO refresh_rows VALUES (1,'ALPHA','first')", &[]).await);
+            let mut session = Session::with_config(connection, SessionConfig { auto_flush: true, ..SessionConfig::default() });
+            let mut old = ok(session.get_by_pk::<BatchRefreshRow>(&cx, &refresh_row_key("ALPHA")).await).unwrap();
+            old.label = "keep this edit".into();
+            session.mark_dirty(&old);
+            ok(session.connection().execute(&cx, "INSERT INTO refresh_rows VALUES (1,'Alpha','second')", &[]).await);
+            let mut input = old.clone();
+            input.code = "alpha".into();
+            assert!(matches!(refresh_spelling(&mut session, &cx, scalar, &input).await,
+                Outcome::Err(Error::Custom(message)) if message.contains("multiple database rows")));
+            assert_eq!((session.tracked_count(), session.pending_dirty_count()), (1, 1));
+            assert_eq!(ok(session.get_by_pk::<BatchRefreshRow>(&cx, &refresh_row_key("ALPHA")).await).unwrap().label, "keep this edit");
+            assert!(!session.in_transaction());
+        }
+    });
+}
+
 #[test]
 fn batch_refresh_late_veto_and_pending_alias_leave_all_edits_intact() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();

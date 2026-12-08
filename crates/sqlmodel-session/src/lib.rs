@@ -1597,11 +1597,19 @@ fn model_lookup_query<M: Model>(
     dialect: sqlmodel_core::Dialect,
     pk_values: &[Value],
 ) -> (String, Cow<'_, [Value]>) {
+    model_lookup_query_with_limit::<M>(dialect, pk_values, 1)
+}
+
+fn model_lookup_query_with_limit<M: Model>(
+    dialect: sqlmodel_core::Dialect,
+    pk_values: &[Value],
+    limit: u8,
+) -> (String, Cow<'_, [Value]>) {
     let inheritance = M::inheritance();
     if (inheritance.strategy.requires_join() && inheritance.parent.is_some())
         || (inheritance.discriminator_column.is_some() && inheritance.discriminator_value.is_some())
     {
-        let mut query = sqlmodel_query::Select::<M>::new().limit(1);
+        let mut query = sqlmodel_query::Select::<M>::new().limit(limit.into());
         for (column, value) in M::PRIMARY_KEY.iter().zip(pk_values) {
             // The typed projection retains its physical table reference. A
             // schema-qualified model name is not one literal SQL alias.
@@ -1625,7 +1633,7 @@ fn model_lookup_query<M: Model>(
         })
         .collect();
     let sql = format!(
-        "SELECT * FROM {} WHERE {} LIMIT 1",
+        "SELECT * FROM {} WHERE {} LIMIT {limit}",
         dialect.quote_table(M::TABLE_NAME),
         predicates.join(" AND ")
     );
@@ -4758,6 +4766,109 @@ impl<C: Connection> Session<C> {
         }
     }
 
+    /// Resolve tracked spellings against stored rows using the database's PK
+    /// comparisons. A third spelling may select a rekeyed row while an edit to
+    /// its former identity is still queued. Unrelated rows need no model decode.
+    #[allow(clippy::result_large_err)]
+    async fn refresh_aliases<M: Model + 'static>(
+        &mut self,
+        cx: &Cx,
+        rows: &[sqlmodel_core::Row],
+        models: &[M],
+    ) -> Outcome<HashSet<ObjectKey>, Error> {
+        let mut aliases = HashSet::new();
+        if rows.is_empty() || self.identity_map.is_empty() {
+            return Outcome::Ok(aliases);
+        }
+        let actual: HashSet<_> = models.iter().map(ObjectKey::from_model).collect();
+        let exact = relationship_columns_are_integer::<M>(M::PRIMARY_KEY)
+            && models.iter().all(|model| model.primary_key_value().iter().all(|v| matches!(
+                v, Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
+            )));
+        let mut candidates = Vec::new();
+        let mut values = Vec::new();
+        for (key, row) in &self.identity_map {
+            if key.type_id() != TypeId::of::<M>() || key.is_transient() || actual.contains(key)
+                || (exact && row.has_integer_identity())
+            {
+                continue;
+            }
+            candidates.push(*key);
+            values.push(match row.pk_values.as_slice() {
+                [value] => value.clone(),
+                tuple => Value::Array(tuple.to_vec()),
+            });
+        }
+        if candidates.is_empty() {
+            return Outcome::Ok(aliases);
+        }
+
+        // Compare raw values from identical projections. Typed model decoding
+        // can normalize UUIDs or integer widths differently from the driver.
+        let inheritance = M::inheritance();
+        let joined = inheritance.strategy.requires_join() && inheritance.parent.is_some();
+        let pk_columns: Vec<_> = M::PRIMARY_KEY.iter().map(|column| {
+            if joined { format!("{}__{column}", M::TABLE_NAME) } else { (*column).to_owned() }
+        }).collect();
+        let stored_key = |row: &sqlmodel_core::Row| {
+            let key = pk_columns.iter().map(|column| row.get_named::<Value>(column)).collect::<Result<Vec<_>, _>>()?;
+            ObjectKey::try_from_pk::<M>(&key)
+        };
+        let refreshed = match rows.iter().map(&stored_key).collect::<Result<HashSet<_>, _>>() {
+            Ok(keys) => keys,
+            Err(error) => return Outcome::Err(error),
+        };
+        let dialect = self.connection.dialect();
+        let inherited = match InheritedRelationshipSource::for_model::<M>(dialect) {
+            Ok(source) => source,
+            Err(error) => return Outcome::Err(error),
+        };
+        let slot = lookup_index_alias::<M>(dialect, inherited.as_ref());
+        let probes = match self.query_indexed_models::<M>(
+            cx, M::PRIMARY_KEY, &values, inherited.as_ref(), &slot, false,
+        ).await {
+            Outcome::Ok(rows) => rows,
+            failure => return failure.map(|_| aliases),
+        };
+        let mut seen = HashSet::new();
+        let mut ambiguous = HashSet::new();
+        for row in &probes {
+            let index = match collection_result_index(row, &slot, candidates.len()) {
+                Ok(index) => index,
+                Err(error) => return Outcome::Err(error),
+            };
+            let key = candidates[index];
+            if !seen.insert(key) {
+                ambiguous.insert(key);
+            }
+            match stored_key(row) {
+                Ok(stored) if refreshed.contains(&stored) => {
+                    if let Err(error) = self.validate_refresh_key(&key) {
+                        return Outcome::Err(error);
+                    }
+                    aliases.insert(key);
+                }
+                Ok(_) => {}
+                Err(error) => return Outcome::Err(error),
+            }
+        }
+        if !aliases.is_disjoint(&ambiguous) {
+            return Outcome::Err(Error::Custom(
+                "refresh cannot discard an alias that matches multiple stored identities".into(),
+            ));
+        }
+        Outcome::Ok(aliases)
+    }
+
+    fn retire_refreshed_aliases(&mut self, aliases: &HashSet<ObjectKey>) {
+        if !aliases.is_empty() {
+            self.pending_dirty.retain(|key| !aliases.contains(key));
+            for key in aliases {
+                self.forget_deleted_object(key);
+            }
+        }
+    }
+
     async fn read_many_by_pk<M>(
         &mut self,
         cx: &Cx,
@@ -4859,7 +4970,7 @@ impl<C: Connection> Session<C> {
         };
         let mut models = Vec::with_capacity(rows.len());
         let mut matches = vec![None; missing.values.len()];
-        for row in rows {
+        for row in &rows {
             let index = match row.get_named::<i64>(&slot).and_then(|value| {
                 usize::try_from(value)
                     .ok()
@@ -4874,18 +4985,30 @@ impl<C: Connection> Session<C> {
                     "primary-key lookup matched multiple database rows".into(),
                 ));
             }
-            match M::from_row(&row) {
+            match M::from_row(row) {
                 Ok(model) => models.push(model),
                 Err(error) => return Outcome::Err(error),
             }
         }
+        let mut absent = if refresh {
+            match self.refresh_aliases(cx, &rows, &models).await {
+                Outcome::Ok(aliases) => aliases,
+                failure => return failure.map(|_| Vec::new()),
+            }
+        } else {
+            HashSet::new()
+        };
         let selected = match self.reconcile_selected_models(models, mode) {
             Ok(selected) => selected,
             Err(error) => return Outcome::Err(error),
         };
-        let mut absent = HashSet::new();
         for (index, request) in positions {
             if let Some(position) = matches[request] {
+                if refresh && self.identity_map.contains_key(&identities[index])
+                    && selected[position].as_ref().is_some_and(|model| ObjectKey::from_model(model) != identities[index])
+                {
+                    absent.insert(identities[index]);
+                }
                 results[index] = selected[position].clone();
             } else if self.identity_map.contains_key(&identities[index]) {
                 absent.insert(identities[index]);
@@ -4898,12 +5021,9 @@ impl<C: Connection> Session<C> {
                 absent.remove(&ObjectKey::from_model(model));
             }
             if refresh {
-                self.pending_dirty.retain(|key| !absent.contains(key));
-            }
-            for key in absent {
-                if refresh {
-                    self.forget_deleted_object(&key);
-                } else {
+                self.retire_refreshed_aliases(&absent);
+            } else {
+                for key in absent {
                     self.forget_missing_clean_object(&key);
                 }
             }
@@ -5010,7 +5130,9 @@ impl<C: Connection> Session<C> {
         }
 
         let dialect = self.connection.dialect();
-        let (mut sql, params) = model_lookup_query::<M>(dialect, pk_values);
+        // A native comparison may be broader than the primary-key index collation.
+        let limit = if refresh { 2 } else { 1 };
+        let (mut sql, params) = model_lookup_query_with_limit::<M>(dialect, pk_values, limit);
 
         // Add FOR UPDATE if requested
         if options.with_for_update {
@@ -5071,6 +5193,12 @@ impl<C: Connection> Session<C> {
             return Outcome::Ok(None);
         }
 
+        if refresh && rows.len() > 1 {
+            return Outcome::Err(Error::Custom(
+                "primary-key lookup matched multiple database rows".into(),
+            ));
+        }
+
         // Convert row to model
         let obj = match M::from_row(&rows[0]) {
             Ok(obj) => obj,
@@ -5113,6 +5241,15 @@ impl<C: Connection> Session<C> {
                 return Outcome::Ok(tracked.object.downcast_ref::<M>().cloned());
             }
         }
+
+        let refresh_aliases = if refresh {
+            match self.refresh_aliases(cx, &rows, std::slice::from_ref(&obj)).await {
+                Outcome::Ok(aliases) => aliases,
+                failure => return failure.map(|_| None),
+            }
+        } else {
+            HashSet::new()
+        };
 
         let obj = match self.prepare_loaded_model(
             obj,
@@ -5166,9 +5303,8 @@ impl<C: Connection> Session<C> {
         self.identity_map.insert(key, tracked);
         self.rollback_expired_snapshots.remove(&key);
         if refresh {
-            // refresh() may have received an alias spelling too; retire the
-            // actual object's pending edit only after its reload succeeds.
             self.pending_dirty.retain(|pending| pending != &key);
+            self.retire_refreshed_aliases(&refresh_aliases);
         }
 
         Outcome::Ok(Some(obj))
@@ -5554,7 +5690,12 @@ impl<C: Connection> Session<C> {
             .await;
 
         match &result {
-            Outcome::Ok(Some(_)) => {
+            Outcome::Ok(Some(stored)) => {
+                if ObjectKey::from_model(stored) != key {
+                    // The lookup itself proved this spelling selected a different
+                    // stored identity, even if a later statement saw another version.
+                    self.forget_deleted_object(&key);
+                }
                 self.pending_dirty.retain(|pending| pending != &key);
                 tracing::debug!("Object refreshed successfully");
             }
