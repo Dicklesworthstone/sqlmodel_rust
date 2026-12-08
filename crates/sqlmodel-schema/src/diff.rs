@@ -3740,8 +3740,8 @@ fn table_signature(
             // quoted and therefore cannot collide with this marker.
             let target = if previous == source {
                 "<self>".to_owned()
-            } else if let Some(name) = renames.get(&previous) {
-                crate::introspect::quote_table_reference(name, dialect)
+            } else if let Some(identity) = renames.get(&previous) {
+                identity.clone()
             } else {
                 previous
             };
@@ -3835,63 +3835,90 @@ fn detect_table_renames(
     expected: &DatabaseSchema,
     dialect: Dialect,
 ) -> Vec<(String, String)> {
-    let current_only: Vec<&TableInfo> = current
+    let removed: Vec<_> = current
         .tables
         .values()
-        .filter(|t| !expected.tables.contains_key(&t.name))
+        .filter(|table| !expected.tables.contains_key(&table.name))
         .collect();
-    let expected_only: Vec<&TableInfo> = expected
+    let added: Vec<_> = expected
         .tables
         .values()
-        .filter(|t| !current.tables.contains_key(&t.name))
+        .filter(|table| !current.tables.contains_key(&table.name))
         .collect();
-
-    let mut expected_by_sig: HashMap<String, Vec<&TableInfo>> = HashMap::new();
-    let empty = HashMap::new();
-    for table in expected_only {
-        expected_by_sig
-            .entry(table_signature(table, dialect, &empty))
-            .or_default()
-            .push(table);
+    if removed.is_empty() || added.is_empty() {
+        return Vec::new();
     }
 
-    // Each confirmed rename can disambiguate its dependents on the next pass.
-    let mut remaining = current_only;
-    let mut aliases = HashMap::new();
-    let mut renames = Vec::new();
-    while !remaining.is_empty() && !expected_by_sig.is_empty() {
-        let mut candidates: HashMap<String, Vec<&TableInfo>> = HashMap::new();
-        for &table in &remaining {
-            candidates
-                .entry(table_signature(table, dialect, &aliases))
-                .or_default()
-                .push(table);
+    // Refine structural classes across BOTH snapshots. An FK to a stable
+    // table retains its physical name. An FK within the renamed set starts
+    // anonymous and acquires the class of its target on each pass. Including
+    // the previous class ensures classes can only split, even on a cycle.
+    let tables: Vec<_> = removed.iter().chain(&added).copied().collect();
+    let names: Vec<_> = tables
+        .iter()
+        .map(|table| crate::introspect::quote_table_reference(&table.name, dialect))
+        .collect();
+    let mut classes = vec![0usize; tables.len()];
+    let mut class_count = 1;
+    loop {
+        let mut targets = [HashMap::new(), HashMap::new()];
+        for (index, name) in names.iter().enumerate() {
+            let side = usize::from(index >= removed.len());
+            // Physical names are always quoted and cannot equal this marker.
+            targets[side].insert(name.clone(), format!("<class:{}>", classes[index]));
         }
-        let count = renames.len();
-        for (signature, old) in candidates {
-            if let [before] = old.as_slice()
-                && let Some([after]) = expected_by_sig.get(&signature).map(Vec::as_slice)
-            {
-                aliases.insert(
-                    crate::introspect::quote_table_reference(&before.name, dialect),
-                    after.name.clone(),
-                );
-                renames.push((before.name.clone(), after.name.clone()));
-                expected_by_sig.remove(&signature);
-            }
+        let mut groups = HashMap::new();
+        for (index, table) in tables.iter().enumerate() {
+            let side = usize::from(index >= removed.len());
+            let signature = table_signature(table, dialect, &targets[side]);
+            let next = groups.len();
+            classes[index] = *groups.entry((classes[index], signature)).or_insert(next);
         }
-        if renames.len() == count {
+        if groups.len() == class_count {
             break;
         }
-        remaining.retain(|table| {
-            !aliases.contains_key(&crate::introspect::quote_table_reference(
-                &table.name,
-                dialect,
-            ))
-        });
+        class_count = groups.len();
     }
 
-    renames.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut members = vec![(Vec::new(), Vec::new()); class_count];
+    for (index, &class) in classes.iter().enumerate() {
+        if index < removed.len() {
+            members[class].0.push(index);
+        } else {
+            members[class].1.push(index);
+        }
+    }
+    let mut pairs: Vec<_> = members
+        .iter()
+        .filter_map(|(old, new)| match (old.as_slice(), new.as_slice()) {
+            ([from], [to]) => Some((*from, *to)),
+            _ => None,
+        })
+        .collect();
+
+    // A singleton may depend on indistinguishable peers. Publish only a
+    // closed set of pairs whose actual referenced identities agree under the
+    // proposed mapping. Removing an unverified pair can invalidate its users.
+    let unchanged = HashMap::new();
+    loop {
+        let aliases = pairs
+            .iter()
+            .map(|&(from, to)| (names[from].clone(), names[to].clone()))
+            .collect();
+        let count = pairs.len();
+        pairs.retain(|&(from, to)| {
+            table_signature(tables[from], dialect, &aliases)
+                == table_signature(tables[to], dialect, &unchanged)
+        });
+        if pairs.len() == count {
+            break;
+        }
+    }
+    let mut renames: Vec<_> = pairs
+        .into_iter()
+        .map(|(from, to)| (tables[from].name.clone(), tables[to].name.clone()))
+        .collect();
+    renames.sort_unstable();
     renames
 }
 
@@ -8140,6 +8167,65 @@ mod tests {
             before.tables.remove("peer");
             after.tables.insert("new".into(), table("new", "<self>"));
             assert!(detect_table_renames(&before, &after, dialect).is_empty());
+        }
+    }
+
+    #[test]
+    fn cyclic_table_renames_require_unambiguous_matching_foreign_targets() {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let graph = |prefix: &str, edges: &[(&str, &str, &str)]| {
+                let mut schema = DatabaseSchema::new(dialect);
+                for &(name, column, target) in edges {
+                    let physical = format!("{prefix}{name}");
+                    let mut table = make_table(
+                        &physical,
+                        vec![
+                            make_column("id", "INTEGER", false),
+                            make_column(column, "INTEGER", true),
+                        ],
+                    );
+                    table.foreign_keys.push(ForeignKeyInfo {
+                        name: None,
+                        column: column.into(),
+                        foreign_table: format!("{prefix}{target}"),
+                        foreign_column: "id".into(),
+                        on_delete: None,
+                        on_update: None,
+                        deferrability: Default::default(),
+                    });
+                    schema.tables.insert(physical, table);
+                }
+                schema
+            };
+            // Two roles start structurally identical and become distinguishable
+            // only after their target classes are refined around the cycle.
+            let cycle = [("a", "next", "b"), ("b", "next", "c"), ("c", "root", "a")];
+            let before = graph("old_", &cycle);
+            let after = graph("new_", &cycle);
+            let renames = detect_table_renames(&before, &after, dialect);
+            assert_eq!(
+                renames,
+                ["a", "b", "c"].map(|n| (format!("old_{n}"), format!("new_{n}")))
+            );
+
+            // A uniquely shaped dependent cannot authorize a guess between
+            // interchangeable targets. Its own dependents must be pruned too.
+            let ambiguous = [
+                ("a", "next", "b"),
+                ("b", "next", "a"),
+                ("r", "anchor", "a"),
+                ("leaf", "parent", "r"),
+            ];
+            assert!(
+                detect_table_renames(
+                    &graph("old_", &ambiguous),
+                    &graph("new_", &ambiguous),
+                    dialect
+                )
+                .is_empty()
+            );
+            let rewired = [("a", "next", "c"), ("b", "next", "c"), ("c", "root", "a")];
+            assert!(detect_table_renames(&before, &graph("new_", &rewired), dialect).is_empty());
         }
     }
 

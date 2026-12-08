@@ -159,6 +159,59 @@ fn related_table_renames_preserve_populated_rows_in_both_directions() {
 }
 
 #[test]
+fn migrations_rename_mutually_referencing_populated_tables_without_recreation() {
+    use sqlmodel_schema::{
+        Dialect, Introspector, SqliteDdlGenerator,
+        diff::{SchemaOperation, schema_diff},
+    };
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        let target = SqliteConnection::open_memory().unwrap();
+        for (db, prefix) in [(&conn, "legacy_"), (&target, "")] {
+            for sql in [
+                "PRAGMA foreign_keys=ON".to_owned(),
+                format!("CREATE TABLE {prefix}teams(id INTEGER PRIMARY KEY, captain INTEGER REFERENCES {prefix}players(id))"),
+                format!("CREATE TABLE {prefix}players(id INTEGER PRIMARY KEY, team INTEGER REFERENCES {prefix}teams(id))"),
+                format!("CREATE TABLE fixtures(id INTEGER PRIMARY KEY, host INTEGER REFERENCES {prefix}teams(id))"),
+            ] {
+                unwrap_outcome(db.execute(&cx, &sql, &[]).await);
+            }
+        }
+        for sql in [
+            "INSERT INTO legacy_teams VALUES(11,NULL)",
+            "INSERT INTO legacy_players VALUES(19,11)",
+            "UPDATE legacy_teams SET captain=19 WHERE id=11",
+            "INSERT INTO fixtures VALUES(3,11)",
+        ] {
+            unwrap_outcome(conn.execute(&cx, sql, &[]).await);
+        }
+        let inspector = Introspector::new(Dialect::Sqlite);
+        let before = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        let after = unwrap_outcome(inspector.introspect_all(&cx, &target).await);
+        let changes = schema_diff(&before, &after);
+        assert_eq!(changes.operations.len(), 2);
+        assert!(changes.operations.iter().all(|op| matches!(op, SchemaOperation::RenameTable { .. })));
+        let migration = Migration::from_operations(&changes.operations, &SqliteDdlGenerator, "rename teams and players");
+        let runner = MigrationRunner::new(vec![migration]);
+        for (prefix, wanted) in [("", &after), ("legacy_", &before)] {
+            if prefix.is_empty() {
+                unwrap_outcome(runner.migrate(&cx, &conn).await);
+            } else {
+                unwrap_outcome(runner.rollback(&cx, &conn).await);
+            }
+            let sql = format!("SELECT p.id FROM fixtures f JOIN {prefix}teams t ON f.host=t.id JOIN {prefix}players p ON t.captain=p.id AND p.team=t.id WHERE f.id=3");
+            let rows = unwrap_outcome(conn.query(&cx, &sql, &[]).await);
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 19);
+            assert!(unwrap_outcome(conn.query(&cx, "PRAGMA foreign_key_check", &[]).await).is_empty());
+            let actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+            assert!(schema_diff(&actual, wanted).is_empty());
+        }
+    });
+}
+
+#[test]
 fn version_targets_bound_apply_and_preflight_the_full_rollback_range() {
     let cx = Cx::for_testing();
     RuntimeBuilder::current_thread().build().unwrap().block_on(async {
