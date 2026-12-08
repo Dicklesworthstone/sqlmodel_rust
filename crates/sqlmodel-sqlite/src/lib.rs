@@ -75,6 +75,11 @@ pub mod connection;
 pub mod ffi;
 pub mod types;
 
+#[cfg(feature = "typed-queries")]
+mod typed_cursor;
+#[cfg(feature = "typed-queries")]
+pub use typed_cursor::SqliteTypedCursor;
+
 pub use connection::{
     OpenFlags, SqliteConfig, SqliteConnection, SqliteErrorCode, SqliteReadCursor, SqliteTransaction,
     sqlite_error_code,

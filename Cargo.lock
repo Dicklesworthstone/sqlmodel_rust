@@ -3103,6 +3103,7 @@ dependencies = [
  "serde_json",
  "sqlmodel-console",
  "sqlmodel-core",
+ "sqlmodel-query",
 ]
 
 [[package]]

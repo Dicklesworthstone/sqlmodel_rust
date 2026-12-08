@@ -92,6 +92,7 @@
 //! - **Fluent API**: Chainable query builder methods
 //! - **Connection pooling**: Efficient connection reuse
 //! - **Migrations**: Version-controlled schema changes
+//! - **`c-sqlite` feature**: Bundled native SQLite driver with bounded typed query cursors
 //! - **`console` feature**: Enable rich terminal output via `sqlmodel-console`
 
 // Re-export all public types from sub-crates
@@ -154,6 +155,9 @@ pub use sqlmodel_core::{
     hydrate_eager_rows,
 };
 pub use sqlmodel_core::{RetryDecision, RetryPolicy, retry_transaction};
+
+#[cfg(feature = "c-sqlite")]
+pub use sqlmodel_sqlite::{SqliteConfig, SqliteConnection, SqliteTransaction, SqliteTypedCursor};
 
 pub use sqlmodel_macros::{Model, SqlEnum, Validate};
 

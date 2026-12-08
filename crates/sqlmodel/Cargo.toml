@@ -18,7 +18,8 @@ workspace = true
 [features]
 default = []
 console = ["dep:sqlmodel-console"]
-c-sqlite-tests = ["dep:sqlmodel-sqlite"]
+c-sqlite = ["dep:sqlmodel-sqlite", "sqlmodel-sqlite/typed-queries"]
+c-sqlite-tests = ["c-sqlite"]
 # Model fields of external value types (see sqlmodel-core's features of the same name).
 chrono = ["sqlmodel-core/chrono"]
 uuid = ["sqlmodel-core/uuid"]
