@@ -634,6 +634,18 @@ impl PgAsyncConnection {
         }
     }
 
+    /// Return the first row, completing the exchange and observing any later server error.
+    pub async fn query_one_async(
+        &mut self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> Outcome<Option<Row>, Error> {
+        self.run_extended(cx, sql, params, ResultRows::First)
+            .await
+            .map(|mut result| result.rows.pop())
+    }
+
     /// Execute a statement and return rows affected.
     pub async fn execute_async(
         &mut self,
@@ -1183,7 +1195,7 @@ impl PgAsyncConnection {
                 }
                 _ if failure.is_some() => {}
                 BackendMessage::RowDescription(desc) => {
-                    if matches!(result_rows, ResultRows::Collect) {
+                    if !matches!(result_rows, ResultRows::Discard) {
                         let names: Vec<String> = desc.iter().map(|f| f.name.clone()).collect();
                         columns = Some(Arc::new(ColumnInfo::new(names)));
                     }
@@ -1198,7 +1210,10 @@ impl PgAsyncConnection {
                     if raw_values.len() != desc.len() {
                         return Outcome::Err(protocol_error("DataRow field count mismatch"));
                     }
-                    if matches!(result_rows, ResultRows::Discard) || conversion_error.is_some() {
+                    if matches!(result_rows, ResultRows::Discard)
+                        || conversion_error.is_some()
+                        || (matches!(result_rows, ResultRows::First) && !rows.is_empty())
+                    {
                         continue;
                     }
                     let Some(ref cols) = columns else {
@@ -2449,13 +2464,7 @@ impl Connection for SharedPgConnection {
                 Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
                 Outcome::Panicked(info) => return Outcome::Panicked(info),
             };
-            let rows = match guard.query_async(cx, &sql, &params).await {
-                Outcome::Ok(r) => r,
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
-            };
-            Outcome::Ok(rows.into_iter().next())
+            guard.query_one_async(cx, &sql, &params).await
         }
     }
 
@@ -2797,13 +2806,7 @@ impl<'conn> TransactionOps for SharedPgTransaction<'conn> {
                 Ok(connection) => connection,
                 Err(error) => return Outcome::Err(error),
             };
-            let rows = match connection.query_async(cx, &sql, &params).await {
-                Outcome::Ok(r) => r,
-                Outcome::Err(e) => return Outcome::Err(e),
-                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                Outcome::Panicked(p) => return Outcome::Panicked(p),
-            };
-            Outcome::Ok(rows.into_iter().next())
+            connection.query_one_async(cx, &sql, &params).await
         }
     }
 
@@ -2930,6 +2933,7 @@ enum CacheUse<'a> {
 #[derive(Clone, Copy)]
 enum ResultRows {
     Collect,
+    First,
     Discard,
 }
 
@@ -3606,7 +3610,10 @@ mod tests {
                 ("PDS", "", b'T'),           // explicit prepare
                 ("BDES", "UPDATE 2", b'T'),  // prepared query
                 ("BDES", "UPDATE 2", b'T'),  // prepared execute
+                ("PBDES", "SELECT 2", b'T'), // first row followed by infinity
+                ("PBDES", "SELECT 0", b'T'),
                 ("PBDES", "COMMIT", b'I'),
+                ("PBDES", "late error", b'I'),
             ] {
                 for request in frames.bytes() {
                     assert_eq!(read_server_frame(&mut stream, true).0, Some(request));
@@ -3623,6 +3630,17 @@ mod tests {
                         send_frame(&mut stream, b'T', &desc);
                         send_frame(&mut stream, b'D', b"\0\x01\0\0\0\x08infinity");
                         send_frame(&mut stream, b'D', b"\0\x01\0\0\0\x0a2026-01-01");
+                    } else if command == "SELECT 2" || command == "late error" {
+                        send_frame(&mut stream, b'T', &desc);
+                        send_frame(&mut stream, b'D', b"\0\x01\0\0\0\x0a2026-01-01");
+                        if command == "late error" {
+                            send_frame(&mut stream, b'E', b"SERROR\0C22012\0Mdivision by zero\0\0");
+                            send_frame(&mut stream, b'Z', &[status]);
+                            continue;
+                        }
+                        send_frame(&mut stream, b'D', b"\0\x01\0\0\0\x08infinity");
+                    } else if command == "SELECT 0" {
+                        send_frame(&mut stream, b'T', &desc);
                     } else {
                         send_frame(&mut stream, b'n', &[]);
                     }
@@ -3660,7 +3678,19 @@ mod tests {
                 conn.execute_prepared_async(&cx, &handle, &[]).await,
                 Outcome::Ok(2)
             ));
+            assert!(matches!(
+                conn.query_one_async(&cx, "SELECT due FROM deadlines ORDER BY due", &[]).await,
+                Outcome::Ok(Some(row)) if matches!(row.get(0), Some(Value::Date(_)))
+            ));
+            assert!(matches!(
+                conn.query_one_async(&cx, "SELECT due FROM deadlines WHERE false", &[]).await,
+                Outcome::Ok(None)
+            ));
             assert!(conn.finish_transaction(&cx, "COMMIT").await.is_ok());
+            assert!(matches!(
+                conn.query_one_async(&cx, "SELECT due FROM deadlines", &[]).await,
+                Outcome::Err(Error::Query(error)) if error.sqlstate.as_deref() == Some("22012")
+            ));
             assert!(conn.close_async(&cx).await.is_ok());
         });
         server.join().unwrap();
