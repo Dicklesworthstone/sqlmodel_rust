@@ -494,8 +494,8 @@ impl ColumnInfo {
 /// Information about a foreign key constraint.
 #[derive(Debug, Clone)]
 pub struct ForeignKeyInfo {
-    /// Constraint name. SQLite composite keys receive a snapshot-local group
-    /// name because PRAGMA foreign_key_list omits the declaration name.
+    /// Declared constraint name. Unnamed SQLite composite keys receive a
+    /// snapshot-local name so their ordered members remain grouped.
     pub name: Option<String>,
     /// Local column name
     pub column: String,
@@ -797,18 +797,16 @@ impl Introspector {
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-        if self.dialect == Dialect::Sqlite {
-            for (index, alias) in sqlite_scalar_fk_aliases(table_name, &foreign_keys) {
-                foreign_keys[index].name = Some(alias);
-            }
-        }
         let sqlite_sql = sqlite_catalog
             .as_ref()
             .map_or("", |catalog| catalog.table_sql.as_str());
-        if self.dialect == Dialect::Sqlite
-            && let Err(error) = set_sqlite_fk_deferrability(sqlite_sql, &mut foreign_keys)
-        {
-            return Outcome::Err(error);
+        if self.dialect == Dialect::Sqlite {
+            if let Err(error) = set_sqlite_fk_deferrability(sqlite_sql, &mut foreign_keys) {
+                return Outcome::Err(error);
+            }
+            for (index, alias) in sqlite_scalar_fk_aliases(table_name, &foreign_keys) {
+                foreign_keys[index].name = Some(alias);
+            }
         }
         let columns = match self.dialect {
             Dialect::Sqlite => {
@@ -3714,18 +3712,20 @@ fn decode_native_checks(
         .collect()
 }
 
-/// SQLite omits constraint names. A single scalar can use the traditional
+/// An unnamed scalar can use the traditional
 /// fk_table_column fallback, but a second constraint on the same column must
 /// be addressable without dropping the first one during a rebuild.
 pub(crate) fn sqlite_scalar_fk_aliases(
     table: &str,
     keys: &[ForeignKeyInfo],
 ) -> Vec<(usize, String)> {
-    let mut occupied: std::collections::HashSet<_> =
-        keys.iter().filter_map(|fk| fk.name.clone()).collect();
+    let mut occupied: std::collections::HashSet<_> = keys
+        .iter()
+        .filter_map(|fk| fk.name.as_ref().map(|name| name.to_ascii_lowercase()))
+        .collect();
     let mut aliases = Vec::new();
     for (index, fk) in keys.iter().enumerate().filter(|(_, fk)| fk.name.is_none()) {
-        if !occupied.insert(crate::diff::fk_effective_name(table, fk)) {
+        if !occupied.insert(crate::diff::fk_effective_name(table, fk).to_ascii_lowercase()) {
             let mut alias = format!("sqlmodel_sqlite_scalar_{index}");
             while !occupied.insert(alias.clone()) {
                 alias.push('_');
@@ -3761,6 +3761,7 @@ fn group_sqlite_foreign_keys(
 }
 
 struct SqliteForeignKeyDeclaration {
+    name: Option<String>,
     columns: Vec<String>,
     foreign_table: String,
     foreign_columns: Vec<String>,
@@ -3781,6 +3782,16 @@ fn sqlite_fk_metadata_error(detail: &str) -> Error {
 /// checking policies agree.
 fn set_sqlite_fk_deferrability(sql: &str, keys: &mut [ForeignKeyInfo]) -> Result<(), Error> {
     let mut declarations = sqlite_foreign_key_declarations(sql)?;
+    // A genuine user name may look exactly like an anonymous PRAGMA group.
+    // Reserve every declaration before assigning any fallback identities.
+    let mut reserved = std::collections::HashSet::new();
+    for name in declarations.iter().filter_map(|decl| decl.name.as_ref()) {
+        if !reserved.insert(name.to_ascii_lowercase()) {
+            return Err(sqlite_fk_metadata_error(
+                "duplicate declared foreign-key name",
+            ));
+        }
+    }
     let mut visited = vec![false; keys.len()];
     for index in 0..keys.len() {
         if visited[index] {
@@ -3788,7 +3799,7 @@ fn set_sqlite_fk_deferrability(sql: &str, keys: &mut [ForeignKeyInfo]) -> Result
         }
         let first = &keys[index];
         let members: Vec<_> = (index..keys.len())
-            .filter(|&i| i == index || (first.name.is_some() && keys[i].name == first.name))
+            .filter(|&i| !visited[i] && (i == index || (first.name.is_some() && keys[i].name == first.name)))
             .collect();
         let matches = |declaration: &SqliteForeignKeyDeclaration| {
             declaration.columns.len() == members.len()
@@ -3837,10 +3848,18 @@ fn set_sqlite_fk_deferrability(sql: &str, keys: &mut [ForeignKeyInfo]) -> Result
                 "indistinguishable foreign keys have different checking policies",
             ));
         }
-        declarations.remove(position);
+        let name = declarations.remove(position).name.or_else(|| {
+            if members.len() < 2 { return None; }
+            let mut alias = first.name.clone()?;
+            while !reserved.insert(alias.to_ascii_lowercase()) {
+                alias.push('_');
+            }
+            Some(alias)
+        });
         for i in members {
             visited[i] = true;
             keys[i].deferrability = policy;
+            keys[i].name.clone_from(&name);
         }
     }
     if !declarations.is_empty() {
@@ -3898,6 +3917,7 @@ fn sqlite_fk_reference(
         Vec::new()
     };
     let mut declaration = SqliteForeignKeyDeclaration {
+        name: None,
         columns,
         foreign_table: sqlite_constraint_name(target),
         foreign_columns,
@@ -4038,6 +4058,9 @@ fn sqlite_foreign_key_declarations(sql: &str) -> Result<Vec<SqliteForeignKeyDecl
                         return Err(sqlite_fk_metadata_error("missing REFERENCES declaration"));
                     }
                     let mut declaration = sqlite_fk_reference(part, &mut position, columns)?;
+                    if part[0].eq_ignore_ascii_case("CONSTRAINT") {
+                        declaration.name = Some(sqlite_constraint_name(part[1]));
+                    }
                     if let Some(policy) = sqlite_fk_checking_policy(part, &mut position)? {
                         declaration.deferrability = policy;
                     }
@@ -4054,11 +4077,15 @@ fn sqlite_foreign_key_declarations(sql: &str) -> Result<Vec<SqliteForeignKeyDecl
                             "(" => nested += 1,
                             ")" => nested = nested.saturating_sub(1),
                             token if nested == 0 && token.eq_ignore_ascii_case("REFERENCES") => {
-                                declarations.push(sqlite_fk_reference(
+                                let name = (position >= 3 && part[position - 2].eq_ignore_ascii_case("CONSTRAINT"))
+                                    .then(|| sqlite_constraint_name(part[position - 1]));
+                                let mut declaration = sqlite_fk_reference(
                                     part,
                                     &mut position,
                                     vec![column.clone()],
-                                )?);
+                                )?;
+                                declaration.name = name;
+                                declarations.push(declaration);
                                 continue;
                             }
                             _ if nested == 0 => {
@@ -6377,6 +6404,39 @@ mod tests {
             assert_eq!(keys[0].deferrability, NotDeferrable, "{clause}");
             assert_eq!(keys[1].deferrability, expected, "{clause}");
         }
+    }
+
+    #[test]
+    fn sqlite_declared_foreign_key_names_cannot_merge_with_generated_groups() {
+        let sql = r#"CREATE TABLE c (
+            a INTEGER CONSTRAINT "one "" scalar" REFERENCES p(id),
+            b INTEGER, c INTEGER,
+            CONSTRAINT "SQLMODEL_SQLITE_FK_0" FOREIGN KEY (b,a) REFERENCES q(y,x),
+            FOREIGN KEY (a,c) REFERENCES r(x,z)
+        )"#;
+        let mut keys = group_sqlite_foreign_keys(vec![
+            (0, 1, sqlite_test_foreign_key("c", "r", "z")),
+            (0, 0, sqlite_test_foreign_key("a", "r", "x")),
+            (2, 0, sqlite_test_foreign_key("a", "p", "id")),
+            (1, 1, sqlite_test_foreign_key("a", "q", "x")),
+            (1, 0, sqlite_test_foreign_key("b", "q", "y")),
+        ])
+        .unwrap();
+        set_sqlite_fk_deferrability(sql, &mut keys).unwrap();
+        let names: Vec<_> = keys
+            .iter()
+            .map(|key| key.name.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "sqlmodel_sqlite_fk_0_",
+                "sqlmodel_sqlite_fk_0_",
+                "SQLMODEL_SQLITE_FK_0",
+                "SQLMODEL_SQLITE_FK_0",
+                "one \" scalar"
+            ]
+        );
     }
 
     #[test]

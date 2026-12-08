@@ -3157,9 +3157,9 @@ fn diff_foreign_keys(
     let wanted_groups = named_composite_keys(expected);
     let mut matched_groups = HashSet::new();
     for (&name, members) in &existing_groups {
-        // SQLite assigns transient ids in PRAGMA output and omits declared
-        // constraint names, so only the ordered column pairs identify a match.
-        let matching = wanted_groups.iter().find(|(wanted_name, wanted)| {
+        // Prefer the declared identity when several constraints reference the
+        // same tuple. An unnamed SQLite group still needs a structural match.
+        let matching = wanted_groups.iter().filter(|(wanted_name, wanted)| {
             (dialect == Dialect::Sqlite || **wanted_name == name)
                 && !matched_groups.contains(**wanted_name)
                 && members.len() == wanted.len()
@@ -3167,7 +3167,7 @@ fn diff_foreign_keys(
                     .iter()
                     .zip(wanted.iter())
                     .all(|(a, b)| a.column == b.column && fk_matches(table, dialect, a, b))
-        });
+        }).min_by_key(|(wanted_name, _)| **wanted_name != name);
         if let Some((&wanted_name, _)) = matching {
             matched_groups.insert(wanted_name);
             continue;
