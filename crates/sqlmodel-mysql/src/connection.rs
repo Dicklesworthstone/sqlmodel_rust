@@ -41,7 +41,7 @@ use crate::protocol::{
     Command, MAX_PACKET_SIZE, PacketHeader, PacketReader, PacketType, PacketWriter, RowPacket,
     capabilities, charset, parse_result_terminator, query_error,
 };
-use crate::types::{ColumnDef, FieldType, decode_text_row, interpolate_params};
+use crate::types::{ColumnDef, FieldType, ResultRows, interpolate_params};
 
 /// Connection state in the MySQL protocol state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,13 +629,27 @@ impl MySqlConnection {
     /// Parameters are interpolated into the SQL string with proper escaping.
     #[allow(clippy::result_large_err)]
     pub fn query_sync(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, Error> {
+        self.query_rows_sync(sql, params, ResultRows::All)
+    }
+
+    fn query_rows_sync(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        result_rows: ResultRows,
+    ) -> Result<Vec<Row>, Error> {
         let mut exchange = SyncExchangeGuard::new(self)?;
-        let result = exchange.connection.query_exchange(sql, params);
+        let result = exchange.connection.query_exchange(sql, params, result_rows);
         exchange.finish(result)
     }
 
     #[allow(clippy::result_large_err)]
-    fn query_exchange(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, Error> {
+    fn query_exchange(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        result_rows: ResultRows,
+    ) -> Result<Vec<Row>, Error> {
         #[cfg(feature = "console")]
         let start = std::time::Instant::now();
 
@@ -687,11 +701,11 @@ impl MySqlConnection {
                 // Result set - first byte is column count
                 #[cfg(feature = "console")]
                 {
-                    self.read_result_set_with_timing(&sql, &payload, start)
+                    self.read_result_set_with_timing(&sql, &payload, start, result_rows)
                 }
                 #[cfg(not(feature = "console"))]
                 {
-                    self.read_result_set(&payload)
+                    self.read_result_set(&payload, result_rows)
                 }
             }
         }
@@ -719,7 +733,11 @@ impl MySqlConnection {
     /// Read a result set (column definitions and rows).
     #[allow(dead_code)] // Used when console feature is disabled
     #[allow(clippy::result_large_err)]
-    fn read_result_set(&mut self, first_packet: &[u8]) -> Result<Vec<Row>, Error> {
+    fn read_result_set(
+        &mut self,
+        first_packet: &[u8],
+        result_rows: ResultRows,
+    ) -> Result<Vec<Row>, Error> {
         let mut reader = PacketReader::new(first_packet);
         let column_count = reader
             .read_lenenc_int()
@@ -768,7 +786,7 @@ impl MySqlConnection {
                     return Err(query_error(&err));
                 }
                 RowPacket::Row => {
-                    rows.push(decode_text_row(&payload, &columns).map_err(protocol_error)?);
+                    result_rows.read_text(&mut rows, &payload, &columns).map_err(protocol_error)?;
                 }
             }
         }
@@ -791,6 +809,7 @@ impl MySqlConnection {
         sql: &str,
         first_packet: &[u8],
         start: std::time::Instant,
+        result_rows: ResultRows,
     ) -> Result<Vec<Row>, Error> {
         let mut reader = PacketReader::new(first_packet);
         let column_count = reader
@@ -843,7 +862,7 @@ impl MySqlConnection {
                     return Err(query_error(&err));
                 }
                 RowPacket::Row => {
-                    rows.push(decode_text_row(&payload, &columns).map_err(protocol_error)?);
+                    result_rows.read_text(&mut rows, &payload, &columns).map_err(protocol_error)?;
                 }
             }
         }
@@ -931,8 +950,8 @@ impl MySqlConnection {
     /// Execute a query and return the first row, if any (synchronous).
     #[allow(clippy::result_large_err)]
     pub fn query_one_sync(&mut self, sql: &str, params: &[Value]) -> Result<Option<Row>, Error> {
-        let rows = self.query_sync(sql, params)?;
-        Ok(rows.into_iter().next())
+        self.query_rows_sync(sql, params, ResultRows::First)
+            .map(|mut rows| rows.pop())
     }
 
     /// Execute a statement that doesn't return rows (synchronous).
@@ -1537,6 +1556,26 @@ mod tests {
             Err(Error::Connection(_))
         ));
         assert!(matches!(connection.ping(), Err(Error::Connection(_))));
+    }
+
+    #[test]
+    fn sync_first_row_reads_through_late_server_errors_and_invalid_frames() {
+        let packets = |tail: Vec<Vec<u8>>| {
+            let mut packets = vec![vec![1], column_payload(), eof_payload(IDLE_STATUS), vec![1, b'1']];
+            packets.extend(tail);
+            ScriptReply::Packets(packets)
+        };
+        let (server, mut conn) = ScriptServer::start(vec![
+            ("SELECT values", packets(vec![vec![1, b'2'], eof_payload(IDLE_STATUS)])),
+            ("SELECT failed", packets(vec![error_payload()])),
+            ("SELECT broken", packets(vec![vec![2, b'3']])),
+        ]);
+        let row = conn.query_one_sync("SELECT values", &[]).unwrap().unwrap();
+        assert_eq!(row.get_as::<i32>(0).unwrap(), 1);
+        assert!(matches!(conn.query_one_sync("SELECT failed", &[]), Err(Error::Query(_))));
+        assert!(matches!(conn.query_one_sync("SELECT broken", &[]), Err(Error::Protocol(_))));
+        assert_quarantined(&mut conn);
+        server.finish();
     }
 
     #[test]

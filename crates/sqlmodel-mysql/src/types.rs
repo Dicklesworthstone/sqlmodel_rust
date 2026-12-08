@@ -323,6 +323,44 @@ impl ColumnDef {
 /// `*BLOB`).
 pub const BINARY_CHARSET: u16 = 63;
 
+/// Number of rows to retain while consuming a complete result set.
+#[derive(Clone, Copy)]
+pub(crate) enum ResultRows {
+    All,
+    First,
+}
+
+impl ResultRows {
+    pub(crate) fn read_text(
+        self,
+        rows: &mut Vec<Row>,
+        data: &[u8],
+        columns: &[ColumnDef],
+    ) -> Result<(), &'static str> {
+        if matches!(self, Self::First) && !rows.is_empty() {
+            // Validate each discarded field, including its length and the end
+            // of the packet, without allocating Values or copying payloads.
+            return PacketReader::new(data).read_text_row(columns.len(), |_, _| {});
+        }
+        rows.push(decode_text_row(data, columns)?);
+        Ok(())
+    }
+
+    pub(crate) fn read_binary(
+        self,
+        rows: &mut Vec<Row>,
+        data: &[u8],
+        columns: &[ColumnDef],
+    ) -> Result<(), &'static str> {
+        if matches!(self, Self::First) && !rows.is_empty() {
+            return PacketReader::new(data)
+                .read_binary_row(columns.iter().map(|col| col.column_type), |_, _| {});
+        }
+        rows.push(decode_binary_row(data, columns)?);
+        Ok(())
+    }
+}
+
 /// Decode only complete text rows. A wire error must not fabricate SQL NULLs
 /// that could subsequently overwrite tracked model fields during refresh.
 pub(crate) fn decode_text_row(data: &[u8], columns: &[ColumnDef]) -> Result<Row, &'static str> {

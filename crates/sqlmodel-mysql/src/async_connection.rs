@@ -38,7 +38,7 @@ use crate::protocol::{
     Command, MAX_PACKET_SIZE, PacketHeader, PacketReader, PacketType, PacketWriter, RowPacket,
     capabilities, charset, parse_result_terminator, prepared, query_error,
 };
-use crate::types::{ColumnDef, FieldType, decode_binary_row, decode_text_row, interpolate_params};
+use crate::types::{ColumnDef, FieldType, ResultRows, interpolate_params};
 
 /// Async MySQL connection.
 ///
@@ -1604,12 +1604,34 @@ impl MySqlAsyncConnection {
         sql: &str,
         params: &[Value],
     ) -> Outcome<Vec<Row>, Error> {
+        self.query_rows_async(cx, sql, params, ResultRows::All).await
+    }
+
+    /// Fetch the first row and consume the complete response, including errors.
+    pub async fn query_one_async(
+        &mut self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+    ) -> Outcome<Option<Row>, Error> {
+        self.query_rows_async(cx, sql, params, ResultRows::First)
+            .await
+            .map(|mut rows| rows.pop())
+    }
+
+    async fn query_rows_async(
+        &mut self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+        result_rows: ResultRows,
+    ) -> Outcome<Vec<Row>, Error> {
         await_cancellable(cx, async {
             let mut exchange = match MySqlExchangeGuard::new(self) {
                 Ok(exchange) => exchange,
                 Err(error) => return Outcome::Err(error),
             };
-            let outcome = exchange.connection.query_exchange(cx, sql, params).await;
+            let outcome = exchange.connection.query_exchange(cx, sql, params, result_rows).await;
             exchange.finish(outcome)
         })
         .await
@@ -1621,13 +1643,14 @@ impl MySqlAsyncConnection {
         cx: &Cx,
         sql: &str,
         params: &[Value],
+        result_rows: ResultRows,
     ) -> Outcome<Vec<Row>, Error> {
         if params.is_empty() || !sql.contains('?') {
-            return self.query_text_async(cx, sql, params).await;
+            return self.query_text_async(cx, sql, params, result_rows).await;
         }
         let stmt = match self.cached_prepare_async(cx, sql).await {
             Outcome::Ok(Some(stmt)) => stmt,
-            Outcome::Ok(None) => return self.query_text_async(cx, sql, params).await,
+            Outcome::Ok(None) => return self.query_text_async(cx, sql, params, result_rows).await,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
@@ -1636,7 +1659,7 @@ impl MySqlAsyncConnection {
             Ok(meta) => meta,
             Err(error) => return Outcome::Err(error),
         };
-        self.query_prepared_exchange(&meta, params).await
+        self.query_prepared_exchange(&meta, params, result_rows).await
     }
 
     /// Prepare `sql` once per connection. `Ok(None)` means the server refuses
@@ -1691,6 +1714,7 @@ impl MySqlAsyncConnection {
         _cx: &Cx,
         sql: &str,
         params: &[Value],
+        result_rows: ResultRows,
     ) -> Outcome<Vec<Row>, Error> {
         let sql = interpolate_params(sql, params);
         if !self.is_ready() && self.state != ConnectionState::InTransaction {
@@ -1742,12 +1766,16 @@ impl MySqlAsyncConnection {
                 self.state = ConnectionState::Ready;
                 Outcome::Err(query_error_msg("LOCAL INFILE not supported"))
             }
-            _ => self.read_result_set_async(&payload).await,
+            _ => self.read_result_set_async(&payload, result_rows).await,
         }
     }
 
     /// Read a result set asynchronously.
-    async fn read_result_set_async(&mut self, first_packet: &[u8]) -> Outcome<Vec<Row>, Error> {
+    async fn read_result_set_async(
+        &mut self,
+        first_packet: &[u8],
+        result_rows: ResultRows,
+    ) -> Outcome<Vec<Row>, Error> {
         let mut reader = PacketReader::new(first_packet);
         #[allow(clippy::cast_possible_truncation)] // Column count fits in usize
         let Some(column_count) = reader.read_lenenc_int().map(|c| c as usize) else {
@@ -1815,10 +1843,11 @@ impl MySqlAsyncConnection {
                     self.state = ConnectionState::Ready;
                     return Outcome::Err(query_error(&err));
                 }
-                RowPacket::Row => match decode_text_row(&payload, &columns) {
-                    Ok(row) => rows.push(row),
-                    Err(message) => return Outcome::Err(protocol_error(message)),
-                },
+                RowPacket::Row => {
+                    if let Err(message) = result_rows.read_text(&mut rows, &payload, &columns) {
+                        return Outcome::Err(protocol_error(message));
+                    }
+                }
             }
         }
 
@@ -2059,7 +2088,7 @@ impl MySqlAsyncConnection {
             };
             let outcome = exchange
                 .connection
-                .query_prepared_exchange(&meta, params)
+                .query_prepared_exchange(&meta, params, ResultRows::All)
                 .await;
             exchange.finish(outcome)
         })
@@ -2095,6 +2124,7 @@ impl MySqlAsyncConnection {
         &mut self,
         meta: &PreparedStmtMeta,
         params: &[Value],
+        result_rows: ResultRows,
     ) -> Outcome<Vec<Row>, Error> {
         if !self.is_ready() && self.state != ConnectionState::InTransaction {
             return Outcome::Err(connection_error("Connection not ready for query"));
@@ -2142,7 +2172,7 @@ impl MySqlAsyncConnection {
             }
             _ => {
                 // Result set - read binary protocol rows
-                self.read_binary_result_set_async(&payload).await
+                self.read_binary_result_set_async(&payload, result_rows).await
             }
         }
     }
@@ -2218,6 +2248,7 @@ impl MySqlAsyncConnection {
     async fn read_binary_result_set_async(
         &mut self,
         first_packet: &[u8],
+        result_rows: ResultRows,
     ) -> Outcome<Vec<Row>, Error> {
         // First packet contains column count
         let mut reader = PacketReader::new(first_packet);
@@ -2288,10 +2319,11 @@ impl MySqlAsyncConnection {
                     self.state = ConnectionState::Ready;
                     return Outcome::Err(query_error(&err));
                 }
-                RowPacket::Row => match decode_binary_row(&payload, &result_columns) {
-                    Ok(row) => rows.push(row),
-                    Err(message) => return Outcome::Err(protocol_error(message)),
-                },
+                RowPacket::Row => {
+                    if let Err(message) = result_rows.read_binary(&mut rows, &payload, &result_columns) {
+                        return Outcome::Err(protocol_error(message));
+                    }
+                }
             }
         }
 
@@ -2604,6 +2636,30 @@ pub struct SharedMySqlConnection {
 }
 
 impl SharedMySqlConnection {
+    fn query_rows(
+        &self,
+        cx: &Cx,
+        sql: &str,
+        params: &[Value],
+        result_rows: ResultRows,
+    ) -> impl Future<Output = Outcome<Vec<Row>, Error>> + Send {
+        let inner = Arc::clone(&self.inner);
+        let sql = sql.to_string();
+        let params = params.to_vec();
+        async move {
+            if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+                return Outcome::Cancelled(reason);
+            }
+            let mut guard = match lock_owned(inner, cx).await {
+                Outcome::Ok(guard) => guard,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(info) => return Outcome::Panicked(info),
+            };
+            guard.query_rows_async(cx, &sql, &params, result_rows).await
+        }
+    }
+
     /// Create a new shared connection from a raw connection.
     pub fn new(conn: MySqlAsyncConnection) -> Self {
         Self {
@@ -2737,6 +2793,7 @@ impl SharedMySqlTransaction<'_> {
         cx: &Cx,
         sql: &str,
         params: &[Value],
+        result_rows: ResultRows,
     ) -> Outcome<Vec<Row>, Error> {
         if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
             return Outcome::Cancelled(reason);
@@ -2753,7 +2810,7 @@ impl SharedMySqlTransaction<'_> {
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(info) => return Outcome::Panicked(info),
         }
-        state.connection_mut().query_async(cx, sql, params).await
+        state.connection_mut().query_rows_async(cx, sql, params, result_rows).await
     }
 
     async fn execute_owned(
@@ -3010,21 +3067,7 @@ impl Connection for SharedMySqlConnection {
         sql: &str,
         params: &[Value],
     ) -> impl Future<Output = Outcome<Vec<Row>, Error>> + Send {
-        let inner = Arc::clone(&self.inner);
-        let sql = sql.to_string();
-        let params = params.to_vec();
-        async move {
-            if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
-                return Outcome::Cancelled(reason);
-            }
-            let mut guard = match lock_owned(inner, cx).await {
-                Outcome::Ok(guard) => guard,
-                Outcome::Err(error) => return Outcome::Err(error),
-                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                Outcome::Panicked(info) => return Outcome::Panicked(info),
-            };
-            guard.query_async(cx, &sql, &params).await
-        }
+        self.query_rows(cx, sql, params, ResultRows::All)
     }
 
     fn query_one(
@@ -3033,8 +3076,8 @@ impl Connection for SharedMySqlConnection {
         sql: &str,
         params: &[Value],
     ) -> impl Future<Output = Outcome<Option<Row>, Error>> + Send {
-        let query = self.query(cx, sql, params);
-        async move { query.await.map(|rows| rows.into_iter().next()) }
+        let query = self.query_rows(cx, sql, params, ResultRows::First);
+        async move { query.await.map(|mut rows| rows.pop()) }
     }
 
     fn execute(
@@ -3325,7 +3368,7 @@ impl TransactionOps for SharedMySqlTransaction<'_> {
         let state = Arc::clone(&self.state);
         let sql = sql.to_string();
         let params = params.to_vec();
-        async move { Self::query_owned(state, cx, &sql, &params).await }
+        async move { Self::query_owned(state, cx, &sql, &params, ResultRows::All).await }
     }
 
     fn query_one(
@@ -3334,8 +3377,14 @@ impl TransactionOps for SharedMySqlTransaction<'_> {
         sql: &str,
         params: &[Value],
     ) -> impl Future<Output = Outcome<Option<Row>, Error>> + Send {
-        let query = self.query(cx, sql, params);
-        async move { query.await.map(|rows| rows.into_iter().next()) }
+        let state = Arc::clone(&self.state);
+        let sql = sql.to_string();
+        let params = params.to_vec();
+        async move {
+            Self::query_owned(state, cx, &sql, &params, ResultRows::First)
+                .await
+                .map(|mut rows| rows.pop())
+        }
     }
 
     fn execute(
@@ -5545,6 +5594,53 @@ mod tests {
                 });
                 server.finish();
             }
+        }
+    }
+
+    #[test]
+    fn first_row_queries_validate_discarded_text_and_binary_packets() {
+        for binary in [false, true] {
+            let command = if binary { "EXECUTE" } else { "SELECT values" };
+            let sql = if binary { "SELECT ?" } else { command };
+            let (one, two, malformed) = if binary {
+                (vec![0, 0, 1, 0, 0, 0], vec![0, 0, 2, 0, 0, 0], vec![0, 0, 3])
+            } else {
+                (vec![1, b'1'], vec![1, b'2'], vec![2, b'3'])
+            };
+            let [low, high] = ACTIVE_STATUS.to_le_bytes();
+            let eof = vec![0xfe, 0, 0, low, high];
+            let steps = vec![
+                ScriptStep::ok("BEGIN", ACTIVE_STATUS),
+                ScriptStep {
+                    command,
+                    reply: ScriptReply::Packets(vec![
+                        vec![1], column_payload(), eof.clone(), one.clone(), two, eof.clone(),
+                    ]),
+                },
+                ScriptStep {
+                    command,
+                    reply: ScriptReply::Packets(vec![
+                        vec![1], column_payload(), eof, one, malformed,
+                    ]),
+                },
+            ];
+            let server = ScriptServer::start(steps);
+            run(async {
+                let cx = Cx::for_testing();
+                let conn = server.connect().await;
+                let params = if binary { vec![Value::Int(1)] } else { vec![] };
+                if binary {
+                    seed_prepared(&conn, &cx, sql).await;
+                }
+                let tx = ok(conn.begin(&cx).await);
+                let row = ok(tx.query_one(&cx, sql, &params).await).unwrap();
+                assert_eq!(row.get_as::<i32>(0).unwrap(), 1);
+                assert!(matches!(tx.query_one(&cx, sql, &params).await,
+                    Outcome::Err(Error::Protocol(_))));
+                drop(tx);
+                assert_closed(&conn).await;
+            });
+            server.finish();
         }
     }
 
