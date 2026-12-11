@@ -2365,12 +2365,20 @@ fn build_pending_relationship_comparison(
     ))
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum PendingMatchKind {
+    #[default]
+    ToOne,
+    Collection,
+    PrimaryKey,
+}
+
 #[derive(Default)]
 struct PendingRelationshipComparisons {
     requested_count: usize,
     probes: HashSet<usize>,
     matching: HashMap<usize, HashSet<usize>>,
-    collection: bool,
+    kind: PendingMatchKind,
 }
 
 impl PendingRelationshipComparisons {
@@ -4720,6 +4728,8 @@ impl<C: Connection> Session<C> {
     /// autoflush runs before the database read and the database resolves aliases
     /// using each column's native comparison rules. All fetched rows must decode
     /// and pass load hooks before the Session publishes any new identity.
+    /// A matching unflushed text key (including composite keys with integer
+    /// components) returns the pending clone. Ambiguous matches fail the batch.
     pub async fn get_many_by_pk<M>(
         &mut self,
         cx: &Cx,
@@ -4869,6 +4879,120 @@ impl<C: Connection> Session<C> {
         }
     }
 
+    /// A queued INSERT has no stored row to witness native equality. Compare
+    /// complete natural keys through the mapped columns, retaining the original
+    /// insertion token. Never compare generated placeholders or infer collations
+    /// by folding strings in Rust. A mixed-domain input must not disable matching
+    /// for other, comparable requests in the same batch.
+    async fn pending_primary_key_matches<M: Model + 'static>(
+        &mut self,
+        cx: &Cx,
+        requests: &[Value],
+        stored: &[Option<ObjectKey>],
+    ) -> Outcome<HashMap<usize, ObjectKey>, Error> {
+        let mut found = HashMap::new();
+        if self.pending_new.is_empty()
+            || requests.is_empty()
+            || relationship_columns_are_integer::<M>(M::PRIMARY_KEY)
+        {
+            return Outcome::Ok(found);
+        }
+        let supported = |key: &Value| {
+            relationship_pending_comparison_supported::<M>(
+                M::PRIMARY_KEY,
+                std::slice::from_ref(key),
+            )
+        };
+        let mut probes = Vec::new();
+        for key in &self.pending_new {
+            if key.type_id() != TypeId::of::<M>() || key.is_transient() {
+                continue;
+            }
+            let Some(row) = self.identity_map.get(key) else {
+                continue;
+            };
+            if row.state != ObjectState::New {
+                continue;
+            }
+            let tuple = match row.pk_values.as_slice() {
+                [scalar] => scalar.clone(),
+                values => Value::Array(values.to_vec()),
+            };
+            if supported(&tuple) {
+                probes.push((*key, tuple));
+            }
+        }
+        if probes.is_empty() {
+            return Outcome::Ok(found);
+        }
+        let mut slots = Vec::new();
+        let mut values = Vec::new();
+        for (index, request) in requests.iter().enumerate() {
+            // An already returned row with the sole pending identity needs
+            // no further comparison. Other candidates can still be ambiguous.
+            if (probes.len() != 1 || stored[index] != Some(probes[0].0))
+                && supported(request)
+                && (probes.len() != 1
+                    || !relationship_keys_provably_distinct::<M>(
+                        M::PRIMARY_KEY,
+                        request,
+                        &probes[0].1,
+                    ))
+            {
+                slots.push(index);
+                values.push(request.clone());
+            }
+        }
+        if slots.is_empty() {
+            return Outcome::Ok(found);
+        }
+        let source = match InheritedRelationshipSource::for_model::<M>(self.connection.dialect()) {
+            Ok(source) => source,
+            Err(error) => return Outcome::Err(error),
+        };
+        let first_probe = values.len();
+        let mut candidates = Vec::with_capacity(probes.len());
+        for (key, tuple) in probes {
+            candidates.push(key);
+            values.push(tuple);
+        }
+        let comparison = PendingRelationshipComparisons {
+            requested_count: first_probe,
+            probes: (first_probe..values.len()).collect(),
+            kind: PendingMatchKind::PrimaryKey,
+            ..Default::default()
+        };
+        let result = match self
+            .compare_pending_relationship_keys(
+                cx,
+                M::TABLE_NAME,
+                M::PRIMARY_KEY,
+                &values,
+                source.as_ref(),
+                comparison,
+            )
+            .await
+        {
+            Outcome::Ok(result) => result,
+            failure => return failure.map(|_| found),
+        };
+        // Both indices and uniqueness were validated for each SQL chunk.
+        for (request, matches) in result.matching {
+            let index = slots[request];
+            for probe in matches {
+                let key = candidates[probe - first_probe];
+                if stored[index].is_some_and(|stored| stored != key) {
+                    return Outcome::Err(Error::Custom(format!(
+                        "ambiguous primary-key lookup on {}: a stored row and a different pending INSERT match",
+                        M::TABLE_NAME
+                    )));
+                }
+                found.insert(index, key);
+            }
+        }
+        enforce_budget(cx).map(|()| found)
+    }
+
     async fn read_many_by_pk<M>(
         &mut self,
         cx: &Cx,
@@ -4990,6 +5114,28 @@ impl<C: Connection> Session<C> {
                 Err(error) => return Outcome::Err(error),
             }
         }
+        // Complete every pending-key read before publishing any loaded row,
+        // retiring a stale identity, or invoking a refresh hook.
+        let pending = if self.pending_new.is_empty() {
+            HashMap::new()
+        } else {
+            let stored: Vec<_> = matches
+                .iter()
+                .map(|position| position.map(|at| ObjectKey::from_model(&models[at])))
+                .collect();
+            match self
+                .pending_primary_key_matches::<M>(cx, &missing.values, &stored)
+                .await
+            {
+                Outcome::Ok(pending) => pending,
+                failure => return failure.map(|_| Vec::new()),
+            }
+        };
+        if refresh && !pending.is_empty() {
+            return Outcome::Err(Error::Custom(
+                "flush a pending INSERT before refreshing its row".into(),
+            ));
+        }
         let mut absent = if refresh {
             match self.refresh_aliases(cx, &rows, &models).await {
                 Outcome::Ok(aliases) => aliases,
@@ -5010,8 +5156,13 @@ impl<C: Connection> Session<C> {
                     absent.insert(identities[index]);
                 }
                 results[index] = selected[position].clone();
-            } else if self.identity_map.contains_key(&identities[index]) {
-                absent.insert(identities[index]);
+            } else {
+                if let Some(key) = pending.get(&request) {
+                    results[index] = self.tracked::<M>(key);
+                }
+                if self.identity_map.contains_key(&identities[index]) {
+                    absent.insert(identities[index]);
+                }
             }
         }
         if !absent.is_empty() {
@@ -5130,9 +5281,9 @@ impl<C: Connection> Session<C> {
         }
 
         let dialect = self.connection.dialect();
-        // A native comparison may be broader than the primary-key index collation.
-        let limit = if refresh { 2 } else { 1 };
-        let (mut sql, params) = model_lookup_query_with_limit::<M>(dialect, pk_values, limit);
+        // A native comparison may be broader than the primary-key index
+        // collation. Never choose an arbitrary update target for a merge.
+        let (mut sql, params) = model_lookup_query_with_limit::<M>(dialect, pk_values, 2);
 
         // Add FOR UPDATE if requested
         if options.with_for_update {
@@ -5183,7 +5334,61 @@ impl<C: Connection> Session<C> {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        if rows.is_empty() {
+        if rows.len() > 1 {
+            return Outcome::Err(Error::Custom(
+                "primary-key lookup matched multiple database rows".into(),
+            ));
+        }
+        let decoded = match rows.first().map(M::from_row).transpose() {
+            Ok(model) => model,
+            Err(error) => return Outcome::Err(error),
+        };
+        let obj_pk_values = decoded.as_ref().map(Model::primary_key_value);
+        let stored = match obj_pk_values
+            .as_deref()
+            .map(ObjectKey::try_from_pk::<M>)
+            .transpose()
+        {
+            Ok(key) => key,
+            Err(error) => return Outcome::Err(error),
+        };
+        if !self.pending_new.is_empty() {
+            let request = match pk_values {
+                [value] => value.clone(),
+                tuple => Value::Array(tuple.to_vec()),
+            };
+            // Keep the locking read guarded until the last comparison returns.
+            // A dropped future may leave locks or an aborted transaction behind.
+            if options.with_for_update {
+                self.rollback_required = true;
+            }
+            let pending = match self
+                .pending_primary_key_matches::<M>(cx, &[request], &[stored])
+                .await
+            {
+                Outcome::Ok(matches) => {
+                    if options.with_for_update {
+                        self.rollback_required = false;
+                    }
+                    matches
+                }
+                failure => return failure.map(|_| None),
+            };
+            if let Some(candidate) = pending.get(&0) {
+                if refresh || options.with_for_update {
+                    let operation = if refresh { "refreshing" } else { "locking" };
+                    return Outcome::Err(Error::Custom(format!(
+                        "flush a pending INSERT before {operation} its row"
+                    )));
+                }
+                if stored.is_none() {
+                    self.forget_missing_clean_object(&key);
+                }
+                return Outcome::Ok(self.tracked::<M>(candidate));
+            }
+        }
+        let (Some(obj), Some(stored_key), Some(obj_pk_values)) = (decoded, stored, obj_pk_values)
+        else {
             // An authoritative primary-key miss invalidates a clean baseline,
             // including an ordinary row removed by another writer. A skipped
             // lock says nothing about existence. Keep unsaved work for flush.
@@ -5191,29 +5396,13 @@ impl<C: Connection> Session<C> {
                 self.forget_missing_clean_object(&key);
             }
             return Outcome::Ok(None);
-        }
-
-        if refresh && rows.len() > 1 {
-            return Outcome::Err(Error::Custom(
-                "primary-key lookup matched multiple database rows".into(),
-            ));
-        }
-
-        // Convert row to model
-        let obj = match M::from_row(&rows[0]) {
-            Ok(obj) => obj,
-            Err(e) => return Outcome::Err(e),
         };
 
         // Native equality can resolve a differently spelled text key (or a
         // different driver representation) to the same stored identity. Only
         // the returned primary key owns a Session entry. Recheck its state:
         // an alias must not overwrite pending edits or resurrect a deletion.
-        let obj_pk_values = obj.primary_key_value();
-        let key = match ObjectKey::try_from_pk::<M>(&obj_pk_values) {
-            Ok(key) => key,
-            Err(error) => return Outcome::Err(error),
-        };
+        let key = stored_key;
         if let Some(tracked) = self.identity_map.get(&key) {
             if tracked.state == ObjectState::Deleted {
                 return purpose.deleted();
@@ -10849,8 +11038,15 @@ impl<C: Connection> Session<C> {
                         Err(error) => return Outcome::Err(error),
                     };
                     let matching = comparisons.matching.entry(request).or_default();
-                    if !comparisons.collection && !matching.is_empty() && !matching.contains(&probe)
+                    if comparisons.kind != PendingMatchKind::Collection
+                        && !matching.is_empty()
+                        && !matching.contains(&probe)
                     {
+                        if comparisons.kind == PendingMatchKind::PrimaryKey {
+                            return Outcome::Err(Error::Custom(format!(
+                                "ambiguous primary-key lookup on {table}: multiple pending INSERTs match"
+                            )));
+                        }
                         return Outcome::Err(Error::Custom(format!(
                             "ambiguous to-one relationship to {table} through {columns:?}: multiple pending keys match the same lookup"
                         )));
@@ -11450,7 +11646,7 @@ impl<C: Connection> Session<C> {
         let mut comparisons = PendingRelationshipComparisons {
             requested_count,
             probes: local_children.iter().map(|(_, _, probe)| *probe).collect(),
-            collection: true,
+            kind: PendingMatchKind::Collection,
             ..PendingRelationshipComparisons::default()
         };
         let needs_comparison = !exact_integer
@@ -12226,6 +12422,9 @@ impl<C: Connection> Session<C> {
     /// 2. With `load = true`, an absent, detached, or clean expired identity with a
     ///    complete key is looked up first. A match tracks the supplied values
     ///    under the stored primary key, including database-collated aliases.
+    ///    A matching pending INSERT keeps its original key and insertion token.
+    ///    Native comparisons of unflushed keys support mapped text columns
+    ///    and composite text/integer keys without SQL type overrides.
     /// 3. A confirmed miss queues an INSERT on flush. With `load = false`,
     ///    an untracked instance is queued without querying the database.
     ///
@@ -16090,6 +16289,78 @@ mod tests {
             assert!(matches!(session.get::<Team>(&cx, 1_i64).await, Outcome::Err(Error::Custom(message)) if message.contains("complete primary key")));
             assert_eq!(session.tracked_count(), 1, "a malformed returned identity is never enrolled");
         });
+    }
+
+    #[test]
+    fn pending_key_comparison_is_retryable_and_guards_interrupted_locks() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let new = CollatedIdentity {
+            id: "Alpha".into(),
+            name: "unflushed".into(),
+        };
+        let token = session.add(&new);
+        for failure in [
+            RetryTerminal::Error,
+            RetryTerminal::Cancelled,
+            RetryTerminal::Panicked,
+        ] {
+            state.lock().unwrap().query_outcomes = [
+                Outcome::Ok(Vec::new()),
+                retry_terminal(failure, "pending primary key comparison"),
+            ]
+            .into_iter()
+            .collect();
+            let result = runtime.block_on(session.get::<CollatedIdentity>(&cx, "ALPHA"));
+            assert_retry_terminal(result, failure, "pending primary key comparison");
+            assert_eq!(
+                session.tracked::<CollatedIdentity>(&token),
+                Some(new.clone())
+            );
+            assert_eq!(session.pending_new_count(), 1);
+        }
+        for (request, probe) in [(1, 1), (0, 0)] {
+            state.lock().unwrap().query_outcomes = [
+                Outcome::Ok(Vec::new()),
+                Outcome::Ok(vec![pending_relationship_comparison_row(request, probe)]),
+            ]
+            .into_iter()
+            .collect();
+            assert!(matches!(
+                runtime.block_on(session.get::<CollatedIdentity>(&cx, "ALPHA")),
+                Outcome::Err(Error::Custom(message)) if message.contains("invalid")
+            ));
+        }
+        state.lock().unwrap().query_outcomes = [
+            Outcome::Ok(Vec::new()),
+            Outcome::Ok(vec![pending_relationship_comparison_row(0, 1)]),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            unwrap_outcome(runtime.block_on(session.get::<CollatedIdentity>(&cx, "ALPHA"))),
+            Some(new.clone())
+        );
+        assert_eq!(session.tracked_count(), 1);
+        state.lock().unwrap().query_outcome = Some(Outcome::Ok(Vec::new()));
+        state.lock().unwrap().stall_query = true;
+        let lock = GetOptions::new().with_for_update(true);
+        let key = ["ALPHA".into()];
+        let mut future = Box::pin(session.get_with_options::<CollatedIdentity>(&cx, &key, &lock));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        drop(future);
+        assert!(session.rollback_required);
+        assert_eq!(session.tracked::<CollatedIdentity>(&token), Some(new));
+        assert!(matches!(
+            runtime.block_on(session.flush(&cx)),
+            Outcome::Err(_)
+        ));
+        state.lock().unwrap().stall_query = false;
+        unwrap_outcome(runtime.block_on(session.rollback(&cx)));
+        assert!(!session.rollback_required);
     }
 
     #[test]

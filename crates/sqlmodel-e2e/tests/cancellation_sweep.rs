@@ -127,6 +127,14 @@ struct SubtypeItem {
     name: String,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_cancel_pending_keys")]
+struct PendingKey {
+    #[sqlmodel(primary_key)]
+    code: String,
+    label: String,
+}
+
 /// One-to-many + many-to-many fixture for session sweeps.
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "e2e_cancel_parents")]
@@ -1876,6 +1884,42 @@ fn cancellation_sweep_session_ops_on_c_sqlite_memory() {
             s.merge(cx, parent(1, "merged ann"), true).await.map(|_| ())
         })
         .await;
+
+        let pending_keys = Fixture {
+            ddl: vec!["CREATE TABLE e2e_cancel_pending_keys (code TEXT COLLATE NOCASE PRIMARY KEY, label TEXT)"],
+            seed: vec!["INSERT INTO e2e_cancel_pending_keys VALUES ('durable','stored')"],
+        };
+        for batch in [false, true] {
+            sweep_session(
+                if batch { "get_many with an unflushed alias" } else { "merge an unflushed alias" },
+                &pending_keys,
+                async |cx, conn| snapshot_table(cx, conn,
+                    "SELECT code, label FROM e2e_cancel_pending_keys ORDER BY code",
+                ).await,
+                async |session, cx| {
+                    let token = session.add(&PendingKey { code: "Alpha".into(), label: "original".into() });
+                    let result = if batch {
+                        session.get_many_by_pk::<PendingKey>(cx, &[
+                            vec!["durable".into()], vec!["ALPHA".into()],
+                        ]).await.map(|rows| {
+                            assert_eq!(rows[0].as_ref().unwrap().label, "stored");
+                            assert_eq!(rows[1].as_ref().unwrap().code, "Alpha");
+                        })
+                    } else {
+                        session.merge(cx, PendingKey { code: "ALPHA".into(), label: "changed".into() }, true)
+                            .await.map(|merged| assert_eq!(merged.code, "Alpha"))
+                    };
+                    if !result.is_ok() {
+                        assert_eq!(session.tracked_count(), 1, "no stored prefix enrolled");
+                    }
+                    assert_eq!(session.pending_new_count(), 1);
+                    assert_eq!(session.pending_dirty_count(), 0);
+                    let expected = if !batch && result.is_ok() { "changed" } else { "original" };
+                    assert_eq!(session.tracked::<PendingKey>(&token).unwrap().label, expected);
+                    result
+                },
+            ).await;
+        }
 
         sweep_session("session load_lazy", &family, family_state, async |s, cx| {
             // The child was seeded with parent_id = 1; `load_lazy` must fetch

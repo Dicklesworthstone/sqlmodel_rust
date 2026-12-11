@@ -537,6 +537,107 @@ struct BatchRecord {
 }
 
 #[test]
+fn pending_natural_keys_share_one_token_across_get_merge_savepoint_and_flush() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE batch_records (tenant INTEGER, code TEXT COLLATE NOCASE, label TEXT, PRIMARY KEY(tenant,code))",
+            "INSERT INTO batch_records VALUES (8,'ALPHA','other tenant')",
+        ] {
+            ok(conn.execute(&cx, sql, &[]).await);
+        }
+        let mut session = Session::new(conn);
+        let key = |tenant: i64, code: &str| vec![tenant.into(), Value::from(code)];
+        let record = |code: &str, label: &str| BatchRecord {
+            tenant: 7,
+            code: code.into(),
+            label: label.into(),
+        };
+        let original = record("Alpha", "before");
+        let token = session.add(&original);
+        let alias = key(7, "ALPHA");
+        let pending = ok(session.get_by_pk::<BatchRecord>(&cx, &alias).await).unwrap();
+        assert_eq!((pending.code.as_str(), pending.label.as_str()), ("Alpha", "before"));
+        let mut keys = vec![key(8, "alpha"), key(9, "alpha"), key(7, "Alpha")];
+        keys.extend((0..502).map(|i| key(7, &format!("missing-{i}"))));
+        keys.push(vec![Value::from("008"), Value::from("ALPHA")]);
+        keys.extend([alias.clone(), key(7, "alPha"), alias.clone()]);
+        let rows = ok(session.get_many_by_pk::<BatchRecord>(&cx, &keys).await);
+        assert_eq!(rows[0].as_ref().unwrap().label, "other tenant");
+        assert!(rows[1].is_none());
+        assert_eq!(rows[2].as_ref().unwrap().label, "before");
+        assert!(rows[3..505].iter().all(Option::is_none));
+        assert_eq!(rows[505].as_ref().unwrap().label, "other tenant");
+        assert!(rows[506..].iter().all(|row| row.as_ref().unwrap().code == "Alpha"));
+        assert_eq!((session.pending_new_count(), session.tracked_count()), (1, 2));
+        assert!(!session.in_transaction());
+        assert!(matches!(
+            session.refresh(&cx, &record("ALPHA", "ignored")).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("pending INSERT")
+        ));
+        assert!(matches!(
+            session.refresh_many_by_pk::<BatchRecord>(&cx, &[key(8, "ALPHA"), alias]).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("pending INSERT")
+        ));
+        ok(session.savepoint(&cx, "before_merge").await);
+        let merged = ok(session.merge(&cx, record("alpha", "changed"), true).await);
+        assert_eq!(merged.code, "Alpha");
+        assert_eq!(session.tracked::<BatchRecord>(&token).unwrap().label, "changed");
+        assert_eq!((session.pending_new_count(), session.pending_dirty_count()), (1, 0));
+        ok(session.flush(&cx).await);
+        ok(session.rollback_to(&cx, "before_merge").await);
+        assert_eq!(session.tracked::<BatchRecord>(&token).unwrap().label, "before");
+        assert_eq!(session.pending_new_count(), 1);
+        ok(session.merge(&cx, record("aLPha", "committed"), true).await);
+        ok(session.commit(&cx).await);
+        let stored = ok(session.connection().query(
+            &cx, "SELECT code, label FROM batch_records ORDER BY tenant", &[],
+        ).await);
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].get_named::<String>("code").unwrap(), "Alpha");
+        assert_eq!(stored[0].get_named::<String>("label").unwrap(), "committed");
+        assert_eq!(stored[1].get_named::<String>("label").unwrap(), "other tenant");
+    });
+}
+
+#[test]
+fn ambiguous_primary_key_lookups_never_pick_a_merge_target_or_load_a_prefix() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for stored_count in 0..=2 {
+            let conn = SqliteConnection::open_memory().unwrap();
+            ok(conn.execute(&cx, "CREATE TABLE managed_records (id TEXT COLLATE NOCASE, name TEXT, PRIMARY KEY(id COLLATE BINARY))", &[]).await);
+            ok(conn.execute(&cx, "INSERT INTO managed_records VALUES ('unrelated','must not be loaded')", &[]).await);
+            let mut session = Session::new(conn);
+            let mut tokens = Vec::new();
+            for (i, id) in ["Alpha", "ALPHA"].iter().enumerate() {
+                if i < stored_count {
+                    ok(session.connection().execute(&cx, "INSERT INTO managed_records VALUES (?, 'stored')", &[Value::from(*id)]).await);
+                } else {
+                    tokens.push(session.add(&ManagedRecord { id: (*id).into(), name: "pending".into() }));
+                }
+            }
+            assert!(matches!(session.get::<ManagedRecord>(&cx, "alpha").await, Outcome::Err(_)));
+            assert!(matches!(session.get_many_by_pk::<ManagedRecord>(
+                &cx, &[vec!["unrelated".into()], vec!["alpha".into()]],
+            ).await, Outcome::Err(_)));
+            assert!(matches!(session.merge(&cx, ManagedRecord {
+                id: "alpha".into(), name: "wrong target".into(),
+            }, true).await, Outcome::Err(_)));
+            assert_eq!((session.tracked_count(), session.pending_new_count()), (tokens.len(), tokens.len()));
+            assert_eq!(session.pending_dirty_count(), 0);
+            for token in tokens {
+                assert_eq!(session.tracked::<ManagedRecord>(&token).unwrap().name, "pending");
+            }
+            assert!(!session.in_transaction());
+        }
+    });
+}
+
+#[test]
 fn batch_get_aligns_native_composite_aliases_and_preserves_tracked_edits() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();

@@ -6948,6 +6948,59 @@ impl OwnedScenario for MergeDatabaseIdentity {
             "ALPHA"
         };
         let mut session = Session::new(CapturingConnection::new(conn));
+        // No stored row exists for either spelling. A native comparison of
+        // the pending key must decide whether merge updates the tracked clone
+        // or queues a genuinely distinct second INSERT.
+        let pending = MergeKeyRecord::detached("Draft", "pending");
+        let token = session.add(&pending);
+        let alias_key = [Value::BigInt(7), Value::from("DRAFT")];
+        let case_sensitive = dialect == Dialect::Postgres;
+        let looked_up =
+            expect_outcome(session.get_by_pk::<MergeKeyRecord>(cx, &alias_key).await, d);
+        assert_eq!(looked_up.is_some(), !case_sensitive, "{d}");
+        let alias_update = expect_outcome(
+            session
+                .merge(cx, MergeKeyRecord::detached("DRAFT", "new value"), true)
+                .await,
+            d,
+        );
+        assert_eq!(
+            alias_update.key,
+            if case_sensitive { "DRAFT" } else { "Draft" },
+            "{d}"
+        );
+        assert_eq!(alias_update.cached_target.get().unwrap().id, 99, "{d}");
+        assert_eq!(alias_update.local_note, "caller-only state", "{d}");
+        assert_eq!(
+            session.pending_new_count(),
+            if case_sensitive { 2 } else { 1 },
+            "{d}"
+        );
+        assert_eq!(session.pending_dirty_count(), 0, "{d}");
+        assert_eq!(
+            session.tracked::<MergeKeyRecord>(&token).unwrap().name,
+            if case_sensitive {
+                "pending"
+            } else {
+                "new value"
+            },
+            "{d}"
+        );
+        assert!(!session.in_transaction(), "{d}: comparison did not flush");
+        session.connection().clear();
+        expect_outcome(session.flush(cx).await, d);
+        assert_eq!(
+            session
+                .connection()
+                .statements()
+                .iter()
+                .filter(|(sql, _)| sql.starts_with("INSERT "))
+                .count(),
+            if case_sensitive { 2 } else { 1 },
+            "{d}"
+        );
+        expect_outcome(session.rollback(cx).await, d);
+        assert!(session.tracked::<MergeKeyRecord>(&token).is_none(), "{d}");
         let merged = expect_outcome(
             session
                 .merge(cx, MergeKeyRecord::detached(alias, "merged"), true)

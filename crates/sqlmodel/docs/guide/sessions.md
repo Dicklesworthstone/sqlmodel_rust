@@ -90,7 +90,26 @@ When models are added to a session or loaded via `session.get`, they are tracked
 | `session.commit(cx)` | Flushes pending changes and commits the transaction. |
 | `session.rollback(cx)` | Discards uncommitted changes and resets the session identity map. |
 | `session.refresh(cx, &mut model)` | Re-reads current column values from the database into the model. |
-| `session.merge(cx, model)` | Incorporates the state of a detached model into the session. |
+| `session.merge(cx, model, true)` | Resolves the model's key before deciding whether to update an existing row or queue an insert. |
+
+### Looking up an unflushed natural key
+
+Suppose `session.add(&draft)` queues a record keyed by `(7, "Alpha")`.
+With autoflush off and a case-insensitive text column, looking up
+`(7, "ALPHA")` returns a clone of the pending record. A checked merge
+keeps the original spelling and insertion token and queues just one insert.
+Case-sensitive columns keep those spellings distinct. A different tenant
+also remains distinct.
+
+On cache misses, `get`, `get_by_pk`, `get_many_by_pk` and checked merge use
+the database's comparison rules. Pending-key comparisons support mapped
+text and varchar keys, including composites with integer columns. They skip
+generated placeholders, SQL type overrides and mismatched value types.
+Ambiguous database matches fail before a batch publishes loaded rows.
+Flush pending inserts before refreshing or locking them.
+
+`add` and `merge_without_load` perform no lookup. Use
+`merge(cx, model, true)` when different spellings might identify the same row.
 
 ### Instance lifecycle hooks
 
