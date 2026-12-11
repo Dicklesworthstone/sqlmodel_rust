@@ -109,6 +109,12 @@ generated placeholders, SQL type overrides and mismatched value types.
 Ambiguous database matches fail before a batch publishes loaded rows.
 Flush pending inserts before refreshing or locking them.
 
+If another statement changes `Alpha` to `ALPHA` while an edit is queued,
+the original tracked object still owns the edit. Reads through another
+spelling, including `session.exec`, reuse that object. A queued deletion
+stays hidden and checked merge refuses to restore it. Use explicit refresh
+to discard an edit and adopt the stored spelling.
+
 `add` and `merge_without_load` perform no lookup. Use
 `merge(cx, model, true)` when different spellings might identify the same row.
 

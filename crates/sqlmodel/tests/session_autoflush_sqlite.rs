@@ -638,6 +638,79 @@ fn ambiguous_primary_key_lookups_never_pick_a_merge_target_or_load_a_prefix() {
 }
 
 #[test]
+fn rekeyed_database_rows_cannot_bypass_queued_writes_through_another_spelling() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for deleting in [false, true] {
+            let db = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE batch_records (tenant INTEGER, code TEXT COLLATE NOCASE, label TEXT, PRIMARY KEY(tenant, code))",
+                "INSERT INTO batch_records VALUES (7,'Alpha','durable'), (8,'Alpha','other tenant')",
+            ] {
+                ok(db.execute(&cx, sql, &[]).await);
+            }
+            let mut session = Session::new(db);
+            let key = |tenant: i64, code: &str| vec![tenant.into(), Value::from(code)];
+            let original = ok(session.get_by_pk::<BatchRecord>(&cx, &key(7, "Alpha")).await).unwrap();
+            let mut edit = original.clone();
+            edit.label = "local".into();
+            if deleting {
+                session.delete(&original);
+            } else {
+                session.mark_dirty(&edit);
+            }
+            ok(session.begin(&cx).await);
+            ok(session.connection().execute(
+                &cx, "UPDATE batch_records SET code='ALPHA' WHERE tenant=7", &[],
+            ).await);
+            let alias = key(7, "alpha");
+            let single = ok(session.get_by_pk::<BatchRecord>(&cx, &alias).await);
+            assert_eq!(single.as_ref().map(|row| row.label.as_str()), (!deleting).then_some("local"));
+            assert_eq!(session.tracked_count(), 1);
+            let rows = ok(session.get_many_by_pk::<BatchRecord>(
+                &cx, &[key(8,"alpha"), alias.clone(), key(7, "ALPHA"), alias.clone()],
+            ).await);
+            assert_eq!(rows[0].as_ref().unwrap().label, "other tenant");
+            for row in &rows[1..] {
+                assert_eq!(row.as_ref().map(|r| r.code.as_str()), (!deleting).then_some("Alpha"));
+            }
+            let selected = ok(session.exec(&cx, sqlmodel::select!(BatchRecord)
+                .filter(Expr::col("tenant").eq(7_i64))).await);
+            assert_eq!(selected.len(), usize::from(!deleting));
+            if !deleting {
+                assert_eq!(selected[0].label, "local");
+            }
+            edit.code = "aLPha".into();
+            edit.label = "merged".into();
+            let result = session.merge(&cx, edit, true).await;
+            if deleting {
+                assert!(matches!(result, Outcome::Err(Error::Custom(message)) if message.contains("pending deletion")));
+            } else {
+                assert_eq!(ok(result).code, "Alpha");
+            }
+            assert_eq!(session.pending_new_count(), 0);
+            assert_eq!(session.tracked_count(), 2);
+            assert_eq!(session.pending_dirty_count(), usize::from(!deleting));
+            assert_eq!(session.pending_delete_count(), usize::from(deleting));
+            ok(session.flush(&cx).await);
+            let durable = ok(session.connection().query(
+                &cx, "SELECT code, label FROM batch_records ORDER BY tenant", &[],
+            ).await);
+            assert_eq!(durable.len(), if deleting { 1 } else { 2 });
+            if !deleting {
+                assert_eq!(durable[0].get_named::<String>("code").unwrap(), "ALPHA");
+                assert_eq!(durable[0].get_named::<String>("label").unwrap(), "merged");
+            }
+            assert_eq!(durable.last().unwrap().get_named::<String>("label").unwrap(), "other tenant");
+            ok(session.rollback(&cx).await);
+            let restored = ok(session.get_by_pk::<BatchRecord>(&cx, &alias).await).unwrap();
+            assert_eq!((restored.code.as_str(), restored.label.as_str()), ("Alpha", "durable"));
+        }
+    });
+}
+
+#[test]
 fn batch_get_aligns_native_composite_aliases_and_preserves_tracked_edits() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();

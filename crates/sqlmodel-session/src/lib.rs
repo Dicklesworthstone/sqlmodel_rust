@@ -2552,6 +2552,22 @@ fn relationship_batch_predicate(
     Ok((predicate, params))
 }
 
+/// Column labels in a model projection, including joined inheritance aliases.
+fn projected_primary_key_columns<M: Model>() -> Vec<String> {
+    let inheritance = M::inheritance();
+    let joined = inheritance.strategy.requires_join() && inheritance.parent.is_some();
+    M::PRIMARY_KEY
+        .iter()
+        .map(|column| {
+            if joined {
+                format!("{}__{column}", M::TABLE_NAME)
+            } else {
+                (*column).to_owned()
+            }
+        })
+        .collect()
+}
+
 fn lookup_index_alias<M: Model>(
     dialect: sqlmodel_core::Dialect,
     inherited: Option<&InheritedRelationshipSource>,
@@ -4624,7 +4640,14 @@ impl<C: Connection> Session<C> {
 
         let refresh_clean = plan.loads_relationships() || plan.locks_rows();
         let mode = if refresh_clean { SelectedRowMode::ReloadClean } else { SelectedRowMode::Reuse };
-        match self.reconcile_selected_models(models, mode) {
+        let aliases = match self
+            .pending_write_aliases(cx, &models, plan.locks_rows())
+            .await
+        {
+            Outcome::Ok(aliases) => aliases,
+            failure => return failure.map(|_| Vec::new()),
+        };
+        match self.reconcile_selected_models(models, mode, &aliases) {
             Ok(results) => Outcome::Ok(results.into_iter().flatten().collect()),
             Err(error) => Outcome::Err(error),
         }
@@ -4637,6 +4660,7 @@ impl<C: Connection> Session<C> {
         &mut self,
         models: Vec<M>,
         mode: SelectedRowMode,
+        aliases: &HashMap<ObjectKey, ObjectKey>,
     ) -> Result<Vec<Option<M>>, Error>
     where
         M: Model + Clone + Send + Sync + 'static,
@@ -4648,6 +4672,11 @@ impl<C: Connection> Session<C> {
             let key = ObjectKey::try_from_pk::<M>(&pk)?;
             if mode == SelectedRowMode::Refresh {
                 self.validate_refresh_key(&key)?;
+            } else if let Some(owner) = aliases.get(&key) {
+                // A database-side spelling change did not move this queued
+                // write. Keep the same snapshot and hide pending deletions.
+                results.push(self.tracked::<M>(owner));
+                continue;
             } else if let Some(tracked) = self.identity_map.get(&key) {
                 if tracked.state == ObjectState::Deleted {
                     results.push(None);
@@ -4776,6 +4805,162 @@ impl<C: Connection> Session<C> {
         }
     }
 
+    /// Probe the database for tracked primary keys without autoflushing the
+    /// very writes being reconciled. Preserve the caller's result slot numbers.
+    async fn probe_tracked_keys<M: Model>(
+        &mut self,
+        cx: &Cx,
+        values: &[Value],
+        locking: bool,
+    ) -> Outcome<(String, Vec<sqlmodel_core::Row>), Error> {
+        let dialect = self.connection.dialect();
+        let inherited = match InheritedRelationshipSource::for_model::<M>(dialect) {
+            Ok(source) => source,
+            Err(error) => return Outcome::Err(error),
+        };
+        let slot = lookup_index_alias::<M>(dialect, inherited.as_ref());
+        if locking {
+            self.rollback_required = true;
+        }
+        let rows = self
+            .query_indexed_models::<M>(cx, M::PRIMARY_KEY, values, inherited.as_ref(), &slot, false)
+            .await;
+        if locking && rows.is_ok() {
+            self.rollback_required = false;
+        }
+        rows.map(|rows| (slot, rows))
+    }
+
+    /// Resolve queued writes to the rows selected by this read. A raw SQL
+    /// update or a concurrent writer may change the stored spelling without
+    /// changing the database identity. Do not enroll a second editable clone
+    /// or let checked merge bypass a pending deletion through a third spelling.
+    async fn pending_write_aliases<M: Model + 'static>(
+        &mut self,
+        cx: &Cx,
+        models: &[M],
+        locking: bool,
+    ) -> Outcome<HashMap<ObjectKey, ObjectKey>, Error> {
+        let mut owners = HashMap::new();
+        if models.is_empty() || (self.pending_dirty.is_empty() && self.pending_delete.is_empty()) {
+            return Outcome::Ok(owners);
+        }
+        let mut exact = relationship_columns_are_integer::<M>(M::PRIMARY_KEY);
+        let mut selected = HashSet::with_capacity(models.len());
+        for model in models {
+            let pk = model.primary_key_value();
+            exact = exact
+                && pk.iter().all(|v| {
+                    matches!(
+                        v,
+                        Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
+                    )
+                });
+            match ObjectKey::try_from_pk::<M>(&pk) {
+                Ok(key) => {
+                    selected.insert(key);
+                }
+                Err(error) => return Outcome::Err(error),
+            }
+        }
+        let mut candidates = Vec::new();
+        let mut values = Vec::new();
+        let mut queued = HashSet::new();
+        for key in self.pending_dirty.iter().chain(&self.pending_delete) {
+            if key.type_id() != TypeId::of::<M>()
+                || key.is_transient()
+                || !queued.insert(*key)
+                || selected.contains(key)
+            {
+                continue;
+            }
+            let Some(row) = self.identity_map.get(key) else {
+                continue;
+            };
+            if exact && row.has_integer_identity() {
+                continue;
+            }
+            candidates.push(*key);
+            values.push(match row.pk_values.as_slice() {
+                [value] => value.clone(),
+                tuple => Value::Array(tuple.to_vec()),
+            });
+        }
+        if candidates.is_empty() {
+            return Outcome::Ok(owners);
+        }
+        let (slot, rows) = match self.probe_tracked_keys::<M>(cx, &values, locking).await {
+            Outcome::Ok(result) => result,
+            failure => return failure.map(|_| owners),
+        };
+        let columns = projected_primary_key_columns::<M>();
+        let mut seen = HashSet::new();
+        let mut ambiguous = HashSet::new();
+        for row in &rows {
+            let index = match collection_result_index(row, &slot, candidates.len()) {
+                Ok(index) => index,
+                Err(error) => return Outcome::Err(error),
+            };
+            let owner = candidates[index];
+            if !seen.insert(owner) {
+                ambiguous.insert(owner);
+            }
+            // Read only the key. An unrelated queued row can have non-key
+            // columns which no longer decode, and must not veto this lookup.
+            let raw = match columns
+                .iter()
+                .map(|column| row.get_named::<Value>(column))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(values) => values,
+                Err(error) => return Outcome::Err(error),
+            };
+            let tracked = &self.identity_map[&owner];
+            let typed = if tracked.pk_values.iter().zip(&raw).any(|(expected, value)| {
+                key_needs_model_conversion(expected, value)
+                    || matches!(
+                        (expected, value),
+                        (Value::Float(_), Value::Double(_)) | (Value::Double(_), Value::Float(_))
+                    )
+            }) {
+                match (tracked.normalize_key)(
+                    tracked,
+                    self.connection.dialect(),
+                    M::PRIMARY_KEY,
+                    &raw,
+                    false,
+                ) {
+                    Ok(values) => values,
+                    Err(error) => return Outcome::Err(error),
+                }
+            } else {
+                raw
+            };
+            let stored = match ObjectKey::try_from_pk::<M>(&typed) {
+                Ok(key) => key,
+                Err(error) => return Outcome::Err(error),
+            };
+            if !selected.contains(&stored) {
+                continue;
+            }
+            if queued.contains(&stored)
+                || self.pending_new.contains(&stored)
+                || owners.insert(stored, owner).is_some()
+            {
+                return Outcome::Err(Error::Custom(format!(
+                    "multiple queued writes address the same stored {} identity",
+                    M::TABLE_NAME
+                )));
+            }
+        }
+        if owners.values().any(|key| ambiguous.contains(key)) {
+            return Outcome::Err(Error::Custom(
+                "queued primary key matches multiple stored identities".into(),
+            ));
+        }
+        enforce_budget(cx).map(|()| owners)
+    }
+
     /// Resolve tracked spellings against stored rows using the database's PK
     /// comparisons. A third spelling may select a rekeyed row while an edit to
     /// its former identity is still queued. Unrelated rows need no model decode.
@@ -4815,11 +5000,7 @@ impl<C: Connection> Session<C> {
 
         // Compare raw values from identical projections. Typed model decoding
         // can normalize UUIDs or integer widths differently from the driver.
-        let inheritance = M::inheritance();
-        let joined = inheritance.strategy.requires_join() && inheritance.parent.is_some();
-        let pk_columns: Vec<_> = M::PRIMARY_KEY.iter().map(|column| {
-            if joined { format!("{}__{column}", M::TABLE_NAME) } else { (*column).to_owned() }
-        }).collect();
+        let pk_columns = projected_primary_key_columns::<M>();
         let stored_key = |row: &sqlmodel_core::Row| {
             let key = pk_columns.iter().map(|column| row.get_named::<Value>(column)).collect::<Result<Vec<_>, _>>()?;
             ObjectKey::try_from_pk::<M>(&key)
@@ -4828,16 +5009,8 @@ impl<C: Connection> Session<C> {
             Ok(keys) => keys,
             Err(error) => return Outcome::Err(error),
         };
-        let dialect = self.connection.dialect();
-        let inherited = match InheritedRelationshipSource::for_model::<M>(dialect) {
-            Ok(source) => source,
-            Err(error) => return Outcome::Err(error),
-        };
-        let slot = lookup_index_alias::<M>(dialect, inherited.as_ref());
-        let probes = match self.query_indexed_models::<M>(
-            cx, M::PRIMARY_KEY, &values, inherited.as_ref(), &slot, false,
-        ).await {
-            Outcome::Ok(rows) => rows,
+        let (slot, probes) = match self.probe_tracked_keys::<M>(cx, &values, false).await {
+            Outcome::Ok(result) => result,
             failure => return failure.map(|_| aliases),
         };
         let mut seen = HashSet::new();
@@ -5144,7 +5317,15 @@ impl<C: Connection> Session<C> {
         } else {
             HashSet::new()
         };
-        let selected = match self.reconcile_selected_models(models, mode) {
+        let aliases = if refresh {
+            HashMap::new()
+        } else {
+            match self.pending_write_aliases(cx, &models, false).await {
+                Outcome::Ok(aliases) => aliases,
+                failure => return failure.map(|_| Vec::new()),
+            }
+        };
+        let selected = match self.reconcile_selected_models(models, mode, &aliases) {
             Ok(selected) => selected,
             Err(error) => return Outcome::Err(error),
         };
@@ -5403,6 +5584,21 @@ impl<C: Connection> Session<C> {
         // the returned primary key owns a Session entry. Recheck its state:
         // an alias must not overwrite pending edits or resurrect a deletion.
         let key = stored_key;
+        if !refresh {
+            let aliases = match self
+                .pending_write_aliases(cx, std::slice::from_ref(&obj), options.with_for_update)
+                .await
+            {
+                Outcome::Ok(aliases) => aliases,
+                failure => return failure.map(|_| None),
+            };
+            if let Some(owner) = aliases.get(&key) {
+                return match self.tracked::<M>(owner) {
+                    Some(local) => Outcome::Ok(Some(local)),
+                    None => purpose.deleted(),
+                };
+            }
+        }
         if let Some(tracked) = self.identity_map.get(&key) {
             if tracked.state == ObjectState::Deleted {
                 return purpose.deleted();
@@ -13619,9 +13815,10 @@ mod tests {
         }
 
         fn from_row(row: &Row) -> sqlmodel_core::Result<Self> {
-            let id: i64 = row.get_named("id")?;
-            let name: String = row.get_named("name")?;
-            Ok(Self { id: Some(id), name })
+            Ok(Self {
+                id: row.get_named("id")?,
+                name: row.get_named("name")?,
+            })
         }
 
         fn primary_key_value(&self) -> Vec<Value> {
@@ -14636,43 +14833,45 @@ mod tests {
 
         fn fields() -> &'static [sqlmodel_core::FieldInfo] {
             use sqlmodel_core::{FieldInfo, SqlType};
-            match LEVEL {
-                0 => &[
-                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
-                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer).nullable(true),
-                ],
-                1 => &[
-                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
-                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
-                        .nullable(true)
-                        .foreign_key("dependency_roots.id"),
-                ],
-                2 => &[
-                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
-                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
-                        .nullable(true)
-                        .foreign_key("dependency_branches.id"),
-                ],
-                3 => &[
-                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
-                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
-                        .nullable(true)
-                        .foreign_key("dependency_nodes.id"),
-                ],
-                4 => &[
-                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
-                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
-                        .nullable(true)
-                        .foreign_key("dependency_nodes.id")
-                        .on_delete(sqlmodel_core::ReferentialAction::Cascade),
-                ],
-                _ => &[
-                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
-                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
-                        .nullable(true)
-                        .foreign_key("dependency_nodes.id")
-                        .on_delete(sqlmodel_core::ReferentialAction::SetNull),
-                ],
+            const {
+                match LEVEL {
+                    0 => &[
+                        FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                        FieldInfo::new("parent_id", "parent_id", SqlType::Integer).nullable(true),
+                    ],
+                    1 => &[
+                        FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                        FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
+                            .nullable(true)
+                            .foreign_key("dependency_roots.id"),
+                    ],
+                    2 => &[
+                        FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                        FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
+                            .nullable(true)
+                            .foreign_key("dependency_branches.id"),
+                    ],
+                    3 => &[
+                        FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                        FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
+                            .nullable(true)
+                            .foreign_key("dependency_nodes.id"),
+                    ],
+                    4 => &[
+                        FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                        FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
+                            .nullable(true)
+                            .foreign_key("dependency_nodes.id")
+                            .on_delete(sqlmodel_core::ReferentialAction::Cascade),
+                    ],
+                    _ => &[
+                        FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                        FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
+                            .nullable(true)
+                            .foreign_key("dependency_nodes.id")
+                            .on_delete(sqlmodel_core::ReferentialAction::SetNull),
+                    ],
+                }
             }
         }
 
@@ -14810,26 +15009,28 @@ mod tests {
 
         fn fields() -> &'static [sqlmodel_core::FieldInfo] {
             use sqlmodel_core::{FieldInfo, SqlType};
-            &[
-                FieldInfo::new("tenant", "tenant", SqlType::BigInt).primary_key(true),
-                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
-                FieldInfo::new("parent_tenant", "parent_tenant", SqlType::Integer)
-                    .nullable(true)
-                    .foreign_key(if MALFORMED == 2 {
-                        "\"group_dependency_nodes\".tenant"
-                    } else {
-                        "group_dependency_nodes.tenant"
-                    })
-                    .foreign_key_group("fk_group_dependency_parent"),
-                FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
-                    .nullable(true)
-                    .foreign_key(match MALFORMED {
-                        1 => "other_nodes.id",
-                        2 => "\"group_dependency_nodes\".id",
-                        _ => "group_dependency_nodes.id",
-                    })
-                    .foreign_key_group("fk_group_dependency_parent"),
-            ]
+            const {
+                &[
+                    FieldInfo::new("tenant", "tenant", SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                    FieldInfo::new("parent_tenant", "parent_tenant", SqlType::Integer)
+                        .nullable(true)
+                        .foreign_key(if MALFORMED == 2 {
+                            "\"group_dependency_nodes\".tenant"
+                        } else {
+                            "group_dependency_nodes.tenant"
+                        })
+                        .foreign_key_group("fk_group_dependency_parent"),
+                    FieldInfo::new("parent_id", "parent_id", SqlType::Integer)
+                        .nullable(true)
+                        .foreign_key(match MALFORMED {
+                            1 => "other_nodes.id",
+                            2 => "\"group_dependency_nodes\".id",
+                            _ => "group_dependency_nodes.id",
+                        })
+                        .foreign_key_group("fk_group_dependency_parent"),
+                ]
+            }
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {
@@ -15969,7 +16170,9 @@ mod tests {
                     .iter()
                     .map(|(sql, _)| sql.split_whitespace().next().unwrap())
                     .collect();
-                assert_eq!(recorded.queried.len(), 1, "{case}");
+                // Only a successful dependency plan may reach the verification
+                // read for the moved child. An interrupted plan performs no DML.
+                assert_eq!(recorded.queried.len(), 1 + usize::from(case == "success"), "{case}");
                 let (sql, parameters) = &recorded.queried[0];
                 assert!(
                     sql.contains("FOR UPDATE) AS"),
@@ -15985,6 +16188,9 @@ mod tests {
                 );
                 if case == "success" {
                     assert_eq!(statements, ["BEGIN", "UPDATE", "DELETE"]);
+                    let (verification, bindings) = &recorded.queried[1];
+                    assert!(verification.contains("__sqlmodel_updated"), "{verification}");
+                    assert_eq!(bindings, &[Value::from("Child")]);
                 } else {
                     assert_eq!(
                         statements,
@@ -16405,6 +16611,71 @@ mod tests {
                 .find(|(sql, _)| sql.starts_with("UPDATE"))
                 .unwrap();
             assert_eq!(params, &[Value::Text("Pending".into()), Value::BigInt(1)]);
+        });
+    }
+
+    #[test]
+    fn interrupted_or_ambiguous_write_probes_publish_no_batch_prefix() {
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
+        let indexed = |id: &str, slot: i64| {
+            Row::new(
+                vec!["id".into(), "name".into(), "__sqlmodel_lookup_index".into()],
+                vec![Value::from(id), "database".into(), slot.into()],
+            )
+        };
+        runtime.block_on(async {
+            state.lock().unwrap().query_outcome =
+                Some(Outcome::Ok(vec![collated_identity_row("baseline")]));
+            let mut original =
+                unwrap_outcome(session.get::<CollatedIdentity>(&cx, "Alpha").await).unwrap();
+            original.name = "edit".into();
+            session.mark_dirty(&original);
+            let token = ObjectKey::from_model(&original);
+            let keys = [vec!["other".into()], vec!["alpha".into()]];
+            let selected = || Outcome::Ok(vec![indexed("other", 0), indexed("ALPHA", 1)]);
+            for terminal in [
+                RetryTerminal::Error,
+                RetryTerminal::Cancelled,
+                RetryTerminal::Panicked,
+            ] {
+                state.lock().unwrap().query_outcomes =
+                    [selected(), retry_terminal(terminal, "resolve pending edit")]
+                        .into_iter()
+                        .collect();
+                let result = session.get_many_by_pk::<CollatedIdentity>(&cx, &keys).await;
+                assert_retry_terminal(result, terminal, "resolve pending edit");
+                assert_eq!(session.tracked_count(), 1);
+                assert_eq!(
+                    session.tracked::<CollatedIdentity>(&token),
+                    Some(original.clone())
+                );
+            }
+            for bad in [
+                vec![indexed("ALPHA", 1)],
+                vec![indexed("ALPHA", 0), indexed("different", 0)],
+            ] {
+                state.lock().unwrap().query_outcomes =
+                    [selected(), Outcome::Ok(bad)].into_iter().collect();
+                assert!(matches!(
+                    session.get_many_by_pk::<CollatedIdentity>(&cx, &keys).await,
+                    Outcome::Err(_)
+                ));
+                assert_eq!(session.tracked_count(), 1);
+                assert_eq!(session.pending_dirty_count(), 1);
+            }
+            state.lock().unwrap().query_outcomes =
+                [selected(), Outcome::Ok(vec![indexed("ALPHA", 0)])]
+                    .into_iter()
+                    .collect();
+            let result =
+                unwrap_outcome(session.get_many_by_pk::<CollatedIdentity>(&cx, &keys).await);
+            assert_eq!(result[0].as_ref().unwrap().id, "other");
+            assert_eq!(result[1], Some(original));
+            assert_eq!(session.tracked_count(), 2);
+            assert_eq!(session.pending_dirty_count(), 1);
         });
     }
 
@@ -19132,11 +19403,12 @@ mod tests {
             const TABLE_NAME: &'static str = "rounded_keys";
             const PRIMARY_KEY: &'static [&'static str] = &["id"];
             fn fields() -> &'static [sqlmodel_core::FieldInfo] {
-                &[
+                static FIELDS: &[sqlmodel_core::FieldInfo] = &[
                     sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
                         .primary_key(true)
                         .sql_type_override("NUMERIC(2, -1)"),
-                ]
+                ];
+                FIELDS
             }
             fn to_row(&self) -> Vec<(&'static str, Value)> {
                 vec![("id", self.id.into())]
@@ -19189,10 +19461,11 @@ mod tests {
             const TABLE_NAME: &'static str = "boolean_keys";
             const PRIMARY_KEY: &'static [&'static str] = &["id"];
             fn fields() -> &'static [sqlmodel_core::FieldInfo] {
-                &[
+                static FIELDS: &[sqlmodel_core::FieldInfo] = &[
                     sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::Boolean)
                         .primary_key(true),
-                ]
+                ];
+                FIELDS
             }
             fn to_row(&self) -> Vec<(&'static str, Value)> {
                 vec![("id", Value::Bool(self.id))]
@@ -20552,7 +20825,12 @@ mod tests {
         const PRIMARY_KEY: &'static [&'static str] = &["id"];
 
         fn fields() -> &'static [sqlmodel_core::FieldInfo] {
-            &[]
+            use sqlmodel_core::{FieldInfo, SqlType};
+            static FIELDS: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("team_id", "team_id", SqlType::BigInt),
+            ];
+            FIELDS
         }
 
         fn to_row(&self) -> Vec<(&'static str, Value)> {
@@ -22772,13 +23050,17 @@ mod tests {
         let state = Arc::new(Mutex::new(MockState::default()));
         let mut session = Session::new(MockConnection::new(Arc::clone(&state)));
         let link = sqlmodel_core::LinkTableInfo::new("child_links", "parent_id", "child_id");
-        let row = |id, team_id, parent_id| {
+        let row = |id, team_id, parent_index| {
             Row::new(
-                vec!["id".into(), "team_id".into(), "__parent_pk0".into()],
+                vec![
+                    "id".into(),
+                    "team_id".into(),
+                    "__sqlmodel_parent_index".into(),
+                ],
                 vec![
                     Value::BigInt(id),
                     Value::BigInt(team_id),
-                    Value::BigInt(parent_id),
+                    Value::BigInt(parent_index),
                 ],
             )
         };
@@ -22792,7 +23074,10 @@ mod tests {
         });
         runtime.block_on(async {
             for id in [101, 102, 103] {
-                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![row(id, 1, 1)]));
+                state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![Row::new(
+                    vec!["id".into(), "team_id".into()],
+                    vec![Value::BigInt(id), Value::BigInt(1)],
+                )]));
                 unwrap_outcome(session.get::<HeroChild>(&cx, id).await).unwrap();
             }
             unwrap_outcome(session.begin(&cx).await);
@@ -22803,11 +23088,11 @@ mod tests {
             let original = session.identity_map[&clean_key].original_state.clone();
             let untracked = child(105, 9);
             state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
-                row(103, 8, 1),
-                row(105, 9, 1),
+                row(103, 8, 0),
+                row(105, 9, 0),
                 Row::new(
-                    vec!["team_id".into(), "__parent_pk0".into()],
-                    vec![Value::BigInt(1), Value::BigInt(1)],
+                    vec!["team_id".into(), "__sqlmodel_parent_index".into()],
+                    vec![Value::BigInt(1), Value::BigInt(0)],
                 ),
             ]));
             assert!(matches!(
@@ -22820,19 +23105,19 @@ mod tests {
                         &link,
                     )
                     .await,
-                Outcome::Err(_)
+                Outcome::Err(Error::Type(error)) if error.column.as_deref() == Some("id")
             ));
             assert!(!session.contains(&untracked));
             assert!(parents.iter().all(|parent| !parent.heroes.is_loaded()));
             assert_eq!(session.identity_map[&clean_key].original_state, original);
             assert!(!session.rollback_snapshots.contains_key(&clean_key));
             state.lock().unwrap().query_outcome = Some(Outcome::Ok(vec![
-                row(101, 1, 1),
-                row(102, 1, 1),
+                row(101, 1, 0),
+                row(102, 1, 0),
+                row(103, 8, 0),
                 row(103, 8, 1),
-                row(103, 8, 2),
-                row(103, 8, 1),
-                row(105, 9, 1),
+                row(103, 8, 0),
+                row(105, 9, 0),
             ]));
             assert_eq!(
                 unwrap_outcome(
