@@ -449,6 +449,7 @@ async fn check_native_cyclic_foreign_keys<C: Connection>(
     let b_fk = unique_table("e2e_cycle_b_fk");
     for (local, remote) in [("other_id", "id"), ("other_tenant", "tenant")] {
         a.foreign_keys.push(ForeignKeyInfo {
+            postgres: None,
             name: Some(a_fk.clone()),
             column: local.into(),
             foreign_table: b_name.clone(),
@@ -460,6 +461,7 @@ async fn check_native_cyclic_foreign_keys<C: Connection>(
     }
     for (local, remote) in [("other_tenant", "tenant"), ("other_id", "id")] {
         b.foreign_keys.push(ForeignKeyInfo {
+            postgres: None,
             name: Some(b_fk.clone()),
             column: local.into(),
             foreign_table: a_name.clone(),
@@ -1306,6 +1308,7 @@ impl Scenario for RebuildFailures {
                     RebuildFailure::ForeignKeyCheck => SchemaOperation::AddForeignKey {
                         table: items.clone(),
                         fk: ForeignKeyInfo {
+                            postgres: None,
                             deferrability: Default::default(),
                             name: None,
                             column: "parent_id".into(),

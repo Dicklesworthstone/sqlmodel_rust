@@ -1286,6 +1286,33 @@ impl SchemaDiffer {
             .values()
             .chain(expected.tables.values())
             .find(|table| {
+                !crate::ddl::postgres_fk_policies_supported(&table.foreign_keys, expected.dialect)
+            })
+        {
+            let index = diff.add_op(SchemaOperation::UnsupportedCompositeForeignKey {
+                table: table.name.clone(),
+                name: table
+                    .foreign_keys
+                    .iter()
+                    .find(|fk| fk.postgres.is_some())
+                    .map(|fk| fk_effective_name(&table.name, fk))
+                    .unwrap_or_default(),
+            });
+            diff.warn(
+                WarningSeverity::Warning,
+                format!(
+                    "Table '{}' has an incomplete or unsupported PostgreSQL foreign-key policy",
+                    table.name
+                ),
+                Some(index),
+            );
+            return diff;
+        }
+        if let Some(table) = current
+            .tables
+            .values()
+            .chain(expected.tables.values())
+            .find(|table| {
                 table
                     .unique_constraints
                     .iter()
@@ -1307,6 +1334,16 @@ impl SchemaDiffer {
         }
         // Detect table renames (identical structure, different name).
         let renames = detect_table_renames(current, expected, expected.dialect);
+        // Incoming references already follow their targets during a native rename.
+        let aliases: HashMap<_, _> = renames
+            .iter()
+            .map(|(from, to)| {
+                (
+                    crate::introspect::quote_table_reference(from, expected.dialect),
+                    to.clone(),
+                )
+            })
+            .collect();
         let mut renamed_from: HashSet<&str> = HashSet::new();
         let mut renamed_to: HashSet<&str> = HashSet::new();
         for (from, to) in &renames {
@@ -1370,6 +1407,30 @@ impl SchemaDiffer {
                             && !add.is_empty()
                         {
                             table_info.name.clone_from(to);
+                        }
+                    }
+                    // The portable rename signature cannot distinguish a
+                    // requested MATCH or selective delete-action change.
+                    // Drops run before RENAME, additions and replacements after.
+                    if expected.tables[to]
+                        .foreign_keys
+                        .iter()
+                        .any(|fk| fk.postgres.is_some())
+                    {
+                        let mut followed = before.clone();
+                        follow_table_renames(&mut followed, &aliases, expected.dialect);
+                        followed.name.clone_from(to);
+                        let start = diff.operations.len();
+                        diff_foreign_keys(
+                            &followed,
+                            &expected.tables[to].foreign_keys,
+                            expected.dialect,
+                            &mut diff,
+                        );
+                        for op in &mut diff.operations[start..] {
+                            if let SchemaOperation::DropForeignKey { table, .. } = op {
+                                table.clone_from(from);
+                            }
                         }
                     }
                 }
@@ -1492,16 +1553,6 @@ impl SchemaDiffer {
             );
         }
 
-        // Incoming references already follow their targets during a native rename.
-        let aliases: HashMap<_, _> = renames
-            .iter()
-            .map(|(from, to)| {
-                (
-                    crate::introspect::quote_table_reference(from, expected.dialect),
-                    to.clone(),
-                )
-            })
-            .collect();
         // Compare existing tables
         for (name, expected_table) in &expected.tables {
             if let Some(current_table) = current.tables.get(name) {
@@ -1632,7 +1683,10 @@ fn prepare_native_foreign_key_type_changes(current: &DatabaseSchema, diff: &mut 
                     replaces,
                     table_info,
                     ..
-                } if table_info.name == table.name && replaces.as_deref() == Some(&name) => {
+                } if (table_info.name == table.name
+                    || renamed_tables.get(&table.name) == Some(&table_info.name))
+                    && replaces.as_deref() == Some(&name) =>
+                {
                     Some(replaces)
                 }
                 _ => None,
@@ -1853,6 +1907,13 @@ fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
             for fk in &mut table.foreign_keys {
                 if fk.column == *from {
                     fk.column.clone_from(to);
+                }
+                if let Some(policy) = &mut fk.postgres {
+                    for column in &mut policy.delete_columns {
+                        if column == from {
+                            column.clone_from(to);
+                        }
+                    }
                 }
             }
             for uc in &mut table.unique_constraints {
@@ -3144,6 +3205,46 @@ pub(crate) fn named_composite_keys(
     groups
 }
 
+/// A portable model cannot express PostgreSQL matching and delete-column
+/// policies. Carry them through a replacement, including an inferred rename.
+/// If a selected column was removed, DDL preflight rejects the stale list
+/// rather than broadening SET NULL or SET DEFAULT to the complete key.
+fn inherit_postgres_fk_policy(
+    table: &str,
+    source: &ForeignKeyInfo,
+    target: &mut ForeignKeyInfo,
+    operations: &[SchemaOperation],
+) {
+    if target.postgres.is_some() {
+        return;
+    }
+    let Some(mut policy) = source.postgres.clone() else {
+        return;
+    };
+    if !matches!(
+        normalize_fk_action(Dialect::Postgres, target.on_delete.as_deref()).as_deref(),
+        Some("SET NULL" | "SET DEFAULT")
+    ) {
+        policy.delete_columns.clear();
+    }
+    for operation in operations {
+        if let SchemaOperation::RenameColumn {
+            table: owner,
+            from,
+            to,
+        } = operation
+            && owner == table
+        {
+            for column in &mut policy.delete_columns {
+                if column == from {
+                    column.clone_from(to);
+                }
+            }
+        }
+    }
+    target.postgres = Some(policy);
+}
+
 /// Compare foreign keys.
 fn diff_foreign_keys(
     current_table: &TableInfo,
@@ -3159,15 +3260,18 @@ fn diff_foreign_keys(
     for (&name, members) in &existing_groups {
         // Prefer the declared identity when several constraints reference the
         // same tuple. An unnamed SQLite group still needs a structural match.
-        let matching = wanted_groups.iter().filter(|(wanted_name, wanted)| {
-            (dialect == Dialect::Sqlite || **wanted_name == name)
-                && !matched_groups.contains(**wanted_name)
-                && members.len() == wanted.len()
-                && members
-                    .iter()
-                    .zip(wanted.iter())
-                    .all(|(a, b)| a.column == b.column && fk_matches(table, dialect, a, b))
-        }).min_by_key(|(wanted_name, _)| **wanted_name != name);
+        let matching = wanted_groups
+            .iter()
+            .filter(|(wanted_name, wanted)| {
+                (dialect == Dialect::Sqlite || **wanted_name == name)
+                    && !matched_groups.contains(**wanted_name)
+                    && members.len() == wanted.len()
+                    && members
+                        .iter()
+                        .zip(wanted.iter())
+                        .all(|(a, b)| a.column == b.column && fk_matches(table, dialect, a, b))
+            })
+            .min_by_key(|(wanted_name, _)| **wanted_name != name);
         if let Some((&wanted_name, _)) = matching {
             matched_groups.insert(wanted_name);
             continue;
@@ -3199,10 +3303,14 @@ fn diff_foreign_keys(
         };
         if let Some((&wanted_name, wanted)) = replacement {
             matched_groups.insert(wanted_name);
+            let source = members[0];
             let mut members: Vec<_> = wanted.iter().map(|fk| (**fk).clone()).collect();
             // Retain the current snapshot's group identifier on SQLite.
             for member in &mut members {
                 member.name = Some(name.to_owned());
+                if dialect == Dialect::Postgres {
+                    inherit_postgres_fk_policy(table, source, member, &diff.operations);
+                }
             }
             diff.add_op(SchemaOperation::SetCompositeForeignKey {
                 replaces: Some(name.to_owned()),
@@ -3240,6 +3348,50 @@ fn diff_foreign_keys(
             continue;
         }
         let mut members: Vec<_> = wanted.iter().map(|fk| (**fk).clone()).collect();
+        // A renamed PostgreSQL constraint is dropped and added under its new
+        // name. Keep native policy only if an unmatched old tuple identifies
+        // the replacement unambiguously. A new independent FK on an existing
+        // tuple must not inherit a retained rule's delete action.
+        if dialect == Dialect::Postgres && members[0].postgres.is_none() {
+            let same_tuple = |left: &[&ForeignKeyInfo], right: &[&ForeignKeyInfo]| {
+                left.len() == right.len()
+                    && left.iter().zip(right).all(|(old, new)| {
+                        old.column == new.column
+                            && old.foreign_column == new.foreign_column
+                            && foreign_target_identity(&old.foreign_table, table, dialect)
+                                == foreign_target_identity(&new.foreign_table, table, dialect)
+                    })
+            };
+            let candidates: Vec<_> = existing_groups
+                .iter()
+                .filter(|(old_name, old)| {
+                    !wanted_groups.contains_key(**old_name) && same_tuple(old, wanted)
+                })
+                .map(|(_, old)| old[0])
+                .collect();
+            if candidates.iter().any(|fk| {
+                fk.postgres
+                    .as_ref()
+                    .is_some_and(|policy| policy.match_full || !policy.delete_columns.is_empty())
+            }) {
+                let targets = wanted_groups
+                    .iter()
+                    .filter(|(new_name, other)| {
+                        !existing_groups.contains_key(**new_name) && same_tuple(wanted, other)
+                    })
+                    .count();
+                if candidates.len() != 1 || targets != 1 {
+                    diff.add_op(SchemaOperation::UnsupportedCompositeForeignKey {
+                        table: table.to_owned(),
+                        name: (*name).to_owned(),
+                    });
+                    return;
+                }
+                for member in &mut members {
+                    inherit_postgres_fk_policy(table, candidates[0], member, &diff.operations);
+                }
+            }
+        }
         // Two SQLite snapshots can assign the same PRAGMA id to unrelated
         // keys. Pick a group name absent from both before copying its members.
         if dialect == Dialect::Sqlite
@@ -3343,6 +3495,18 @@ fn diff_scalar_foreign_keys(
     }
     for wanted in pending {
         let mut fk = wanted.clone();
+        if dialect == Dialect::Postgres
+            && let Some(source) = table.foreign_keys.iter().find(|existing| {
+                existing.name == wanted.name
+                    && existing.column == wanted.column
+                    && !existing
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| existing_groups.contains_key(name))
+            })
+        {
+            inherit_postgres_fk_policy(&table.name, source, &mut fk, &diff.operations);
+        }
         let name = fk_effective_name(&table.name, &fk);
         // The same unnamed source may need more than one new constraint.
         // SQLite snapshot-local ids can also collide with a retained key.
@@ -3411,6 +3575,12 @@ fn fk_matches(
     same_target
         && current.foreign_column == expected.foreign_column
         && current.deferrability == expected.deferrability
+        && expected.postgres.as_ref().is_none_or(|policy| {
+            current.postgres.as_ref().map_or_else(
+                || policy == &crate::PostgresForeignKeyInfo::default(),
+                |current| current == policy,
+            )
+        })
         && normalize_fk_action(dialect, current.on_delete.as_deref())
             == normalize_fk_action(dialect, expected.on_delete.as_deref())
         && normalize_fk_action(dialect, current.on_update.as_deref())
@@ -5367,6 +5537,7 @@ mod tests {
             foreign_column: foreign_column.into(),
             on_delete: Some("RESTRICT".into()),
             on_update: Some("CASCADE".into()),
+            postgres: None,
             deferrability: if dialect == Dialect::Postgres {
                 crate::ForeignKeyDeferrability::InitiallyDeferred
             } else {
@@ -5414,6 +5585,253 @@ mod tests {
                     column.sql_type = sql_type.into();
                     column.parsed_type = ParsedSqlType::parse(sql_type);
                 }
+            }
+        }
+    }
+
+    fn postgres_selective_fk_schema() -> DatabaseSchema {
+        let mut schema = linked_type_change_schema(Dialect::Postgres);
+        let child = schema.tables.get_mut("tenant.children").unwrap();
+        for fk in &mut child.foreign_keys[..2] {
+            fk.on_delete = Some("SET NULL".into());
+            fk.postgres = Some(crate::PostgresForeignKeyInfo {
+                match_full: false,
+                delete_columns: vec!["x".into()],
+            });
+        }
+        child
+            .columns
+            .iter_mut()
+            .find(|c| c.name == "x")
+            .unwrap()
+            .nullable = true;
+        schema
+    }
+
+    #[test]
+    fn postgres_linked_changes_and_portable_models_retain_selective_actions() {
+        let source = postgres_selective_fk_schema();
+        let mut target = source.clone();
+        for fk in &mut target
+            .tables
+            .get_mut("tenant.children")
+            .unwrap()
+            .foreign_keys
+        {
+            fk.postgres = None;
+        }
+        assert!(schema_diff(&source, &target).is_empty());
+        widen_linked_columns(&mut target);
+        let ddl = crate::generator_for_dialect(Dialect::Postgres);
+        let plan = schema_diff(&source, &target);
+        for sql in [
+            ddl.generate_all(&plan.operations),
+            ddl.generate_rollback(&plan.operations),
+        ] {
+            let script = sql.join("\n");
+            let expected = r#"FOREIGN KEY ("y", "x") REFERENCES "tenant"."parents"("a", "b") ON DELETE SET NULL ("x") ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED"#;
+            assert_eq!(script.matches(expected).count(), 1, "{script}");
+        }
+        for fk in &mut target
+            .tables
+            .get_mut("tenant.children")
+            .unwrap()
+            .foreign_keys[..2]
+        {
+            fk.deferrability = crate::ForeignKeyDeferrability::InitiallyImmediate;
+            fk.on_delete = Some("SET DEFAULT".into());
+        }
+        let plan = schema_diff(&source, &target);
+        let up = ddl.generate_all(&plan.operations).join("\n");
+        let down = ddl.generate_rollback(&plan.operations).join("\n");
+        assert!(
+            up.contains(r#"SET DEFAULT ("x") ON UPDATE CASCADE DEFERRABLE INITIALLY IMMEDIATE"#),
+            "{up}"
+        );
+        assert!(
+            down.contains(r#"SET NULL ("x") ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED"#),
+            "{down}"
+        );
+    }
+
+    #[test]
+    fn postgres_portable_constraint_renames_preserve_only_unambiguous_native_rules() {
+        let source = postgres_selective_fk_schema();
+        let ddl = crate::generator_for_dialect(Dialect::Postgres);
+        let mut target = source.clone();
+        for fk in &mut target
+            .tables
+            .get_mut("tenant.children")
+            .unwrap()
+            .foreign_keys[..2]
+        {
+            fk.name = Some("renamed".into());
+            fk.postgres = None;
+        }
+        let plan = schema_diff(&source, &target);
+        let up = ddl.generate_all(&plan.operations).join("\n");
+        let down = ddl.generate_rollback(&plan.operations).join("\n");
+        assert!(
+            up.contains(r#"ADD CONSTRAINT "renamed""#) && up.contains(r#"SET NULL ("x")"#),
+            "{up}"
+        );
+        assert!(
+            down.contains(r#"ADD CONSTRAINT "pair_fk""#) && down.contains(r#"SET NULL ("x")"#),
+            "{down}"
+        );
+
+        let child = target.tables.get_mut("tenant.children").unwrap();
+        let mut other = child.foreign_keys[..2].to_vec();
+        for fk in &mut other {
+            fk.name = Some("ambiguous".into());
+        }
+        child.foreign_keys.extend(other);
+        let plan = schema_diff(&source, &target);
+        assert_eq!(
+            ddl.generate_all(&plan.operations),
+            [crate::ddl::UNSUPPORTED_COMPOSITE_FK]
+        );
+
+        let mut independent = source.clone();
+        independent
+            .tables
+            .get_mut("tenant.children")
+            .unwrap()
+            .foreign_keys
+            .extend_from_slice(&target.tables["tenant.children"].foreign_keys[..2]);
+        let up = ddl.generate_all(&schema_diff(&source, &independent).operations);
+        assert_eq!(up.len(), 1);
+        assert!(
+            up[0].contains("ON DELETE SET NULL ON UPDATE CASCADE"),
+            "{up:?}"
+        );
+    }
+
+    #[test]
+    fn postgres_explicit_fk_policies_replace_and_reverse_across_table_rename() {
+        let source = postgres_selective_fk_schema();
+        let ddl = crate::generator_for_dialect(Dialect::Postgres);
+        for rename in [false, true] {
+            let mut target = source.clone();
+            let mut child = target.tables.remove("tenant.children").unwrap();
+            if rename {
+                child.name = "tenant.documents".into();
+            }
+            for fk in &mut child.foreign_keys[..2] {
+                fk.postgres = Some(crate::PostgresForeignKeyInfo {
+                    match_full: true,
+                    delete_columns: vec!["x".into(), "y".into()],
+                });
+            }
+            target.tables.insert(child.name.clone(), child);
+            let plan = schema_diff(&source, &target);
+            assert_eq!(
+                plan.operations.len(),
+                if rename { 2 } else { 1 },
+                "{plan:?}"
+            );
+            let up = ddl.generate_all(&plan.operations);
+            let down = ddl.generate_rollback(&plan.operations);
+            assert!(
+                up.last()
+                    .unwrap()
+                    .contains(r#"MATCH FULL ON DELETE SET NULL ("x", "y")"#),
+                "{up:?}"
+            );
+            assert!(down[0].contains(r#"ON DELETE SET NULL ("x")"#), "{down:?}");
+            assert!(!down[0].contains("MATCH FULL"));
+            if rename {
+                assert!(up[1].starts_with(r#"ALTER TABLE "tenant"."documents" DROP CONSTRAINT"#));
+                assert!(down[0].starts_with(r#"ALTER TABLE "tenant"."documents" DROP CONSTRAINT"#));
+            }
+        }
+    }
+
+    #[test]
+    fn postgres_selected_fk_columns_follow_quoted_renames_without_widening_the_action() {
+        let source = postgres_selective_fk_schema();
+        let ddl = crate::generator_for_dialect(Dialect::Postgres);
+        let mut target = source.clone();
+        let child = target.tables.get_mut("tenant.children").unwrap();
+        child
+            .columns
+            .iter_mut()
+            .find(|c| c.name == "x")
+            .unwrap()
+            .name = "new,\"x".into();
+        for fk in &mut child.foreign_keys[..2] {
+            fk.postgres = None;
+            if fk.column == "x" {
+                fk.column = "new,\"x".into();
+            }
+        }
+        let plan = schema_diff(&source, &target);
+        let up = ddl.generate_all(&plan.operations);
+        let down = ddl.generate_rollback(&plan.operations);
+        for statement in [&up[1], &down[0]] {
+            assert!(
+                statement.contains(r#"ON DELETE SET NULL ("new,""x")"#),
+                "{statement}"
+            );
+        }
+        assert!(down[1].contains(r#"RENAME COLUMN "new,""x" TO "x""#));
+    }
+
+    #[test]
+    fn native_fk_policy_refusals_precede_all_forward_and_reverse_ddl() {
+        let source = postgres_selective_fk_schema();
+        let table = &source.tables["tenant.children"];
+        for dialect in [Dialect::Mysql, Dialect::Sqlite, Dialect::Postgres] {
+            for invalid in [
+                "inconsistent",
+                "wrong_action",
+                "nonmember",
+                "duplicate",
+                "foreign_dialect",
+            ] {
+                if invalid == "foreign_dialect" && dialect == Dialect::Postgres {
+                    continue;
+                }
+                let mut broken = table.clone();
+                for fk in &mut broken.foreign_keys {
+                    fk.deferrability = crate::ForeignKeyDeferrability::NotDeferrable;
+                }
+                for fk in &mut broken.foreign_keys[..2] {
+                    match invalid {
+                        "inconsistent" if fk.column == "y" => fk.postgres = None,
+                        "wrong_action" => fk.on_delete = Some("CASCADE".into()),
+                        "nonmember" => {
+                            fk.postgres.as_mut().unwrap().delete_columns = vec!["id".into()]
+                        }
+                        "duplicate" => fk
+                            .postgres
+                            .as_mut()
+                            .unwrap()
+                            .delete_columns
+                            .push("x".into()),
+                        _ => {}
+                    }
+                }
+                let ddl = crate::generator_for_dialect(dialect);
+                let change = SchemaOperation::CreateTable(broken.clone());
+                assert_eq!(
+                    ddl.generate(&change),
+                    [crate::ddl::UNSUPPORTED_COMPOSITE_FK]
+                );
+                assert_eq!(
+                    ddl.generate_all(&[SchemaOperation::DropTable("keep".into()), change.clone()]),
+                    [crate::ddl::UNSUPPORTED_COMPOSITE_FK]
+                );
+                assert_eq!(
+                    ddl.generate_rollback(&[change]),
+                    [crate::ddl::UNSUPPORTED_COMPOSITE_FK]
+                );
+                let mut snapshot = DatabaseSchema::new(dialect);
+                snapshot.tables.insert(broken.name.clone(), broken);
+                assert!(matches!(
+                    schema_diff(&snapshot, &snapshot).operations.as_slice(),
+                    [SchemaOperation::UnsupportedCompositeForeignKey { .. }]
+                ));
             }
         }
     }
@@ -6736,6 +7154,7 @@ mod tests {
         for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
             let mut table = make_table("links", vec![make_column("ref", "INTEGER", false)]);
             let key = |name: &str, target: &str| ForeignKeyInfo {
+                postgres: None,
                 deferrability: Default::default(),
                 name: Some(name.to_owned()),
                 column: "ref".into(),
@@ -6779,6 +7198,7 @@ mod tests {
         for parent in ["first", "second", "third"] {
             table.foreign_keys.push(ForeignKeyInfo {
                 name: None,
+                postgres: None,
                 deferrability: Default::default(),
                 column: "ref".into(),
                 foreign_table: parent.into(),
@@ -6829,6 +7249,7 @@ mod tests {
             );
             for (column, target) in [("y", "k1"), ("x", "k2")] {
                 children.foreign_keys.push(ForeignKeyInfo {
+                    postgres: None,
                     deferrability: Default::default(),
                     name: Some("pair_fk".into()),
                     column: column.into(),
@@ -6978,6 +7399,7 @@ mod tests {
         for column in ["order_id", "line_no"] {
             table.foreign_keys.push(ForeignKeyInfo {
                 name: Some("line_fk".into()),
+                postgres: None,
                 deferrability: Default::default(),
                 column: column.into(),
                 foreign_table: "items".into(),
@@ -7020,6 +7442,7 @@ mod tests {
             );
             table.foreign_keys.push(ForeignKeyInfo {
                 name: Some("tenant_fk".into()),
+                postgres: None,
                 deferrability: Default::default(),
                 column: "tenant".into(),
                 foreign_table: "tenants".into(),
@@ -7038,6 +7461,7 @@ mod tests {
                         .unwrap()
                         .foreign_keys
                         .push(ForeignKeyInfo {
+                            postgres: None,
                             deferrability: Default::default(),
                             name: Some(name.into()),
                             column: column.into(),
@@ -7109,6 +7533,7 @@ mod tests {
             );
             table.foreign_keys.push(ForeignKeyInfo {
                 name: Some("parent_scalar_fk".into()),
+                postgres: None,
                 deferrability: Default::default(),
                 column: "parent".into(),
                 foreign_table: "parents".into(),
@@ -7122,6 +7547,7 @@ mod tests {
             let keys = &mut composite.tables.get_mut("children").unwrap().foreign_keys;
             keys[0].name = Some("parent_tuple_fk".into());
             keys.push(ForeignKeyInfo {
+                postgres: None,
                 deferrability: Default::default(),
                 name: Some("parent_tuple_fk".into()),
                 column: "tenant".into(),
@@ -7168,6 +7594,7 @@ mod tests {
         for (column, target) in [("a", "id"), ("tenant", "tenant")] {
             table.foreign_keys.push(ForeignKeyInfo {
                 name: Some("sqlmodel_sqlite_fk_0".into()),
+                postgres: None,
                 deferrability: Default::default(),
                 column: column.into(),
                 foreign_table: "targets".into(),
@@ -7178,6 +7605,7 @@ mod tests {
         }
         table.foreign_keys.push(ForeignKeyInfo {
             name: None,
+            postgres: None,
             deferrability: Default::default(),
             column: "tenant".into(),
             foreign_table: "tenants".into(),
@@ -7195,6 +7623,7 @@ mod tests {
         for (name, source) in [("sqlmodel_sqlite_fk_0", "b"), ("fk_children_tenant", "c")] {
             for (column, target) in [(source, "id"), ("tenant", "tenant")] {
                 wanted.foreign_keys.push(ForeignKeyInfo {
+                    postgres: None,
                     deferrability: Default::default(),
                     name: Some(name.into()),
                     column: column.into(),
@@ -7219,6 +7648,7 @@ mod tests {
             table: after.name.clone(),
             fk: ForeignKeyInfo {
                 name: Some("independent_tenant_fk".into()),
+                postgres: None,
                 deferrability: Default::default(),
                 column: "tenant".into(),
                 foreign_table: "tenants".into(),
@@ -7238,6 +7668,7 @@ mod tests {
         let members: Vec<_> = ["b", "a"]
             .map(|column| ForeignKeyInfo {
                 name: Some("pair\"`fk".into()),
+                postgres: None,
                 deferrability: Default::default(),
                 column: column.into(),
                 foreign_table: "target\"`table".into(),
@@ -7342,6 +7773,7 @@ mod tests {
                                 foreign_column: column.into(),
                                 on_delete: None,
                                 on_update: None,
+                                postgres: None,
                                 deferrability: before,
                             })
                             .collect();
@@ -7409,6 +7841,7 @@ mod tests {
                 foreign_column: column.into(),
                 on_delete: None,
                 on_update: None,
+                postgres: None,
                 deferrability: crate::ForeignKeyDeferrability::InitiallyDeferred,
             })
             .to_vec();
@@ -7443,6 +7876,7 @@ mod tests {
         let members = ["b", "a"]
             .map(|column| ForeignKeyInfo {
                 name: Some("implicit_fk".into()),
+                postgres: None,
                 deferrability: Default::default(),
                 column: column.into(),
                 foreign_table: "parents".into(),
@@ -7617,6 +8051,7 @@ mod tests {
         };
         let fk = ForeignKeyInfo {
             name: Some("players_ibfk_1".to_string()),
+            postgres: None,
             deferrability: Default::default(),
             column: "team_id".to_string(),
             foreign_table: "teams".to_string(),
@@ -7654,6 +8089,7 @@ mod tests {
     fn mysql_fulltext_index_on_fk_columns_is_not_an_implicit_support_index() {
         let fk = ForeignKeyInfo {
             name: Some("player_team_code".into()),
+            postgres: None,
             deferrability: Default::default(),
             column: "team_code".into(),
             foreign_table: "teams".into(),
@@ -7698,6 +8134,7 @@ mod tests {
     #[test]
     fn new_tables_are_created_in_foreign_key_order_and_dropped_in_reverse() {
         let fk = |table: &str| ForeignKeyInfo {
+            postgres: None,
             deferrability: Default::default(),
             name: None,
             column: format!("{table}_id"),
@@ -7761,6 +8198,7 @@ mod tests {
                 foreign_column: "id".into(),
                 on_delete: Some("SET NULL".into()),
                 on_update: Some("CASCADE".into()),
+                postgres: None,
                 deferrability: Default::default(),
             },
             ForeignKeyInfo {
@@ -7770,6 +8208,7 @@ mod tests {
                 foreign_column: "id".into(),
                 on_delete: None,
                 on_update: None,
+                postgres: None,
                 deferrability: Default::default(),
             },
         ];
@@ -7788,6 +8227,7 @@ mod tests {
             foreign_column: "id".into(),
             on_delete: None,
             on_update: None,
+            postgres: None,
             deferrability: Default::default(),
         }];
         for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
@@ -7883,6 +8323,7 @@ mod tests {
                 foreign_column: remote.into(),
                 on_delete: Some("CASCADE".into()),
                 on_update: Some("CASCADE".into()),
+                postgres: None,
                 deferrability: Default::default(),
             });
         }
@@ -7894,6 +8335,7 @@ mod tests {
                 foreign_column: remote.into(),
                 on_delete: Some("CASCADE".into()),
                 on_update: Some("CASCADE".into()),
+                postgres: None,
                 deferrability: Default::default(),
             });
         }
@@ -8150,6 +8592,7 @@ mod tests {
                     foreign_column: "parent".into(),
                     on_delete: None,
                     on_update: None,
+                    postgres: None,
                     deferrability: Default::default(),
                 });
                 table
@@ -8191,6 +8634,7 @@ mod tests {
                         foreign_column: "id".into(),
                         on_delete: None,
                         on_update: None,
+                        postgres: None,
                         deferrability: Default::default(),
                     });
                     schema.tables.insert(physical, table);
@@ -8512,6 +8956,7 @@ mod tests {
         let mut expected = DatabaseSchema::new(Dialect::Sqlite);
         let mut heroes = make_table("heroes", vec![make_column("team_id", "INTEGER", true)]);
         heroes.foreign_keys.push(ForeignKeyInfo {
+            postgres: None,
             deferrability: Default::default(),
             name: Some("fk_heroes_team".to_string()),
             column: "team_id".to_string(),
@@ -8843,6 +9288,7 @@ mod tests {
             table: "heroes".to_string(),
             fk: ForeignKeyInfo {
                 name: None,
+                postgres: None,
                 deferrability: Default::default(),
                 column: "team_id".to_string(),
                 foreign_table: "teams".to_string(),
@@ -9033,6 +9479,7 @@ mod tests {
             super::fk_matches("memberships", dialect, current, expected)
         };
         let make_fk = |on_delete: Option<&str>, on_update: Option<&str>| ForeignKeyInfo {
+            postgres: None,
             deferrability: Default::default(),
             name: Some("fk_memberships_team_id".to_string()),
             column: "team_id".to_string(),
@@ -9131,6 +9578,7 @@ mod tests {
                     vec![make_column("parent_id", "INTEGER", false)],
                 );
                 child.foreign_keys.push(ForeignKeyInfo {
+                    postgres: None,
                     deferrability: Default::default(),
                     name: Some("fk_parent".into()),
                     column: "parent_id".into(),
@@ -9202,6 +9650,7 @@ mod tests {
                 vec![make_column("parent_id", "INTEGER", false)],
             );
             source.foreign_keys.push(ForeignKeyInfo {
+                postgres: None,
                 deferrability: Default::default(),
                 name: Some("fk_parent".into()),
                 column: "parent_id".into(),

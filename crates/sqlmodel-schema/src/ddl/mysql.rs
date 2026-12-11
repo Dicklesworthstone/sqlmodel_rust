@@ -20,6 +20,9 @@ impl DdlGenerator for MysqlDdlGenerator {
 
     fn generate(&self, op: &SchemaOperation) -> Vec<String> {
         tracing::debug!(dialect = "mysql", op = ?op, "Generating DDL");
+        if !super::postgres_fk_operation_is_supported(op, Dialect::Mysql) {
+            return vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()];
+        }
         if !super::foreign_key_operation_is_supported(op, Dialect::Mysql) {
             return vec![super::UNSUPPORTED_FK_DEFERRABILITY.to_owned()];
         }
@@ -809,6 +812,7 @@ mod tests {
         let op = SchemaOperation::AddForeignKey {
             table: "heroes".to_string(),
             fk: ForeignKeyInfo {
+                postgres: None,
                 deferrability: Default::default(),
                 name: Some("fk_heroes_team".to_string()),
                 column: "team_id".to_string(),

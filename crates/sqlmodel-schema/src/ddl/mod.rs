@@ -85,6 +85,12 @@ pub trait DdlGenerator {
         }
         if ops
             .iter()
+            .any(|op| !postgres_fk_operation_is_supported(op, dialect))
+        {
+            return vec![UNSUPPORTED_COMPOSITE_FK.to_owned()];
+        }
+        if ops
+            .iter()
             .any(|op| !unique_operation_is_supported(op, dialect))
         {
             return vec![UNSUPPORTED_UNIQUE_DEFINITION.to_owned()];
@@ -162,6 +168,12 @@ pub trait DdlGenerator {
         };
         if ops
             .iter()
+            .any(|op| !postgres_fk_operation_is_supported(op, dialect))
+        {
+            return vec![UNSUPPORTED_COMPOSITE_FK.to_owned()];
+        }
+        if ops
+            .iter()
             .any(|op| !unique_operation_is_supported(op, dialect))
         {
             return vec![UNSUPPORTED_UNIQUE_DEFINITION.to_owned()];
@@ -174,7 +186,10 @@ pub trait DdlGenerator {
             };
             if dialect == Dialect::Sqlite
                 && table.is_some_and(|table| !table.sqlite_conflict_policies.is_empty())
-                && self.generate(op).iter().any(|sql| sql == UNSUPPORTED_SQLITE_CONFLICT)
+                && self
+                    .generate(op)
+                    .iter()
+                    .any(|sql| sql == UNSUPPORTED_SQLITE_CONFLICT)
             {
                 return vec![UNSUPPORTED_SQLITE_CONFLICT.to_owned()];
             }
@@ -988,12 +1003,23 @@ fn format_fk_columns(
     if !fk.references_implicit_primary_key() {
         sql.push_str(&format!("({target})"));
     }
+    if dialect == Dialect::Postgres && fk.postgres.as_ref().is_some_and(|policy| policy.match_full)
+    {
+        sql.push_str(" MATCH FULL");
+    }
 
     let on_delete = format_referential_action(fk.on_delete.as_ref());
     let on_update = format_referential_action(fk.on_update.as_ref());
 
     if on_delete != "NO ACTION" {
         sql.push_str(&format!(" ON DELETE {}", on_delete));
+        if dialect == Dialect::Postgres
+            && let Some(policy) = &fk.postgres
+            && !policy.delete_columns.is_empty()
+        {
+            let columns = format_key_columns(&policy.delete_columns, &[], dialect);
+            sql.push_str(&format!(" ({columns})"));
+        }
     }
     if on_update != "NO ACTION" {
         sql.push_str(&format!(" ON UPDATE {}", on_update));
@@ -1023,6 +1049,7 @@ fn composite_fk_clause(
             || fk.references_implicit_primary_key() != first.references_implicit_primary_key()
             || fk.foreign_table != first.foreign_table
             || fk.deferrability != first.deferrability
+            || fk.postgres != first.postgres
             || format_referential_action(fk.on_delete.as_ref())
                 != format_referential_action(first.on_delete.as_ref())
             || format_referential_action(fk.on_update.as_ref())
@@ -1164,6 +1191,78 @@ fn unique_operation_is_supported(op: &SchemaOperation, dialect: Dialect) -> bool
     })
 }
 
+/// A column-selective action belongs to one complete key. Never accept an
+/// action list pointing at a different constraint or inconsistent member
+/// metadata, even when a portable model otherwise matches the source.
+pub(crate) fn postgres_fk_policies_supported(keys: &[ForeignKeyInfo], dialect: Dialect) -> bool {
+    if keys.iter().all(|fk| fk.postgres.is_none()) {
+        return true;
+    }
+    if dialect != Dialect::Postgres {
+        return false;
+    }
+    let groups = named_composite_keys(keys);
+    let valid = |members: &[&ForeignKeyInfo]| {
+        let first = members[0];
+        if members.iter().any(|fk| fk.postgres != first.postgres) {
+            return false;
+        }
+        let Some(native) = &first.postgres else {
+            return true;
+        };
+        if members.iter().any(|fk| {
+            fk.references_implicit_primary_key()
+                || fk.foreign_table != first.foreign_table
+                || fk.deferrability != first.deferrability
+                || format_referential_action(fk.on_delete.as_ref())
+                    != format_referential_action(first.on_delete.as_ref())
+                || format_referential_action(fk.on_update.as_ref())
+                    != format_referential_action(first.on_update.as_ref())
+        }) {
+            return false;
+        }
+        if native.delete_columns.is_empty() {
+            return true;
+        }
+        let mut seen = std::collections::HashSet::new();
+        matches!(
+            format_referential_action(first.on_delete.as_ref()),
+            "SET NULL" | "SET DEFAULT"
+        ) && native.delete_columns.iter().all(|column| {
+            !column.is_empty()
+                && !column.contains('\0')
+                && seen.insert(column)
+                && members.iter().filter(|fk| fk.column == *column).count() == 1
+        })
+    };
+    groups.values().all(|members| valid(members))
+        && keys.iter().all(|fk| {
+            fk.name
+                .as_deref()
+                .is_some_and(|name| groups.contains_key(name))
+                || valid(&[fk])
+        })
+}
+
+fn postgres_fk_operation_is_supported(op: &SchemaOperation, dialect: Dialect) -> bool {
+    let table = match op {
+        SchemaOperation::CreateTable(table) => Some(table),
+        _ => op.table_info_before(),
+    };
+    if table.is_some_and(|table| !postgres_fk_policies_supported(&table.foreign_keys, dialect)) {
+        return false;
+    }
+    match op {
+        SchemaOperation::AddForeignKey { fk, .. } => {
+            postgres_fk_policies_supported(std::slice::from_ref(fk), dialect)
+        }
+        SchemaOperation::SetCompositeForeignKey { members, .. } => {
+            postgres_fk_policies_supported(members, dialect)
+        }
+        _ => true,
+    }
+}
+
 fn foreign_key_operation_is_supported(op: &SchemaOperation, dialect: Dialect) -> bool {
     if dialect != Dialect::Mysql {
         return true;
@@ -1191,6 +1290,9 @@ fn generate_create_table_with_if_not_exists(
     dialect: Dialect,
     if_not_exists: bool,
 ) -> String {
+    if !postgres_fk_policies_supported(&table.foreign_keys, dialect) {
+        return UNSUPPORTED_COMPOSITE_FK.to_owned();
+    }
     if dialect == Dialect::Mysql
         && table
             .foreign_keys
@@ -1307,7 +1409,9 @@ fn generate_create_table_with_if_not_exists(
 
     tracing::trace!(sql = %sql, "Generated CREATE TABLE statement");
     if dialect == Dialect::Sqlite {
-        return table.sqlite_conflict_policies.apply(&sql)
+        return table
+            .sqlite_conflict_policies
+            .apply(&sql)
             .unwrap_or_else(|_| UNSUPPORTED_SQLITE_CONFLICT.to_owned());
     }
     sql
@@ -1402,7 +1506,9 @@ fn preflight_index_statements(statements: Vec<String>) -> Vec<String> {
     if let Some(refusal) = statements.iter().find(|sql| {
         matches!(
             sql.as_str(),
-            UNSUPPORTED_INDEX_DEFINITION | UNSUPPORTED_UNIQUE_DEFINITION | UNSUPPORTED_SQLITE_CONFLICT
+            UNSUPPORTED_INDEX_DEFINITION
+                | UNSUPPORTED_UNIQUE_DEFINITION
+                | UNSUPPORTED_SQLITE_CONFLICT
         )
     }) {
         vec![refusal.clone()]
@@ -1861,6 +1967,7 @@ mod tests {
             ForeignKeyDeferrability::InitiallyDeferred,
         ] {
             let key = ForeignKeyInfo {
+                postgres: None,
                 name: Some("child_fk".into()),
                 column: "parent_id".into(),
                 foreign_table: "parents".into(),
@@ -2135,6 +2242,7 @@ mod tests {
             vec!["id"],
         );
         table.foreign_keys.push(ForeignKeyInfo {
+            postgres: None,
             deferrability: Default::default(),
             name: Some("fk_heroes_team".to_string()),
             column: "team_id".to_string(),
@@ -2174,6 +2282,7 @@ mod tests {
             );
             for column in ["tenant", "parent_id"] {
                 table.foreign_keys.push(ForeignKeyInfo {
+                    postgres: None,
                     deferrability: Default::default(),
                     name: Some("fk_parent".into()),
                     column: column.into(),

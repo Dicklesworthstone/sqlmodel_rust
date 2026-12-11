@@ -511,6 +511,19 @@ pub struct ForeignKeyInfo {
     pub on_update: Option<String>,
     /// Constraint checking policy, retained during rebuilds and rollback.
     pub deferrability: ForeignKeyDeferrability,
+    /// Native policy for the complete PostgreSQL constraint. Every member
+    /// carries the same policy. Portable model declarations leave it unset.
+    pub postgres: Option<PostgresForeignKeyInfo>,
+}
+
+/// PostgreSQL foreign-key semantics outside the portable model declaration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostgresForeignKeyInfo {
+    /// MATCH FULL rejects partially NULL referencing tuples.
+    pub match_full: bool,
+    /// Local columns affected by ON DELETE SET NULL or SET DEFAULT, in
+    /// declaration order. An empty list applies the action to the entire key.
+    pub delete_columns: Vec<String>,
 }
 
 impl ForeignKeyInfo {
@@ -1576,6 +1589,7 @@ impl Introspector {
                     on_delete: Some(row.get_named::<String>("on_delete")?)
                         .filter(|s| s != "NO ACTION"),
                     deferrability: ForeignKeyDeferrability::NotDeferrable,
+                    postgres: None,
                 };
                 Ok((id, seq, fk))
             })
@@ -1602,6 +1616,22 @@ impl Introspector {
                        dst_col.attname AS foreign_column_name,
                        c.condeferrable AS deferrable,
                        c.condeferred AS initially_deferred,
+                       c.confmatchtype::text AS match_type,
+                       pair.ord AS member_position,
+                       cardinality(c.conkey)::bigint AS member_count,
+                       (c.convalidated AND c.conislocal AND c.coninhcount = 0
+                        AND cardinality(c.conkey) = cardinality(c.confkey)
+                        AND COALESCE((to_jsonb(c)->>'conenforced')::boolean, true)
+                        AND NOT COALESCE((to_jsonb(c)->>'conperiod')::boolean, false)
+                        AND COALESCE(to_jsonb(c)->'confdelsetcols' <> '[]'::jsonb, true))
+                           AS supported,
+                       COALESCE((
+                           SELECT string_agg(COALESCE(array_position(c.conkey,
+                                      selected.num::smallint)::text, '?'), ',' ORDER BY selected.ord)
+                           FROM jsonb_array_elements_text(NULLIF(
+                               to_jsonb(c)->'confdelsetcols', 'null'::jsonb))
+                               WITH ORDINALITY AS selected(num, ord)
+                       ), '') AS delete_positions,
                        CASE c.confdeltype
                          WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT'
                          WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL'
@@ -3158,6 +3188,7 @@ fn native_foreign_keys(
                 foreign_column: row.get_named::<String>("foreign_column_name")?,
                 on_delete: (on_delete != "NO ACTION").then_some(on_delete),
                 on_update: (on_update != "NO ACTION").then_some(on_update),
+                postgres: None,
                 deferrability: if dialect == Dialect::Postgres {
                     match (
                         row.get_named::<bool>("deferrable")?,
@@ -3178,10 +3209,98 @@ fn native_foreign_keys(
             })
         })
         .collect::<Result<Vec<_>, Error>>();
+    let keys = keys.and_then(|mut keys| {
+        if dialect == Dialect::Postgres {
+            postgres_foreign_key_policies(rows, &mut keys)?;
+        }
+        Ok(keys)
+    });
     match keys {
         Ok(keys) => Outcome::Ok(keys),
         Err(error) => Outcome::Err(error),
     }
+}
+
+// Resolve selected attnums by their one-based positions in conkey. This keeps
+// commas, quotes and arbitrary Unicode in column names out of the wire format.
+// On releases before PostgreSQL 15 the JSON field is absent, which means the
+// entire referencing tuple receives the action.
+fn postgres_foreign_key_policies(
+    rows: &[sqlmodel_core::Row],
+    keys: &mut [ForeignKeyInfo],
+) -> Result<(), Error> {
+    let mut seen = std::collections::HashSet::new();
+    let mut start = 0;
+    while start < keys.len() {
+        let row = &rows[start];
+        let name = keys[start].name.as_deref().unwrap_or_default();
+        let invalid = || {
+            Error::Custom(format!(
+                "Incomplete or unsupported PostgreSQL foreign key {name:?}; use an explicit migration"
+            ))
+        };
+        let count = usize::try_from(row.get_named::<i64>("member_count")?)
+            .ok()
+            .filter(|count| *count > 0 && *count <= keys.len() - start)
+            .ok_or_else(invalid)?;
+        let match_type = row.get_named::<String>("match_type")?;
+        let match_full = match match_type.as_str() {
+            "s" => false,
+            "f" => true,
+            _ => return Err(invalid()),
+        };
+        let selected = row.get_named::<String>("delete_positions")?;
+        let members = &keys[start..start + count];
+        if name.is_empty() || !seen.insert(name.to_owned()) {
+            return Err(invalid());
+        }
+        for (index, (row, member)) in rows[start..start + count].iter().zip(members).enumerate() {
+            if !row.get_named::<bool>("supported")?
+                || usize::try_from(row.get_named::<i64>("member_position")?).ok() != Some(index + 1)
+                || usize::try_from(row.get_named::<i64>("member_count")?).ok() != Some(count)
+                || row.get_named::<String>("match_type")? != match_type
+                || row.get_named::<String>("delete_positions")? != selected
+                || member.name != members[0].name
+                || member.foreign_table != members[0].foreign_table
+                || member.on_delete != members[0].on_delete
+                || member.on_update != members[0].on_update
+                || member.deferrability != members[0].deferrability
+            {
+                return Err(invalid());
+            }
+        }
+        let mut delete_columns = Vec::new();
+        if !selected.is_empty() {
+            if !matches!(
+                members[0].on_delete.as_deref(),
+                Some("SET NULL" | "SET DEFAULT")
+            ) {
+                return Err(invalid());
+            }
+            for position in selected.split(',') {
+                let column = position
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|index| members.get(index))
+                    .map(|key| &key.column)
+                    .ok_or_else(invalid)?;
+                if delete_columns.contains(column) {
+                    return Err(invalid());
+                }
+                delete_columns.push(column.clone());
+            }
+        }
+        let policy = PostgresForeignKeyInfo {
+            match_full,
+            delete_columns,
+        };
+        for member in &mut keys[start..start + count] {
+            member.postgres = Some(policy.clone());
+        }
+        start += count;
+    }
+    Ok(())
 }
 
 fn quote_sqlite_identifier(name: &str) -> String {
@@ -3799,7 +3918,9 @@ fn set_sqlite_fk_deferrability(sql: &str, keys: &mut [ForeignKeyInfo]) -> Result
         }
         let first = &keys[index];
         let members: Vec<_> = (index..keys.len())
-            .filter(|&i| !visited[i] && (i == index || (first.name.is_some() && keys[i].name == first.name)))
+            .filter(|&i| {
+                !visited[i] && (i == index || (first.name.is_some() && keys[i].name == first.name))
+            })
             .collect();
         let matches = |declaration: &SqliteForeignKeyDeclaration| {
             declaration.columns.len() == members.len()
@@ -3849,7 +3970,9 @@ fn set_sqlite_fk_deferrability(sql: &str, keys: &mut [ForeignKeyInfo]) -> Result
             ));
         }
         let name = declarations.remove(position).name.or_else(|| {
-            if members.len() < 2 { return None; }
+            if members.len() < 2 {
+                return None;
+            }
             let mut alias = first.name.clone()?;
             while !reserved.insert(alias.to_ascii_lowercase()) {
                 alias.push('_');
@@ -4077,13 +4200,11 @@ fn sqlite_foreign_key_declarations(sql: &str) -> Result<Vec<SqliteForeignKeyDecl
                             "(" => nested += 1,
                             ")" => nested = nested.saturating_sub(1),
                             token if nested == 0 && token.eq_ignore_ascii_case("REFERENCES") => {
-                                let name = (position >= 3 && part[position - 2].eq_ignore_ascii_case("CONSTRAINT"))
-                                    .then(|| sqlite_constraint_name(part[position - 1]));
-                                let mut declaration = sqlite_fk_reference(
-                                    part,
-                                    &mut position,
-                                    vec![column.clone()],
-                                )?;
+                                let name = (position >= 3
+                                    && part[position - 2].eq_ignore_ascii_case("CONSTRAINT"))
+                                .then(|| sqlite_constraint_name(part[position - 1]));
+                                let mut declaration =
+                                    sqlite_fk_reference(part, &mut position, vec![column.clone()])?;
                                 declaration.name = name;
                                 declarations.push(declaration);
                                 continue;
@@ -6279,6 +6400,23 @@ mod tests {
         .to_vec();
         names.extend(["deferrable".into(), "initially_deferred".into()]);
         values.extend([Value::Bool(false), Value::Bool(false)]);
+        names.extend(
+            [
+                "match_type",
+                "member_position",
+                "member_count",
+                "supported",
+                "delete_positions",
+            ]
+            .map(str::to_owned),
+        );
+        values.extend([
+            Value::Text("s".into()),
+            Value::BigInt(1),
+            Value::BigInt(1),
+            Value::Bool(true),
+            Value::Text(String::new()),
+        ]);
         let valid = Row::new(names.clone(), values.clone());
         for dialect in [Dialect::Postgres, Dialect::Mysql] {
             let Outcome::Ok(keys) =
@@ -6320,6 +6458,65 @@ mod tests {
             };
             assert_eq!(keys[0].deferrability, expected);
         }
+        // Match the actual pg_constraint query shape, including nontrivial
+        // local names and action columns in a different order from the key.
+        let member = |position: i64, selected: &str, matched: &str, supported: bool| {
+            let mut data = values.clone();
+            data[1] = Value::Text(if position == 1 { "tenant" } else { "au,\"thor" }.into());
+            data[5] = Value::Text(if position == 1 { "tenant" } else { "author" }.into());
+            data[6] = Value::Text("SET DEFAULT".into());
+            data[10] = Value::Text(matched.into());
+            data[11] = Value::BigInt(position);
+            data[12] = Value::BigInt(2);
+            data[13] = Value::Bool(supported);
+            data[14] = Value::Text(selected.into());
+            Row::new(names.clone(), data)
+        };
+        for (positions, expected) in [
+            ("", vec![]),
+            ("2", vec!["au,\"thor"]),
+            ("2,1", vec!["au,\"thor", "tenant"]),
+        ] {
+            let rows = [
+                member(1, positions, "f", true),
+                member(2, positions, "f", true),
+            ];
+            let Outcome::Ok(keys) = native_foreign_keys(&rows, "child", Dialect::Postgres) else {
+                panic!("valid native policy")
+            };
+            assert_eq!(keys.len(), 2);
+            for key in keys {
+                let policy = key.postgres.unwrap();
+                assert!(policy.match_full);
+                assert_eq!(policy.delete_columns, expected);
+            }
+        }
+        let first = member(1, "2", "s", true);
+        for second in [
+            member(1, "2", "s", true),
+            member(2, "2", "f", true),
+            member(2, "2", "s", false),
+            member(2, "1", "s", true),
+        ] {
+            assert!(matches!(
+                native_foreign_keys(&[first.clone(), second], "child", Dialect::Postgres),
+                Outcome::Err(_)
+            ));
+        }
+        assert!(matches!(
+            native_foreign_keys(&[first], "child", Dialect::Postgres),
+            Outcome::Err(_)
+        ));
+        for (selected, matched) in [("2,2", "s"), ("0", "s"), ("3", "s"), ("?", "s"), ("2", "p")] {
+            let rows = [
+                member(1, selected, matched, true),
+                member(2, selected, matched, true),
+            ];
+            assert!(matches!(
+                native_foreign_keys(&rows, "child", Dialect::Postgres),
+                Outcome::Err(_)
+            ));
+        }
         for (deferrable, initially_deferred) in [
             (Value::Bool(false), Value::Bool(true)),
             (Value::Null, Value::Bool(false)),
@@ -6341,6 +6538,7 @@ mod tests {
 
     fn sqlite_test_foreign_key(column: &str, target: &str, remote: &str) -> ForeignKeyInfo {
         ForeignKeyInfo {
+            postgres: None,
             name: None,
             column: column.into(),
             foreign_table: target.into(),

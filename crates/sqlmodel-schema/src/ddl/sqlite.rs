@@ -56,6 +56,9 @@ impl DdlGenerator for SqliteDdlGenerator {
 
     fn generate(&self, op: &SchemaOperation) -> Vec<String> {
         tracing::debug!(dialect = "sqlite", op = ?op, "Generating DDL");
+        if !super::postgres_fk_operation_is_supported(op, Dialect::Sqlite) {
+            return vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()];
+        }
         if !super::unique_operation_is_supported(op, Dialect::Sqlite) {
             return vec![super::UNSUPPORTED_UNIQUE_DEFINITION.to_owned()];
         }
@@ -506,10 +509,13 @@ fn keep_inline_uniques(table: &mut TableInfo) {
     table.unique_constraints.retain(is_inline_unique);
     // SQLite numbers catalog autoindexes in declaration order. Preserve
     // that order when conflicts with different actions compete for a row.
-    table.unique_constraints.sort_by_key(|key| key.name.as_deref()
-        .and_then(|name| name.rsplit_once('_'))
-        .and_then(|(_, suffix)| suffix.parse::<usize>().ok())
-        .unwrap_or(usize::MAX));
+    table.unique_constraints.sort_by_key(|key| {
+        key.name
+            .as_deref()
+            .and_then(|name| name.rsplit_once('_'))
+            .and_then(|(_, suffix)| suffix.parse::<usize>().ok())
+            .unwrap_or(usize::MAX)
+    });
     for constraint in &mut table.unique_constraints {
         // The autoindex name identifies the backing index, not the SQL constraint.
         constraint.name = None;
@@ -1325,6 +1331,7 @@ mod tests {
         let op = SchemaOperation::AddForeignKey {
             table: "heroes".to_string(),
             fk: ForeignKeyInfo {
+                postgres: None,
                 deferrability: Default::default(),
                 name: Some("fk_heroes_team".to_string()),
                 column: "team_id".to_string(),
@@ -1387,6 +1394,7 @@ mod tests {
             vec!["id"],
         );
         table.foreign_keys.push(ForeignKeyInfo {
+            postgres: None,
             deferrability: Default::default(),
             name: None,
             column: "parent".into(),

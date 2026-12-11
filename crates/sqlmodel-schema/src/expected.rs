@@ -98,16 +98,22 @@ pub fn try_table_schema_from_model<M: Model>(dialect: Dialect) -> Result<TableIn
                 if index.columns != inherited.columns {
                     return Err(Error::Custom(format!(
                         "STI model {} redefines inherited index {:?} with different columns",
-                        M::TABLE_NAME, inherited.name
+                        M::TABLE_NAME,
+                        inherited.name
                     )));
                 }
                 index.name = inherited.name;
-            } else if inherited.columns.iter().all(|column| table.column(column).is_some()) {
+            } else if inherited
+                .columns
+                .iter()
+                .all(|column| table.column(column).is_some())
+            {
                 table.indexes.push(inherited);
             } else {
                 return Err(Error::Custom(format!(
                     "STI model {} omits columns of inherited index {:?}; provide the complete physical schema before planning a migration",
-                    M::TABLE_NAME, inherited.name
+                    M::TABLE_NAME,
+                    inherited.name
                 )));
             }
         }
@@ -159,6 +165,7 @@ pub fn try_table_schema_from_model<M: Model>(dialect: Dialect) -> Result<TableIn
         table
             .foreign_keys
             .extend(M::PRIMARY_KEY.iter().map(|column| ForeignKeyInfo {
+                postgres: None,
                 name: Some(name.clone()),
                 column: (*column).to_owned(),
                 foreign_table: parent.clone(),
@@ -371,7 +378,10 @@ pub(crate) fn model_unique_constraints(
                 .name
                 .as_deref()
                 .is_some_and(|previous| constraint_names_equal(dialect, previous, name))
-        }) || indexes.iter().any(|index| constraint_names_equal(dialect, &index.name, name)) {
+        }) || indexes
+            .iter()
+            .any(|index| constraint_names_equal(dialect, &index.name, name))
+        {
             return Err(Error::Custom(format!(
                 "duplicate constraint or index name {name:?} on model table {table_name}"
             )));
@@ -507,6 +517,7 @@ pub(crate) fn model_foreign_keys(
                 )));
             }
             result.push(ForeignKeyInfo {
+                postgres: None,
                 name: Some(name.clone()),
                 column: field.column_name.to_owned(),
                 foreign_table: target,
@@ -929,7 +940,10 @@ mod tests {
             let name = q("uq_tenant_code");
             let columns = format!("{}, {}", q("tenant_ref"), q("member_code"));
             let clause = match dialect {
-                Dialect::Sqlite => format!("CREATE UNIQUE INDEX main.{name} ON {}({columns})", q("members")),
+                Dialect::Sqlite => format!(
+                    "CREATE UNIQUE INDEX main.{name} ON {}({columns})",
+                    q("members")
+                ),
                 _ => format!("CONSTRAINT {name} UNIQUE ({columns})"),
             };
             let up = ddl.generate_all(&changes.operations).join("\n");

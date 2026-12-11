@@ -2137,6 +2137,7 @@ impl Scenario for CompositeForeignKeyMigrations {
             let constraint = format!("{child}_{suffix}");
             for (source, remote) in [(column, "id"), ("tenant", "tenant")] {
                 wanted.foreign_keys.push(ForeignKeyInfo {
+                    postgres: None,
                     deferrability: Default::default(),
                     name: Some(constraint.clone()),
                     column: source.into(),
@@ -3152,6 +3153,7 @@ impl Scenario for SharedScalarForeignKeys {
                 .unwrap()
                 .foreign_keys
                 .push(ForeignKeyInfo {
+                    postgres: None,
                     deferrability: Default::default(),
                     name: Some(format!("{child}_{suffix}_fk")),
                     column: "parent_id".into(),
@@ -4094,6 +4096,137 @@ async fn assert_postgres_index_semantics<C: Connection>(
 struct PostgresNativeIndexLifecycle;
 
 struct PostgresNativeUniqueLifecycle;
+
+struct PostgresForeignKeyPolicies;
+
+impl Scenario for PostgresForeignKeyPolicies {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let d = driver.name();
+        let dialect = Dialect::Postgres;
+        let people = unique_table("e2e_people");
+        let docs = unique_table("e2e_documents");
+        let history = unique_table("e2e_fk_history");
+        for sql in [
+            format!("CREATE TABLE {people} (tenant INT, id INT, PRIMARY KEY (tenant, id))"),
+            format!("CREATE TABLE {docs} (
+                id INT PRIMARY KEY, tenant INT NOT NULL, author INT DEFAULT 0,
+                pair_tenant INT, pair_id INT,
+                CONSTRAINT assigned FOREIGN KEY (tenant, author) REFERENCES {people}(tenant, id)
+                    ON DELETE SET NULL (author) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED,
+                CONSTRAINT pair_fk FOREIGN KEY (pair_tenant, pair_id) REFERENCES {people}(tenant, id)
+                    MATCH FULL ON DELETE SET NULL
+            )"),
+            format!("INSERT INTO {people} VALUES (7,0),(7,8),(7,66)"),
+            format!("INSERT INTO {docs} VALUES (1,7,8,7,8),(2,7,66,7,66)"),
+        ] {
+            expect_outcome(conn.execute(cx, &sql, &[]).await, d);
+        }
+        let tables = [people.as_str(), docs.as_str()];
+        let original = introspect_ours(cx, conn, dialect, &tables, d).await;
+        let keys = &original.tables[&docs].foreign_keys;
+        assert_eq!(keys.len(), 4);
+        for key in keys {
+            let native = key.postgres.as_ref().unwrap();
+            match key.name.as_deref() {
+                Some("assigned") => {
+                    assert!(!native.match_full);
+                    assert_eq!(native.delete_columns, ["author"]);
+                }
+                Some("pair_fk") => assert!(native.match_full && native.delete_columns.is_empty()),
+                unexpected => panic!("unexpected FK {unexpected:?}"),
+            }
+        }
+        let mut target = original.clone();
+        for (owner, columns) in [(&people, &["id"][..]), (&docs, &["author", "pair_id"][..])] {
+            for column in &mut target.tables.get_mut(owner).unwrap().columns {
+                if columns.contains(&column.name.as_str()) {
+                    column.sql_type = "BIGINT".into();
+                    column.parsed_type = sqlmodel_schema::ParsedSqlType::parse("BIGINT");
+                }
+            }
+        }
+        for key in &mut target.tables.get_mut(&docs).unwrap().foreign_keys {
+            // Portable models omit the native policy. The staged replacement
+            // must keep the original delete subset and MATCH FULL behavior.
+            key.postgres = None;
+            if key.name.as_deref() == Some("assigned") {
+                key.on_delete = Some("SET DEFAULT".into());
+            }
+        }
+        let changes = schema_diff(&original, &target);
+        let ddl = generator_for_dialect(dialect);
+        let mut migration =
+            Migration::from_operations(&changes.operations, &*ddl, "widen tenant keys");
+        migration.id = "0001_tenant_fk".into();
+        let runner = MigrationRunner::new(vec![migration]).table_name(&history);
+        expect_outcome(runner.migrate(cx, conn).await, d);
+        for (restored, person, row) in [(false, 8, 1), (true, 66, 2)] {
+            if restored {
+                expect_outcome(runner.rollback(cx, conn).await, d);
+            }
+            let actual = introspect_ours(cx, conn, dialect, &tables, d).await;
+            let remaining = schema_diff(&actual, if restored { &original } else { &target });
+            assert!(remaining.is_empty(), "{d}: {:?}", remaining.operations);
+            assert!(
+                matches!(
+                    conn.execute(
+                        cx,
+                        &format!("INSERT INTO {docs} VALUES (99,7,0,7,NULL)"),
+                        &[]
+                    )
+                    .await,
+                    Outcome::Err(_)
+                ),
+                "{d}: MATCH FULL must reject a partial NULL"
+            );
+            expect_outcome(
+                conn.execute(cx, &format!("DELETE FROM {people} WHERE id={person}"), &[])
+                    .await,
+                d,
+            );
+            let rows = expect_outcome(conn.query(cx, &format!(
+                "SELECT tenant::bigint, author::bigint, pair_tenant IS NULL AND pair_id IS NULL AS cleared FROM {docs} WHERE id={row}"
+            ), &[]).await, d);
+            assert_eq!(rows[0].get_named::<i64>("tenant").unwrap(), 7);
+            assert_eq!(
+                rows[0].get_named::<Option<i64>>("author").unwrap(),
+                (!restored).then_some(0)
+            );
+            assert!(rows[0].get_named::<bool>("cleared").unwrap());
+        }
+        expect_outcome(conn.execute(cx, &format!(
+            "ALTER TABLE {docs} ADD CONSTRAINT unvalidated FOREIGN KEY (tenant, author) REFERENCES {people}(tenant, id) NOT VALID"
+        ), &[]).await, d);
+        assert!(
+            matches!(
+                Introspector::new(dialect).table_info(cx, conn, &docs).await,
+                Outcome::Err(_)
+            ),
+            "{d}: a NOT VALID key cannot silently become validated"
+        );
+        for name in [docs, people, history] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {name}"), &[]).await,
+                d,
+            );
+        }
+    }
+}
+
+#[test]
+fn postgres_selective_delete_and_match_full_survive_linked_migration_and_rollback() {
+    let drivers: Vec<_> = DriverUnderTest::available()
+        .into_iter()
+        .filter(|driver| driver.dialect() == Dialect::Postgres)
+        .collect();
+    if drivers.is_empty() {
+        eprintln!(
+            "sqlmodel-e2e: native foreign-key policies require SQLMODEL_TEST_POSTGRES_URL (PostgreSQL 15+)"
+        );
+        return;
+    }
+    run_on_drivers(&Cx::for_testing(), &drivers, &PostgresForeignKeyPolicies);
+}
 
 impl Scenario for PostgresNativeUniqueLifecycle {
     async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {

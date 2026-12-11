@@ -149,6 +149,9 @@ impl DdlGenerator for PostgresDdlGenerator {
 
     fn generate(&self, op: &SchemaOperation) -> Vec<String> {
         tracing::debug!(dialect = "postgres", op = ?op, "Generating DDL");
+        if !super::postgres_fk_operation_is_supported(op, Dialect::Postgres) {
+            return vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()];
+        }
         if !super::postgres_column_operation_is_supported(op) {
             return vec![super::UNSUPPORTED_POSTGRES_COLUMN.to_owned()];
         }
@@ -1227,6 +1230,7 @@ mod tests {
         let op = SchemaOperation::AddForeignKey {
             table: "heroes".to_string(),
             fk: ForeignKeyInfo {
+                postgres: None,
                 deferrability: Default::default(),
                 name: Some("fk_heroes_team".to_string()),
                 column: "team_id".to_string(),

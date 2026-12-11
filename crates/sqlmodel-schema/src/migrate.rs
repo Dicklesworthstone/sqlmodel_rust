@@ -2162,7 +2162,7 @@ impl MigrationRunner {
             .any(|s| without_leading_comments(s, dialect).trim() == UNSUPPORTED_COMPOSITE_FK)
         {
             return Outcome::Err(Error::Custom(format!(
-                "migration `{id}` {direction} contains an invalid or incomplete composite foreign key change"
+                "migration `{id}` {direction} contains an invalid or incomplete composite foreign key change or unsupported PostgreSQL foreign-key policy"
             )));
         }
         if matches!(direction_kind, ScriptDirection::Down)
