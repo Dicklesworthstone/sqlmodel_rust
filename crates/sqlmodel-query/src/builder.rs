@@ -246,6 +246,7 @@ fn build_joined_pk_select_sql<M: Model>(
 
     let mut params = Vec::new();
     if let Some(w) = where_clause {
+        w.expression().validate_for_query(dialect)?;
         let (where_sql, where_params) = w.build_with_dialect(dialect, param_offset);
         sql.push_str(" WHERE ");
         sql.push_str(&where_sql);
@@ -383,7 +384,7 @@ fn split_explicit_joined_sets<M: Model>(
             JoinedTableTarget::Parent => (parent_table, parent_fields, &mut parent_sets),
             JoinedTableTarget::Child => (M::TABLE_NAME, M::fields(), &mut child_sets),
         };
-        validate_assignment_expression(&set.expression, dialect, Some((table, fields)), true)?;
+        validate_expression(&set.expression, dialect, Some((table, fields)), true)?;
         sets.push(SetClause {
             column: col.to_string(),
             expression: set.expression.clone(),
@@ -438,12 +439,16 @@ fn model_key_predicate(
 /// Instance identity and subtype are mandatory for all model-based mutation
 /// paths, including MySQL's pre-write locking SELECT. An explicit filter can
 /// narrow their intersection. A type-wide builder has no instance identity.
+#[allow(clippy::result_large_err)]
 fn dml_where_fragment<M: Model>(
     dialect: Dialect,
     where_clause: Option<&Where>,
     model: Option<&M>,
     param_offset: usize,
-) -> (String, Vec<Value>) {
+) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+    if let Some(filter) = where_clause {
+        filter.expression().validate_for_query(dialect)?;
+    }
     let identity = model.map(|m| model_key_predicate(M::PRIMARY_KEY, m.primary_key_value(), None));
     let guard = match (identity, crate::select::sti_discriminator_filter::<M>()) {
         (Some(key), Some(subtype)) => Some(key.and(subtype)),
@@ -454,9 +459,9 @@ fn dml_where_fragment<M: Model>(
         (None, Some(guard)) => Some(Where::new(guard)),
         (filter, None) => filter,
     };
-    predicate.map_or_else(Default::default, |w| {
+    Ok(predicate.map_or_else(Default::default, |w| {
         w.build_with_dialect(dialect, param_offset)
-    })
+    }))
 }
 
 /// Freeze the rows represented by a MySQL RETURNING operation. A consistent
@@ -481,7 +486,7 @@ fn mysql_returning_target<M: Model>(
         "SELECT {projection} FROM {}",
         dialect.quote_table(M::TABLE_NAME)
     );
-    let (predicate, params) = dml_where_fragment::<M>(dialect, where_clause, model, 0);
+    let (predicate, params) = dml_where_fragment::<M>(dialect, where_clause, model, 0)?;
     if !predicate.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&predicate);
@@ -3826,20 +3831,19 @@ fn assignment_literal(expression: &Expr) -> Option<&Value> {
     }
 }
 
-/// A joined assignment executes against one physical table. Validate every
-/// referenced column before taking locks, rather than allowing a sibling
-/// table's similarly named column to change the expression's meaning.
+/// Preflight embedded typed queries before rendering or acquiring row locks.
+/// A joined assignment also has to reference the receiving physical table.
+/// DEFAULT is syntax only for a complete UPDATE assignment.
 #[allow(clippy::result_large_err)]
-fn validate_assignment_expression(
+pub(crate) fn validate_expression(
     expression: &Expr,
     dialect: Dialect,
     joined_table: Option<(&str, &[FieldInfo])>,
     whole_assignment: bool,
 ) -> sqlmodel_core::Result<()> {
     let invalid = |message: &str| sqlmodel_core::Error::Custom(message.to_string());
-    let mut visit = |expression: &Expr| {
-        validate_assignment_expression(expression, dialect, joined_table, false)
-    };
+    let mut visit =
+        |expression: &Expr| validate_expression(expression, dialect, joined_table, false);
     let column = |qualifier: Option<(&str, bool)>, name: &str| {
         let Some((table, fields)) = joined_table else {
             return Ok(());
@@ -3878,9 +3882,7 @@ fn validate_assignment_expression(
         Expr::Literal(_) => Ok(()),
         Expr::Column { table, name } => column(table.as_deref().map(|table| (table, false)), name),
         Expr::TableColumn { table, name } => column(Some((table, true)), name),
-        Expr::Paren(inner) => {
-            validate_assignment_expression(inner, dialect, joined_table, whole_assignment)
-        }
+        Expr::Paren(inner) => validate_expression(inner, dialect, joined_table, whole_assignment),
         Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
             visit(left)?;
             visit(right)
@@ -3899,9 +3901,23 @@ fn validate_assignment_expression(
         | Expr::JsonArrayLength { expr }
         | Expr::JsonTypeof { expr } => visit(expr),
         Expr::Aggregate(aggregate) => aggregate.operands().try_for_each(visit),
-        Expr::Tuple(fields) | Expr::Function { args: fields, .. } => {
-            fields.iter().try_for_each(visit)
+        Expr::Tuple(fields) => {
+            // Expr is public, so a caller can bypass the tuple constructor.
+            // Validate children before asking for their (infallible) arities.
+            if fields.len() < 2 {
+                return Err(invalid("row values require at least two fields"));
+            }
+            for field in fields {
+                visit(field)?;
+                if field.value_arity().is_some_and(|width| width != 1) {
+                    return Err(invalid(
+                        "row values must contain scalar fields, not nested tuples",
+                    ));
+                }
+            }
+            Ok(())
         }
+        Expr::Function { args, .. } => args.iter().try_for_each(visit),
         Expr::Case {
             when_clauses,
             else_clause,
@@ -3948,6 +3964,19 @@ fn validate_assignment_expression(
             visit(expr)?;
             subquery.visit_expressions(&mut visit)
         }
+        Expr::InSet { expr, subquery, .. } if joined_table.is_none() => {
+            visit(expr)?;
+            let width = expr.value_arity().ok_or_else(|| {
+                invalid("IN requires a left operand of known width; use a column or tuple")
+            })?;
+            subquery.prepare(dialect, Some(width)).map(|_| ())
+        }
+        Expr::SetScalar(subquery) if joined_table.is_none() => {
+            subquery.prepare(dialect, Some(1)).map(|_| ())
+        }
+        Expr::SetExists { subquery, .. } if joined_table.is_none() => {
+            subquery.prepare(dialect, None).map(|_| ())
+        }
         Expr::ExistsQuery { subquery, .. } if joined_table.is_none() => {
             subquery.visit_expressions(&mut visit)
         }
@@ -3963,6 +3992,9 @@ fn validate_assignment_expression(
         | Expr::EagerExists { .. }
         | Expr::InQuery { .. }
         | Expr::InModelSelect { .. }
+        | Expr::InSet { .. }
+        | Expr::SetScalar(_)
+        | Expr::SetExists { .. }
         | Expr::Raw(_)
         | Expr::Placeholder(_)
         | Expr::CountStar
@@ -3986,7 +4018,7 @@ fn build_set_clauses(
     let mut params = Vec::new();
     let mut clauses = Vec::with_capacity(assignments.len());
     for set in assignments {
-        validate_assignment_expression(&set.expression, dialect, None, true)?;
+        validate_expression(&set.expression, dialect, None, true)?;
         let parameter_start = params.len();
         let value = if matches!(assignment_literal(&set.expression), Some(Value::Default)) {
             "DEFAULT".to_string()
@@ -4525,8 +4557,9 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             .expect("invalid UPDATE assignment")
     }
 
+    /// Build an UPDATE and report invalid assignments or nested queries before SQL.
     #[allow(clippy::result_large_err)]
-    fn try_build_with_dialect(
+    pub fn try_build_with_dialect(
         &self,
         dialect: Dialect,
     ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
@@ -4550,7 +4583,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
             self.where_clause.as_ref(),
             self.model,
             params.len(),
-        );
+        )?;
         if !where_sql.is_empty() {
             sql.push_str(" WHERE ");
             sql.push_str(&where_sql);
@@ -4575,6 +4608,9 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
                 "joined-table inheritance explicit update requires at least one SET clause"
                     .to_string(),
             ));
+        }
+        if let Some(filter) = &self.where_clause {
+            filter.expression().validate_for_query(dialect)?;
         }
         let (parent_table, parent_fields) = joined_parent_meta::<M>()?;
         let (parent_sets, child_sets) = split_explicit_joined_sets::<M>(
@@ -4973,11 +5009,21 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
     /// unfiltered `DeleteBuilder::<Manager>::new()`) can never remove rows of a
     /// sibling kind that shares the physical table.
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
+        self.try_build_with_dialect(dialect)
+            .expect("invalid DELETE predicate")
+    }
+
+    /// Build a DELETE and report invalid embedded queries before SQL.
+    #[allow(clippy::result_large_err)]
+    pub fn try_build_with_dialect(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
         let mut sql = format!("DELETE FROM {}", dialect.quote_table(M::TABLE_NAME));
         let mut params = Vec::new();
         // A filter never widens the instance identity or the selected subtype.
         let (where_sql, where_params) =
-            dml_where_fragment::<M>(dialect, self.where_clause.as_ref(), self.model, 0);
+            dml_where_fragment::<M>(dialect, self.where_clause.as_ref(), self.model, 0)?;
         if !where_sql.is_empty() {
             sql.push_str(" WHERE ");
             sql.push_str(&where_sql);
@@ -4989,7 +5035,7 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
             sql.push_str(" RETURNING *");
         }
 
-        (sql, params)
+        Ok((sql, params))
     }
 
     async fn select_joined_keys<Tx: DmlExecutor>(
@@ -5118,7 +5164,10 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 .map(|(count, _)| count);
         }
         self.returning = false;
-        let (sql, params) = self.build_with_dialect(dialect);
+        let (sql, params) = match self.try_build_with_dialect(dialect) {
+            Ok(query) => query,
+            Err(error) => return Outcome::Err(error),
+        };
         executor.execute_dml(cx, &sql, &params).await
     }
 
@@ -5153,7 +5202,10 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
                 .map(|(count, _)| count);
             finish_dml_transaction(tx, cx, result).await
         } else {
-            let (sql, params) = self.build_with_dialect(conn.dialect());
+            let (sql, params) = match self.try_build_with_dialect(conn.dialect()) {
+                Ok(query) => query,
+                Err(error) => return Outcome::Err(error),
+            };
             conn.execute(cx, &sql, &params).await
         }
     }
@@ -5186,7 +5238,10 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
             };
         }
         self.returning = true;
-        let (sql, params) = self.build_with_dialect(dialect);
+        let (sql, params) = match self.try_build_with_dialect(dialect) {
+            Ok(query) => query,
+            Err(error) => return Outcome::Err(error),
+        };
         executor.query_dml(cx, &sql, &params).await
     }
 
@@ -5239,7 +5294,10 @@ impl<'a, M: Model> DeleteBuilder<'a, M> {
             let result = plan.run::<_, M>(cx, &tx).await;
             return finish_dml_transaction(tx, cx, result).await;
         }
-        let (sql, params) = self.build_with_dialect(dialect);
+        let (sql, params) = match self.try_build_with_dialect(dialect) {
+            Ok(query) => query,
+            Err(error) => return Outcome::Err(error),
+        };
         conn.query(cx, &sql, &params).await
     }
 }

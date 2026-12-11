@@ -348,6 +348,7 @@ impl<T: 'static> DerivedSelect<T> {
         for join in &self.joins {
             let (alias, kind) = match join {
                 DerivedJoin::Relation(join) => {
+                    join.visit_expressions(&mut |expr| expr.validate_for_query(dialect))?;
                     if dialect == Dialect::Sqlite && join.lateral {
                         return Err(Error::Custom(
                             "SQLite does not support LATERAL joins".into(),
@@ -368,8 +369,11 @@ impl<T: 'static> DerivedSelect<T> {
                     kind,
                     source,
                     alias,
-                    ..
+                    on,
                 } => {
+                    if *kind != JoinType::Cross {
+                        on.validate_for_query(dialect)?;
+                    }
                     validate_labels(source.labels(), dialect)?;
                     (alias.clone(), *kind)
                 }
@@ -395,6 +399,19 @@ impl<T: 'static> DerivedSelect<T> {
                 Some(items.iter().map(|(alias, _)| alias.clone()).collect()),
                 dialect,
             )?;
+            for (_, expression) in items {
+                expression.validate_for_query(dialect)?;
+            }
+        }
+        for predicate in [&self.filter, &self.having].into_iter().flatten() {
+            predicate.expression().validate_for_query(dialect)?;
+        }
+        for expression in self
+            .groups
+            .iter()
+            .chain(self.orders.iter().map(|o| &o.expr))
+        {
+            expression.validate_for_query(dialect)?;
         }
 
         let mut params = Vec::new();
@@ -508,6 +525,14 @@ impl DerivedSelect<Row> {
 
 impl<T: 'static> SetQuery for DerivedSelect<T> {
     type Output = T;
+
+    fn requires_subquery_scope(&self, exists: bool) -> bool {
+        if exists {
+            self.distinct && self.offset.is_some()
+        } else {
+            self.limit.is_some() || self.offset.is_some()
+        }
+    }
 
     fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
         self.build_with_dialect(dialect)
@@ -675,6 +700,10 @@ impl<T: 'static> ProjectedDerivedSelect<T> {
 
 impl<T: 'static> SetQuery for ProjectedDerivedSelect<T> {
     type Output = Row;
+
+    fn requires_subquery_scope(&self, exists: bool) -> bool {
+        self.select.requires_subquery_scope(exists)
+    }
 
     fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
         self.build_with_dialect(dialect)

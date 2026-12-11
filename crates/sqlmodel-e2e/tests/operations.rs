@@ -847,7 +847,113 @@ impl Scenario for Operations {
         .await;
         assert_eq!(above_min, 99, "{d}");
 
+        // Complete projected queries can be used as expressions without
+        // prematurely choosing a dialect or flattening their result scope.
+        let ids = |name: &str| {
+            select!(Team)
+                .filter(Expr::col("name").eq(name))
+                .project("chosen", Expr::col("id"))
+        };
+        let selected = || {
+            ids("navy")
+                .union_all(ids("green"))
+                .order_by(Expr::col("chosen").desc())
+                .limit(1)
+        };
+        assert_eq!(
+            player_ids(
+                cx,
+                conn,
+                select!(Player)
+                    .filter(Expr::col("id").ge(1_i64))
+                    .filter(Expr::col("team_id").in_set(selected())),
+                d,
+            )
+            .await,
+            green,
+            "{d}: membership sees the completed union page"
+        );
+        let pairs = select!(Player)
+            .filter(Expr::col("id").le(6_i64))
+            .project("team", Expr::col("team_id"))
+            .project("player", Expr::col("id"))
+            .cte("first_players");
+        let pair = Expr::tuple([Expr::col("team_id"), Expr::col("id")]);
+        assert_eq!(
+            player_ids(
+                cx,
+                conn,
+                select!(Player)
+                    .filter(pair.in_set(pairs))
+                    .filter(Expr::col("team_id").not_in_set(ids("navy"))),
+                d,
+            )
+            .await,
+            [1, 3, 4, 6],
+            "{d}: tuple membership and negation"
+        );
+
+        // Correlation must distinguish the empty team from the other three.
+        let members = select!(Player)
+            .filter(Expr::col("team_id").eq(Expr::qualified(TEAMS, "id")))
+            .project("member_team", Expr::col("team_id"));
+        assert_eq!(
+            expect_outcome(
+                select!(Team)
+                    .filter(members.into_exists())
+                    .count(cx, conn)
+                    .await,
+                d,
+            ),
+            3,
+            "{d}: correlated projected EXISTS"
+        );
+        // Team 3 has 33 players but only one DISTINCT team_id. Applying
+        // OFFSET before DISTINCT would incorrectly discard every outer row.
+        let beyond_first = select!(Player)
+            .filter(Expr::col("team_id").eq(3_i64))
+            .distinct()
+            .limit(1)
+            .offset(1)
+            .project("member_team", Expr::col("team_id"));
+        assert_eq!(
+            expect_outcome(
+                select!(Team)
+                    .filter(beyond_first.into_not_exists())
+                    .count(cx, conn)
+                    .await,
+                d,
+            ),
+            4,
+            "{d}: DISTINCT before OFFSET in NOT EXISTS"
+        );
+
         // ---- UPDATE / DELETE with subquery predicates ----------------------
+        let selected_id = selected()
+            .derived("winner")
+            .project("value", Expr::qualified("winner", "chosen"))
+            .into_scalar();
+        let changed = expect_outcome(
+            UpdateBuilder::<Player>::empty()
+                .set_expr("score", selected_id)
+                .filter(Expr::col("id").eq(99_i64))
+                .filter(Expr::col("team_id").in_set(ids("green")))
+                .execute(cx, conn)
+                .await,
+            d,
+        );
+        assert_eq!(
+            changed, 1,
+            "{d}: scalar assignment affected just the selected row"
+        );
+        let last = expect_outcome(
+            select!(Player)
+                .filter(Expr::col("id").eq(99_i64))
+                .one(cx, conn)
+                .await,
+            d,
+        );
+        assert_eq!(last.score, 3, "{d}: derived union page in scalar UPDATE");
         let updated = expect_outcome(
             UpdateBuilder::<Player>::empty()
                 .set("score", 0)

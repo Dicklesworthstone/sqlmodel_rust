@@ -33,6 +33,112 @@ fn ok<T>(outcome: Outcome<T, Error>) -> T {
 }
 
 #[test]
+fn completed_queries_drive_correlated_reads_and_atomic_mutations() {
+    use sqlmodel::{DeleteBuilder, UpdateBuilder};
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = SqliteConnection::open_memory().unwrap();
+            db.execute_raw(
+                "CREATE TABLE teams(id INTEGER PRIMARY KEY);
+                 CREATE TABLE scores(id INTEGER PRIMARY KEY, team_id INTEGER, points INTEGER);
+                 INSERT INTO teams VALUES (1), (2), (3), (4);
+                 INSERT INTO scores VALUES
+                    (1,1,10), (2,1,10), (3,1,5), (4,2,7), (5,2,3), (6,3,6);",
+            )
+            .unwrap();
+
+            let winners = || {
+                select!(Score)
+                    .project("team", Expr::col("team_id"))
+                    .project("id", Expr::col("id"))
+                    .project(
+                        "position",
+                        Expr::row_number()
+                            .over()
+                            .partition_by(Expr::col("team_id"))
+                            .order_by(Expr::col("points").desc())
+                            .order_by(Expr::col("id").asc())
+                            .build(),
+                    )
+                    .derived("ranked")
+                    .filter(Expr::qualified("ranked", "position").eq(1_i64))
+                    .project("team", Expr::qualified("ranked", "team"))
+                    .project("id", Expr::qualified("ranked", "id"))
+                    .cte("winning scores")
+            };
+            let pair = || Expr::tuple([Expr::col("team_id"), Expr::col("id")]);
+            let teams = |id: i64| select!(Team).filter(Expr::col("id").eq(id))
+                .project("team", Expr::col("id"));
+            let selected = || teams(1).union_all(teams(2)).order_by(Expr::col("team").asc()).limit(2);
+            let bonus = selected().derived("chosen")
+                .project("extra", Expr::qualified("chosen", "team").max().add(4_i64))
+                .into_scalar();
+            let collapsed = || select!(Score)
+                .filter(Expr::col("team_id").eq(Expr::qualified("teams", "id")))
+                .distinct()
+                .offset(1)
+                .project("team", Expr::col("team_id"));
+            // Every team has at most one DISTINCT team_id, even when it has
+            // several matching rows. EXISTS must apply OFFSET after DISTINCT.
+            assert_eq!(ok(select!(Team).filter(collapsed().into_exists()).count(&cx, &db).await), 0);
+            assert_eq!(ok(select!(Team).filter(collapsed().into_not_exists()).count(&cx, &db).await), 4);
+            let correlated = select!(Score)
+                .filter(Expr::col("team_id").eq(Expr::qualified("teams", "id")))
+                .filter(Expr::col("points").gt(6_i64))
+                .project("score", Expr::col("points"))
+                .into_exists();
+            let qualifying = select!(Team)
+                .filter(correlated)
+                .order_by(Expr::col("id").asc())
+                .project("team", Expr::col("id"));
+            assert_eq!(ok(qualifying.values::<i64>(&cx, &db).await), [1, 2]);
+
+            let tx = ok(db.begin(&cx).await);
+            let update = UpdateBuilder::<Score>::empty()
+                .set_expr("points", Expr::col("points").add(bonus))
+                .filter(pair().in_set(winners()))
+                .filter(Expr::col("team_id").in_set(selected()));
+            let rows = ok(update.execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await);
+            let mut changed: Vec<_> = rows.iter().map(|row| (
+                row.get_named::<i64>("id").unwrap(), row.get_named::<i64>("points").unwrap()
+            )).collect();
+            changed.sort_unstable();
+            assert_eq!(changed, [(1, 16), (4, 13)]);
+
+            let delete = DeleteBuilder::<Score>::new()
+                .filter(Expr::col("team_id").not_in_set(teams(3).union(teams(4))))
+                .filter(pair().not_in_set(winners()));
+            let rows = ok(delete.execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await);
+            let mut deleted: Vec<_> = rows.iter().map(|row| row.get_named::<i64>("id").unwrap()).collect();
+            deleted.sort_unstable();
+            assert_eq!(deleted, [2, 3, 5]);
+
+            let invalid = DeleteBuilder::<Score>::new()
+                .filter(Expr::col("id").in_set(winners()));
+            let error = invalid.execute_in_transaction(&cx, &tx, Dialect::Sqlite).await;
+            assert!(matches!(error, Outcome::Err(ref error) if error.to_string().contains("requires 1 projected column")), "{error:?}");
+            let invalid = UpdateBuilder::<Score>::empty()
+                .set_expr("points", teams(1).except_all(teams(2)).into_scalar());
+            let error = invalid.execute_in_transaction(&cx, &tx, Dialect::Sqlite).await;
+            assert!(matches!(error, Outcome::Err(ref error) if error.to_string().contains("SQLite does not support EXCEPT ALL")), "{error:?}");
+            let reader = sqlmodel::TransactionReader::new(&tx, Dialect::Sqlite);
+            assert_eq!(ok(select!(Score).count(&cx, &reader).await), 3);
+            ok(tx.rollback(&cx).await);
+
+            let restored = select!(Score).order_by(Expr::col("id").asc()).project("points", Expr::col("points"));
+            assert_eq!(ok(restored.values::<i64>(&cx, &db).await), [10, 10, 5, 7, 3, 6]);
+            let nullable = || select!(Score).filter(Expr::col("id").eq(1_i64)).project("key", Expr::null());
+            assert_eq!(ok(select!(Team).filter(Expr::col("id").not_in_set(nullable())).count(&cx, &db).await), 0);
+            let empty = teams(99).into_scalar();
+            assert_eq!(ok(select!(Team).filter(empty.is_null()).count(&cx, &db).await), 4);
+        });
+}
+
+#[test]
 fn derived_queries_filter_windows_join_aggregates_and_preserve_transaction_scope() {
     #[derive(sqlmodel::Model, Debug, Clone)]
     #[sqlmodel(table = "derived_steps")]
@@ -863,12 +969,18 @@ fn typed_cardinality_terminals_preserve_completed_results_and_decoders() {
             assert!(ok(page().exists(&cx, &db).await));
             let first = ok(page().first(&cx, &db).await).unwrap();
             assert_eq!(first.get_named::<i64>("points").unwrap(), 30);
-            assert!(matches!(page().one_or_none(&cx, &db).await, Outcome::Err(_)));
+            assert!(matches!(
+                page().one_or_none(&cx, &db).await,
+                Outcome::Err(_)
+            ));
             let only = ok(page().limit(1).one(&cx, &db).await);
             assert_eq!(only.get_as::<i64>(0).unwrap(), 30);
             assert!(ok(page().limit(0).first(&cx, &db).await).is_none());
             assert!(ok(page().limit(0).one_or_none(&cx, &db).await).is_none());
-            assert!(matches!(page().limit(0).one(&cx, &db).await, Outcome::Err(_)));
+            assert!(matches!(
+                page().limit(0).one(&cx, &db).await,
+                Outcome::Err(_)
+            ));
 
             // Four underlying rows, three distinct values. Keep DISTINCT
             // below EXISTS so OFFSET applies to the completed projection.
@@ -882,7 +994,9 @@ fn typed_cardinality_terminals_preserve_completed_results_and_decoders() {
             assert_eq!(ok(exhausted().count_page(&cx, &db).await), 0);
 
             let tx = ok(db.begin(&cx).await);
-            ok(tx.execute(&cx, "INSERT INTO scores VALUES(5,4,50)", &[]).await);
+            ok(tx
+                .execute(&cx, "INSERT INTO scores VALUES(5,4,50)", &[])
+                .await);
             let reader = TransactionReader::new(&tx, Dialect::Sqlite);
             let by_id = || {
                 select!(Score)

@@ -303,6 +303,13 @@ pub trait SetQuery: Send + Sync + 'static {
         None
     }
 
+    /// Whether a predicate needs a separate result scope to preserve this
+    /// query's cardinality. Custom and compound operands default to isolation.
+    #[doc(hidden)]
+    fn requires_subquery_scope(&self, _exists: bool) -> bool {
+        true
+    }
+
     /// Known output labels, used to validate references to a derived table.
     /// Custom operands with an unknown result shape may leave this unspecified.
     #[doc(hidden)]
@@ -321,7 +328,10 @@ pub trait SetQuery: Send + Sync + 'static {
         cap: u64,
     ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
         let (sql, params) = self.render_operand(dialect)?;
-        Ok((format!("SELECT * FROM ({sql}) AS limited_rows LIMIT {cap}"), params))
+        Ok((
+            format!("SELECT * FROM ({sql}) AS limited_rows LIMIT {cap}"),
+            params,
+        ))
     }
 
     /// Return the first row of the completed result using its original decoder.
@@ -387,12 +397,14 @@ pub trait SetQuery: Send + Sync + 'static {
         Self: Sized,
     {
         async move {
-            self.one_or_none(cx, reader).await.and_then(|row| match row {
-                Some(value) => Outcome::Ok(value),
-                None => Outcome::Err(sqlmodel_core::Error::Custom(
-                    "Expected one row, found none".into(),
-                )),
-            })
+            self.one_or_none(cx, reader)
+                .await
+                .and_then(|row| match row {
+                    Some(value) => Outcome::Ok(value),
+                    None => Outcome::Err(sqlmodel_core::Error::Custom(
+                        "Expected one row, found none".into(),
+                    )),
+                })
         }
     }
 
@@ -418,6 +430,48 @@ pub trait SetQuery: Send + Sync + 'static {
         Self: Sized,
     {
         query_cardinality::<Self, bool>(self, cx, reader, true)
+    }
+
+    /// Embed a one-column query as a scalar expression in a projection,
+    /// predicate or UPDATE assignment. An empty result is SQL NULL. Use an
+    /// aggregate, a unique filter or an ordered LIMIT 1 to ensure one row.
+    /// The enclosing statement supplies the dialect and parameter offsets.
+    ///
+    /// ```ignore
+    /// let highest = select!(Score).project("points", Expr::col("points").max())
+    ///     .into_scalar();
+    /// let leaders = select!(Score).filter(Expr::col("points").eq(highest));
+    /// ```
+    fn into_scalar(self) -> crate::Expr
+    where
+        Self: Sized,
+    {
+        crate::Expr::SetScalar(crate::subquery::SetSubquery::new(self))
+    }
+
+    /// Test whether this completed result has rows, retaining its grouping,
+    /// DISTINCT, set operations, LIMIT and OFFSET inside the expression.
+    /// MariaDB cannot resolve outer references inside a derived table. Keep
+    /// correlated predicates on a plain projection when targeting that engine.
+    fn into_exists(self) -> crate::Expr
+    where
+        Self: Sized,
+    {
+        crate::Expr::SetExists {
+            subquery: crate::subquery::SetSubquery::new(self),
+            negated: false,
+        }
+    }
+
+    /// Test whether the completed result has no rows.
+    fn into_not_exists(self) -> crate::Expr
+    where
+        Self: Sized,
+    {
+        crate::Expr::SetExists {
+            subquery: crate::subquery::SetSubquery::new(self),
+            negated: true,
+        }
     }
 
     /// Select from this query in a new SQL scope, retaining its row decoder.
@@ -573,20 +627,25 @@ async fn query_cardinality<Q: SetQuery, V: sqlmodel_core::row::FromValue + Defau
             .map(|i| format!("c{i}"))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("WITH cardinality_rows ({labels}) AS ({sql}) SELECT {projection} FROM cardinality_rows")
+        format!(
+            "WITH cardinality_rows ({labels}) AS ({sql}) SELECT {projection} FROM cardinality_rows"
+        )
     } else {
         format!("SELECT {projection} FROM ({sql}) AS cardinality_rows")
     };
     if exists {
         sql = format!("SELECT EXISTS ({sql})");
     }
-    reader.select_row(cx, &sql, &params).await.and_then(|row| match row {
-        Some(row) => match row.get_as::<V>(0) {
-            Ok(value) => Outcome::Ok(value),
-            Err(error) => Outcome::Err(error),
-        },
-        None => Outcome::Ok(V::default()),
-    })
+    reader
+        .select_row(cx, &sql, &params)
+        .await
+        .and_then(|row| match row {
+            Some(row) => match row.get_as::<V>(0) {
+                Ok(value) => Outcome::Ok(value),
+                Err(error) => Outcome::Err(error),
+            },
+            None => Outcome::Ok(V::default()),
+        })
 }
 
 /// Execute an operand and decode each result row while the read is active.
@@ -705,6 +764,9 @@ impl<T: 'static> CompoundSelect<T> {
 
     #[allow(clippy::result_large_err)]
     fn build_body(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        for order in &self.order_by {
+            order.expr.validate_for_query(dialect)?;
+        }
         let (sql, params) = self.first.render_operand(dialect)?;
         if self.rest.is_empty()
             && self.order_by.is_empty()
@@ -1233,15 +1295,13 @@ mod tests {
     fn mixed_set_operations_group_the_accumulated_result() {
         for dialect in [Dialect::Postgres, Dialect::Mysql] {
             let marker = dialect.placeholder(1);
-            let (sql, params) = SetOperation::new(
-                format!("SELECT {marker} AS id"),
-                vec![Value::Int(1)],
-            )
-            .union(format!("SELECT {marker} AS id"), vec![Value::Int(2)])
-            .intersect("SELECT id FROM eligible", vec![])
-            .except("SELECT id FROM blocked", vec![])
-            .intersect_all("SELECT id FROM permitted", vec![])
-            .build_with_dialect(dialect);
+            let (sql, params) =
+                SetOperation::new(format!("SELECT {marker} AS id"), vec![Value::Int(1)])
+                    .union(format!("SELECT {marker} AS id"), vec![Value::Int(2)])
+                    .intersect("SELECT id FROM eligible", vec![])
+                    .except("SELECT id FROM blocked", vec![])
+                    .intersect_all("SELECT id FROM permitted", vec![])
+                    .build_with_dialect(dialect);
             assert_eq!(
                 sql,
                 format!(
@@ -1386,6 +1446,263 @@ mod tests {
     fn assert_operand_error(query: &impl SetQuery, dialect: Dialect, message: &str) {
         let error = query.render_operand(dialect).unwrap_err();
         assert!(error.to_string().contains(message), "{dialect:?}: {error}");
+    }
+
+    #[test]
+    fn typed_value_subqueries_rebase_every_scope_and_preserve_the_same_page() {
+        let branch = |shift, minimum| {
+            Select::<DerivedPerson>::new()
+                .filter(Expr::col("id").ge(minimum))
+                .project("key", Expr::col("id").add(shift))
+                .project("name", Expr::col("display_name"))
+        };
+        let page = branch(10, 20)
+            .union_all(branch(30, 40))
+            .order_by(Expr::col("key").asc())
+            .limit(2)
+            .offset(1)
+            .cte("key.page");
+        let membership =
+            Expr::tuple([Expr::col("id").add(5), Expr::col("display_name")]).not_in_set(page);
+        let maximum = Select::<DerivedPerson>::new()
+            .filter(Expr::col("id").gt(60))
+            .project("point", Expr::col("id").add(50))
+            .derived("scores")
+            .project("best", Expr::qualified("scores", "point").max())
+            .into_scalar();
+        let expression = membership.and(Expr::col("id").lt(maximum)).and(
+            Select::<DerivedPerson>::new()
+                .filter(Expr::col("id").eq(70))
+                .distinct()
+                .offset(1)
+                .project("name", Expr::col("display_name"))
+                .into_not_exists(),
+        );
+        for dialect in [
+            Dialect::Postgres,
+            Dialect::Sqlite,
+            Dialect::Mysql,
+            Dialect::Sqlite,
+        ] {
+            for offset in [3, 0] {
+                let mut params = vec![Value::Int(1)];
+                let sql = expression
+                    .try_build_with_dialect(dialect, &mut params, offset)
+                    .unwrap();
+                assert_eq!(params, [1, 5, 10, 20, 30, 40, 50, 60, 70].map(Value::Int));
+                let q = |name| dialect.quote_identifier(name);
+                let p = |index| dialect.placeholder(offset + index);
+                assert!(
+                    sql.starts_with(&format!(
+                        "({} + {}, {}) NOT IN (",
+                        q("id"),
+                        p(2),
+                        q("display_name")
+                    )),
+                    "{sql}"
+                );
+                assert!(
+                    sql.contains(&format!("WITH {} AS (", q("key.page"))),
+                    "{sql}"
+                );
+                assert!(sql.contains("UNION ALL"), "{sql}");
+                assert!(sql.contains("LIMIT 2 OFFSET 1"), "{sql}");
+                for (shift, minimum) in [(3, 4), (5, 6)] {
+                    assert!(
+                        sql.contains(&format!(
+                            "{} + {} AS {}, {} AS {} FROM {} WHERE {} >= {}",
+                            q("id"),
+                            p(shift),
+                            q("key"),
+                            q("display_name"),
+                            q("name"),
+                            q("derived_people"),
+                            q("id"),
+                            p(minimum)
+                        )),
+                        "{sql}"
+                    );
+                }
+                assert!(
+                    sql.contains(&format!("{} + {} AS {}", q("id"), p(7), q("point"))),
+                    "{sql}"
+                );
+                assert!(sql.contains(&format!("{} > {}", q("id"), p(8))), "{sql}");
+                assert!(
+                    sql.contains("NOT EXISTS (SELECT 1 FROM (SELECT DISTINCT"),
+                    "{sql}"
+                );
+                assert!(sql.contains(&format!("{} = {}", q("id"), p(9))), "{sql}");
+                if dialect == Dialect::Mysql {
+                    assert!(sql.contains("NOT IN (SELECT * FROM (WITH "), "{sql}");
+                    assert_eq!(sql.matches('?').count(), params.len() - 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mysql_plain_correlated_predicates_keep_outer_columns_in_scope() {
+        let correlated = || {
+            Select::<DerivedPerson>::new()
+                .filter(Expr::col("id").eq(Expr::qualified("outer", "key")))
+                .project("id", Expr::col("id"))
+        };
+        let test = |expression: Expr| {
+            expression
+                .try_build_with_dialect(Dialect::Mysql, &mut Vec::new(), 0)
+                .unwrap()
+        };
+        let select = "SELECT `id` AS `id` FROM `derived_people` WHERE `id` = `outer`.`key`";
+        assert_eq!(
+            test(correlated().into_exists()),
+            format!("EXISTS ({select})")
+        );
+        assert_eq!(
+            test(Expr::col("id").in_set(correlated())),
+            format!("`id` IN ({select})")
+        );
+        let page = Select::<DerivedPerson>::new()
+            .limit(1)
+            .project("id", Expr::col("id"));
+        assert!(test(Expr::col("id").in_set(page)).contains("LIMIT 1) AS membership_rows"));
+    }
+
+    #[test]
+    fn embedded_query_errors_propagate_before_select_or_mutation_dispatch() {
+        let pair = || derived_id().project("name", Expr::col("display_name"));
+        let wrong_scalar = || pair().cte("too_wide").into_scalar();
+        let invalid = || derived_id().except_all(derived_id()).into_exists();
+        let unsupported = "SQLite does not support EXCEPT ALL";
+        for (expression, message) in [
+            (wrong_scalar(), "requires 1 projected column"),
+            (
+                Expr::Tuple(vec![Expr::col("id")])
+                    .paren()
+                    .in_set(derived_id()),
+                "row values require at least two fields",
+            ),
+            (
+                Expr::Tuple(vec![
+                    Expr::col("id"),
+                    Expr::tuple([Expr::col("a"), Expr::col("b")]),
+                ])
+                .not_in_set(pair()),
+                "row values must contain scalar fields",
+            ),
+            (
+                Expr::col("id").in_set(pair()),
+                "requires 1 projected column",
+            ),
+            (
+                Expr::tuple([Expr::col("id"), Expr::col("other")]).not_in_set(derived_id()),
+                "requires 2 projected column",
+            ),
+            (
+                Expr::col("id").in_set(Select::<DerivedPerson>::new()),
+                "known projection width",
+            ),
+            (
+                derived_id().union(pair()).into_scalar(),
+                "matching projection widths",
+            ),
+            (
+                derived_id()
+                    .cte("bad")
+                    .recursive_union_all(pair())
+                    .into_exists(),
+                "matching projection widths",
+            ),
+            (
+                derived_id().derived("ok").filter(invalid()).into_scalar(),
+                unsupported,
+            ),
+            (
+                derived_id().derived("ok").having(invalid()).into_scalar(),
+                unsupported,
+            ),
+            (
+                derived_id()
+                    .derived("ok")
+                    .order_by(invalid().asc())
+                    .into_scalar(),
+                unsupported,
+            ),
+            (
+                derived_id().derived("ok").group_by(invalid()).into_scalar(),
+                unsupported,
+            ),
+            (
+                derived_id()
+                    .derived("ok")
+                    .join_query(JoinType::Inner, derived_id(), "other", invalid())
+                    .into_scalar(),
+                unsupported,
+            ),
+            (
+                Select::<DerivedPerson>::new()
+                    .join(Join::inner("other", invalid()))
+                    .project("id", Expr::col("id"))
+                    .into_exists(),
+                unsupported,
+            ),
+            (
+                derived_id()
+                    .into_compound()
+                    .order_by(invalid().asc())
+                    .into_not_exists(),
+                unsupported,
+            ),
+            (
+                Select::<DerivedPerson>::new()
+                    .project("id", Expr::lit(Value::Default))
+                    .cte("bad")
+                    .into_scalar(),
+                "DEFAULT",
+            ),
+        ] {
+            let expression = Expr::lit(1).eq(1).and(expression);
+            let mut params = vec![Value::Int(42)];
+            let error = expression
+                .try_build_with_dialect(Dialect::Sqlite, &mut params, 3)
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+            assert_eq!(params, [Value::Int(42)]);
+            let select = Select::<DerivedPerson>::new().filter(expression.clone());
+            assert_operand_error(&select, Dialect::Sqlite, message);
+            assert_operand_error(
+                &select.project("id", Expr::col("id")),
+                Dialect::Sqlite,
+                message,
+            );
+            let update = crate::UpdateBuilder::<DerivedPerson>::empty()
+                .set("display_name", "unreachable")
+                .filter(expression.clone());
+            let delete = crate::DeleteBuilder::<DerivedPerson>::new().filter(expression.clone());
+            let assignment = crate::UpdateBuilder::<DerivedPerson>::empty()
+                .set_expr("id", Expr::case().when(expression, 1).otherwise(2));
+            for statement in [
+                update.try_build_with_dialect(Dialect::Sqlite),
+                delete.try_build_with_dialect(Dialect::Sqlite),
+                assignment.try_build_with_dialect(Dialect::Sqlite),
+            ] {
+                let error = statement.unwrap_err();
+                assert!(error.to_string().contains(message), "{error}");
+            }
+        }
+        // Failing one dialect must not poison the same operand on another.
+        let expression = invalid();
+        assert!(
+            expression
+                .try_build_with_dialect(Dialect::Sqlite, &mut Vec::new(), 0)
+                .is_err()
+        );
+        assert!(
+            expression
+                .try_build_with_dialect(Dialect::Postgres, &mut Vec::new(), 0)
+                .unwrap()
+                .contains("EXCEPT ALL")
+        );
     }
 
     #[test]

@@ -5,8 +5,9 @@
 
 use crate::clause::{OrderBy, OrderDirection};
 use crate::select::{ModelSubquery, Select};
-use crate::subquery::SelectQuery;
+use crate::subquery::{SelectQuery, SetSubquery};
 use sqlmodel_core::{Model, Value};
+use std::sync::Arc;
 
 /// SQL dialect for generating dialect-specific SQL.
 ///
@@ -149,6 +150,22 @@ pub enum Expr {
 
     /// A scalar or row model SELECT rendered in the enclosing statement's dialect.
     ModelScalar(Box<ModelSubquery>),
+
+    /// A single column of a completed typed projection, compound query or CTE.
+    SetScalar(Arc<SetSubquery>),
+
+    /// Test a complete typed result, including its grouping and pagination.
+    SetExists {
+        subquery: Arc<SetSubquery>,
+        negated: bool,
+    },
+
+    /// Scalar or composite membership in a completed typed result.
+    InSet {
+        expr: Box<Expr>,
+        subquery: Arc<SetSubquery>,
+        negated: bool,
+    },
 
     /// An eager model query tested for existence after deduplicating parent identities.
     EagerExists {
@@ -1781,6 +1798,35 @@ impl Expr {
         }
     }
 
+    /// Test scalar or tuple membership in a completed projection, compound
+    /// query, CTE or derived table. The query must project one result column
+    /// for each field of the left operand, in the same order.
+    /// MySQL/MariaDB require a separate scope for paginated membership.
+    /// MariaDB cannot resolve outer references from inside that scope.
+    ///
+    /// ```ignore
+    /// let ids = select!(Order).filter(Expr::col("open").eq(true))
+    ///     .project("id", Expr::col("customer_id"));
+    /// let customers = select!(Customer).filter(Expr::col("id").in_set(ids));
+    /// ```
+    pub fn in_set(self, query: impl crate::SetQuery) -> Self {
+        Self::InSet {
+            expr: Box::new(self),
+            subquery: SetSubquery::new(query),
+            negated: false,
+        }
+    }
+
+    /// Negated [`Self::in_set`]. SQL's three-valued NOT IN semantics apply,
+    /// including when a projected value is NULL.
+    pub fn not_in_set(self, query: impl crate::SetQuery) -> Self {
+        Self::InSet {
+            expr: Box::new(self),
+            subquery: SetSubquery::new(query),
+            negated: true,
+        }
+    }
+
     /// Test membership in the values projected by a model SELECT. The
     /// subquery can return any number of rows and use included relationships.
     /// For composite keys, pass a tuple of projected expressions matching
@@ -2144,7 +2190,8 @@ impl Expr {
             }
             | Expr::Exists { negated: true, .. }
             | Expr::ExistsQuery { negated: true, .. }
-            | Expr::EagerExists { negated: true, .. } => 25,
+            | Expr::EagerExists { negated: true, .. }
+            | Expr::SetExists { negated: true, .. } => 25,
             Expr::Unary {
                 op: UnaryOp::BitwiseNot,
                 ..
@@ -2158,6 +2205,7 @@ impl Expr {
             Expr::In { .. }
             | Expr::InQuery { .. }
             | Expr::InModelSelect { .. }
+            | Expr::InSet { .. }
             | Expr::Like { .. } => match dialect {
                 Dialect::Postgres => 50,
                 Dialect::Sqlite => 30,
@@ -2218,7 +2266,26 @@ impl Expr {
         self.build_with_dialect(Dialect::Postgres, params, offset)
     }
 
-    /// Build SQL string with specific dialect.
+    /// Validate embedded typed queries before collecting any outer bindings.
+    /// Invalid result widths and unsupported nested query plans return an error.
+    #[allow(clippy::result_large_err)]
+    pub fn try_build_with_dialect(
+        &self,
+        dialect: Dialect,
+        params: &mut Vec<Value>,
+        offset: usize,
+    ) -> sqlmodel_core::Result<String> {
+        self.validate_for_query(dialect)?;
+        Ok(self.build_with_dialect(dialect, params, offset))
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn validate_for_query(&self, dialect: Dialect) -> sqlmodel_core::Result<()> {
+        crate::builder::validate_expression(self, dialect, None, false)
+    }
+
+    /// Build SQL string with specific dialect. Use [`Self::try_build_with_dialect`]
+    /// to report invalid embedded typed queries as errors instead of panicking.
     pub fn build_with_dialect(
         &self,
         dialect: Dialect,
@@ -2547,6 +2614,53 @@ impl Expr {
             }
 
             Expr::Subquery(sql) => format!("({sql})"),
+            Expr::SetScalar(subquery) => {
+                let query = subquery
+                    .prepare(dialect, Some(1))
+                    .expect("invalid scalar subquery");
+                let inner = embed_query(query.clone(), dialect, params, offset);
+                format!("({inner})")
+            }
+            Expr::SetExists { subquery, negated } => {
+                let (sql, inner) = subquery
+                    .prepare(dialect, None)
+                    .expect("invalid EXISTS subquery");
+                // Some engines discard DISTINCT before OFFSET in EXISTS.
+                // Keep ordinary correlated projections in their original scope:
+                // MariaDB cannot reach an outer table through a derived table.
+                let sql = if subquery.exists_scope {
+                    format!("SELECT 1 FROM ({sql}) AS exists_rows")
+                } else {
+                    sql.clone()
+                };
+                render_exists(*negated, (sql, inner.clone()), dialect, params, offset)
+            }
+            Expr::InSet {
+                expr,
+                subquery,
+                negated,
+            } => {
+                let width = expr
+                    .value_arity()
+                    .expect("IN requires a left operand of known width");
+                let mut query = subquery
+                    .prepare(dialect, Some(width))
+                    .expect("invalid IN subquery")
+                    .clone();
+                if dialect == Dialect::Mysql && subquery.membership_scope {
+                    // MySQL/MariaDB reject LIMIT at the top of an IN operand.
+                    // The separate scope keeps the completed page intact.
+                    query.0 = format!("SELECT * FROM ({}) AS membership_rows", query.0);
+                }
+                expr.render_membership(
+                    query,
+                    *negated,
+                    self.sql_precedence(dialect),
+                    dialect,
+                    params,
+                    offset,
+                )
+            }
             Expr::ModelScalar(query) => {
                 let subquery = embed_query(query.build(dialect), dialect, params, offset);
                 format!("({subquery})")

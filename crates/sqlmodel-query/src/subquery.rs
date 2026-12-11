@@ -4,6 +4,85 @@ use crate::clause::{Limit, Offset, OrderBy, Where, append_pagination};
 use crate::expr::{Dialect, Expr};
 use crate::join::Join;
 use sqlmodel_core::{FieldInfo, Value};
+use std::sync::{Arc, OnceLock};
+
+type RenderedQuery = (String, Vec<Value>);
+
+/// A completed typed SELECT embedded in an expression. Its row decoder is
+/// irrelevant here, but its result width and fallible dialect renderer are not.
+#[doc(hidden)]
+pub struct SetSubquery {
+    width: Option<usize>,
+    pub(crate) exists_scope: bool,
+    pub(crate) membership_scope: bool,
+    render: Box<dyn Fn(Dialect) -> sqlmodel_core::Result<RenderedQuery> + Send + Sync>,
+    // The same immutable expression can be validated and rendered repeatedly,
+    // or shared by queries on different backends. Cache the unshifted SQL only.
+    rendered: [OnceLock<RenderedQuery>; 3],
+}
+
+impl std::fmt::Debug for SetSubquery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetSubquery")
+            .field("width", &self.width)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SetSubquery {
+    pub(crate) fn new(query: impl crate::SetQuery) -> Arc<Self> {
+        Arc::new(Self {
+            width: query.projection_width(),
+            exists_scope: query.requires_subquery_scope(true),
+            membership_scope: query.requires_subquery_scope(false),
+            render: Box::new(move |dialect| query.render_operand(dialect)),
+            rendered: std::array::from_fn(|_| OnceLock::new()),
+        })
+    }
+
+    /// A value subquery must have a known width. EXISTS accepts any projection.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn prepare(
+        &self,
+        dialect: Dialect,
+        required_width: Option<usize>,
+    ) -> sqlmodel_core::Result<&RenderedQuery> {
+        if let Some(expected) = required_width {
+            match self.width {
+                Some(actual) if actual == expected && expected > 0 => {}
+                Some(actual) => {
+                    return Err(sqlmodel_core::Error::Custom(format!(
+                        "subquery requires {expected} projected column(s), got {actual}"
+                    )));
+                }
+                None => {
+                    return Err(sqlmodel_core::Error::Custom(
+                        "value subqueries require a known projection width; use project()".into(),
+                    ));
+                }
+            }
+        }
+        let slot = &self.rendered[match dialect {
+            Dialect::Postgres => 0,
+            Dialect::Sqlite => 1,
+            Dialect::Mysql => 2,
+        }];
+        if let Some(rendered) = slot.get() {
+            return Ok(rendered);
+        }
+        let rendered = (self.render)(dialect)?;
+        if rendered
+            .1
+            .iter()
+            .any(|value| matches!(value, Value::Default))
+        {
+            return Err(sqlmodel_core::Error::Custom(
+                "DEFAULT cannot be bound as a subquery parameter".into(),
+            ));
+        }
+        Ok(slot.get_or_init(|| rendered))
+    }
+}
 
 /// Non-generic SELECT representation for subqueries.
 ///
@@ -91,10 +170,7 @@ impl SelectQuery {
             visit(&order.expr)?;
         }
         for join in &self.joins {
-            visit(&join.on)?;
-            if let Some(subquery) = &join.subquery {
-                subquery.visit_expressions(visit)?;
-            }
+            join.visit_expressions(visit)?;
         }
         Ok(())
     }
@@ -270,7 +346,8 @@ fn is_ordinal(sql: &str) -> bool {
             && let Some((expr, keyword)) = prefix.trim_end().rsplit_once(char::is_whitespace)
             && (keyword.eq_ignore_ascii_case("collate")
                 || (keyword.eq_ignore_ascii_case("nulls")
-                    && (argument.eq_ignore_ascii_case("first") || argument.eq_ignore_ascii_case("last"))))
+                    && (argument.eq_ignore_ascii_case("first")
+                        || argument.eq_ignore_ascii_case("last"))))
         {
             sql = expr.trim_end();
         } else {
@@ -317,7 +394,12 @@ mod tests {
     #[test]
     fn distinguish_result_positions_from_numeric_sql_expressions() {
         for dialect in [Dialect::Sqlite, Dialect::Mysql, Dialect::Postgres] {
-            for term in ["1", "(+2)", "category, /* position */ 2", "2 DESC NULLS LAST, name"] {
+            for term in [
+                "1",
+                "(+2)",
+                "category, /* position */ 2",
+                "2 DESC NULLS LAST, name",
+            ] {
                 assert!(could_use_ordinal(term, dialect), "{term}");
             }
             for term in [

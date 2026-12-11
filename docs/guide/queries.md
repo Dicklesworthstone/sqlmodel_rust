@@ -79,6 +79,45 @@ Common expression methods on `Expr::col("...")`:
 
 ---
 
+## Using a completed query inside another statement
+
+To find the top scorers across two teams, project each team's scores,
+combine them and take the maximum. The outer query returns all ties in
+those teams. The database executes one statement.
+
+```rust,ignore
+use sqlmodel::prelude::*;
+
+let scores = |team: i64| select!(Player)
+    .filter(Expr::col("team_id").eq(team))
+    .project("points", Expr::col("score"));
+let best = scores(7)
+    .union_all(scores(8))
+    .derived("eligible")
+    .project("best", Expr::qualified("eligible", "points").max())
+    .into_scalar();
+let leaders = select!(Player)
+    .filter(Expr::col("team_id").in_list(vec![7_i64, 8_i64]))
+    .filter(Expr::col("score").eq(best));
+let (sql, params) = leaders.try_build_with_dialect(Dialect::Postgres)?;
+```
+
+The `SetQuery` trait in the prelude also works with CTEs and derived tables.
+Use `into_scalar()` for one projected column and at most one row. An empty
+scalar result becomes SQL NULL. Use `into_exists()` or `into_not_exists()` to
+test whether a result contains rows after grouping and pagination.
+
+For membership, pass the completed query to `Expr::in_set` or `not_in_set`.
+A tuple such as `Expr::tuple([Expr::col("tenant_id"), Expr::col("id")])`
+requires two projected columns in that order. SQL NULL rules still apply to
+`NOT IN`. These expressions also work in ordinary UPDATE and DELETE predicates
+and scalar UPDATE assignments. The enclosing statement orders the parameters
+and chooses the SQL dialect.
+
+On MariaDB, keep outer references in simple, unpaged projections. A paged
+`IN` or an `EXISTS` with both DISTINCT and OFFSET needs a derived table,
+which cannot refer to an outer table on MariaDB.
+
 ## INSERT Operations
 
 Single-model and bulk inserts are constructed using `insert!` and `insert_many!`:

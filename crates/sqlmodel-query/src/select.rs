@@ -680,6 +680,7 @@ impl<M: Model> Select<M> {
         dialect: Dialect,
         prefixed_roots: bool,
     ) -> sqlmodel_core::Result<ModelSelectPlan<M>> {
+        self.validate_expressions(dialect)?;
         let (sql, params, includes) = if prefixed_roots {
             let (sql, params, joins) = self.build_eager_with_dialect(dialect)?;
             (sql, params, EagerJoinInfo::hydration_tree(&joins, None))
@@ -1093,6 +1094,20 @@ impl<M: Model> Select<M> {
 
     fn model_joins_and_filter(&self) -> (Vec<Join>, Option<Where>) {
         Self::model_scope(self.joins.clone(), self.where_clause.clone())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn validate_expressions(&self, dialect: Dialect) -> sqlmodel_core::Result<()> {
+        for predicate in [&self.where_clause, &self.having].into_iter().flatten() {
+            predicate.expression().validate_for_query(dialect)?;
+        }
+        for order in &self.order_by {
+            order.expr.validate_for_query(dialect)?;
+        }
+        for join in &self.joins {
+            join.visit_expressions(&mut |expr| expr.validate_for_query(dialect))?;
+        }
+        Ok(())
     }
 
     fn model_scope(
@@ -1606,6 +1621,16 @@ impl<M: Model> Select<M> {
         self.build_model_select(dialect, false)
     }
 
+    /// Build a SELECT and report invalid embedded typed queries before SQL.
+    #[allow(clippy::result_large_err)]
+    pub fn try_build_with_dialect(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.validate_expressions(dialect)?;
+        Ok(self.build_with_dialect(dialect))
+    }
+
     fn build_model_select(&self, dialect: Dialect, enumerate_model: bool) -> (String, Vec<Value>) {
         let mut sql = String::new();
         let mut params = Vec::new();
@@ -2031,7 +2056,10 @@ impl<M: Model> Select<M> {
                 .await
                 .map(|models| models.into_iter().next());
         }
-        let (sql, params) = query.build_with_dialect(conn.select_dialect());
+        let (sql, params) = match query.try_build_with_dialect(conn.select_dialect()) {
+            Ok(statement) => statement,
+            Err(error) => return Outcome::Err(error),
+        };
         let row = conn.select_row(cx, &sql, &params).await;
 
         row.and_then(|opt_row| match opt_row {
@@ -2080,7 +2108,10 @@ impl<M: Model> Select<M> {
                     ))),
                 });
         }
-        let (sql, params) = query.build_with_dialect(conn.select_dialect());
+        let (sql, params) = match query.try_build_with_dialect(conn.select_dialect()) {
+            Ok(statement) => statement,
+            Err(error) => return Outcome::Err(error),
+        };
         let rows = conn.select_rows(cx, &sql, &params).await;
 
         rows.and_then(|rows| match rows.len() {
@@ -2147,8 +2178,11 @@ impl<M: Model> Select<M> {
         let columns = M::PRIMARY_KEY
             .iter()
             .map(|key| {
-                stored_identity_column(dialect, M::TABLE_NAME, key)
-                    .build_with_dialect(dialect, &mut params, 0)
+                stored_identity_column(dialect, M::TABLE_NAME, key).build_with_dialect(
+                    dialect,
+                    &mut params,
+                    0,
+                )
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -2179,6 +2213,9 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<u64, sqlmodel_core::Error> {
+        if let Err(error) = self.validate_expressions(conn.select_dialect()) {
+            return Outcome::Err(error);
+        }
         let (select, params) = if self.has_eager_includes() {
             match self.eager_identity_select(conn.select_dialect()) {
                 Ok(query) => query,
@@ -2211,6 +2248,7 @@ impl<M: Model> Select<M> {
 
     #[allow(clippy::result_large_err)]
     fn exists_sql(self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.validate_expressions(dialect)?;
         if self.has_eager_includes() {
             self.eager_exists_sql(dialect)
         } else {
@@ -2263,6 +2301,10 @@ impl<M: Model> ProjectedSelect<M> {
         &self,
         dialect: Dialect,
     ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.select.validate_expressions(dialect)?;
+        for (_, expression) in &self.items {
+            expression.validate_for_query(dialect)?;
+        }
         let plan = if self.select.has_eager_includes() {
             self.select.plan_eager_joins()?
         } else {
@@ -2348,7 +2390,16 @@ pub(crate) fn decode_projected_values<T: sqlmodel_core::row::FromValue>(
 impl<M: Model + 'static> crate::SetQuery for Select<M> {
     type Output = M;
 
+    fn requires_subquery_scope(&self, exists: bool) -> bool {
+        if exists {
+            self.distinct && self.offset.is_some()
+        } else {
+            self.limit.is_some() || self.offset.is_some()
+        }
+    }
+
     fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.validate_expressions(dialect)?;
         if self.has_eager_includes() {
             return Err(sqlmodel_core::Error::Custom(
                 "compound model queries cannot hydrate eager relationships; project the required columns to combine relationship rows".to_string(),
@@ -2409,6 +2460,10 @@ impl<M: Model + 'static> crate::SetQuery for Select<M> {
 
 impl<M: Model + 'static> crate::SetQuery for ProjectedSelect<M> {
     type Output = Row;
+
+    fn requires_subquery_scope(&self, exists: bool) -> bool {
+        crate::SetQuery::requires_subquery_scope(&self.select, exists)
+    }
 
     fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
         self.build_with_dialect(dialect)
@@ -2624,6 +2679,9 @@ macro_rules! define_polymorphic_joined {
                     )));
                 }
 
+                if let Err(error) = self.select.validate_expressions(conn.select_dialect()) {
+                    return Outcome::Err(error);
+                }
                 let (sql, params) = self.build_with_dialect(conn.select_dialect());
                 tracing::debug!(
                     sql = %sql,
@@ -2984,6 +3042,9 @@ impl<Base: Model, Child: Model> PolymorphicConcreteSelect<Base, Child> {
         if let Err(e) = concrete_child_check::<Base, Child>("polymorphic_concrete") {
             return Outcome::Err(e);
         }
+        if let Err(error) = self.select.validate_expressions(conn.select_dialect()) {
+            return Outcome::Err(error);
+        }
 
         let (sql, params) = self.build_with_dialect(conn.select_dialect());
         let rows = conn.select_rows(cx, &sql, &params).await;
@@ -3096,6 +3157,9 @@ impl<Base: Model, C1: Model, C2: Model> PolymorphicConcreteSelect2<Base, C1, C2>
         }
         if let Err(e) = concrete_child_check::<Base, C2>("polymorphic_concrete2") {
             return Outcome::Err(e);
+        }
+        if let Err(error) = self.select.validate_expressions(conn.select_dialect()) {
+            return Outcome::Err(error);
         }
 
         let (sql, params) = self.build_with_dialect(conn.select_dialect());
@@ -3218,6 +3282,9 @@ impl<Base: Model, C1: Model, C2: Model, C3: Model> PolymorphicConcreteSelect3<Ba
         }
         if let Err(e) = concrete_child_check::<Base, C3>("polymorphic_concrete3") {
             return Outcome::Err(e);
+        }
+        if let Err(error) = self.select.validate_expressions(conn.select_dialect()) {
+            return Outcome::Err(error);
         }
 
         let (sql, params) = self.build_with_dialect(conn.select_dialect());
@@ -4251,7 +4318,11 @@ mod tests {
             )));
             assert!(sql.contains(&format!("WHERE {hero}.{id} > {}", dialect.placeholder(3))));
             assert!(sql.contains(&format!("HAVING COUNT(*) > {}", dialect.placeholder(4))));
-            let collation = if dialect == Dialect::Sqlite { " COLLATE BINARY" } else { "" };
+            let collation = if dialect == Dialect::Sqlite {
+                " COLLATE BINARY"
+            } else {
+                ""
+            };
             assert!(sql.contains(&format!("SELECT DISTINCT {hero}.{id}{collation} AS")));
             assert!(sql.contains(&format!("GROUP BY {hero}.{id}, {hero}.{name}")));
             assert_eq!(sql.matches(&format!("INNER JOIN {scores}")).count(), 1);
@@ -4321,8 +4392,12 @@ mod tests {
                 let column = dialect.quote_identifier(column);
                 let comparison = match dialect {
                     Dialect::Mysql => format!("(({table}.{column}) <=> ({alias}.{key}))"),
-                    Dialect::Postgres => format!("{table}.{column} IS NOT DISTINCT FROM {alias}.{key}"),
-                    Dialect::Sqlite => format!("{table}.{column} COLLATE BINARY IS NOT DISTINCT FROM {alias}.{key}"),
+                    Dialect::Postgres => {
+                        format!("{table}.{column} IS NOT DISTINCT FROM {alias}.{key}")
+                    }
+                    Dialect::Sqlite => format!(
+                        "{table}.{column} COLLATE BINARY IS NOT DISTINCT FROM {alias}.{key}"
+                    ),
                 };
                 assert!(sql.contains(&comparison), "{sql}");
             }
