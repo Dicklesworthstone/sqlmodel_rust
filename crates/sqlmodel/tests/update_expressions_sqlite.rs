@@ -399,3 +399,105 @@ fn upserts_preserve_stored_insert_only_columns_across_single_and_bulk_writes() {
         assert_eq!((stored.id,stored.created_by.as_str(),stored.label.as_str()), (1,"Ada","again"));
     });
 }
+
+fn account_conflict_assignments() -> [(&'static str, Expr); 2] {
+    [
+        (
+            "balance",
+            Expr::qualified("insert_target", "balance")
+                .add(Expr::qualified("excluded", "balance"))
+                .add(1_i64),
+        ),
+        ("label", Expr::qualified("excluded", "label")),
+    ]
+}
+
+fn conditional_account_insert(model: &Account) -> sqlmodel::InsertBuilder<'_, Account> {
+    insert!(model)
+        .on_conflict_do_update_exprs(account_conflict_assignments())
+        .on_conflict_update_where(Expr::raw("1 = 1 OR 1 = 0"))
+        .on_conflict_update_where(
+            Expr::qualified("excluded", "balance").gt(Expr::qualified("insert_target", "balance")),
+        )
+}
+
+fn conditional_account_batch(models: &[Account]) -> sqlmodel::InsertManyBuilder<'_, Account> {
+    insert_many!(models)
+        .on_conflict_do_update_exprs(account_conflict_assignments())
+        .on_conflict_update_where(Expr::raw("1 = 1 OR 1 = 0"))
+        .on_conflict_update_where(
+            Expr::qualified("excluded", "balance").gt(Expr::qualified("insert_target", "balance")),
+        )
+}
+
+#[test]
+fn conditional_expression_upserts_keep_native_write_and_skip_results_across_all_terminals() {
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        for path in 0..7 {
+            for commit in [false, true] {
+                if commit && path < 4 { continue; }
+                let db = SqliteConnection::open_memory().unwrap();
+                db.execute_raw("CREATE TABLE atomic_accounts(id INTEGER PRIMARY KEY, balance INTEGER NOT NULL, label TEXT NOT NULL);
+                    INSERT INTO atomic_accounts VALUES(1,50,'original one'),(2,10,'original two');").unwrap();
+                let models = [
+                    Account { id: 1, balance: 5, label: "stale".into() },
+                    Account { id: 2, balance: 20, label: "updated".into() },
+                    Account { id: 3, balance: 30, label: "inserted".into() },
+                ];
+                match path {
+                    0 => {
+                        assert_eq!(ok(conditional_account_insert(&models[1]).execute(&cx, &db).await), 2);
+                        // ID-returning execution follows the documented supplied
+                        // key convention for a conditional skip.
+                        assert_eq!(ok(conditional_account_insert(&models[0]).execute(&cx, &db).await), 1);
+                    }
+                    1 => {
+                        let row = ok(conditional_account_insert(&models[1]).execute_returning(&cx, &db).await).unwrap();
+                        assert_eq!(row.get_named::<i64>("balance").unwrap(), 31);
+                        assert!(ok(conditional_account_insert(&models[0]).execute_returning(&cx, &db).await).is_none());
+                    }
+                    2 => {
+                        assert_eq!(ok(conditional_account_batch(&models).execute(&cx, &db).await), 2);
+                        assert_eq!(ok(conditional_account_batch(&models).execute(&cx, &db).await), 0);
+                    }
+                    3 => {
+                        let mut rows = ok(conditional_account_batch(&models).execute_returning(&cx, &db).await);
+                        rows.sort_by_key(|row| row.get_named::<i64>("id").unwrap());
+                        assert_eq!(rows.iter().map(|row|row.get_named::<i64>("id").unwrap()).collect::<Vec<_>>(), [2,3]);
+                        assert!(ok(conditional_account_batch(&models).execute_returning(&cx, &db).await).is_empty());
+                    }
+                    _ => {
+                        let tx = ok(db.begin(&cx).await);
+                        ok(tx.execute(&cx, "INSERT INTO atomic_accounts VALUES(99,1,'owner prefix')", &[]).await);
+                        match path {
+                            4 => {
+                                let row = ok(conditional_account_insert(&models[1]).execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await).unwrap();
+                                assert_eq!(row.get_named::<i64>("balance").unwrap(), 31);
+                                assert!(ok(conditional_account_insert(&models[0]).execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await).is_none());
+                            }
+                            5 => {
+                                assert_eq!(ok(conditional_account_batch(&models).execute_in_transaction(&cx, &tx, Dialect::Sqlite).await), 2);
+                                assert_eq!(ok(conditional_account_batch(&models).execute_in_transaction(&cx, &tx, Dialect::Sqlite).await), 0);
+                            }
+                            _ => {
+                                let rows = ok(conditional_account_batch(&models).execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await);
+                                assert_eq!(rows.len(), 2);
+                                assert!(rows.iter().all(|row|row.get_named::<i64>("id").unwrap()!=1));
+                            }
+                        }
+                        assert!(ok(tx.query_one(&cx, "SELECT id FROM atomic_accounts WHERE id=99", &[]).await).is_some());
+                        if commit { ok(tx.commit(&cx).await); } else { ok(tx.rollback(&cx).await); }
+                    }
+                }
+                let rows = ok(select!(Account).order_by(Expr::col("id").asc()).all(&cx, &db).await);
+                assert_eq!((rows[0].balance, rows[0].label.as_str()), (50, "original one"), "raw OR cannot bypass the later guard");
+                let written = path < 4 || commit;
+                assert_eq!((rows[1].balance, rows[1].label.as_str()), if written {(31,"updated")} else {(10,"original two")}, "path={path}, commit={commit}");
+                let bulk = matches!(path, 2 | 3 | 5 | 6);
+                assert_eq!(rows.iter().any(|row| row.id==3), written && bulk);
+                assert_eq!(rows.iter().any(|row| row.id==99), path>=4 && commit);
+            }
+        }
+    });
+}

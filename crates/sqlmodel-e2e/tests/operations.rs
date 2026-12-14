@@ -4433,6 +4433,19 @@ impl Scenario for ConditionalImport {
                 "{}: INSERT SELECT conditional upserts require PostgreSQL or SQLite",
                 driver.name()
             );
+            let input = RevisionTotal { id: 7, revision: 1, balance: 1, applied: 0 };
+            for outcome in [
+                insert!(&input).on_conflict_do_update_exprs([("balance", Expr::lit(2_i64))])
+                    .execute(cx, conn).await.map(|_| ()),
+                insert_many!(std::slice::from_ref(&input))
+                    .on_conflict_do_update(&["revision"])
+                    .on_conflict_update_where(Expr::lit(true))
+                    .execute_returning(cx, conn).await.map(|_| ()),
+            ] {
+                assert!(matches!(outcome, Outcome::Err(error)
+                    if error.to_string().contains("require SQLite or PostgreSQL")),
+                    "ordinary MySQL expression modes must fail before opening their write plans");
+            }
             return;
         }
         let (sql, params) = import.build_with_dialect(dialect).unwrap();
@@ -4564,6 +4577,124 @@ impl Scenario for ConditionalImport {
             driver.name()
         );
 
+        // The same policy now works directly on model instances. Existing
+        // balances are accumulated, stale revisions are omitted, and the
+        // caller can roll the entire application transaction back.
+        let model_inputs = [
+            RevisionTotal {
+                id: 1,
+                revision: 4,
+                balance: 5,
+                applied: 0,
+            },
+            RevisionTotal {
+                id: 2,
+                revision: 4,
+                balance: 7,
+                applied: 0,
+            },
+            RevisionTotal {
+                id: 4,
+                revision: 1,
+                balance: 17,
+                applied: 0,
+            },
+        ];
+        let model_upsert = || {
+            insert_many!(&model_inputs)
+                .on_conflict_do_update_exprs([
+                    (
+                        "balance",
+                        Expr::qualified("insert_target", "balance")
+                            .add(Expr::qualified("excluded", "balance"))
+                            .add(2_i64),
+                    ),
+                    (
+                        "applied",
+                        Expr::qualified("insert_target", "applied").add(1_i64),
+                    ),
+                    ("revision", Expr::qualified("excluded", "revision")),
+                ])
+                .on_conflict_update_where(Expr::raw("1 = 1 OR 1 = 0"))
+                .on_conflict_update_where(
+                    Expr::qualified("excluded", "revision")
+                        .gt(Expr::qualified("insert_target", "revision")),
+                )
+        };
+        let tx = expect_outcome(conn.begin(cx).await, "begin ordinary model upserts");
+        let mut changed = expect_outcome(
+            model_upsert()
+                .execute_returning_in_transaction(cx, &tx, dialect)
+                .await,
+            "ordinary model versioned RETURNING",
+        );
+        changed.sort_by_key(|row| row.get_named::<i64>("id").unwrap());
+        assert_eq!(changed.len(), 2);
+        assert_eq!(changed[0].get_named::<i64>("id").unwrap(), 2);
+        assert_eq!(changed[0].get_named::<i64>("balance").unwrap(), 219);
+        assert_eq!(changed[0].get_named::<i64>("applied").unwrap(), 11);
+        assert_eq!(changed[1].get_named::<i64>("id").unwrap(), 4);
+        assert_eq!(changed[1].get_named::<i64>("balance").unwrap(), 17);
+        assert_eq!(
+            expect_outcome(
+                model_upsert()
+                    .execute_in_transaction(cx, &tx, dialect)
+                    .await,
+                "ordinary stale replay has zero writes"
+            ),
+            0
+        );
+        let copied = RevisionTotal {
+            id: 2,
+            revision: 5,
+            balance: 222,
+            applied: 99,
+        };
+        let row = expect_outcome(
+            insert!(&copied)
+                .on_conflict_do_update(&["revision"])
+                .on_conflict_update_where(
+                    Expr::qualified("excluded", "revision")
+                        .gt(Expr::qualified("insert_target", "revision")),
+                )
+                .execute_returning_in_transaction(cx, &tx, dialect)
+                .await,
+            "ordinary copied-column conditional update",
+        )
+        .expect("newer revision");
+        assert_eq!(row.get_named::<i64>("revision").unwrap(), 5);
+        assert_eq!(row.get_named::<i64>("balance").unwrap(), 219);
+        assert_eq!(row.get_named::<i64>("applied").unwrap(), 11);
+        assert!(
+            expect_outcome(
+                insert!(&model_inputs[0])
+                    .on_conflict_do_update_exprs([("balance", Expr::lit(999_i64))])
+                    .on_conflict_update_where(Expr::lit(false))
+                    .execute_returning_in_transaction(cx, &tx, dialect)
+                    .await,
+                "ordinary false update returns no row"
+            )
+            .is_none()
+        );
+        let fresh = RevisionTotal {
+            id: 5,
+            revision: 1,
+            balance: 19,
+            applied: 0,
+        };
+        let row = expect_outcome(
+            insert!(&fresh)
+                .on_conflict_do_update_exprs([("balance", Expr::lit(999_i64))])
+                .on_conflict_update_where(Expr::lit(false))
+                .execute_returning_in_transaction(cx, &tx, dialect)
+                .await,
+            "ordinary update predicate does not filter inserts",
+        )
+        .expect("fresh row");
+        assert_eq!(row.get_named::<i64>("balance").unwrap(), 19);
+        expect_outcome(tx.rollback(cx).await, "rollback ordinary model upserts");
+        assert_eq!(snapshot().await, before);
+
         let reset = transfer()
             .on_conflict_do_update_exprs([("applied", Expr::lit(Value::Default).paren())]);
         if dialect == Dialect::Postgres {
@@ -4577,6 +4708,14 @@ impl Scenario for ConditionalImport {
                     .iter()
                     .all(|row| row.get_named::<i64>("applied").unwrap() == 0)
             );
+            let reset_model = RevisionTotal { id: 2, revision: 99, balance: 99, applied: 99 };
+            let row = expect_outcome(insert!(&reset_model)
+                .on_conflict_do_update_exprs([("applied", Expr::lit(Value::Default))])
+                .execute_returning(cx, conn).await,
+                "ordinary PostgreSQL SET DEFAULT").expect("updated row");
+            assert_eq!(row.get_named::<i64>("applied").unwrap(), 0);
+            assert_eq!(row.get_named::<i64>("revision").unwrap(), 3);
+            assert_eq!(row.get_named::<i64>("balance").unwrap(), 210);
         } else {
             assert!(reset.build_with_dialect(dialect).is_err());
         }

@@ -31,6 +31,155 @@ enum ConflictUpdate {
     Expressions(Vec<(String, Expr)>),
 }
 
+pub(crate) enum ConflictUpdateRef<'a> {
+    Columns(&'a [String]),
+    Expressions(&'a [(String, Expr)]),
+}
+
+/// Shared native ON CONFLICT rendering for VALUES and SELECT sources. The
+/// caller aliases its destination as `insert_target` and supplies bindings
+/// already emitted by the input rows or source query.
+#[allow(clippy::result_large_err)]
+pub(crate) fn native_conflict_clause<M: Model>(
+    dialect: Dialect,
+    insert_columns: &[&str],
+    requested_target: &[String],
+    update: Option<ConflictUpdateRef<'_>>,
+    predicate: Option<&Expr>,
+    params: &mut Vec<Value>,
+) -> sqlmodel_core::Result<String> {
+    if dialect == Dialect::Mysql {
+        return Err(Error::Custom(
+            "native ON CONFLICT policies require SQLite or PostgreSQL".into(),
+        ));
+    }
+    let mut target = Vec::new();
+    for name in requested_target {
+        if target.contains(&name.as_str())
+            || !M::fields()
+                .iter()
+                .any(|f| f.column_name == name && !f.computed)
+        {
+            return Err(Error::Custom(format!(
+                "duplicate or unmapped conflict target column '{name}'"
+            )));
+        }
+        target.push(name.as_str());
+    }
+    let mut sql = " ON CONFLICT".to_owned();
+    if !target.is_empty() {
+        sql.push_str(&format!(" ({})", quoted_list(dialect, &target)));
+    }
+    if let Some(update) = update {
+        if target.is_empty() {
+            return Err(Error::Custom(
+                "native conflict updates require a primary key or explicit unique target".into(),
+            ));
+        }
+        let inheritance = M::inheritance();
+        if inheritance
+            .discriminator_column
+            .zip(inheritance.discriminator_value)
+            .is_some()
+        {
+            return Err(Error::Custom(
+                "native conflict expressions require an ordinary destination without subtype ownership checks".into(),
+            ));
+        }
+        let assignments = match update {
+            ConflictUpdateRef::Columns(requested) => {
+                let mut columns = Vec::new();
+                if requested.is_empty() {
+                    columns.extend(insert_columns.iter().copied().filter(|name| {
+                        !target.contains(name) && writable_upsert_column::<M>(name)
+                    }));
+                } else {
+                    for name in requested {
+                        if !insert_columns.contains(&name.as_str())
+                            || !writable_upsert_column::<M>(name)
+                            || columns.contains(&name.as_str())
+                        {
+                            return Err(Error::Custom(format!(
+                                "conflict update column '{name}' must be a distinct, writable column supplied by the input"
+                            )));
+                        }
+                        columns.push(name.as_str());
+                    }
+                }
+                columns
+                    .into_iter()
+                    .map(|name| {
+                        let column = dialect.quote_identifier(name);
+                        format!("{column} = EXCLUDED.{column}")
+                    })
+                    .collect::<Vec<_>>()
+            }
+            ConflictUpdateRef::Expressions(expressions) => {
+                if expressions.is_empty() {
+                    return Err(Error::Custom(
+                        "expression conflict updates require at least one assignment".into(),
+                    ));
+                }
+                let mut seen = HashSet::new();
+                let mut assignments = Vec::with_capacity(expressions.len());
+                for (column, expression) in expressions {
+                    if !seen.insert(column) || !writable_upsert_column::<M>(column) {
+                        return Err(Error::Custom(format!(
+                            "conflict update column '{column}' must be distinct and writable; primary keys and protected fields must remain unchanged"
+                        )));
+                    }
+                    validate_expression(expression, dialect, None, true)?;
+                    if expression.value_arity().is_some_and(|width| width != 1) {
+                        return Err(Error::Custom(format!(
+                            "conflict assignment to '{column}' requires a scalar expression"
+                        )));
+                    }
+                    // Parentheses do not turn DEFAULT into an ordinary
+                    // expression: PostgreSQL requires SET column = DEFAULT.
+                    let mut unwrapped = expression;
+                    while let Expr::Paren(inner) = unwrapped {
+                        unwrapped = inner;
+                    }
+                    let value = if matches!(unwrapped, Expr::Literal(Value::Default)) {
+                        "DEFAULT".to_owned()
+                    } else {
+                        expression.build_with_dialect(dialect, params, 0)
+                    };
+                    assignments.push(format!("{} = {value}", dialect.quote_identifier(column)));
+                }
+                assignments
+            }
+        };
+        if !assignments.is_empty() {
+            sql.push_str(" DO UPDATE SET ");
+            sql.push_str(&assignments.join(", "));
+            if let Some(predicate) = predicate {
+                predicate.validate_for_query(dialect)?;
+                if predicate.value_arity().is_some_and(|width| width != 1) {
+                    return Err(Error::Custom(
+                        "conflict update predicates require a scalar expression".into(),
+                    ));
+                }
+                sql.push_str(" WHERE ");
+                sql.push_str(&predicate.build_with_dialect(dialect, params, 0));
+            }
+            if params.iter().any(|value| matches!(value, Value::Default)) {
+                return Err(Error::Custom(
+                    "DEFAULT cannot be bound as a conflict expression parameter".into(),
+                ));
+            }
+            return Ok(sql);
+        }
+    }
+    if predicate.is_some() {
+        return Err(Error::Custom(
+            "a conflict update predicate requires at least one update assignment".into(),
+        ));
+    }
+    sql.push_str(" DO NOTHING");
+    Ok(sql)
+}
+
 impl<M: Model, Q: SetQuery<Output = Row>> InsertSelect<M, Q> {
     /// Map the result columns of `source` to writable destination columns.
     pub fn new(columns: &[&str], source: Q) -> Self {
@@ -164,132 +313,18 @@ impl<M: Model, Q: SetQuery<Output = Row>> InsertSelect<M, Q> {
         conflict: &SelectConflict,
         params: &mut Vec<Value>,
     ) -> sqlmodel_core::Result<String> {
-        if dialect == Dialect::Mysql {
-            return Err(Error::Custom(
-                "INSERT from SELECT conflict policies require SQLite or PostgreSQL".into(),
-            ));
-        }
-        let mut target = Vec::new();
-        for name in &conflict.target {
-            if target.contains(&name.as_str())
-                || !M::fields()
-                    .iter()
-                    .any(|f| f.column_name == name && !f.computed)
-            {
-                return Err(Error::Custom(format!(
-                    "duplicate or unmapped conflict target column '{name}'"
-                )));
-            }
-            target.push(name.as_str());
-        }
-        let mut sql = " ON CONFLICT".to_owned();
-        if !target.is_empty() {
-            sql.push_str(&format!(" ({})", quoted_list(dialect, &target)));
-        }
-        if let Some(update) = &conflict.update {
-            if target.is_empty() {
-                return Err(Error::Custom("INSERT from SELECT conflict updates require a primary key or explicit unique target".into()));
-            }
-            let inheritance = M::inheritance();
-            if inheritance
-                .discriminator_column
-                .zip(inheritance.discriminator_value)
-                .is_some()
-            {
-                return Err(Error::Custom("INSERT from SELECT conflict updates require an ordinary destination without subtype ownership checks".into()));
-            }
-            let assignments = match update {
-                ConflictUpdate::Columns(requested) => {
-                    let mut columns = Vec::new();
-                    if requested.is_empty() {
-                        columns.extend(self.columns.iter().map(String::as_str).filter(|name| {
-                            !target.contains(name) && writable_upsert_column::<M>(name)
-                        }));
-                    } else {
-                        for name in requested {
-                            if !self.columns.contains(name)
-                                || !writable_upsert_column::<M>(name)
-                                || columns.contains(&name.as_str())
-                            {
-                                return Err(Error::Custom(format!(
-                                    "conflict update column '{name}' must be a distinct, writable column supplied by the projection"
-                                )));
-                            }
-                            columns.push(name.as_str());
-                        }
-                    }
-                    columns
-                        .into_iter()
-                        .map(|name| {
-                            let column = dialect.quote_identifier(name);
-                            format!("{column} = EXCLUDED.{column}")
-                        })
-                        .collect::<Vec<_>>()
-                }
-                ConflictUpdate::Expressions(expressions) => {
-                    if expressions.is_empty() {
-                        return Err(Error::Custom(
-                            "expression conflict updates require at least one assignment".into(),
-                        ));
-                    }
-                    let mut seen = HashSet::new();
-                    let mut assignments = Vec::with_capacity(expressions.len());
-                    for (column, expression) in expressions {
-                        if !seen.insert(column) || !writable_upsert_column::<M>(column) {
-                            return Err(Error::Custom(format!(
-                                "conflict update column '{column}' must be distinct and writable; primary keys and protected fields must remain unchanged"
-                            )));
-                        }
-                        validate_expression(expression, dialect, None, true)?;
-                        if expression.value_arity().is_some_and(|width| width != 1) {
-                            return Err(Error::Custom(format!(
-                                "conflict assignment to '{column}' requires a scalar expression"
-                            )));
-                        }
-                        // Parentheses do not turn DEFAULT into an ordinary
-                        // expression: PostgreSQL requires SET column = DEFAULT.
-                        let mut unwrapped = expression;
-                        while let Expr::Paren(inner) = unwrapped {
-                            unwrapped = inner;
-                        }
-                        let value = if matches!(unwrapped, Expr::Literal(Value::Default)) {
-                            "DEFAULT".to_owned()
-                        } else {
-                            expression.build_with_dialect(dialect, params, 0)
-                        };
-                        assignments.push(format!("{} = {value}", dialect.quote_identifier(column)));
-                    }
-                    assignments
-                }
-            };
-            if !assignments.is_empty() {
-                sql.push_str(" DO UPDATE SET ");
-                sql.push_str(&assignments.join(", "));
-                if let Some(predicate) = &self.conflict_filter {
-                    predicate.validate_for_query(dialect)?;
-                    if predicate.value_arity().is_some_and(|width| width != 1) {
-                        return Err(Error::Custom(
-                            "conflict update predicates require a scalar expression".into(),
-                        ));
-                    }
-                    sql.push_str(" WHERE ");
-                    sql.push_str(&predicate.build_with_dialect(dialect, params, 0));
-                }
-                if params.iter().any(|value| matches!(value, Value::Default)) {
-                    return Err(Error::Custom(
-                        "DEFAULT cannot be bound as a conflict expression parameter".into(),
-                    ));
-                }
-                return Ok(sql);
-            }
-        }
-        if self.conflict_filter.is_some() {
-            return Err(Error::Custom(
-                "a conflict update predicate requires at least one update assignment".into(),
-            ));
-        }
-        sql.push_str(" DO NOTHING");
-        Ok(sql)
+        let update = conflict.update.as_ref().map(|update| match update {
+            ConflictUpdate::Columns(columns) => ConflictUpdateRef::Columns(columns),
+            ConflictUpdate::Expressions(expressions) => ConflictUpdateRef::Expressions(expressions),
+        });
+        native_conflict_clause::<M>(
+            dialect,
+            &self.columns.iter().map(String::as_str).collect::<Vec<_>>(),
+            &conflict.target,
+            update,
+            self.conflict_filter.as_ref(),
+            params,
+        )
     }
 
     /// Build the single INSERT statement in the destination connection's dialect.

@@ -101,6 +101,86 @@ impl Model for DefaultedNote {
 }
 
 #[test]
+fn expression_upsert_batches_preserve_defaults_nulls_alternate_identity_and_atomicity() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("PRAGMA foreign_keys=ON;
+            CREATE TABLE returning_notes(id INTEGER PRIMARY KEY, name TEXT UNIQUE, note TEXT DEFAULT 'server-default');
+            CREATE TABLE note_references(note_id INTEGER REFERENCES returning_notes(id));
+            INSERT INTO returning_notes VALUES(11,'first','old-one'),(12,'second','old-two');
+            INSERT INTO note_references VALUES(11);").unwrap();
+        let models = [
+            DefaultedNote { id: Some(21), name: "first".into(), note: Value::Default },
+            DefaultedNote { id: Some(22), name: "second".into(), note: Value::Null },
+            DefaultedNote { id: Some(23), name: "third".into(), note: Value::Default },
+        ];
+        let upsert = || insert_many!(&models)
+            .on_conflict_target_do_update_exprs(&["name"], [("note", Expr::qualified("excluded", "note"))])
+            .on_conflict_update_where(Expr::lit(true));
+        let batches = upsert().try_build_batches_with_dialect(Dialect::Sqlite).unwrap();
+        assert_eq!(batches.len(), 3, "DEFAULT and explicit NULL preserve distinct input masks");
+        assert!(upsert().try_build_with_dialect(Dialect::Sqlite).is_err());
+        assert_eq!(batches[0].1, [Value::BigInt(21), Value::from("first"), Value::Bool(true)]);
+        assert_eq!(batches[1].1, [Value::BigInt(22), Value::from("second"), Value::Null, Value::Bool(true)]);
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        unwrap_outcome(tx.execute(&cx, "INSERT INTO returning_notes VALUES(99,'owner prefix','preserved')", &[]).await);
+        let rows = unwrap_outcome(upsert().execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await);
+        assert_eq!(rows.iter().map(|row|row.get_named::<i64>("id").unwrap()).collect::<Vec<_>>(), [11,12,23]);
+        assert_eq!(rows[0].get_named::<String>("note").unwrap(), "server-default");
+        assert_eq!(rows[1].get_by_name("note"), Some(&Value::Null));
+        assert_eq!(rows[2].get_named::<String>("note").unwrap(), "server-default");
+        assert!(unwrap_outcome(tx.query_one(&cx, "SELECT note_id FROM note_references WHERE note_id=11", &[]).await).is_some());
+        assert!(unwrap_outcome(tx.query_one(&cx, "SELECT id FROM returning_notes WHERE id=99", &[]).await).is_some());
+        unwrap_outcome(tx.rollback(&cx).await);
+        let restored = unwrap_outcome(select!(DefaultedNote).order_by(Expr::col("id").asc()).all(&cx, &conn).await);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].note, Value::from("old-one"));
+
+        let rows = unwrap_outcome(upsert().execute_returning(&cx, &conn).await);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(unwrap_outcome(upsert().execute(&cx, &conn).await), 3);
+        for returning in [false, true] {
+            unwrap_outcome(conn.execute(&cx, "UPDATE returning_notes SET note='before failed batch' WHERE id=11", &[]).await);
+            let failing = [
+                DefaultedNote { id: Some(100), name: "first".into(), note: Value::Default },
+                // The selected name is new, but the primary key belongs to
+                // 'second'. This unrelated unique conflict must undo chunk 1.
+                DefaultedNote { id: Some(12), name: "never imported".into(), note: Value::Null },
+            ];
+            let operation = insert_many!(&failing)
+                .on_conflict_target_do_update_exprs(&["name"], [("note", Expr::qualified("excluded", "note"))]);
+            let outcome = if returning {
+                operation.execute_returning(&cx, &conn).await.map(|_| ())
+            } else {
+                operation.execute(&cx, &conn).await.map(|_| ())
+            };
+            assert!(matches!(outcome, Outcome::Err(_)), "returning={returning}: {outcome:?}");
+            let first = unwrap_outcome(select!(DefaultedNote).filter(Expr::col("id").eq(11_i64)).one(&cx, &conn).await);
+            assert_eq!(first.note, Value::from("before failed batch"));
+            assert_eq!(unwrap_outcome(select!(DefaultedNote).count(&cx, &conn).await), 3);
+        }
+
+        // A joined child must never fall through to ordinary native upsert SQL
+        // or begin a multi-table write for this unsupported expression mode.
+        let child = student(None, "new child", "A");
+        let error = insert_many!(std::slice::from_ref(&child))
+            .on_conflict_do_update_exprs([("grade", Expr::lit("B"))])
+            .execute(&cx, &conn).await;
+        assert!(matches!(error, Outcome::Err(error) if error.to_string().contains("ordinary destination")));
+        let tx = unwrap_outcome(conn.begin(&cx).await);
+        let error = insert!(&child)
+            .on_conflict_do_update(&["grade"])
+            .on_conflict_update_where(Expr::lit(true))
+            .execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await;
+        assert!(matches!(error, Outcome::Err(error) if error.to_string().contains("ordinary destination")));
+        assert_eq!(unwrap_outcome(tx.query(&cx, "SELECT id FROM returning_notes", &[]).await).len(), 3);
+        unwrap_outcome(tx.rollback(&cx).await);
+    });
+}
+
+#[test]
 fn caller_owned_insert_returning_preserves_generated_ids_defaults_and_transaction_ownership() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let cx = Cx::for_testing();

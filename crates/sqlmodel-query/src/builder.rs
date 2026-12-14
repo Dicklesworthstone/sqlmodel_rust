@@ -9,6 +9,7 @@
 
 use crate::clause::Where;
 use crate::expr::{Dialect, Expr, build_referenced_key_equality};
+use crate::insert_select::{ConflictUpdateRef, native_conflict_clause};
 use asupersync::{Cx, Outcome};
 use sqlmodel_core::{
     Connection, FieldInfo, InheritanceStrategy, Model, Row, TransactionOps, Value,
@@ -1484,6 +1485,7 @@ impl NativeSubtypeUpsert {
             model,
             returning: true,
             on_conflict: Some(conflict.clone()),
+            conflict_expressions: ConflictExpressions::default(),
         };
         let (sql, params) = builder.build_from_row(dialect, &row);
         if params.len() > bind_limit(dialect) {
@@ -2767,6 +2769,127 @@ pub enum OnConflict {
     },
 }
 
+/// Additional native update semantics. Keeping this separate from OnConflict
+/// leaves existing MySQL and inheritance plans on their established paths.
+#[derive(Debug, Default)]
+struct ConflictExpressions {
+    assignments: Option<Vec<(String, Expr)>>,
+    predicate: Option<Expr>,
+}
+
+impl ConflictExpressions {
+    fn is_active(&self) -> bool {
+        self.assignments.is_some() || self.predicate.is_some()
+    }
+
+    fn and_predicate(&mut self, predicate: Expr) {
+        self.predicate = Some(match self.predicate.take() {
+            Some(existing) => existing.paren().and(predicate.paren()),
+            None => predicate,
+        });
+    }
+
+    /// Reject unsupported execution plans before they can begin transactions,
+    /// lock conflict targets, or split a model into physical inheritance rows.
+    #[allow(clippy::result_large_err)]
+    fn validate_mode<M: Model>(
+        &self,
+        dialect: Dialect,
+        conflict: Option<&OnConflict>,
+    ) -> sqlmodel_core::Result<()> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        if dialect == Dialect::Mysql {
+            return Err(sqlmodel_core::Error::Custom(
+                "conditional or expression upserts require SQLite or PostgreSQL".into(),
+            ));
+        }
+        let inheritance = M::inheritance();
+        if is_joined_inheritance_child::<M>()
+            || inheritance
+                .discriminator_column
+                .zip(inheritance.discriminator_value)
+                .is_some()
+        {
+            return Err(sqlmodel_core::Error::Custom(
+                "conditional or expression upserts require an ordinary destination; inherited upserts need per-row identity and ownership checks".into(),
+            ));
+        }
+        if !matches!(conflict, Some(OnConflict::DoUpdate { .. })) {
+            return Err(sqlmodel_core::Error::Custom(
+                "a conflict update predicate requires an updating conflict action".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn build_clause<M: Model>(
+        &self,
+        dialect: Dialect,
+        columns: &[&str],
+        conflict: Option<&OnConflict>,
+        params: &mut Vec<Value>,
+    ) -> sqlmodel_core::Result<String> {
+        self.validate_mode::<M>(dialect, conflict)?;
+        let Some(OnConflict::DoUpdate {
+            columns: copied,
+            target,
+        }) = conflict
+        else {
+            return Err(sqlmodel_core::Error::Custom(
+                "conflict expressions require an updating conflict action".into(),
+            ));
+        };
+        let primary_key;
+        let target = if target.is_empty() {
+            primary_key = M::PRIMARY_KEY
+                .iter()
+                .map(|key| (*key).to_owned())
+                .collect::<Vec<_>>();
+            primary_key.as_slice()
+        } else {
+            target.as_slice()
+        };
+        let update = self
+            .assignments
+            .as_ref()
+            .map_or(ConflictUpdateRef::Columns(copied), |assignments| {
+                ConflictUpdateRef::Expressions(assignments)
+            });
+        native_conflict_clause::<M>(
+            dialect,
+            columns,
+            target,
+            Some(update),
+            self.predicate.as_ref(),
+            params,
+        )
+    }
+
+    /// Bindings in the suffix are repeated once per statement, not per row.
+    /// Validate actual input column masks again when each statement is built.
+    #[allow(clippy::result_large_err)]
+    fn binding_count<M: Model>(
+        &self,
+        dialect: Dialect,
+        conflict: Option<&OnConflict>,
+    ) -> sqlmodel_core::Result<usize> {
+        if !self.is_active() {
+            return Ok(0);
+        }
+        let columns = M::fields()
+            .iter()
+            .filter(|field| !field.skip_insert && !field.computed)
+            .map(|field| field.column_name)
+            .collect::<Vec<_>>();
+        let mut params = Vec::new();
+        self.build_clause::<M>(dialect, &columns, conflict, &mut params)?;
+        Ok(params.len())
+    }
+}
+
 /// INSERT query builder.
 ///
 /// # Example
@@ -2788,6 +2911,7 @@ pub struct InsertBuilder<'a, M: Model> {
     model: &'a M,
     returning: bool,
     on_conflict: Option<OnConflict>,
+    conflict_expressions: ConflictExpressions,
 }
 
 impl<'a, M: Model> InsertBuilder<'a, M> {
@@ -2798,6 +2922,7 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
             model,
             returning: false,
             on_conflict: None,
+            conflict_expressions: ConflictExpressions::default(),
         }
     }
 
@@ -2815,6 +2940,7 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
     /// a unique constraint.
     pub fn on_conflict_do_nothing(mut self) -> Self {
         self.on_conflict = Some(OnConflict::DoNothing);
+        self.conflict_expressions.assignments = None;
         self
     }
 
@@ -2838,6 +2964,7 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
             columns: columns.iter().map(|s| s.to_string()).collect(),
             target: Vec::new(), // Default to primary key
         });
+        self.conflict_expressions.assignments = None;
         self
     }
 
@@ -2852,6 +2979,63 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
             columns: columns.iter().map(|s| s.to_string()).collect(),
             target: target.iter().map(|s| s.to_string()).collect(),
         });
+        self.conflict_expressions.assignments = None;
+        self
+    }
+
+    /// Update a primary-key conflict with atomic SQL expressions.
+    /// See [`Self::on_conflict_target_do_update_exprs`] for supported scopes.
+    pub fn on_conflict_do_update_exprs(
+        self,
+        assignments: impl IntoIterator<Item = (impl Into<String>, Expr)>,
+    ) -> Self {
+        self.on_conflict_target_do_update_exprs(&[], assignments)
+    }
+
+    /// Update a unique-key conflict using expressions over the existing row
+    /// (`Expr::qualified("insert_target", column)`) and proposed incoming row
+    /// (`Expr::qualified("excluded", column)`). An empty target uses the primary
+    /// key. Expressions all read the old row, not earlier assignments.
+    ///
+    /// Available for ordinary models on SQLite and PostgreSQL. MySQL and
+    /// mapped subtypes are rejected before any statement or transaction begins;
+    /// their existing copied-column methods retain their identity checks.
+    /// Assignments must be nonempty and name distinct columns writable for both
+    /// insert and update. Primary keys and protected columns stay unchanged.
+    /// Expressions may update a writable column omitted by the input row.
+    /// PostgreSQL accepts a complete `Expr::lit(Value::Default)` assignment.
+    /// SQLite cannot combine an all-default input row with an upsert clause.
+    ///
+    /// Like other conflict actions, this replaces the previous assignments.
+    /// Predicates added by [`Self::on_conflict_update_where`] remain in place.
+    pub fn on_conflict_target_do_update_exprs(
+        mut self,
+        target: &[&str],
+        assignments: impl IntoIterator<Item = (impl Into<String>, Expr)>,
+    ) -> Self {
+        self.on_conflict = Some(OnConflict::DoUpdate {
+            columns: Vec::new(),
+            target: target.iter().map(|name| (*name).to_owned()).collect(),
+        });
+        self.conflict_expressions.assignments = Some(
+            assignments
+                .into_iter()
+                .map(|(column, expression)| (column.into(), expression))
+                .collect(),
+        );
+        self
+    }
+
+    /// Apply a conflict update only when this predicate is true. New inserts
+    /// are unaffected. This also works with copied-column update actions.
+    /// Repeated calls group both predicates before combining them with AND.
+    /// Use the `insert_target` and `excluded` scopes described above.
+    ///
+    /// A false predicate skips the update and RETURNING produces no row.
+    /// An updating action with at least one writable assignment is required.
+    /// Available for ordinary models on SQLite and PostgreSQL.
+    pub fn on_conflict_update_where(mut self, predicate: Expr) -> Self {
+        self.conflict_expressions.and_predicate(predicate);
         self
     }
 
@@ -2862,7 +3046,18 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
 
     /// Build the INSERT SQL and parameters with specific dialect.
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
-        self.build_from_row(dialect, &self.model.to_row())
+        self.try_build_with_dialect(dialect)
+            .expect("invalid INSERT conflict policy")
+    }
+
+    /// Build without executing, reporting invalid conflict expressions,
+    /// unsupported model/dialect combinations, and bind limits as errors.
+    #[allow(clippy::result_large_err)]
+    pub fn try_build_with_dialect(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.try_build_from_row(dialect, &self.model.to_row())
     }
 
     fn build_from_row(
@@ -2870,6 +3065,18 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
         dialect: Dialect,
         row: &[(&'static str, Value)],
     ) -> (String, Vec<Value>) {
+        self.try_build_from_row(dialect, row)
+            .expect("invalid INSERT conflict policy")
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn try_build_from_row(
+        &self,
+        dialect: Dialect,
+        row: &[(&'static str, Value)],
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.conflict_expressions
+            .validate_mode::<M>(dialect, self.on_conflict.as_ref())?;
         let fields = M::fields();
 
         // `skip_insert` columns are left to the database default, exactly as the
@@ -2913,7 +3120,15 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
 
         // Table and column names are quoted (like `Expr` columns in WHERE) so
         // reserved words such as `order`, `user`, `real`, or `double` work everywhere.
-        let table_q = dialect.quote_table(M::TABLE_NAME);
+        let mut table_q = dialect.quote_table(M::TABLE_NAME);
+        if self.conflict_expressions.is_active() {
+            if columns.is_empty() && dialect == Dialect::Sqlite {
+                return Err(sqlmodel_core::Error::Custom(
+                    "SQLite cannot apply a conditional or expression upsert to DEFAULT VALUES; supply at least one insert column".into(),
+                ));
+            }
+            table_q.push_str(" AS insert_target");
+        }
         let mut sql = if columns.is_empty() {
             default_insert(dialect, &table_q)
         } else {
@@ -2925,7 +3140,19 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
         };
 
         // Add ON CONFLICT/UPSERT clause if specified
-        if let Some(on_conflict) = &self.on_conflict {
+        if self.conflict_expressions.is_active() {
+            sql.push_str(&self.conflict_expressions.build_clause::<M>(
+                dialect,
+                &columns,
+                self.on_conflict.as_ref(),
+                &mut params,
+            )?);
+            if params.len() > bind_limit(dialect) {
+                return Err(sqlmodel_core::Error::Custom(
+                    "INSERT values and conflict expressions exceed the database's bind parameter limit".into(),
+                ));
+            }
+        } else if let Some(on_conflict) = &self.on_conflict {
             append_on_conflict_clause::<M>(dialect, &mut sql, &mut params, &columns, on_conflict);
         }
 
@@ -2934,7 +3161,7 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
             sql.push_str(" RETURNING *");
         }
 
-        (sql, params)
+        Ok((sql, params))
     }
 
     /// Execute the INSERT and return the inserted ID.
@@ -2942,7 +3169,9 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
     /// With a conflict clause the insert may be skipped (`DO NOTHING`) or turn
     /// into an update. For a scalar integer primary key this reports the key
     /// of the inserted or updated row. A skipped insert returns the model's
-    /// supplied integer key, or zero if none was supplied. Subtype DO UPDATE
+    /// supplied integer key, or zero if none was supplied. A conditional update
+    /// whose predicate is false follows the same skipped-key convention; use
+    /// `execute_returning()` to distinguish a skip from a write. Subtype DO UPDATE
     /// requires a connection without an active transaction. Plain SQLite and
     /// MySQL inserts report their last-insert-id as usual.
     pub async fn execute<C: Connection>(
@@ -2950,8 +3179,14 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<i64, sqlmodel_core::Error> {
+        let dialect = conn.dialect();
+        if let Err(error) = self
+            .conflict_expressions
+            .validate_mode::<M>(dialect, self.on_conflict.as_ref())
+        {
+            return Outcome::Err(error);
+        }
         if is_joined_inheritance_child::<M>() {
-            let dialect = conn.dialect();
             let (parent_table, parent_fields) = match joined_parent_meta::<M>() {
                 Ok(v) => v,
                 Err(e) => return Outcome::Err(e),
@@ -2988,7 +3223,6 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
             return finish_dml_transaction(tx, cx, result).await;
         }
 
-        let dialect = conn.dialect();
         if dialect == Dialect::Mysql && matches!(self.on_conflict, Some(OnConflict::DoNothing)) {
             let (sql, params) = InsertBuilder::new(self.model).build_with_dialect(dialect);
             return match conn.insert(cx, &sql, &params).await {
@@ -3046,7 +3280,10 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
             return Outcome::Err(error);
         }
         self.returning = false;
-        let (mut sql, params) = self.build_with_dialect(dialect);
+        let (mut sql, params) = match self.try_build_with_dialect(dialect) {
+            Ok(statement) => statement,
+            Err(error) => return Outcome::Err(error),
+        };
         // SQLite's last_insert_rowid() belongs to the most recent insert on
         // the connection. Neither a conflict update nor a skip establishes it.
         if dialect == Dialect::Postgres
@@ -3092,6 +3329,12 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
         dialect: Dialect,
     ) -> Outcome<Option<Row>, sqlmodel_core::Error> {
         self.returning = true;
+        if let Err(error) = self
+            .conflict_expressions
+            .validate_mode::<M>(dialect, self.on_conflict.as_ref())
+        {
+            return Outcome::Err(error);
+        }
         if is_joined_inheritance_child::<M>()
             || dialect == Dialect::Mysql
             || requires_native_subtype_upsert::<M>(dialect, self.on_conflict.as_ref())
@@ -3100,6 +3343,7 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
                 models: std::slice::from_ref(self.model),
                 returning: true,
                 on_conflict: self.on_conflict,
+                conflict_expressions: self.conflict_expressions,
             }
             .execute_returning_in_transaction(cx, executor, dialect)
             .await
@@ -3111,7 +3355,10 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
         if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
             return Outcome::Err(error);
         }
-        let (sql, params) = self.build_with_dialect(dialect);
+        let (sql, params) = match self.try_build_with_dialect(dialect) {
+            Ok(statement) => statement,
+            Err(error) => return Outcome::Err(error),
+        };
         executor.query_one_dml(cx, &sql, &params).await
     }
 
@@ -3124,18 +3371,25 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
         conn: &C,
     ) -> Outcome<Option<Row>, sqlmodel_core::Error> {
         self.returning = true;
+        let dialect = conn.dialect();
+        if let Err(error) = self
+            .conflict_expressions
+            .validate_mode::<M>(dialect, self.on_conflict.as_ref())
+        {
+            return Outcome::Err(error);
+        }
         if is_joined_inheritance_child::<M>() {
             return InsertManyBuilder {
                 models: std::slice::from_ref(self.model),
                 returning: true,
                 on_conflict: self.on_conflict,
+                conflict_expressions: self.conflict_expressions,
             }
             .execute_returning(cx, conn)
             .await
             .map(|mut rows| rows.pop());
         }
 
-        let dialect = conn.dialect();
         if dialect == Dialect::Mysql {
             return mysql_insert_returning(
                 cx,
@@ -3161,7 +3415,10 @@ impl<'a, M: Model> InsertBuilder<'a, M> {
         if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
             return Outcome::Err(error);
         }
-        let (sql, params) = self.build_with_dialect(dialect);
+        let (sql, params) = match self.try_build_with_dialect(dialect) {
+            Ok(statement) => statement,
+            Err(error) => return Outcome::Err(error),
+        };
         conn.query_one(cx, &sql, &params).await
     }
 }
@@ -3180,6 +3437,7 @@ pub struct InsertManyBuilder<'a, M: Model> {
     models: &'a [M],
     returning: bool,
     on_conflict: Option<OnConflict>,
+    conflict_expressions: ConflictExpressions,
 }
 
 impl<'a, M: Model> InsertManyBuilder<'a, M> {
@@ -3190,6 +3448,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             models,
             returning: false,
             on_conflict: None,
+            conflict_expressions: ConflictExpressions::default(),
         }
     }
 
@@ -3202,6 +3461,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     /// Handle conflicts by doing nothing.
     pub fn on_conflict_do_nothing(mut self) -> Self {
         self.on_conflict = Some(OnConflict::DoNothing);
+        self.conflict_expressions.assignments = None;
         self
     }
 
@@ -3211,6 +3471,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             columns: columns.iter().map(|s| s.to_string()).collect(),
             target: Vec::new(),
         });
+        self.conflict_expressions.assignments = None;
         self
     }
 
@@ -3221,6 +3482,54 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             columns: columns.iter().map(|s| s.to_string()).collect(),
             target: target.iter().map(|s| s.to_string()).collect(),
         });
+        self.conflict_expressions.assignments = None;
+        self
+    }
+
+    /// Atomically update primary-key conflicts using SQL expressions. See
+    /// [`Self::on_conflict_target_do_update_exprs`] for supported scopes.
+    pub fn on_conflict_do_update_exprs(
+        self,
+        assignments: impl IntoIterator<Item = (impl Into<String>, Expr)>,
+    ) -> Self {
+        self.on_conflict_target_do_update_exprs(&[], assignments)
+    }
+
+    /// Update unique-key conflicts using expressions over `insert_target`
+    /// (the existing row) and `excluded` (the proposed incoming row). The same
+    /// expression is evaluated separately for each conflicting input row.
+    /// See [`InsertBuilder::on_conflict_target_do_update_exprs`] for field and
+    /// dialect restrictions. An empty target uses the model's primary key.
+    ///
+    /// Statement splitting reserves all assignment and predicate bindings.
+    /// Repeated keys retain native database semantics: PostgreSQL rejects a
+    /// statement that updates one stored row twice. Multi-statement batches
+    /// remain atomic on the connection-owned execution paths.
+    pub fn on_conflict_target_do_update_exprs(
+        mut self,
+        target: &[&str],
+        assignments: impl IntoIterator<Item = (impl Into<String>, Expr)>,
+    ) -> Self {
+        self.on_conflict = Some(OnConflict::DoUpdate {
+            columns: Vec::new(),
+            target: target.iter().map(|name| (*name).to_owned()).collect(),
+        });
+        self.conflict_expressions.assignments = Some(
+            assignments
+                .into_iter()
+                .map(|(column, expression)| (column.into(), expression))
+                .collect(),
+        );
+        self
+    }
+
+    /// Apply conflicting-row updates only when this predicate is true. This
+    /// also composes with copied-column actions; new inserts are unaffected.
+    /// Repeated predicates are grouped and combined with AND. Skipped rows
+    /// contribute zero to affected counts and are omitted from RETURNING.
+    /// Available for ordinary models on SQLite and PostgreSQL.
+    pub fn on_conflict_update_where(mut self, predicate: Expr) -> Self {
+        self.conflict_expressions.and_predicate(predicate);
         self
     }
 
@@ -3249,6 +3558,24 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         }
     }
 
+    /// Build one statement without executing. Returns an error when the
+    /// inputs need multiple statements; use [`Self::try_build_batches_with_dialect`]
+    /// to retain their order and transaction boundaries.
+    #[allow(clippy::result_large_err)]
+    pub fn try_build_with_dialect(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        let mut batches = self.try_build_batches_with_dialect(dialect)?;
+        match batches.len() {
+            0 => Ok((String::new(), Vec::new())),
+            1 => Ok(batches.pop().expect("one validated INSERT statement")),
+            _ => Err(sqlmodel_core::Error::Custom(
+                "bulk INSERT requires multiple statements; use try_build_batches_with_dialect or execute".into(),
+            )),
+        }
+    }
+
     /// Build consecutive bulk INSERT statements in input order. A statement
     /// ends when the writable columns change or its next row would exceed
     /// the database's parameter limit. DEFAULT does not consume a bind slot.
@@ -3257,15 +3584,37 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     }
 
     fn build_batches(&self, dialect: Dialect, max_bindings: usize) -> Vec<(String, Vec<Value>)> {
+        self.try_build_batches(dialect, max_bindings)
+            .expect("invalid bulk INSERT conflict policy")
+    }
+
+    /// Build every statement before dispatch, validating all column masks and
+    /// reserving conflict-expression bindings inside each dialect's bind limit.
+    #[allow(clippy::result_large_err)]
+    pub fn try_build_batches_with_dialect(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<Vec<(String, Vec<Value>)>> {
+        self.try_build_batches(dialect, bind_limit(dialect))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn try_build_batches(
+        &self,
+        dialect: Dialect,
+        max_bindings: usize,
+    ) -> sqlmodel_core::Result<Vec<(String, Vec<Value>)>> {
         if self.models.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
+        self.conflict_expressions
+            .validate_mode::<M>(dialect, self.on_conflict.as_ref())?;
         if is_joined_inheritance_child::<M>() {
             tracing::warn!(
                 table = M::TABLE_NAME,
                 "build_batches_with_dialect is not available for joined-table inheritance; use execute()/execute_returning()"
             );
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         let fields: Vec<_> = M::fields().iter().filter(|f| !f.skip_insert).collect();
@@ -3277,6 +3626,14 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         let max_bindings = max_bindings.saturating_sub(usize::from(
             requires_native_subtype_upsert::<M>(dialect, self.on_conflict.as_ref()),
         ));
+        let conflict_bindings = self
+            .conflict_expressions
+            .binding_count::<M>(dialect, self.on_conflict.as_ref())?;
+        let max_bindings = max_bindings.checked_sub(conflict_bindings).ok_or_else(|| {
+            sqlmodel_core::Error::Custom(
+                "conflict expressions exceed the database's bind parameter limit".into(),
+            )
+        })?;
         let mut statements = Vec::new();
         let mut batch_columns = Vec::new();
         let mut batch_rows = Vec::new();
@@ -3322,6 +3679,11 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
 
             // DEFAULT VALUES is a one-row statement in PostgreSQL and SQLite.
             let single_default = columns.is_empty() && dialect != Dialect::Mysql;
+            if self.conflict_expressions.is_active() && bindings > max_bindings {
+                return Err(sqlmodel_core::Error::Custom(
+                    "one INSERT row and its conflict expressions exceed the database's bind parameter limit".into(),
+                ));
+            }
             if !batch_rows.is_empty()
                 && (batch_columns != columns
                     || batch_bindings + bindings > max_bindings
@@ -3331,7 +3693,7 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                     dialect,
                     &batch_columns,
                     &mut batch_rows,
-                ));
+                )?);
                 batch_bindings = 0;
             }
             if batch_rows.is_empty() {
@@ -3341,17 +3703,18 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             batch_bindings += bindings;
         }
         if !batch_rows.is_empty() {
-            statements.push(self.build_values_batch_sql(dialect, &batch_columns, &mut batch_rows));
+            statements.push(self.build_values_batch_sql(dialect, &batch_columns, &mut batch_rows)?);
         }
-        statements
+        Ok(statements)
     }
 
+    #[allow(clippy::result_large_err)]
     fn build_values_batch_sql(
         &self,
         dialect: Dialect,
         columns: &[&'static str],
         rows: &mut Vec<Vec<Value>>,
-    ) -> (String, Vec<Value>) {
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
         let mut params = Vec::new();
         let mut value_groups = Vec::with_capacity(rows.len());
         for row in rows.drain(..) {
@@ -3367,7 +3730,15 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             value_groups.push(format!("({})", placeholders.join(", ")));
         }
 
-        let table_q = dialect.quote_table(M::TABLE_NAME);
+        let mut table_q = dialect.quote_table(M::TABLE_NAME);
+        if self.conflict_expressions.is_active() {
+            if columns.is_empty() && dialect == Dialect::Sqlite {
+                return Err(sqlmodel_core::Error::Custom(
+                    "SQLite cannot apply a conditional or expression upsert to DEFAULT VALUES; supply at least one insert column".into(),
+                ));
+            }
+            table_q.push_str(" AS insert_target");
+        }
         let mut sql = if columns.is_empty() && dialect != Dialect::Mysql {
             default_insert(dialect, &table_q)
         } else {
@@ -3377,9 +3748,18 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
                 value_groups.join(", ")
             )
         };
-        self.append_on_conflict(dialect, &mut sql, &mut params, columns);
+        if self.conflict_expressions.is_active() {
+            sql.push_str(&self.conflict_expressions.build_clause::<M>(
+                dialect,
+                columns,
+                self.on_conflict.as_ref(),
+                &mut params,
+            )?);
+        } else {
+            self.append_on_conflict(dialect, &mut sql, &mut params, columns);
+        }
         self.append_returning(&mut sql);
-        (sql, params)
+        Ok((sql, params))
     }
 
     fn append_on_conflict(
@@ -3421,6 +3801,12 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     ) -> Outcome<u64, sqlmodel_core::Error> {
         if self.models.is_empty() {
             return Outcome::Ok(0);
+        }
+        if let Err(error) = self
+            .conflict_expressions
+            .validate_mode::<M>(dialect, self.on_conflict.as_ref())
+        {
+            return Outcome::Err(error);
         }
 
         let mut total = 0_u64;
@@ -3508,7 +3894,11 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
                 return Outcome::Err(error);
             }
-            for (sql, params) in self.build_batches_with_dialect(dialect) {
+            let batches = match self.try_build_batches_with_dialect(dialect) {
+                Ok(batches) => batches,
+                Err(error) => return Outcome::Err(error),
+            };
+            for (sql, params) in batches {
                 match executor.execute_dml(cx, &sql, &params).await {
                     Outcome::Ok(count) => total += count,
                     Outcome::Err(error) => return Outcome::Err(error),
@@ -3535,6 +3925,12 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
     ) -> Outcome<u64, sqlmodel_core::Error> {
         if self.models.is_empty() {
             return Outcome::Ok(0);
+        }
+        if let Err(error) = self
+            .conflict_expressions
+            .validate_mode::<M>(conn.dialect(), self.on_conflict.as_ref())
+        {
+            return Outcome::Err(error);
         }
         if requires_native_subtype_upsert::<M>(conn.dialect(), self.on_conflict.as_ref())
             && let Some(conflict) = self.on_conflict.as_ref()
@@ -3567,7 +3963,10 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
             return Outcome::Err(error);
         }
-        let batches = self.build_batches_with_dialect(conn.dialect());
+        let batches = match self.try_build_batches_with_dialect(conn.dialect()) {
+            Ok(batches) => batches,
+            Err(error) => return Outcome::Err(error),
+        };
         if batches.is_empty() {
             return Outcome::Ok(0);
         }
@@ -3628,6 +4027,12 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         self.returning = true;
         if self.models.is_empty() {
             return Outcome::Ok(Vec::new());
+        }
+        if let Err(error) = self
+            .conflict_expressions
+            .validate_mode::<M>(dialect, self.on_conflict.as_ref())
+        {
+            return Outcome::Err(error);
         }
 
         if is_joined_inheritance_child::<M>() {
@@ -3714,7 +4119,10 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
             return Outcome::Err(error);
         }
-        let batches = self.build_batches_with_dialect(dialect);
+        let batches = match self.try_build_batches_with_dialect(dialect) {
+            Ok(batches) => batches,
+            Err(error) => return Outcome::Err(error),
+        };
         query_insert_returning_batches(cx, executor, &batches).await
     }
 
@@ -3743,6 +4151,12 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             return Outcome::Ok(Vec::new());
         }
         let dialect = conn.dialect();
+        if let Err(error) = self
+            .conflict_expressions
+            .validate_mode::<M>(dialect, self.on_conflict.as_ref())
+        {
+            return Outcome::Err(error);
+        }
         if is_joined_inheritance_child::<M>() {
             if let Err(error) = joined_parent_meta::<M>() {
                 return Outcome::Err(error);
@@ -3781,7 +4195,10 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
         if let Err(error) = validate_upsert_columns::<M>(self.on_conflict.as_ref()) {
             return Outcome::Err(error);
         }
-        let batches = self.build_batches_with_dialect(dialect);
+        let batches = match self.try_build_batches_with_dialect(dialect) {
+            Ok(batches) => batches,
+            Err(error) => return Outcome::Err(error),
+        };
         if batches.is_empty() {
             return Outcome::Ok(Vec::new());
         }
@@ -6497,6 +6914,323 @@ mod tests {
             };
             assert!(validate_upsert_columns::<TestWritePolicy>(Some(&conflict)).is_ok());
         }
+    }
+
+    #[test]
+    fn ordinary_conflict_expressions_rebase_nested_queries_after_values() {
+        use crate::SetQuery;
+
+        let model = TestHero {
+            id: Some(7),
+            name: "incoming".into(),
+            age: 20,
+        };
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            let bonus = crate::Select::<TestHero>::new()
+                .filter(Expr::col("id").eq(9_i64))
+                .project("bonus", Expr::lit(3_i64))
+                .into_scalar();
+            let (sql, params) = InsertBuilder::new(&model)
+                .on_conflict_target_do_update_exprs(
+                    &["name"],
+                    [(
+                        "age",
+                        Expr::qualified("insert_target", "age")
+                            .add(Expr::qualified("excluded", "age"))
+                            .add(bonus),
+                    )],
+                )
+                .on_conflict_update_where(Expr::qualified("excluded", "age").gt(18))
+                .returning()
+                .try_build_with_dialect(dialect)
+                .unwrap();
+            assert!(
+                sql.starts_with("INSERT INTO \"heroes\" AS insert_target"),
+                "{sql}"
+            );
+            assert!(
+                sql.contains("ON CONFLICT (\"name\") DO UPDATE SET \"age\" ="),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(&format!("SELECT {} AS \"bonus\"", dialect.placeholder(4))),
+                "{sql}"
+            );
+            assert!(
+                sql.ends_with(&format!(
+                    "WHERE \"excluded\".\"age\" > {} RETURNING *",
+                    dialect.placeholder(6)
+                )),
+                "{sql}"
+            );
+            assert_eq!(
+                params,
+                [
+                    Value::BigInt(7),
+                    Value::from("incoming"),
+                    Value::Int(20),
+                    Value::BigInt(3),
+                    Value::BigInt(9),
+                    Value::Int(18)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_bulk_upserts_reserve_suffix_bindings_for_every_batch() {
+        let models = [
+            TestHero {
+                id: Some(1),
+                name: "first".into(),
+                age: 21,
+            },
+            TestHero {
+                id: Some(2),
+                name: "second".into(),
+                age: 22,
+            },
+            TestHero {
+                id: Some(3),
+                name: "third".into(),
+                age: 23,
+            },
+        ];
+        let builder = InsertManyBuilder::new(&models)
+            .on_conflict_do_update_exprs([(
+                "age",
+                Expr::qualified("insert_target", "age")
+                    .add(Expr::qualified("excluded", "age"))
+                    .add(5),
+            )])
+            .on_conflict_update_where(Expr::raw("1 = 1 OR 1 = 0"))
+            .on_conflict_update_where(Expr::qualified("excluded", "age").gt(18));
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            let batches = builder.try_build_batches(dialect, 8).unwrap();
+            assert_eq!(batches.len(), 2);
+            assert_eq!(batches[0].1.len(), 8);
+            assert_eq!(batches[1].1.len(), 5);
+            for (sql, params) in batches {
+                assert_eq!(&params[params.len() - 2..], [Value::Int(5), Value::Int(18)]);
+                assert!(
+                    sql.contains(&format!("+ {}", dialect.placeholder(params.len() - 1))),
+                    "{sql}"
+                );
+                assert!(
+                    sql.ends_with(&format!(
+                        "WHERE (1 = 1 OR 1 = 0) AND (\"excluded\".\"age\" > {})",
+                        dialect.placeholder(params.len())
+                    )),
+                    "{sql}"
+                );
+            }
+            assert!(
+                builder.try_build_batches(dialect, 4).is_err(),
+                "one row plus suffix cannot fit"
+            );
+            assert!(
+                builder.try_build_batches(dialect, 1).is_err(),
+                "suffix alone cannot fit"
+            );
+            let copied = InsertManyBuilder::new(&models)
+                .on_conflict_do_update(&["age"])
+                .on_conflict_update_where(Expr::qualified("excluded", "age").gt(18))
+                .try_build_batches(dialect, 7)
+                .unwrap();
+            assert_eq!(
+                copied
+                    .iter()
+                    .map(|(_, params)| params.len())
+                    .collect::<Vec<_>>(),
+                [7, 4]
+            );
+        }
+    }
+
+    #[test]
+    fn new_conflict_actions_replace_assignments_but_keep_explicit_predicates() {
+        let model = TestHero {
+            id: Some(1),
+            name: "first".into(),
+            age: 21,
+        };
+        let expressions =
+            || InsertBuilder::new(&model).on_conflict_do_update_exprs([("age", Expr::lit(999))]);
+        let (sql, params) = expressions()
+            .on_conflict_do_nothing()
+            .try_build_with_dialect(Dialect::Sqlite)
+            .unwrap();
+        assert!(sql.ends_with(" ON CONFLICT DO NOTHING"));
+        assert!(!sql.contains("insert_target"));
+        assert!(!params.contains(&Value::Int(999)));
+        let (sql, params) = expressions()
+            .on_conflict_do_update(&["name"])
+            .try_build_with_dialect(Dialect::Postgres)
+            .unwrap();
+        assert!(sql.ends_with("DO UPDATE SET \"name\" = EXCLUDED.\"name\""));
+        assert!(!params.contains(&Value::Int(999)));
+        assert!(
+            expressions()
+                .on_conflict_update_where(Expr::lit(false))
+                .on_conflict_do_nothing()
+                .try_build_with_dialect(Dialect::Postgres)
+                .is_err()
+        );
+        let (sql, params) = expressions()
+            .on_conflict_update_where(Expr::lit(false))
+            .on_conflict_do_update(&["name"])
+            .try_build_with_dialect(Dialect::Postgres)
+            .unwrap();
+        assert!(sql.ends_with("DO UPDATE SET \"name\" = EXCLUDED.\"name\" WHERE $4"));
+        assert_eq!(params.last(), Some(&Value::Bool(false)));
+        assert!(!params.contains(&Value::Int(999)));
+    }
+
+    #[test]
+    fn expression_upserts_reject_invalid_modes_and_masks_before_borrowed_writes() {
+        let cx = Cx::for_testing();
+        let executor = RecordingDml::new([]);
+        let model = TestWritePolicy;
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for column in ["id", "created_by", "server", "display", "missing"] {
+                let result = ready_dml(
+                    InsertBuilder::new(&model)
+                        .on_conflict_do_update_exprs([(column, Expr::lit(1))])
+                        .execute_returning_in_transaction(&cx, &executor, dialect),
+                );
+                assert!(
+                    matches!(result, Outcome::Err(_)),
+                    "{dialect:?}, {column}: {result:?}"
+                );
+            }
+            let inherited = [subtype(1, "old"), subtype(2, "new")];
+            assert!(matches!(
+                ready_dml(
+                    InsertBuilder::new(&inherited[0])
+                        .on_conflict_do_update(&["name"])
+                        .on_conflict_update_where(Expr::lit(true))
+                        .execute_returning_in_transaction(&cx, &executor, dialect)
+                ),
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                ready_dml(
+                    InsertManyBuilder::new(&inherited)
+                        .on_conflict_do_update_exprs([("name", Expr::lit("changed"))])
+                        .execute_in_transaction(&cx, &executor, dialect)
+                ),
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                ready_dml(
+                    InsertManyBuilder::new(&inherited)
+                        .on_conflict_do_update(&["name"])
+                        .on_conflict_update_where(Expr::lit(true))
+                        .execute_returning_in_transaction(&cx, &executor, dialect)
+                ),
+                Outcome::Err(_)
+            ));
+        }
+        let masks = [
+            TestDefaulted {
+                id: 1,
+                note: Value::from("valid prefix"),
+            },
+            TestDefaulted {
+                id: 2,
+                note: Value::Default,
+            },
+        ];
+        let invalid_mask = || {
+            InsertManyBuilder::new(&masks)
+                .on_conflict_do_update(&["note"])
+                .on_conflict_update_where(Expr::lit(true))
+        };
+        assert!(matches!(
+            ready_dml(invalid_mask().execute_in_transaction(&cx, &executor, Dialect::Sqlite)),
+            Outcome::Err(_)
+        ));
+        assert!(matches!(
+            ready_dml(invalid_mask().execute_returning_in_transaction(
+                &cx,
+                &executor,
+                Dialect::Sqlite
+            )),
+            Outcome::Err(_)
+        ));
+        assert!(
+            executor.calls.lock().unwrap().is_empty(),
+            "a later invalid shape cannot dispatch the valid prefix"
+        );
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let empty = || {
+                InsertManyBuilder::<TestHero>::new(&[])
+                    .on_conflict_do_update_exprs([("age", Expr::lit(1))])
+            };
+            assert!(
+                empty()
+                    .try_build_batches_with_dialect(dialect)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(matches!(
+                ready_dml(empty().execute_in_transaction(&cx, &executor, dialect)),
+                Outcome::Ok(0)
+            ));
+            assert!(
+                matches!(ready_dml(empty().execute_returning_in_transaction(&cx, &executor, dialect)), Outcome::Ok(rows) if rows.is_empty())
+            );
+        }
+        assert!(executor.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn expression_upserts_validate_nested_queries_and_default_assignments() {
+        use crate::SetQuery;
+
+        let model = TestDefaulted {
+            id: 1,
+            note: Value::Default,
+        };
+        let defaults = InsertBuilder::new(&model)
+            .on_conflict_do_update_exprs([("note", Expr::lit(Value::Default).paren())]);
+        let (sql, params) = defaults.try_build_with_dialect(Dialect::Postgres).unwrap();
+        assert!(sql.contains("VALUES ($1, DEFAULT)"), "{sql}");
+        assert!(sql.ends_with("DO UPDATE SET \"note\" = DEFAULT"), "{sql}");
+        assert_eq!(params, [Value::BigInt(1)]);
+        assert!(defaults.try_build_with_dialect(Dialect::Sqlite).is_err());
+        let all_default = TestOnlyId { id: None };
+        let error = InsertBuilder::new(&all_default)
+            .on_conflict_do_update(&[])
+            .on_conflict_update_where(Expr::lit(false))
+            .try_build_with_dialect(Dialect::Sqlite)
+            .unwrap_err();
+        assert!(error.to_string().contains("DEFAULT VALUES"));
+        for expr in [
+            Expr::lit(Value::Default).add(1),
+            Expr::exists("SELECT $1", vec![Value::Default]),
+            Expr::tuple([Expr::lit(1), Expr::lit(2)]),
+            crate::Select::<TestHero>::new()
+                .project("id", Expr::col("id"))
+                .project("name", Expr::col("name"))
+                .into_scalar(),
+        ] {
+            assert!(
+                InsertBuilder::new(&model)
+                    .on_conflict_do_update_exprs([("note", expr)])
+                    .try_build_with_dialect(Dialect::Postgres)
+                    .is_err()
+            );
+        }
+        assert!(
+            InsertBuilder::new(&model)
+                .on_conflict_do_update_exprs([("note", Expr::lit("safe"))])
+                .on_conflict_update_where(Expr::exists_query(
+                    crate::Select::<TestHero>::new().for_update().into_query()
+                ))
+                .try_build_with_dialect(Dialect::Sqlite)
+                .is_err()
+        );
     }
 
     #[test]
