@@ -969,6 +969,16 @@ fn binding_table_source(
     })?();
     if parent == tracked.table_name
         || tracked.pk_columns.is_empty()
+        || fields
+            .iter()
+            .filter(|field| field.primary_key && !field.computed)
+            .count()
+            != tracked.pk_columns.len()
+        || tracked
+            .pk_columns
+            .iter()
+            .enumerate()
+            .any(|(index, column)| tracked.pk_columns[..index].contains(column))
         || tracked.pk_columns.iter().any(|column| {
             !fields
                 .iter()

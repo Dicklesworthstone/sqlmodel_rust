@@ -31,6 +31,202 @@ struct Track {
     title: String,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.joined_track_bases", inheritance = "joined")]
+struct JoinedTrackBase {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    title: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.joined_tracks", inherits = "JoinedTrackBase")]
+struct JoinedTrack {
+    #[sqlmodel(parent)]
+    base: JoinedTrackBase,
+    #[sqlmodel(primary_key)]
+    id: Option<i64>,
+    duration: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.joined_album_bases", inheritance = "joined")]
+struct JoinedAlbumBase {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    title: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.joined_albums", inherits = "JoinedAlbumBase")]
+struct JoinedAlbum {
+    #[sqlmodel(parent)]
+    base: JoinedAlbumBase,
+    #[sqlmodel(primary_key)]
+    id: Option<i64>,
+    #[sqlmodel(relationship(
+        model = "JoinedTrack",
+        many_to_many,
+        link_table(
+            table = "main.joined_memberships",
+            local_column = "album",
+            remote_column = "track"
+        )
+    ))]
+    tracks: RelatedMany<JoinedTrack>,
+    #[sqlmodel(relationship(
+        model = "Track",
+        many_to_many,
+        link_table(
+            table = "main.joined_album_tracks",
+            local_column = "album",
+            remote_column = "track"
+        )
+    ))]
+    ordinary_tracks: RelatedMany<Track>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "albums")]
+struct AlbumWithJoinedTracks {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    title: String,
+    #[sqlmodel(relationship(
+        model = "JoinedTrack",
+        many_to_many,
+        link_table(
+            table = "main.album_joined_tracks",
+            local_column = "album",
+            remote_column = "track"
+        )
+    ))]
+    tracks: RelatedMany<JoinedTrack>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.joined_tracks")]
+struct FlatJoinedTrack {
+    #[sqlmodel(primary_key)]
+    id: Option<i64>,
+    duration: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.membership_bases", inheritance = "joined")]
+struct NativeMembershipBase {
+    #[sqlmodel(primary_key)]
+    scope: i64,
+    #[sqlmodel(primary_key)]
+    code: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.membership_targets", inherits = "NativeMembershipBase")]
+struct NativeMembershipTarget {
+    #[sqlmodel(parent)]
+    base: NativeMembershipBase,
+    #[sqlmodel(primary_key)]
+    code: String,
+    #[sqlmodel(primary_key)]
+    scope: i64,
+    title: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.membership_owners")]
+struct NativeMembershipOwner {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key)]
+    number: i64,
+    #[sqlmodel(relationship(model = "NativeMembershipTarget", many_to_many,
+        local_keys = ["number", "tenant"], remote_keys = ["scope", "code"],
+        link_table(table = "main.native_memberships", local_columns = ["owner_number", "owner_tenant"], remote_columns = ["target_scope", "target_code"])))]
+    targets: RelatedMany<NativeMembershipTarget>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.inherited_owner_bases", inheritance = "joined")]
+struct InheritedOwnerBase {
+    #[sqlmodel(primary_key)]
+    id: String,
+    tenant: String,
+    #[sqlmodel(column = "owner_code", skip_insert)]
+    code: Option<String>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.inherited_owners", inherits = "InheritedOwnerBase")]
+struct InheritedOwner {
+    #[sqlmodel(parent)]
+    base: InheritedOwnerBase,
+    #[sqlmodel(primary_key)]
+    id: String,
+    #[sqlmodel(relationship(model = "InheritedTarget", many_to_many,
+        local_keys = ["owner_code", "tenant"], remote_keys = ["tenant", "target_code"],
+        link_table(table = "main.inherited_links", local_columns = ["owner_key", "tenant"], remote_columns = ["tenant", "target_key"])))]
+    targets: RelatedMany<InheritedTarget>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.inherited_target_bases", inheritance = "joined")]
+struct InheritedTargetBase {
+    #[sqlmodel(primary_key)]
+    id: String,
+    tenant: String,
+    #[sqlmodel(column = "target_code")]
+    code: Option<String>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.inherited_targets", inherits = "InheritedTargetBase")]
+struct InheritedTarget {
+    #[sqlmodel(parent)]
+    base: InheritedTargetBase,
+    #[sqlmodel(primary_key)]
+    id: String,
+}
+
+fn joined_album() -> JoinedAlbum {
+    JoinedAlbum {
+        base: JoinedAlbumBase {
+            id: None,
+            title: "Joined album".into(),
+        },
+        id: None,
+        tracks: RelatedMany::default(),
+        ordinary_tracks: RelatedMany::default(),
+    }
+}
+
+fn joined_track(title: &str) -> JoinedTrack {
+    JoinedTrack {
+        base: JoinedTrackBase {
+            id: None,
+            title: title.into(),
+        },
+        id: None,
+        duration: 60,
+    }
+}
+
+async fn joined_connection(cx: &Cx) -> SqliteConnection {
+    let conn = connection(cx).await;
+    for sql in [
+        "CREATE TABLE joined_album_bases(id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
+        "CREATE TABLE joined_albums(id INTEGER PRIMARY KEY REFERENCES joined_album_bases(id))",
+        "CREATE TABLE joined_track_bases(id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
+        "CREATE TABLE joined_tracks(id INTEGER PRIMARY KEY REFERENCES joined_track_bases(id), duration INTEGER NOT NULL)",
+        "CREATE TABLE joined_memberships(album INTEGER NOT NULL REFERENCES joined_albums(id), track INTEGER NOT NULL REFERENCES joined_tracks(id), PRIMARY KEY(album, track))",
+        "CREATE TABLE joined_album_tracks(album INTEGER NOT NULL REFERENCES joined_albums(id), track INTEGER NOT NULL REFERENCES tracks(id), PRIMARY KEY(album, track))",
+        "CREATE TABLE album_joined_tracks(album INTEGER NOT NULL REFERENCES albums(id), track INTEGER NOT NULL REFERENCES joined_tracks(id), PRIMARY KEY(album, track))",
+    ] {
+        ok(conn.execute(cx, sql, &[]).await);
+    }
+    conn
+}
+
 fn ok<T>(outcome: Outcome<T, Error>) -> T {
     match outcome {
         Outcome::Ok(value) => value,
@@ -79,6 +275,315 @@ async fn stored_count(cx: &Cx, session: &Session<SqliteConnection>, table: &str)
     .unwrap()
     .get_as(0)
     .unwrap()
+}
+
+#[test]
+fn joined_tracked_links_connect_generated_mixed_graph_and_replay_savepoints() {
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let cx = Cx::for_testing();
+        let mut session = Session::new(joined_connection(&cx).await);
+        let owner = session.add(&joined_album());
+        let target = session.add(&joined_track("joined target"));
+        let ordinary_target = session.add(&track("ordinary target"));
+        let ordinary_owner = session.add(&AlbumWithJoinedTracks {
+            id: None, title: "ordinary owner".into(), tracks: RelatedMany::default(),
+        });
+        session.link_tracked::<JoinedAlbum, JoinedTrack>(&owner, "tracks", &target).unwrap();
+        session.link_tracked::<JoinedAlbum, Track>(&owner, "ordinary_tracks", &ordinary_target).unwrap();
+        session.link_tracked::<AlbumWithJoinedTracks, JoinedTrack>(&ordinary_owner, "tracks", &target).unwrap();
+        ok(session.savepoint(&cx, "generated_joined_graph").await);
+        for replay in [false, true] {
+            if replay {
+                ok(session.rollback_to(&cx, "generated_joined_graph").await);
+                let owner = session.tracked::<JoinedAlbum>(&owner).unwrap();
+                let target = session.tracked::<JoinedTrack>(&target).unwrap();
+                assert_eq!((owner.id, owner.base.id, target.id, target.base.id), (None, None, None, None));
+                assert_eq!(stored_count(&cx, &session, "main.joined_memberships").await, 0);
+                assert_eq!(stored_count(&cx, &session, "main.joined_album_bases").await, 0);
+                assert_eq!(stored_count(&cx, &session, "main.joined_track_bases").await, 0);
+            }
+            ok(session.flush(&cx).await);
+            for table in ["main.joined_memberships", "main.joined_album_tracks", "main.album_joined_tracks"] {
+                assert_eq!(stored_count(&cx, &session, table).await, 1, "{table}");
+            }
+            let owner = session.tracked::<JoinedAlbum>(&owner).unwrap();
+            let target = session.tracked::<JoinedTrack>(&target).unwrap();
+            assert!(owner.id.is_some() && target.id.is_some());
+            assert_eq!(owner.id, owner.base.id);
+            assert_eq!(target.id, target.base.id);
+        }
+        ok(session.release(&cx, "generated_joined_graph").await);
+        ok(session.commit(&cx).await);
+        let current_target = ObjectKey::from_model(&session.tracked::<JoinedTrack>(&target).unwrap());
+        session.unlink_tracked::<JoinedAlbum, JoinedTrack>(&owner, "tracks", &current_target).unwrap();
+        session.link_tracked::<JoinedAlbum, JoinedTrack>(&owner, "tracks", &target).unwrap();
+        session.unlink_tracked::<JoinedAlbum, JoinedTrack>(&owner, "tracks", &target).unwrap();
+        session.unlink_tracked::<JoinedAlbum, Track>(&owner, "ordinary_tracks", &ordinary_target).unwrap();
+        session.unlink_tracked::<AlbumWithJoinedTracks, JoinedTrack>(&ordinary_owner, "tracks", &target).unwrap();
+        ok(session.commit(&cx).await);
+        for table in ["main.joined_memberships", "main.joined_album_tracks", "main.album_joined_tracks"] {
+            assert_eq!(stored_count(&cx, &session, table).await, 0, "{table}");
+        }
+        assert_eq!(stored_count(&cx, &session, "main.joined_tracks").await, 1);
+        assert_eq!(stored_count(&cx, &session, "main.joined_track_bases").await, 1);
+
+        // A same-table alias cannot omit the declared target's base identity.
+        let flat = FlatJoinedTrack { id: Some(999), duration: 60 };
+        let flat_key = session.add(&flat);
+        assert!(matches!(session.link_tracked::<JoinedAlbum, FlatJoinedTrack>(&owner, "tracks", &flat_key),
+            Err(Error::Custom(message)) if message.contains("joined parent disagrees")));
+        session.expunge_tracked(&flat_key);
+        assert!(!session.in_transaction());
+    });
+}
+
+#[test]
+fn joined_tracked_unlinks_delete_complete_endpoints_and_recover_savepoints() {
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let cx = Cx::for_testing();
+            for (delete_owner, delete_target) in [(true, false), (false, true), (true, true)] {
+                let mut session = Session::new(joined_connection(&cx).await);
+                let owner = session.add(&joined_album());
+                let target = session.add(&joined_track("removed"));
+                let other_owner = session.add(&joined_album());
+                let other_target = session.add(&joined_track("retained"));
+                session
+                    .link_tracked::<JoinedAlbum, JoinedTrack>(&owner, "tracks", &target)
+                    .unwrap();
+                session
+                    .link_tracked::<JoinedAlbum, JoinedTrack>(&other_owner, "tracks", &other_target)
+                    .unwrap();
+                ok(session.commit(&cx).await);
+                let current_target =
+                    ObjectKey::from_model(&session.tracked::<JoinedTrack>(&target).unwrap());
+                session
+                    .unlink_tracked::<JoinedAlbum, JoinedTrack>(&owner, "tracks", &current_target)
+                    .unwrap();
+                if delete_owner {
+                    session.delete_tracked(&owner);
+                }
+                if delete_target {
+                    session.delete_tracked(&target);
+                }
+                ok(session.savepoint(&cx, "joined_removal").await);
+                for replay in [false, true] {
+                    if replay {
+                        ok(session.rollback_to(&cx, "joined_removal").await);
+                        assert_eq!(
+                            stored_count(&cx, &session, "main.joined_memberships").await,
+                            2
+                        );
+                        assert_eq!(
+                            session.pending_delete_count(),
+                            usize::from(delete_owner) + usize::from(delete_target)
+                        );
+                    }
+                    ok(session.flush(&cx).await);
+                    assert_eq!(
+                        stored_count(&cx, &session, "main.joined_memberships").await,
+                        1
+                    );
+                    for table in ["main.joined_albums", "main.joined_album_bases"] {
+                        assert_eq!(
+                            stored_count(&cx, &session, table).await,
+                            if delete_owner { 1 } else { 2 },
+                            "{table}"
+                        );
+                    }
+                    for table in ["main.joined_tracks", "main.joined_track_bases"] {
+                        assert_eq!(
+                            stored_count(&cx, &session, table).await,
+                            if delete_target { 1 } else { 2 },
+                            "{table}"
+                        );
+                    }
+                }
+                ok(session.rollback(&cx).await);
+                for table in [
+                    "main.joined_memberships",
+                    "main.joined_albums",
+                    "main.joined_album_bases",
+                    "main.joined_tracks",
+                    "main.joined_track_bases",
+                ] {
+                    assert_eq!(stored_count(&cx, &session, table).await, 2, "{table}");
+                }
+                assert!(session.tracked::<JoinedAlbum>(&owner).is_some());
+                assert!(session.tracked::<JoinedTrack>(&target).is_some());
+            }
+        });
+}
+
+#[test]
+fn joined_tracked_membership_proves_native_composite_identities_before_and_after_writes() {
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let cx = Cx::for_testing();
+        for scenario in ["native", "missing", "ambiguous", "late_loss", "late_ambiguity", "survivor_loss", "restored"] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE main.membership_owners(tenant INTEGER, number INTEGER, PRIMARY KEY(tenant,number))",
+                "CREATE TABLE main.membership_bases(scope INTEGER, code TEXT COLLATE NOCASE, PRIMARY KEY(scope,code COLLATE BINARY))",
+                "CREATE TABLE main.membership_targets(code TEXT COLLATE NOCASE, scope INTEGER, title TEXT, PRIMARY KEY(code COLLATE BINARY,scope))",
+                "CREATE TABLE main.native_memberships(owner_number TEXT, owner_tenant INTEGER, target_scope INTEGER, target_code TEXT COLLATE BINARY)",
+            ] { ok(conn.execute(&cx, sql, &[]).await); }
+            let mut session = Session::new(conn);
+            let owner = session.add(&NativeMembershipOwner { tenant: 7, number: 41, targets: RelatedMany::default() });
+            let target = session.add(&NativeMembershipTarget {
+                base: NativeMembershipBase { scope: 23, code: "Blue".into() },
+                code: "Blue".into(), scope: 23, title: "tracked".into(),
+            });
+            session.link_tracked::<NativeMembershipOwner, NativeMembershipTarget>(&owner, "targets", &target).unwrap();
+            ok(session.commit(&cx).await);
+            for sql in [
+                "UPDATE main.membership_bases SET code='bLuE' WHERE scope=23",
+                "UPDATE main.native_memberships SET owner_number='041',target_code='BLUE'",
+                "INSERT INTO main.membership_owners VALUES (8,41)",
+                "INSERT INTO main.membership_bases VALUES (24,'Blue')",
+                "INSERT INTO main.membership_targets VALUES ('Blue',24,'neighbor')",
+                "INSERT INTO main.native_memberships VALUES ('041',8,23,'blue'),('041',7,24,'blue')",
+            ] { ok(session.connection().execute(&cx, sql, &[]).await); }
+            let setup = match scenario {
+                "missing" => Some("DELETE FROM main.membership_bases WHERE scope=23"),
+                "ambiguous" => Some("INSERT INTO main.membership_bases VALUES (23,'BLUE')"),
+                "late_loss" => Some("CREATE TRIGGER main.break_identity AFTER DELETE ON native_memberships WHEN OLD.owner_tenant=7 AND OLD.target_scope=23 BEGIN DELETE FROM membership_bases WHERE scope=23; END"),
+                "late_ambiguity" => Some("CREATE TRIGGER main.break_identity AFTER DELETE ON native_memberships WHEN OLD.owner_tenant=7 AND OLD.target_scope=23 BEGIN INSERT INTO membership_bases VALUES (23,'BLUE'); END"),
+                "survivor_loss" => Some("CREATE TRIGGER main.break_identity AFTER DELETE ON membership_owners WHEN OLD.tenant=7 BEGIN DELETE FROM membership_bases WHERE scope=23; END"),
+                "restored" => Some("CREATE TRIGGER main.restore_membership AFTER DELETE ON membership_bases WHEN OLD.scope=23 BEGIN INSERT INTO native_memberships VALUES ('041',7,23,'blue'); END"),
+                _ => None,
+            };
+            if let Some(sql) = setup { ok(session.connection().execute(&cx, sql, &[]).await); }
+            session.unlink_tracked::<NativeMembershipOwner, NativeMembershipTarget>(&owner, "targets", &target).unwrap();
+            if scenario == "survivor_loss" { session.delete_tracked(&owner); }
+            if scenario == "restored" { session.delete_tracked(&target); }
+            let outcome = session.flush(&cx).await;
+            if scenario == "native" {
+                ok(outcome);
+            } else {
+                let expected = if scenario == "restored" { "was restored after its endpoint deletion" } else { "complete child/base identity" };
+                assert!(matches!(outcome, Outcome::Err(Error::Custom(message)) if message.contains(expected)), "{scenario}");
+                assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error)) if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            }
+            if matches!(scenario, "missing" | "ambiguous") {
+                // A nonexistent membership would not prove either base identity.
+                // These failures occur before changing even an existing link.
+                assert_eq!(stored_count(&cx, &session, "main.native_memberships").await, 3);
+            } else if scenario == "restored" {
+                assert!(ok(session.connection().query(&cx, "SELECT 1 FROM main.membership_targets WHERE scope=23", &[]).await).is_empty());
+                assert!(ok(session.connection().query(&cx, "SELECT 1 FROM main.membership_bases WHERE scope=23", &[]).await).is_empty());
+            } else {
+                let rows = ok(session.connection().query(&cx, "SELECT owner_tenant,target_scope FROM main.native_memberships ORDER BY owner_tenant,target_scope", &[]).await);
+                assert_eq!(rows.len(), 2, "{scenario}");
+                assert_eq!((rows[0].get_as::<i64>(0).unwrap(), rows[0].get_as::<i64>(1).unwrap()), (7,24));
+                assert_eq!((rows[1].get_as::<i64>(0).unwrap(), rows[1].get_as::<i64>(1).unwrap()), (8,23));
+            }
+            ok(session.rollback(&cx).await);
+            assert_eq!(stored_count(&cx, &session, "main.native_memberships").await, 3);
+            assert!(session.tracked::<NativeMembershipOwner>(&owner).is_some());
+            assert!(session.tracked::<NativeMembershipTarget>(&target).is_some());
+        }
+    });
+}
+
+#[test]
+fn joined_inherited_alternate_keys_keep_shared_native_values_nulls_and_full_identity_proofs() {
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let cx = Cx::for_testing();
+        for scenario in ["stored", "null", "null_link", "late_ambiguity", "null_ambiguity", "delete_restore", "changed_target", "null_changed_target"] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "CREATE TABLE main.inherited_owner_bases(id TEXT COLLATE NOCASE, tenant TEXT COLLATE NOCASE, owner_code TEXT COLLATE NOCASE DEFAULT 'stored-owner', PRIMARY KEY(id COLLATE BINARY))",
+                "CREATE TABLE main.inherited_owners(id TEXT PRIMARY KEY)",
+                "CREATE TABLE main.inherited_target_bases(id TEXT COLLATE NOCASE, tenant TEXT COLLATE BINARY, target_code TEXT COLLATE NOCASE, PRIMARY KEY(id COLLATE BINARY))",
+                "CREATE TABLE main.inherited_targets(id TEXT PRIMARY KEY)",
+                "CREATE TABLE main.inherited_links(owner_key TEXT COLLATE BINARY, tenant TEXT COLLATE BINARY, target_key TEXT COLLATE BINARY)",
+                "CREATE TRIGGER main.normalize_inherited_target AFTER INSERT ON inherited_target_bases BEGIN UPDATE inherited_target_bases SET target_code=upper(NEW.target_code) WHERE id COLLATE BINARY=NEW.id; END",
+                "CREATE TRIGGER main.normalize_inherited_link AFTER INSERT ON inherited_links BEGIN UPDATE inherited_links SET owner_key=upper(NEW.owner_key),target_key=lower(NEW.target_key) WHERE rowid=NEW.rowid; END",
+            ] { ok(conn.execute(&cx, sql, &[]).await); }
+            if scenario == "late_ambiguity" {
+                // This native-equivalent base has a NULL alternate key and a
+                // different tenant, so association filters would hide it.
+                ok(conn.execute(&cx, "CREATE TRIGGER main.hide_inherited_alias AFTER INSERT ON inherited_links BEGIN INSERT INTO inherited_target_bases VALUES ('TARGET','Other',NULL); END", &[]).await);
+            }
+            let mut session = Session::new(conn);
+            let owner = session.add(&InheritedOwner {
+                base: InheritedOwnerBase { id: "Owner".into(), tenant: "Acme".into(), code: None },
+                id: "Owner".into(), targets: RelatedMany::default(),
+            });
+            let null_key = scenario.starts_with("null");
+            let target = session.add(&InheritedTarget {
+                base: InheritedTargetBase { id: "Target".into(), tenant: "ACME".into(), code: if null_key { None } else { Some("Blue".into()) } },
+                id: "Target".into(),
+            });
+            if null_key && scenario != "null_link" {
+                session.unlink_tracked::<InheritedOwner, InheritedTarget>(&owner, "targets", &target).unwrap();
+            } else {
+                session.link_tracked::<InheritedOwner, InheritedTarget>(&owner, "targets", &target).unwrap();
+            }
+            let outcome = session.flush(&cx).await;
+            if matches!(scenario, "late_ambiguity" | "null_link") {
+                let expected = if scenario == "late_ambiguity" { "complete child/base identity" } else { "did not uniquely connect" };
+                assert!(matches!(outcome, Outcome::Err(Error::Custom(message)) if message.contains(expected)), "{scenario}");
+                assert_eq!(stored_count(&cx, &session, "main.inherited_links").await, if scenario == "late_ambiguity" { 1 } else { 0 });
+                ok(session.rollback(&cx).await);
+                assert_eq!(stored_count(&cx, &session, "main.inherited_target_bases").await, 0);
+                continue;
+            }
+            ok(outcome);
+            ok(session.commit(&cx).await);
+            let rows = ok(session.connection().query(&cx, "SELECT owner_key,tenant,target_key FROM main.inherited_links", &[]).await);
+            if null_key {
+                assert!(rows.is_empty());
+            } else {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get_as::<String>(0).unwrap(), "STORED-OWNER");
+                // Owner NOCASE accepts the target's BINARY tenant spelling;
+                // the reverse candidate fails, so INSERT must choose target.
+                assert_eq!(rows[0].get_as::<String>(1).unwrap(), "ACME");
+                assert_eq!(rows[0].get_as::<String>(2).unwrap(), "blue");
+            }
+            if scenario == "null_ambiguity" {
+                ok(session.connection().execute(&cx, "INSERT INTO main.inherited_target_bases VALUES ('TARGET','Other',NULL)", &[]).await);
+                session.unlink_tracked::<InheritedOwner, InheritedTarget>(&owner, "targets", &target).unwrap();
+                assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message)) if message.contains("complete child/base identity")));
+                ok(session.rollback(&cx).await);
+                continue;
+            }
+            let changed_target = scenario.ends_with("changed_target");
+            if scenario == "delete_restore" {
+                ok(session.connection().execute(&cx, "CREATE TRIGGER main.restore_inherited_link AFTER DELETE ON inherited_target_bases BEGIN INSERT INTO inherited_links VALUES ('stored-owner','ACME','BLUE'); END", &[]).await);
+            } else if changed_target {
+                // The original captured target tuple (possibly NULL) no
+                // longer matches. Prove absence against its current base key
+                // as well, while retaining the deleted owner's native seed.
+                ok(session.connection().execute(&cx, "CREATE TRIGGER main.move_survivor AFTER DELETE ON inherited_owner_bases BEGIN UPDATE inherited_target_bases SET target_code='Green' WHERE id COLLATE BINARY='Target'; INSERT INTO inherited_links VALUES ('stored-owner','ACME','green'); END", &[]).await);
+            }
+            session.unlink_tracked::<InheritedOwner, InheritedTarget>(&owner, "targets", &target).unwrap();
+            session.delete_tracked(if changed_target { &owner } else { &target });
+            let outcome = session.flush(&cx).await;
+            if scenario == "delete_restore" || changed_target {
+                let expected = if changed_target { "surviving endpoint's current association keys" } else { "was restored after its endpoint deletion" };
+                assert!(matches!(outcome, Outcome::Err(Error::Custom(message)) if message.contains(expected)), "{scenario}");
+                assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error)) if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            } else {
+                ok(outcome);
+            }
+            let removed_tables = if changed_target {
+                ["main.inherited_owners", "main.inherited_owner_bases"]
+            } else {
+                ["main.inherited_targets", "main.inherited_target_bases"]
+            };
+            for table in removed_tables { assert_eq!(stored_count(&cx, &session, table).await, 0); }
+            assert_eq!(stored_count(&cx, &session, "main.inherited_links").await, if scenario == "delete_restore" || changed_target { 1 } else { 0 });
+            ok(session.rollback(&cx).await);
+            for table in ["main.inherited_owners", "main.inherited_owner_bases", "main.inherited_targets", "main.inherited_target_bases"] {
+                assert_eq!(stored_count(&cx, &session, table).await, 1, "{scenario} {table}");
+            }
+            assert_eq!(stored_count(&cx, &session, "main.inherited_links").await, if null_key { 0 } else { 1 });
+        }
+    });
 }
 
 #[test]

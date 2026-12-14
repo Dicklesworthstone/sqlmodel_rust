@@ -309,6 +309,7 @@ jobs:
         run: >-
           cargo test --locked -p sqlmodel --features c-sqlite-tests
           --test session_link_tracked_sqlite
+          --test session_shared_links_sqlite
           --test session_joined_foreign_keys_sqlite
           --test insert_select_sqlite
           --test update_expressions_sqlite
