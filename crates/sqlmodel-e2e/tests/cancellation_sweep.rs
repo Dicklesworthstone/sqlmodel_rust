@@ -1960,6 +1960,76 @@ fn cancellation_sweep_session_ops_on_c_sqlite_memory() {
                 },
             ).await;
         }
+        let reparent = Fixture {
+            ddl: vec![
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE e2e_cancel_bound_nodes (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES e2e_cancel_bound_nodes(id) ON DELETE CASCADE, label TEXT NOT NULL)",
+            ],
+            seed: vec!["INSERT INTO e2e_cancel_bound_nodes VALUES (1, NULL, 'old parent'), (2, 1, 'durable child')"],
+        };
+        for replay in [false, true] {
+            sweep_session(
+                if replay { "Session persistent binding savepoint replay" } else { "Session persistent binding rescue before cascade" },
+                &reparent,
+                async |cx, conn| snapshot_table(cx, conn,
+                    "SELECT CAST(id AS TEXT), COALESCE(CAST(parent_id AS TEXT), 'NULL'), label FROM e2e_cancel_bound_nodes ORDER BY id",
+                ).await,
+                async |session, cx| {
+                    let mut child = match session.get::<BoundCancelNode>(cx, 2_i64).await {
+                        Outcome::Ok(Some(child)) => child,
+                        Outcome::Ok(None) => panic!("durable child disappeared before reparenting"),
+                        failure => return failure.map(|_| ()),
+                    };
+                    let old = match session.get::<BoundCancelNode>(cx, 1_i64).await {
+                        Outcome::Ok(Some(old)) => old,
+                        Outcome::Ok(None) => panic!("old parent disappeared before reparenting"),
+                        failure => return failure.map(|_| ()),
+                    };
+                    child.label = "rescued edit".into();
+                    session.mark_dirty(&child);
+                    let child_key = sqlmodel_session::ObjectKey::from_model(&child);
+                    let parent = session.add(&BoundCancelNode::new("generated parent"));
+                    let root = session.add(&BoundCancelNode::new("generated root"));
+                    for (child, parent) in [(&child_key, &parent), (&parent, &root)] {
+                        if let Err(error) = session.bind_relationship::<BoundCancelNode, BoundCancelNode>(
+                            child, "parent", parent, assign_cancel_graph_parent,
+                        ) {
+                            return Outcome::Err(error);
+                        }
+                    }
+                    session.delete(&old);
+                    if replay {
+                        match session.savepoint(cx, "reparent").await {
+                            Outcome::Ok(()) => {}
+                            failure => return failure,
+                        }
+                    }
+                    match session.flush(cx).await {
+                        Outcome::Ok(()) => {}
+                        failure => return failure,
+                    }
+                    let saved = session.tracked::<BoundCancelNode>(&child_key).unwrap();
+                    assert_eq!(saved.id, Some(2));
+                    assert_eq!(saved.parent_id, session.tracked::<BoundCancelNode>(&parent).unwrap().id);
+                    assert_eq!(saved.label, "rescued edit");
+                    if replay {
+                        match session.rollback_to(cx, "reparent").await {
+                            Outcome::Ok(()) => {}
+                            failure => return failure,
+                        }
+                        assert_eq!(session.tracked::<BoundCancelNode>(&child_key).unwrap().parent_id, Some(1));
+                        assert!(session.tracked::<BoundCancelNode>(&parent).unwrap().id.is_none());
+                        match session.flush(cx).await {
+                            Outcome::Ok(()) => {}
+                            failure => return failure,
+                        }
+                        session.release(cx, "reparent").await
+                    } else {
+                        Outcome::Ok(())
+                    }
+                },
+            ).await;
+        }
         let family = family_fixture();
         let link = LinkTableInfo::new("e2e_cancel_parent_tags", "parent_id", "tag_id");
 

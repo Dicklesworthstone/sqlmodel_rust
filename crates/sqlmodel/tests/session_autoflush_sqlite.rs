@@ -1470,6 +1470,41 @@ impl sqlmodel_core::ModelEvents for BoundNode {
         self.after_calls += 1;
         Ok(())
     }
+
+    fn on_attribute_change(
+        &mut self,
+        changes: &[sqlmodel_core::AttributeChange],
+    ) -> sqlmodel_core::Result<()> {
+        for change in changes {
+            self.local_notes
+                .push(format!("changed {}", change.field_name));
+        }
+        Ok(())
+    }
+
+    fn before_update(&mut self) -> sqlmodel_core::Result<()> {
+        self.before_calls += 1;
+        if self.hook_mode != 0 && self.parent_id.is_none() {
+            return Err(Error::Custom(
+                "update hook needs its generated foreign key".into(),
+            ));
+        }
+        if self.hook_mode == 2 {
+            return Err(Error::Custom("dependent update hook veto".into()));
+        }
+        if self.hook_mode == 3 {
+            self.parent_id = Some(999);
+        }
+        self.local_notes
+            .push(format!("update parent {:?}", self.parent_id));
+        self.payload.push_str("|update");
+        Ok(())
+    }
+
+    fn after_update(&mut self) -> sqlmodel_core::Result<()> {
+        self.after_calls += 1;
+        Ok(())
+    }
 }
 
 async fn bound_connection(cx: &Cx) -> SqliteConnection {
@@ -1491,6 +1526,364 @@ fn assign_bound_parent(child: &mut BoundNode, parent: &BoundNode) -> sqlmodel_co
     child.parent_id = Some(id);
     child.parent = Lazy::from_fk(id);
     Ok(())
+}
+
+#[test]
+fn persistent_relationship_bindings_reparent_clean_and_dirty_children_with_deferred_update_hooks() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for dirty in [false, true] {
+            for expired in [false, true] {
+                let mut session = Session::new(bound_connection(&cx).await);
+                let child = session.add(&BoundNode::new("stored child"));
+                ok(session.commit(&cx).await);
+                let saved = session.tracked::<BoundNode>(&child).unwrap();
+                let id = saved.id.unwrap();
+                let mut saved = if expired {
+                    saved
+                } else {
+                    ok(session.get::<BoundNode>(&cx, id).await).unwrap()
+                };
+                session.enable_model_events::<BoundNode>();
+                if dirty {
+                    saved.payload = "pending edit".into();
+                    saved.hook_mode = 1;
+                    session.mark_dirty(&saved);
+                }
+                let parent = session.add(&BoundNode::new("generated parent"));
+                let root = session.add(&BoundNode::new("generated root"));
+                session
+                    .bind_relationship::<BoundNode, BoundNode>(
+                        &parent,
+                        "parent",
+                        &root,
+                        assign_bound_parent,
+                    )
+                    .unwrap();
+                let current_key = sqlmodel_session::ObjectKey::from_model(&saved);
+                session
+                    .bind_relationship::<BoundNode, BoundNode>(
+                        if expired { &child } else { &current_key },
+                        "parent",
+                        &parent,
+                        assign_bound_parent,
+                    )
+                    .unwrap();
+                if !dirty {
+                    // An unchanged re-submission must not erase the binding's
+                    // queued UPDATE even though it clears ordinary dirty state.
+                    session.add(&saved);
+                }
+                ok(session.savepoint(&cx, "reparent").await);
+                for attempt in 0..2 {
+                    ok(session.flush(&cx).await);
+                    let rebound = session.tracked::<BoundNode>(&child).unwrap();
+                    let target = session.tracked::<BoundNode>(&parent).unwrap();
+                    assert_eq!(rebound.id, Some(id));
+                    assert_eq!(rebound.parent_id, target.id);
+                    assert_eq!(
+                        target.parent_id,
+                        session.tracked::<BoundNode>(&root).unwrap().id
+                    );
+                    assert_eq!((rebound.before_calls, rebound.after_calls), (1, 1));
+                    assert_eq!(
+                        rebound.payload,
+                        if dirty {
+                            "pending edit|update"
+                        } else {
+                            "pending payload|update"
+                        }
+                    );
+                    assert!(rebound.local_notes.contains(&"changed parent_id".into()));
+                    assert!(
+                        rebound
+                            .local_notes
+                            .contains(&format!("update parent {:?}", target.id))
+                    );
+                    if dirty {
+                        assert!(rebound.local_notes.contains(&"changed payload".into()));
+                    }
+                    ok(session.flush(&cx).await);
+                    assert_eq!(
+                        session.tracked::<BoundNode>(&child).unwrap().before_calls,
+                        1
+                    );
+                    let row = ok(session
+                        .connection()
+                        .query_one(
+                            &cx,
+                            "SELECT parent_id, payload FROM bound_nodes WHERE id = ?",
+                            &[id.into()],
+                        )
+                        .await)
+                    .unwrap();
+                    assert_eq!(
+                        row.get_named::<i64>("parent_id").unwrap(),
+                        target.id.unwrap()
+                    );
+                    assert_eq!(row.get_named::<String>("payload").unwrap(), rebound.payload);
+                    if attempt == 0 {
+                        ok(session.rollback_to(&cx, "reparent").await);
+                        let restored = session.tracked::<BoundNode>(&child).unwrap();
+                        assert_eq!(
+                            (restored.id, restored.parent_id, restored.before_calls),
+                            (Some(id), None, 0)
+                        );
+                        assert_eq!(restored.payload, saved.payload);
+                        assert!(session.tracked::<BoundNode>(&parent).unwrap().id.is_none());
+                    }
+                }
+                ok(session.release(&cx, "reparent").await);
+                ok(session.commit(&cx).await);
+                assert_eq!(
+                    ok(session
+                        .connection()
+                        .query(&cx, "SELECT id FROM bound_nodes", &[])
+                        .await)
+                    .len(),
+                    3
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn persistent_bindings_rescue_children_before_old_parent_cascades_and_preserve_other_edits() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for passive in [false, true] {
+            for generated_target in [false, true] {
+                let connection = SqliteConnection::open_memory().unwrap();
+                for sql in [
+                    "PRAGMA foreign_keys = ON",
+                    "CREATE TABLE bound_nodes (id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER REFERENCES bound_nodes(id) ON DELETE CASCADE, label TEXT NOT NULL, payload TEXT NOT NULL)",
+                ] {
+                    ok(connection.execute(&cx, sql, &[]).await);
+                }
+                let mut session = Session::new(connection);
+                let old = session.add(&BoundNode::new("old parent"));
+                let existing = (!generated_target).then(|| session.add(&BoundNode::new("target")));
+                ok(session.commit(&cx).await);
+                let old_id = session.tracked::<BoundNode>(&old).unwrap().id.unwrap();
+                let mut value = BoundNode::new("stored child");
+                value.parent_id = Some(old_id);
+                value.parent = Lazy::from_fk(old_id);
+                let child = session.add(&value);
+                let independent = session.add(&BoundNode::new("other edit"));
+                ok(session.commit(&cx).await);
+                let mut edited = session.tracked::<BoundNode>(&child).unwrap();
+                let child_id = edited.id;
+                edited.payload = "child edit".into();
+                edited.hook_mode = 1;
+                session.mark_dirty(&edited);
+                let mut other = session.tracked::<BoundNode>(&independent).unwrap();
+                other.payload = "independent edit".into();
+                session.mark_dirty(&other);
+                session.enable_model_events::<BoundNode>();
+                if passive {
+                    let owner = ok(session.get::<BoundPassiveCascadeOwner>(&cx, old_id).await).unwrap();
+                    session.delete(&owner);
+                } else {
+                    let owner = ok(session.get::<BoundCascadeOwner>(&cx, old_id).await).unwrap();
+                    session.delete(&owner);
+                }
+                let target = existing.unwrap_or_else(|| session.add(&BoundNode::new("target")));
+                session.bind_relationship::<BoundNode, BoundNode>(&child, "parent", &target, assign_bound_parent).unwrap();
+                ok(session.savepoint(&cx, "rescue").await);
+                for attempt in 0..2 {
+                    ok(session.flush(&cx).await);
+                    let rescued = session.tracked::<BoundNode>(&child).expect("rebound child must survive the cascade");
+                    let target_id = session.tracked::<BoundNode>(&target).unwrap().id;
+                    assert_eq!((rescued.id, rescued.parent_id), (child_id, target_id));
+                    assert_eq!(rescued.payload, "child edit|update");
+                    assert_eq!((rescued.before_calls, rescued.after_calls), (1, 1));
+                    assert_eq!(session.tracked::<BoundNode>(&independent).unwrap().payload, "independent edit|update");
+                    let rows = ok(session.connection().query(&cx,
+                        "SELECT child.payload FROM bound_nodes child JOIN bound_nodes parent ON parent.id=child.parent_id WHERE child.id=?", &[child_id.unwrap().into()],
+                    ).await);
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].get_named::<String>("payload").unwrap(), "child edit|update");
+                    assert!(ok(session.connection().query(&cx, "SELECT id FROM bound_nodes WHERE id=?", &[old_id.into()]).await).is_empty());
+                    if attempt == 0 {
+                        ok(session.rollback_to(&cx, "rescue").await);
+                        let restored = session.tracked::<BoundNode>(&child).unwrap();
+                        assert_eq!((restored.id, restored.parent_id, restored.before_calls), (child_id, Some(old_id), 0));
+                        assert_eq!(restored.payload, "child edit");
+                    }
+                }
+                ok(session.release(&cx, "rescue").await);
+                ok(session.commit(&cx).await);
+                assert!(ok(session.connection().query(&cx, "PRAGMA foreign_key_check", &[]).await).is_empty());
+            }
+        }
+    });
+}
+
+#[test]
+fn persistent_binding_setter_and_update_hook_failures_restore_savepoint_intents() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for mode in 0..3 {
+            let mut session = Session::new(bound_connection(&cx).await);
+            let child = session.add(&BoundNode::new("stored child"));
+            ok(session.commit(&cx).await);
+            session.enable_model_events::<BoundNode>();
+            let mut edited = session.tracked::<BoundNode>(&child).unwrap();
+            edited.payload = "queued payload".into();
+            edited.hook_mode = if mode == 0 { 1 } else { mode + 1 };
+            session.mark_dirty(&edited);
+            let parent = session.add(&BoundNode::new("new parent"));
+            session
+                .bind_relationship::<BoundNode, BoundNode>(
+                    &child,
+                    "parent",
+                    &parent,
+                    move |child, parent| {
+                        assign_bound_parent(child, parent)?;
+                        if mode == 0 {
+                            child.label = "setter may not edit this column".into();
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            ok(session.savepoint(&cx, "retry_update").await);
+            assert!(
+                matches!(session.flush(&cx).await, Outcome::Err(_)),
+                "{mode}"
+            );
+            let pending = session.tracked::<BoundNode>(&child).unwrap();
+            assert_eq!((pending.parent_id, pending.before_calls), (None, 0));
+            assert_eq!(pending.payload, "queued payload");
+            assert_eq!(pending.label, "stored child");
+            assert!(session.tracked::<BoundNode>(&parent).unwrap().id.is_some());
+            assert!(
+                matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired)
+            );
+            ok(session.rollback_to(&cx, "retry_update").await);
+            edited.hook_mode = 1;
+            session.mark_dirty(&edited);
+            session
+                .bind_relationship::<BoundNode, BoundNode>(
+                    &child,
+                    "parent",
+                    &parent,
+                    assign_bound_parent,
+                )
+                .unwrap();
+            ok(session.flush(&cx).await);
+            assert_eq!(
+                session.tracked::<BoundNode>(&child).unwrap().before_calls,
+                1
+            );
+            ok(session.release(&cx, "retry_update").await);
+            ok(session.rollback(&cx).await);
+            assert!(session.tracked::<BoundNode>(&parent).is_none());
+            let durable = ok(session.get::<BoundNode>(&cx, edited.id.unwrap()).await).unwrap();
+            assert_eq!(durable.parent_id, None);
+            assert_eq!(durable.payload, "pending payload");
+            assert_eq!(
+                ok(session
+                    .connection()
+                    .query(&cx, "SELECT id FROM bound_nodes", &[])
+                    .await)
+                .len(),
+                1
+            );
+        }
+    });
+}
+
+#[test]
+fn persistent_bindings_reject_suppressed_updates_and_later_trigger_redirection() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for suppressed in [false, true] {
+            let mut session = Session::new(bound_connection(&cx).await);
+            let child = session.add(&BoundNode::new("stored child"));
+            let other = session.add(&BoundNode::new("other parent"));
+            ok(session.commit(&cx).await);
+            let child_id = session.tracked::<BoundNode>(&child).unwrap().id.unwrap();
+            let mut other = session.tracked::<BoundNode>(&other).unwrap();
+            let trigger = if suppressed {
+                format!("CREATE TRIGGER reject_reparent BEFORE UPDATE ON bound_nodes WHEN OLD.id={child_id} BEGIN SELECT RAISE(IGNORE); END")
+            } else {
+                format!("CREATE TRIGGER redirect_reparent AFTER UPDATE ON bound_nodes WHEN NEW.label='later update' BEGIN UPDATE bound_nodes SET parent_id=NEW.id WHERE id={child_id}; END")
+            };
+            ok(session.connection().execute(&cx, &trigger, &[]).await);
+            let parent = session.add(&BoundNode::new("generated target"));
+            session.bind_relationship::<BoundNode, BoundNode>(&child, "parent", &parent, assign_bound_parent).unwrap();
+            other.label = "later update".into();
+            session.mark_dirty(&other);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)), "suppressed={suppressed}");
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            ok(session.rollback(&cx).await);
+            let row = ok(session.connection().query_one(&cx, "SELECT parent_id FROM bound_nodes WHERE id=?", &[child_id.into()]).await).unwrap();
+            assert_eq!(row.get_named::<Option<i64>>("parent_id").unwrap(), None);
+            assert_eq!(ok(session.connection().query(&cx, "SELECT id FROM bound_nodes", &[]).await).len(), 2);
+        }
+    });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_write_policies")]
+struct BoundWritePolicy {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(skip_update, foreign_key = "bound_nodes.id")]
+    insert_only_id: Option<i64>,
+    #[sqlmodel(const_field, foreign_key = "bound_nodes.id")]
+    fixed_id: Option<i64>,
+    #[sqlmodel(skip_insert, foreign_key = "bound_nodes.id")]
+    update_only_id: Option<i64>,
+    #[sqlmodel(relationship(model = "BoundNode", local_key = "insert_only_id"))]
+    insert_only: Lazy<BoundNode>,
+    #[sqlmodel(relationship(model = "BoundNode", local_key = "fixed_id"))]
+    fixed: Lazy<BoundNode>,
+    #[sqlmodel(relationship(model = "BoundNode", local_key = "update_only_id"))]
+    update_only: Lazy<BoundNode>,
+}
+
+#[test]
+fn persistent_bindings_check_update_writability_before_registering_an_assignment() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        let connection = bound_connection(&cx).await;
+        ok(connection.execute(&cx,
+            "CREATE TABLE bound_write_policies (id INTEGER PRIMARY KEY, insert_only_id INTEGER REFERENCES bound_nodes(id), fixed_id INTEGER REFERENCES bound_nodes(id), update_only_id INTEGER REFERENCES bound_nodes(id))", &[],
+        ).await);
+        let mut session = Session::new(connection);
+        let child = session.add(&BoundWritePolicy {
+            id: 7, insert_only_id: None, fixed_id: None, update_only_id: None,
+            insert_only: Lazy::empty(), fixed: Lazy::empty(), update_only: Lazy::empty(),
+        });
+        ok(session.commit(&cx).await);
+        let parent = session.add(&BoundNode::new("target"));
+        for relationship in ["insert_only", "fixed"] {
+            assert!(session.bind_relationship::<BoundWritePolicy, BoundNode>(
+                &child, relationship, &parent, |_, _| Ok(()),
+            ).is_err(), "{relationship} cannot assign a stored read-only FK");
+            assert!(!session.in_transaction());
+        }
+        session.bind_relationship::<BoundWritePolicy, BoundNode>(
+            &child, "update_only", &parent, |child, parent| {
+                child.update_only_id = parent.id;
+                Ok(())
+            },
+        ).unwrap();
+        ok(session.commit(&cx).await);
+        let saved = session.tracked::<BoundWritePolicy>(&child).unwrap();
+        assert_eq!((saved.insert_only_id, saved.fixed_id), (None, None));
+        assert_eq!(saved.update_only_id, session.tracked::<BoundNode>(&parent).unwrap().id);
+    });
 }
 
 #[test]

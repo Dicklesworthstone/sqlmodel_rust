@@ -862,7 +862,7 @@ struct InsertTracking {
     assign_key: fn(&mut TrackedObject, &str, i64) -> Result<(), Error>,
 }
 
-/// An explicit relationship between insertion tokens. The setter is shared
+/// An explicit relationship between tracked tokens. The setter is shared
 /// across savepoint snapshots, but never owns a mutable model or pending row.
 #[derive(Clone)]
 struct PendingRelationshipBinding {
@@ -4104,7 +4104,7 @@ impl<C: Connection> Session<C> {
                 {
                     continue;
                 }
-                if event == ModelEvent::BeforeInsert
+                if matches!(event, ModelEvent::BeforeInsert | ModelEvent::BeforeUpdate)
                     && self
                         .pending_relationships
                         .iter()
@@ -4112,7 +4112,7 @@ impl<C: Connection> Session<C> {
                 {
                     // A dependent hook must see the acknowledged generated
                     // foreign key. It is staged with its setters immediately
-                    // before INSERT; earlier prerequisite writes stay guarded.
+                    // before its write; earlier prerequisite writes stay guarded.
                     continue;
                 }
                 if event == ModelEvent::BeforeUpdate {
@@ -4333,22 +4333,27 @@ impl<C: Connection> Session<C> {
         objects.into_iter().map(|obj| self.add(obj)).collect()
     }
 
-    /// Bind a pending child's declared to-one relationship to a tracked parent.
+    /// Bind a tracked child's declared to-one relationship to a tracked parent.
     ///
-    /// Both tokens come from [`Self::add`]. The child must still be new; the
-    /// parent may be new or a clean persistent/expired object, including an
-    /// earlier generated insert addressed through its original token. No SQL
-    /// or setter runs here. Flush inserts prerequisites first, reads the
+    /// Tokens come from [`Self::add`] or [`ObjectKey::from_model`] for an already
+    /// tracked model. The child may be new, persistent or expired, including
+    /// one with queued edits. The parent may be new or a clean persistent or
+    /// expired object, including an earlier generated insert addressed through
+    /// its original token. No SQL or setter runs here. Flush inserts
+    /// prerequisites first, reads the
     /// acknowledged parent's current row, then calls the typed setter on a
-    /// clone of the child. Only the relationship's complete local foreign-key
-    /// tuple may change among mapped fields. Skipped fields and caches remain
+    /// clone of the child before its INSERT or UPDATE. Binding a persistent
+    /// child queues its UPDATE and preserves its other edited fields. Only the
+    /// relationship's complete local foreign-key tuple may change among mapped
+    /// fields. Skipped fields and caches remain
     /// under the setter's control; caller-owned models are never mutated.
     ///
     /// The named `ManyToOne` or owning `OneToOne` mapping supplies column order;
     /// an omitted remote mapping means the parent's complete primary key.
     /// Explicit alternate and composite mappings are supported. Local columns
-    /// must be writable, stored, non-key columns. Joined models may keep their
-    /// relationship columns in either physical table; generated base keys reach
+    /// must be writable for the child's operation, stored, non-key columns.
+    /// Joined models may keep their relationship columns in either physical
+    /// table; generated base keys reach
     /// both halves before dependent rows are inserted. Shared-primary-key
     /// relationships, overlapping assignments, dirty parents, pending writes
     /// through possible parent aliases,
@@ -4356,9 +4361,11 @@ impl<C: Connection> Session<C> {
     /// table require distinct complete integer identities to prove separation.
     /// Changing a bound local value after registration requires rebinding.
     ///
-    /// A dependent child's `before_insert` runs after all its bindings resolve,
-    /// so it sees generated foreign keys. It may change other writable fields,
+    /// A dependent child's `before_insert` or `before_update` runs after all
+    /// its bindings resolve, so it sees generated foreign keys. It may change other writable fields,
     /// but cannot rewire columns already used in the pending dependency plan.
+    /// Moving a stored child away from a deleted parent inserts its new
+    /// prerequisites and saves the child before the old parent's cascade.
     /// A setter, hook, readback or write failure after a prerequisite write
     /// requires rollback. At the end of the flush, each stored child FK must
     /// resolve to its one bound parent, including after triggers and cascades.
@@ -4464,7 +4471,8 @@ impl<C: Connection> Session<C> {
             if field.primary_key
                 || Child::PRIMARY_KEY.contains(column)
                 || field.computed
-                || field.skip_insert
+                || (child.state == ObjectState::New && field.skip_insert)
+                || (child.state != ObjectState::New && (field.skip_update || field.const_field))
                 || field.auto_increment
                 || child.inheritance.discriminator_column == Some(*column)
             {
@@ -4591,6 +4599,11 @@ impl<C: Connection> Session<C> {
         } else {
             self.pending_relationships.push(binding);
         }
+        if self.identity_map[&child_key].state != ObjectState::New
+            && !self.pending_dirty.contains(&child_key)
+        {
+            self.pending_dirty.push(child_key);
+        }
         Ok(())
     }
 
@@ -4602,16 +4615,23 @@ impl<C: Connection> Session<C> {
         parent_key: &ObjectKey,
         parent: &TrackedObject,
     ) -> Result<(), Error> {
-        if child.state != ObjectState::New
-            || !self.pending_new.contains(child_key)
+        if !matches!(
+            child.state,
+            ObjectState::New | ObjectState::Persistent | ObjectState::Expired
+        ) || (child.state == ObjectState::New && !self.pending_new.contains(child_key))
             || !matches!(
                 parent.state,
                 ObjectState::New | ObjectState::Persistent | ObjectState::Expired
             )
             || self.pending_dirty.contains(parent_key)
+            || (parent.state != ObjectState::New
+                && self
+                    .pending_relationships
+                    .iter()
+                    .any(|binding| self.resolve_tracked_key(&binding.child) == Some(*parent_key)))
         {
             return Err(Error::Custom(
-                "relationship binding requires a pending new child and a new or clean tracked parent"
+                "relationship binding requires a new or persistent tracked child and a new or clean tracked parent"
                     .into(),
             ));
         }
@@ -7629,7 +7649,7 @@ impl<C: Connection> Session<C> {
     }
 
     #[allow(clippy::result_large_err)]
-    fn validate_pending_relationships(&self) -> Result<(), Error> {
+    fn validate_pending_relationships(&mut self) -> Result<(), Error> {
         for binding in &self.pending_relationships {
             let child_key = self.resolve_tracked_key(&binding.child).ok_or_else(|| {
                 Error::Custom("a relationship binding lost its pending child".into())
@@ -7685,6 +7705,20 @@ impl<C: Connection> Session<C> {
                 return Err(Error::Custom(
                     "relationship bindings require an acyclic insertion graph".into(),
                 ));
+            }
+        }
+        // Re-submitting an unchanged clone or explicitly refreshing a child
+        // can clear its ordinary dirty flag. The relationship intent remains
+        // a pending write until this flush resolves and verifies it.
+        let updates: Vec<_> = self
+            .pending_relationships
+            .iter()
+            .filter_map(|binding| self.resolve_tracked_key(&binding.child))
+            .filter(|key| self.identity_map[key].state != ObjectState::New)
+            .collect();
+        for key in updates {
+            if !self.pending_dirty.contains(&key) {
+                self.pending_dirty.push(key);
             }
         }
         Ok(())
@@ -7831,7 +7865,11 @@ impl<C: Connection> Session<C> {
 
     /// Resolve all setters and the child's deferred event on a private clone.
     /// A failed later binding cannot publish an earlier assignment to the child.
-    async fn prepare_insert_bindings(&mut self, cx: &Cx, key: &ObjectKey) -> Outcome<(), Error> {
+    async fn prepare_relationship_bindings(
+        &mut self,
+        cx: &Cx,
+        key: &ObjectKey,
+    ) -> Outcome<(), Error> {
         let bindings: Vec<_> = self
             .pending_relationships
             .iter()
@@ -7843,14 +7881,18 @@ impl<C: Connection> Session<C> {
         }
         let Some(child) = self.identity_map.get(key) else {
             return Outcome::Err(Error::Custom(
-                "relationship binding lost its child before INSERT".into(),
+                "relationship binding lost its child before writing".into(),
             ));
         };
-        if child.state != ObjectState::New {
-            return Outcome::Err(Error::Custom(
-                "relationship binding child was already persisted".into(),
-            ));
-        }
+        let event = match child.state {
+            ObjectState::New => ModelEvent::BeforeInsert,
+            ObjectState::Persistent | ObjectState::Expired => ModelEvent::BeforeUpdate,
+            _ => {
+                return Outcome::Err(Error::Custom(
+                    "relationship binding child is no longer writable".into(),
+                ));
+            }
+        };
         let protected = match self.binding_dependency_columns(key, child) {
             Ok(columns) => columns,
             Err(error) => return Outcome::Err(error),
@@ -7873,7 +7915,7 @@ impl<C: Connection> Session<C> {
                 || self.pending_dirty.contains(&parent_key)
             {
                 return Outcome::Err(Error::Custom(
-                    "relationship parent must be acknowledged before its child INSERT".into(),
+                    "relationship parent must be acknowledged before its child write".into(),
                 ));
             }
             let dialect = self.connection.dialect();
@@ -7899,9 +7941,9 @@ impl<C: Connection> Session<C> {
             }
         }
         let before = binding_dependency_values(&candidate, &protected);
-        if let Err(error) =
-            self.model_events
-                .fire(key.type_id, &mut candidate, ModelEvent::BeforeInsert)
+        if (event == ModelEvent::BeforeInsert
+            || candidate.original_state.as_ref() != Some(&candidate.row_snapshot()))
+            && let Err(error) = self.model_events.fire(key.type_id, &mut candidate, event)
         {
             return Outcome::Err(error);
         }
@@ -7912,15 +7954,20 @@ impl<C: Connection> Session<C> {
                 .zip(&after)
                 .all(|(before, after)| same_bound_value(before, after))
         {
-            return Outcome::Err(Error::Custom(
-                "a dependent before_insert hook cannot change planned relationship columns".into(),
-            ));
+            let name = if event == ModelEvent::BeforeInsert {
+                "before_insert"
+            } else {
+                "before_update"
+            };
+            return Outcome::Err(Error::Custom(format!(
+                "a dependent {name} hook cannot change planned relationship columns"
+            )));
         }
         self.identity_map.insert(*key, candidate);
         Outcome::Ok(())
     }
 
-    async fn verify_insert_bindings(&mut self, cx: &Cx) -> Outcome<(), Error> {
+    async fn verify_relationship_bindings(&mut self, cx: &Cx) -> Outcome<(), Error> {
         let mut verified_joined = HashSet::new();
         for token in self
             .pending_relationships
@@ -8510,7 +8557,7 @@ impl<C: Connection> Session<C> {
                     row.values.to_mut()[index] = value.clone();
                 }
             }
-            if tracked.state == ObjectState::New {
+            if tracked.state != ObjectState::Deleted {
                 for binding in self.pending_relationships.iter().filter(|binding| {
                     self.resolve_tracked_key(&binding.child) == Some(objects[row.object].0)
                 }) {
@@ -8830,7 +8877,7 @@ impl<C: Connection> Session<C> {
                 .get(key)
                 .is_some_and(|tracked| tracked.state == ObjectState::New)
             {
-                match self.prepare_insert_bindings(cx, key).await {
+                match self.prepare_relationship_bindings(cx, key).await {
                     Outcome::Ok(()) => {}
                     failure => return failure,
                 }
@@ -9016,6 +9063,15 @@ impl<C: Connection> Session<C> {
         let dialect = self.connection.dialect();
         let mut shared_writes: HashMap<(&'static str, u64), Vec<ObjectKey>> = HashMap::new();
         for key in dirty {
+            // Early reference rescues retire their dirty keys before the main
+            // UPDATE pass. Deferred setters and before_update therefore run
+            // exactly once, after every generated parent has been inserted.
+            if self.pending_dirty.contains(key) {
+                match self.prepare_relationship_bindings(cx, key).await {
+                    Outcome::Ok(()) => {}
+                    failure => return failure,
+                }
+            }
             if let Some(tracked) = self.identity_map.get_mut(key) {
                 // Explicit expiration preserves queued edits until flush.
                 if !matches!(
@@ -9911,7 +9967,7 @@ impl<C: Connection> Session<C> {
         {
             return Outcome::Err(error);
         }
-        let saves = match self
+        let mut saves = match self
             .saves_before_deletes(cx, &locked_snapshots, &cascade_targets)
             .await
         {
@@ -9925,6 +9981,46 @@ impl<C: Connection> Session<C> {
         match self.flush_updates(cx, &saves.updates).await {
             Outcome::Ok(()) => {}
             failure => return failure,
+        }
+        // Binding placeholders described the planned move before its generated
+        // keys existed. Read the acknowledged row now so cascade cleanup uses
+        // its real FK and retains unrelated columns written through other views
+        // or triggers. A bound UPDATE is also required to retain one identity.
+        for key in &saves.updates {
+            if !self
+                .pending_relationships
+                .iter()
+                .any(|binding| self.resolve_tracked_key(&binding.child) == Some(*key))
+            {
+                continue;
+            }
+            if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                return outcome;
+            }
+            let Some(tracked) = self.identity_map.get(key) else {
+                return Outcome::Err(Error::Custom(
+                    "relationship binding lost its child after the pre-delete update".into(),
+                ));
+            };
+            let (mut sql, params) = (tracked.snapshot_query)(dialect, &tracked.pk_values);
+            if dialect != sqlmodel_core::Dialect::Sqlite {
+                sql.push_str(" FOR UPDATE");
+            }
+            let row = match self.connection.query(cx, &sql, &params).await {
+                Outcome::Ok(mut rows) if rows.len() == 1 => rows.swap_remove(0),
+                Outcome::Ok(_) => {
+                    return Outcome::Err(Error::Custom(
+                        "a rebound child no longer has one complete stored identity".into(),
+                    ));
+                }
+                failure => return failure.map(|_| ()),
+            };
+            match (tracked.snapshot_row)(&row) {
+                Ok(snapshot) => {
+                    saves.snapshots.insert(*key, snapshot);
+                }
+                Err(error) => return Outcome::Err(error),
+            }
         }
         // Cascade cache cleanup must compare the FK that was just written,
         // including shared columns preserved from the locked database row.
@@ -10350,8 +10446,8 @@ impl<C: Connection> Session<C> {
             failure => return failure,
         }
         // A later sibling INSERT, UPDATE or cascade can undo an earlier
-        // binding even when each individual INSERT acknowledged its identity.
-        match self.verify_insert_bindings(cx).await {
+        // binding even when each individual write acknowledged its identity.
+        match self.verify_relationship_bindings(cx).await {
             Outcome::Ok(()) => {}
             failure => return failure,
         }

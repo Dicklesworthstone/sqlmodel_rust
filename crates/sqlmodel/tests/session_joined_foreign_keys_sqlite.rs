@@ -607,6 +607,13 @@ impl sqlmodel_core::ModelEvents for BoundMember {
         }
         Ok(())
     }
+
+    fn before_update(&mut self) -> Result<(), Error> {
+        if self.tamper_in_hook {
+            self.base.owner_code = Some("update hook rewired the dependency".into());
+        }
+        Ok(())
+    }
 }
 
 fn bound_owner(scope: i64, code: &str) -> BoundOwner {
@@ -734,6 +741,113 @@ fn joined_relationship_bindings_propagate_generated_keys_and_stored_composite_ke
                 .await)
             .is_empty()
         );
+    });
+}
+
+#[test]
+fn persistent_joined_bindings_move_both_physical_foreign_keys_before_deleting_the_old_parent() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    runtime.block_on(async {
+        let cx = Cx::for_testing();
+        let mut session = Session::new(joined_binding_fixture(&cx).await);
+        let (child, old_owner) = bind_joined_graph(&mut session);
+        ok(session.commit(&cx).await);
+        let mut edited = session.tracked::<BoundMember>(&child).unwrap();
+        let child_id = edited.id;
+        let old_id = session.tracked::<BoundOwner>(&old_owner).unwrap().id;
+        edited.base.label = "pending inherited edit".into();
+        session.mark_dirty(&edited);
+        session.enable_model_events::<BoundMember>();
+        let owner = session.add(&bound_owner(9, "beta"));
+        session.bind_relationship::<BoundMember, BoundOwner>(
+            &child, "owner", &owner, assign_bound_owner,
+        ).unwrap();
+        session.bind_relationship::<BoundMember, BoundOwner>(
+            &sqlmodel_session::ObjectKey::from_model(&edited), "reviewer", &owner,
+            |child, parent| {
+                child.reviewer_id = parent.id;
+                Ok(())
+            },
+        ).unwrap();
+        session.delete_tracked(&old_owner);
+        ok(session.savepoint(&cx, "reparent_joined").await);
+        for attempt in 0..2 {
+            ok(session.flush(&cx).await);
+            let saved = session.tracked::<BoundMember>(&child).unwrap();
+            let parent = session.tracked::<BoundOwner>(&owner).unwrap();
+            assert_eq!((saved.id, saved.base.id), (child_id, child_id));
+            assert_eq!(saved.reviewer_id, parent.id);
+            assert_ne!(saved.reviewer_id, old_id);
+            assert_eq!(saved.base.owner_code.as_deref(), Some("BETA"));
+            assert_eq!(saved.base.owner_scope, Some(9));
+            assert_eq!(saved.base.label, "pending inherited edit");
+            for table in ["main.bound_owner_bases", "main.bound_owners", "main.bound_member_bases", "main.bound_members"] {
+                assert_eq!(table_count(&cx, session.connection(), table).await, 1, "{table}");
+            }
+            let rows = ok(session.connection().query(&cx,
+                "SELECT b.owner_ref, b.owner_scope, b.label, c.reviewer_id FROM main.bound_member_bases b JOIN main.bound_members c ON c.id=b.id WHERE b.id=?",
+                &[child_id.unwrap().into()],
+            ).await);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<String>("owner_ref").unwrap(), "BETA");
+            assert_eq!(rows[0].get_named::<i64>("owner_scope").unwrap(), 9);
+            assert_eq!(rows[0].get_named::<i64>("reviewer_id").unwrap(), parent.id.unwrap());
+            if attempt == 0 {
+                ok(session.rollback_to(&cx, "reparent_joined").await);
+                let restored = session.tracked::<BoundMember>(&child).unwrap();
+                assert_eq!(restored.base.owner_code.as_deref(), Some("ALPHA"));
+                assert_eq!(restored.reviewer_id, old_id);
+                assert_eq!(restored.base.label, "pending inherited edit");
+                assert!(session.tracked::<BoundOwner>(&owner).unwrap().id.is_none());
+            }
+        }
+        ok(session.release(&cx, "reparent_joined").await);
+        ok(session.rollback(&cx).await);
+        assert!(session.tracked::<BoundOwner>(&owner).is_none());
+        let durable = ok(session.get::<BoundMember>(&cx, child_id.unwrap()).await).unwrap();
+        assert_eq!(durable.base.owner_code.as_deref(), Some("ALPHA"));
+        assert_eq!(durable.reviewer_id, old_id);
+        assert_eq!(durable.base.label, "unchanged");
+        assert!(ok(session.connection().query(&cx, "PRAGMA foreign_key_check", &[]).await).is_empty());
+    });
+}
+
+#[test]
+fn persistent_joined_bindings_reject_update_hook_rewiring_and_lost_physical_identity() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    runtime.block_on(async {
+        for hook in [false, true] {
+            let cx = Cx::for_testing();
+            let mut session = Session::new(joined_binding_fixture(&cx).await);
+            let (child, old_owner) = bind_joined_graph(&mut session);
+            ok(session.commit(&cx).await);
+            let mut edited = session.tracked::<BoundMember>(&child).unwrap();
+            let original_reviewer = edited.reviewer_id;
+            edited.tamper_in_hook = hook;
+            session.mark_dirty(&edited);
+            session.enable_model_events::<BoundMember>();
+            let owner = session.add(&bound_owner(9, "beta"));
+            session.bind_relationship::<BoundMember, BoundOwner>(
+                &child, "owner", &owner, assign_bound_owner,
+            ).unwrap();
+            if !hook {
+                ok(session.connection().execute(&cx,
+                    "CREATE TRIGGER main.remove_rebound_child AFTER UPDATE ON bound_member_bases BEGIN DELETE FROM bound_members WHERE id=NEW.id; END", &[],
+                ).await);
+            }
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+            if hook {
+                assert_eq!(session.tracked::<BoundMember>(&child).unwrap().base.owner_code.as_deref(), Some("ALPHA"));
+            }
+            ok(session.rollback(&cx).await);
+            let saved = ok(session.get::<BoundMember>(&cx, edited.id.unwrap()).await).unwrap();
+            assert_eq!(saved.base.owner_code.as_deref(), Some("ALPHA"));
+            assert_eq!(saved.reviewer_id, original_reviewer);
+            assert!(session.tracked::<BoundOwner>(&old_owner).is_some());
+            assert_eq!(table_count(&cx, session.connection(), "main.bound_owners").await, 1);
+            assert_eq!(table_count(&cx, session.connection(), "main.bound_members").await, 1);
+        }
     });
 }
 
