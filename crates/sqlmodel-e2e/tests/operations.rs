@@ -4357,3 +4357,239 @@ impl Scenario for JoinedModelReturning {
 fn joined_model_returning_reconstructs_complete_models_on_every_driver() {
     run_on_every_driver(&Cx::for_testing(), &JoinedModelReturning);
 }
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_revision_source")]
+struct RevisionSource {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    revision: i64,
+    amount: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_ops_revision_totals")]
+struct RevisionTotal {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    revision: i64,
+    balance: i64,
+    applied: i64,
+}
+
+struct ConditionalImport;
+
+impl Scenario for ConditionalImport {
+    async fn run<C: Connection>(&self, cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+        let dialect = conn.dialect();
+        let transfer = || {
+            select!(RevisionSource)
+                .filter(Expr::col("id").gt(0_i64))
+                .project("id", Expr::col("id"))
+                .project("revision", Expr::col("revision"))
+                .project("balance", Expr::col("amount"))
+                .cte("incoming revisions")
+                .select()
+                .into_compound()
+                .order_by(Expr::col("id").asc())
+                .insert_into::<RevisionTotal>(&["id", "revision", "balance"])
+        };
+        let bonus = select!(RevisionSource)
+            .filter(Expr::col("id").eq(2_i64))
+            .project("bonus", Expr::lit(3_i64))
+            .into_scalar();
+        let import = transfer()
+            .on_conflict_do_update_exprs([
+                (
+                    "balance",
+                    Expr::qualified("insert_target", "balance")
+                        .add(Expr::qualified("excluded", "balance"))
+                        .add(bonus),
+                ),
+                (
+                    "applied",
+                    Expr::qualified("insert_target", "applied").add(1_i64),
+                ),
+                ("revision", Expr::qualified("excluded", "revision")),
+            ])
+            .on_conflict_update_where(
+                Expr::qualified("excluded", "revision")
+                    .gt(Expr::qualified("insert_target", "revision")),
+            )
+            .on_conflict_update_where(Expr::qualified("excluded", "revision").ge(1_i64));
+        if dialect == Dialect::Mysql {
+            match import.execute(cx, conn).await {
+                Outcome::Err(error) => assert!(
+                    error.to_string().contains("require SQLite or PostgreSQL"),
+                    "{}: {error}",
+                    driver.name(),
+                ),
+                other => panic!(
+                    "{}: MySQL conflict policy must fail preflight: {other:?}",
+                    driver.name()
+                ),
+            }
+            eprintln!(
+                "{}: INSERT SELECT conditional upserts require PostgreSQL or SQLite",
+                driver.name()
+            );
+            return;
+        }
+        let (sql, params) = import.build_with_dialect(dialect).unwrap();
+        assert!(sql.contains(" DO UPDATE SET "));
+        assert_eq!(
+            params,
+            [
+                Value::BigInt(0),
+                Value::BigInt(3),
+                Value::BigInt(2),
+                Value::BigInt(1),
+                Value::BigInt(1)
+            ],
+            "{}: source, nested assignment, counter, predicate bind order",
+            driver.name(),
+        );
+        let source = dialect.quote_table(RevisionSource::TABLE_NAME);
+        let totals = dialect.quote_table(RevisionTotal::TABLE_NAME);
+        for statement in [
+            format!("DROP TABLE IF EXISTS {totals}"),
+            format!("DROP TABLE IF EXISTS {source}"),
+            format!(
+                "CREATE TABLE {source}(id BIGINT PRIMARY KEY, revision BIGINT NOT NULL, amount BIGINT NOT NULL)"
+            ),
+            format!(
+                "CREATE TABLE {totals}(id BIGINT PRIMARY KEY, revision BIGINT NOT NULL, balance BIGINT NOT NULL UNIQUE, applied BIGINT NOT NULL DEFAULT 0)"
+            ),
+            format!("INSERT INTO {source} VALUES (1,4,5),(2,3,7),(3,1,11)"),
+            format!("INSERT INTO {totals} VALUES (1,5,100,8),(2,2,200,9)"),
+        ] {
+            expect_outcome(
+                conn.execute(cx, &statement, &[]).await,
+                "seed revision import",
+            );
+        }
+        let tx = expect_outcome(conn.begin(cx).await, "begin conditional import");
+        let mut rows = expect_outcome(
+            import
+                .execute_returning_in_transaction(cx, &tx, dialect)
+                .await,
+            "import newer revisions with atomic accumulators",
+        );
+        rows.sort_by_key(|row| row.get_named::<i64>("id").unwrap());
+        assert_eq!(
+            rows.len(),
+            2,
+            "{}: skipped conflict omitted from RETURNING",
+            driver.name()
+        );
+        assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 2);
+        assert_eq!(rows[0].get_named::<i64>("balance").unwrap(), 210);
+        assert_eq!(rows[0].get_named::<i64>("applied").unwrap(), 10);
+        assert_eq!(rows[1].get_named::<i64>("id").unwrap(), 3);
+        assert_eq!(rows[1].get_named::<i64>("balance").unwrap(), 11);
+        assert_eq!(rows[1].get_named::<i64>("applied").unwrap(), 0);
+        expect_outcome(tx.rollback(cx).await, "caller restores complete import");
+        let original = expect_outcome(
+            select!(RevisionTotal)
+                .order_by(Expr::col("id").asc())
+                .all(cx, conn)
+                .await,
+            "read rolled-back revision import",
+        );
+        assert_eq!(original.len(), 2);
+        assert_eq!(
+            (
+                original[1].revision,
+                original[1].balance,
+                original[1].applied
+            ),
+            (2, 200, 9)
+        );
+        assert_eq!(
+            expect_outcome(import.execute(cx, conn).await, "commit revision import"),
+            2
+        );
+        assert_eq!(
+            expect_outcome(import.execute(cx, conn).await, "replay imported revisions"),
+            0
+        );
+        assert!(
+            expect_outcome(
+                import.execute_returning(cx, conn).await,
+                "no returned stale rows"
+            )
+            .is_empty()
+        );
+
+        let snapshot = || async {
+            expect_outcome(
+                select!(RevisionTotal)
+                    .order_by(Expr::col("id").asc())
+                    .all(cx, conn)
+                    .await,
+                "read revision totals",
+            )
+            .into_iter()
+            .map(|row| (row.id, row.revision, row.balance, row.applied))
+            .collect::<Vec<_>>()
+        };
+        let before = snapshot().await;
+        assert_eq!(before, [(1, 5, 100, 8), (2, 3, 210, 10), (3, 1, 11, 0)]);
+        let guarded_raw = transfer()
+            .on_conflict_do_update_exprs([(
+                "applied",
+                Expr::qualified("insert_target", "applied").add(1_i64),
+            )])
+            .on_conflict_update_where(Expr::raw("1 = 1 OR 1 = 0"))
+            .on_conflict_update_where(
+                Expr::qualified("excluded", "revision")
+                    .gt(Expr::qualified("insert_target", "revision")),
+            );
+        assert_eq!(
+            expect_outcome(
+                guarded_raw.execute(cx, conn).await,
+                "raw predicate cannot bypass version guard"
+            ),
+            0
+        );
+        assert_eq!(snapshot().await, before);
+        // The first row can change, but the second hits the balance UNIQUE
+        // constraint. A native statement failure must restore the first too.
+        let failed = transfer().on_conflict_do_update_exprs([("balance", Expr::lit(999_i64))]);
+        assert!(matches!(failed.execute(cx, conn).await, Outcome::Err(_)));
+        assert_eq!(
+            snapshot().await,
+            before,
+            "{}: atomic failing import",
+            driver.name()
+        );
+
+        let reset = transfer()
+            .on_conflict_do_update_exprs([("applied", Expr::lit(Value::Default).paren())]);
+        if dialect == Dialect::Postgres {
+            let reset_rows = expect_outcome(
+                reset.execute_returning(cx, conn).await,
+                "PostgreSQL conflict expression uses column default",
+            );
+            assert_eq!(reset_rows.len(), 3);
+            assert!(
+                reset_rows
+                    .iter()
+                    .all(|row| row.get_named::<i64>("applied").unwrap() == 0)
+            );
+        } else {
+            assert!(reset.build_with_dialect(dialect).is_err());
+        }
+        for table in [&totals, &source] {
+            expect_outcome(
+                conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+                "clean revision import fixture",
+            );
+        }
+    }
+}
+
+#[test]
+fn insert_select_filters_conflict_updates_and_accumulates_atomically_on_supported_drivers() {
+    run_on_every_driver(&Cx::for_testing(), &ConditionalImport);
+}
