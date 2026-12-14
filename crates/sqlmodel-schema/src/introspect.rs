@@ -390,7 +390,10 @@ pub struct ColumnInfo {
     pub parsed_type: ParsedSqlType,
     /// Collation explicitly declared on this SQLite column, if any.
     /// Expected schemas omit this to preserve the current declaration. An
-    /// explicitly different collation requires a hand-written migration.
+    /// explicit change uses a reversible table rebuild; use `Some("BINARY")`
+    /// to restore SQLite's default comparison policy. Constraint collisions,
+    /// incompatible incoming foreign keys and unsupported native dependencies
+    /// fail the migration without advancing its history.
     pub sqlite_collation: Option<String>,
     /// SQLite's generated-column clause, including its original expression
     /// and storage mode. Generated columns are readable but cannot be copied
@@ -1734,15 +1737,10 @@ impl Introspector {
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
 
-        let inherited: HashMap<_, _> = table_columns
-            .iter()
-            .filter_map(|column| {
-                column
-                    .sqlite_collation
-                    .as_deref()
-                    .map(|collation| (column.name.as_str(), collation))
-            })
-            .collect();
+        let key_declarations = match sqlite_key_declarations(&catalog.table_sql) {
+            Ok(declarations) => declarations,
+            Err(error) => return Outcome::Err(error),
+        };
         let mut indexes = Vec::with_capacity(rows.len());
         for row in &rows {
             let name = match row.get_named::<String>("name") {
@@ -1797,8 +1795,7 @@ impl Introspector {
                         Ok(value) => value,
                         Err(e) => return Outcome::Err(e),
                     };
-                    let default = inherited.get(column.as_str()).copied().unwrap_or("BINARY");
-                    (!collation.eq_ignore_ascii_case(default)).then_some(collation)
+                    Some(collation)
                 } else {
                     None
                 };
@@ -1810,13 +1807,28 @@ impl Introspector {
                 )));
             }
             ordered_columns.sort_by_key(|(ordinal, _, _)| *ordinal);
-            let (columns, mut sqlite_key_collations): (Vec<_>, Vec<_>) = ordered_columns
+            let (columns, catalog_collations): (Vec<_>, Vec<_>) = ordered_columns
                 .into_iter()
                 .map(|(_, name, collation)| (name, collation))
                 .unzip();
-            if sqlite_key_collations.iter().all(Option::is_none) {
-                sqlite_key_collations.clear();
-            }
+            let sqlite_key_collations = if autoindex {
+                match sqlite_declared_key_collations(
+                    &key_declarations,
+                    &columns,
+                    &catalog_collations,
+                    table_columns,
+                    primary,
+                ) {
+                    Ok(collations) => collations,
+                    Err(error) => {
+                        return Outcome::Err(Error::Custom(format!(
+                            "SQLite index {name:?} on {table_name:?}: {error}"
+                        )));
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             let sqlite_terms = if autoindex {
                 None
             } else {
@@ -4386,6 +4398,274 @@ fn sqlite_table_options(sql: &str) -> (bool, bool) {
     (strict, without_rowid)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SqliteKeyDeclaration {
+    primary: bool,
+    columns: Vec<String>,
+    collations: Vec<Option<String>>,
+}
+
+fn sqlite_key_metadata_error(reason: &str) -> Error {
+    Error::Custom(format!(
+        "Cannot preserve SQLite key collation declarations: {reason}; use an explicit migration"
+    ))
+}
+
+/// Parenthesized columns and COLLATE expressions are valid indexed terms.
+fn sqlite_key_term(
+    tokens: &[&str],
+    position: &mut usize,
+) -> Result<(String, Option<String>), Error> {
+    let Some(&token) = tokens.get(*position) else {
+        return Err(sqlite_key_metadata_error("missing indexed column"));
+    };
+    let (column, mut collation) = if token == "(" {
+        *position += 1;
+        let term = sqlite_key_term(tokens, position)?;
+        if tokens.get(*position) != Some(&")") {
+            return Err(sqlite_key_metadata_error("unsupported indexed expression"));
+        }
+        *position += 1;
+        term
+    } else {
+        if !sqlite_key_identifier(token) {
+            return Err(sqlite_key_metadata_error("invalid indexed column"));
+        }
+        *position += 1;
+        (sqlite_constraint_name(token), None)
+    };
+    while tokens
+        .get(*position)
+        .is_some_and(|token| token.eq_ignore_ascii_case("COLLATE"))
+    {
+        *position += 1;
+        let Some(&name) = tokens
+            .get(*position)
+            .filter(|name| sqlite_key_identifier(name))
+        else {
+            return Err(sqlite_key_metadata_error("invalid key collation"));
+        };
+        collation = Some(sqlite_constraint_name(name));
+        *position += 1;
+    }
+    Ok((column, collation))
+}
+
+fn sqlite_key_declarations(sql: &str) -> Result<Vec<SqliteKeyDeclaration>, Error> {
+    let tokens: Vec<_> = sqlite_tokens(sql).map(|(_, token)| token).collect();
+    let Some(open) = tokens.iter().position(|&token| token == "(") else {
+        return Ok(Vec::new());
+    };
+    let mut declarations = Vec::new();
+    let mut start = open + 1;
+    let mut depth = 0usize;
+    for i in start..tokens.len() {
+        match tokens[i] {
+            "(" => depth += 1,
+            ")" if depth > 0 => depth -= 1,
+            "," | ")" if depth == 0 => {
+                sqlite_key_declaration(&tokens[start..i], &mut declarations)?;
+                start = i + 1;
+                if tokens[i] == ")" {
+                    return Ok(declarations);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(sqlite_key_metadata_error("unterminated table declaration"))
+}
+
+fn sqlite_key_declaration(
+    tokens: &[&str],
+    declarations: &mut Vec<SqliteKeyDeclaration>,
+) -> Result<(), Error> {
+    let Some(first) = tokens.first() else {
+        return Err(sqlite_key_metadata_error("empty table declaration"));
+    };
+    let named = first.eq_ignore_ascii_case("CONSTRAINT");
+    let offset = if named { 2 } else { 0 };
+    let Some(keyword) = tokens.get(offset) else {
+        return Err(sqlite_key_metadata_error("incomplete named constraint"));
+    };
+    let primary = keyword.eq_ignore_ascii_case("PRIMARY");
+    if !primary && !keyword.eq_ignore_ascii_case("UNIQUE") {
+        if !named
+            && !keyword.eq_ignore_ascii_case("CHECK")
+            && !keyword.eq_ignore_ascii_case("FOREIGN")
+        {
+            sqlite_inline_key_declarations(tokens, declarations)?;
+        }
+        return Ok(());
+    }
+    if primary
+        && !tokens
+            .get(offset + 1)
+            .is_some_and(|token| token.eq_ignore_ascii_case("KEY"))
+    {
+        return Err(sqlite_key_metadata_error("missing PRIMARY KEY declaration"));
+    }
+    let mut position = offset + if primary { 2 } else { 1 };
+    if tokens.get(position) != Some(&"(") {
+        return Err(sqlite_key_metadata_error("missing key column list"));
+    }
+    position += 1;
+    let mut columns = Vec::new();
+    let mut collations = Vec::new();
+    loop {
+        let (column, collation) = sqlite_key_term(tokens, &mut position)?;
+        columns.push(column);
+        collations.push(collation);
+        if tokens.get(position).is_some_and(|token| {
+            token.eq_ignore_ascii_case("ASC") || token.eq_ignore_ascii_case("DESC")
+        }) {
+            position += 1;
+        }
+        match tokens.get(position) {
+            Some(&",") => position += 1,
+            Some(&")") => break,
+            _ => return Err(sqlite_key_metadata_error("unsupported key column list")),
+        }
+    }
+    declarations.push(SqliteKeyDeclaration {
+        primary,
+        columns,
+        collations,
+    });
+    Ok(())
+}
+
+fn sqlite_inline_key_declarations(
+    tokens: &[&str],
+    declarations: &mut Vec<SqliteKeyDeclaration>,
+) -> Result<(), Error> {
+    let column = sqlite_constraint_name(tokens[0]);
+    let mut position = 1;
+    let mut depth = 0usize;
+    while position < tokens.len() {
+        let token = tokens[position];
+        match token {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ if depth == 0
+                && (token.eq_ignore_ascii_case("CONSTRAINT")
+                    || token.eq_ignore_ascii_case("COLLATE")
+                    || token.eq_ignore_ascii_case("REFERENCES")) =>
+            {
+                // These names are not constraints. Column-level COLLATE is
+                // always the column default, even when written after UNIQUE.
+                if tokens.get(position + 1).is_none() {
+                    return Err(sqlite_key_metadata_error("incomplete column constraint"));
+                }
+                position += 2;
+                continue;
+            }
+            _ if depth == 0
+                && (token.eq_ignore_ascii_case("UNIQUE")
+                    || (token.eq_ignore_ascii_case("PRIMARY")
+                        && tokens
+                            .get(position + 1)
+                            .is_some_and(|next| next.eq_ignore_ascii_case("KEY")))) =>
+            {
+                declarations.push(SqliteKeyDeclaration {
+                    primary: token.eq_ignore_ascii_case("PRIMARY"),
+                    columns: vec![column.clone()],
+                    collations: vec![None],
+                });
+            }
+            _ => {}
+        }
+        position += 1;
+    }
+    Ok(())
+}
+
+fn sqlite_key_identifier(token: &str) -> bool {
+    token.as_bytes().first().is_some_and(|&first| {
+        sqlite_word_byte(first) || matches!(first, b'\'' | b'"' | b'`' | b'[')
+    })
+}
+
+/// PRAGMA gives effective collations, not whether a key inherits them. SQLite
+/// also coalesces equivalent UNIQUE/PRIMARY KEY clauses into one autoindex;
+/// differing inheritance in that group cannot fit one captured constraint.
+fn sqlite_declared_key_collations(
+    declarations: &[SqliteKeyDeclaration],
+    columns: &[String],
+    effective_collations: &[Option<String>],
+    table_columns: &[ColumnInfo],
+    primary: bool,
+) -> Result<Vec<Option<String>>, Error> {
+    if columns.is_empty()
+        || columns.len() != effective_collations.len()
+        || effective_collations.iter().any(Option::is_none)
+    {
+        return Err(sqlite_key_metadata_error("incomplete PRAGMA key metadata"));
+    }
+    let matches = |declaration: &&SqliteKeyDeclaration| {
+        // A rowid-alias PRIMARY KEY has no autoindex and cannot coalesce with
+        // an independently declared UNIQUE on the same INTEGER column.
+        let rowid_alias = declaration.primary
+            && declaration.columns.len() == 1
+            && table_columns.iter().any(|column| {
+                column.auto_increment && column.name.eq_ignore_ascii_case(&declaration.columns[0])
+            });
+        !rowid_alias
+            && declaration.columns.len() == columns.len()
+            && declaration.collations.len() == columns.len()
+            && columns.iter().enumerate().all(|(index, name)| {
+                let Some(column) = table_columns
+                    .iter()
+                    .find(|column| column.name.eq_ignore_ascii_case(name))
+                else {
+                    return false;
+                };
+                let expected = declaration.collations[index]
+                    .as_deref()
+                    .or(column.sqlite_collation.as_deref())
+                    .unwrap_or("BINARY");
+                declaration.columns[index].eq_ignore_ascii_case(name)
+                    && effective_collations[index]
+                        .as_deref()
+                        .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+            })
+    };
+    let mut candidates = declarations.iter().filter(matches);
+    let Some(first) = candidates.next() else {
+        return Err(sqlite_key_metadata_error(
+            "stored key declaration and PRAGMA collations disagree",
+        ));
+    };
+    let mut kind_matches = first.primary == primary;
+    for candidate in candidates {
+        kind_matches |= candidate.primary == primary;
+        if first
+            .collations
+            .iter()
+            .zip(&candidate.collations)
+            .any(|(left, right)| match (left, right) {
+                (Some(left), Some(right)) => !left.eq_ignore_ascii_case(right),
+                (None, None) => false,
+                _ => true,
+            })
+        {
+            return Err(sqlite_key_metadata_error(
+                "coalesced keys have different collation inheritance policies",
+            ));
+        }
+    }
+    if !kind_matches {
+        return Err(sqlite_key_metadata_error(
+            "stored key kind and PRAGMA origin disagree",
+        ));
+    }
+    Ok(if first.collations.iter().all(Option::is_none) {
+        Vec::new()
+    } else {
+        first.collations.clone()
+    })
+}
+
 /// PRAGMA table_info reports the column type but omits its COLLATE clause.
 /// Only a top-level clause in this column's own declaration sets its default
 /// collation. Comparisons inside CHECK/default/generated expressions and terms
@@ -6859,6 +7139,271 @@ mod tests {
         assert_eq!(
             normalize_check_expression("CHECK (kind IN ('A,B', 'C'))"),
             "kind IN ('A,B', 'C')"
+        );
+    }
+
+    fn sqlite_key_test_column(name: &str, collation: Option<&str>) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            sql_type: "TEXT".into(),
+            parsed_type: ParsedSqlType::parse("TEXT"),
+            sqlite_collation: collation.map(str::to_owned),
+            sqlite_generated: None,
+            mysql: None,
+            postgres: None,
+            nullable: true,
+            default: None,
+            primary_key: false,
+            auto_increment: false,
+            comment: None,
+        }
+    }
+
+    #[test]
+    fn sqlite_key_declarations_respect_quotes_comments_and_column_scope() {
+        let declarations = sqlite_key_declarations(
+            r#"CREATE TABLE "odd(table" (
+            "odd,key" TEXT COLLATE "NOCASE" CONSTRAINT "UNIQUE" UNIQUE,
+            "other""key" TEXT COLLATE BINARY,
+            note TEXT DEFAULT 'PRIMARY KEY, COLLATE RTRIM' CHECK (note != 'UNIQUE'),
+            CONSTRAINT [key)] PRIMARY KEY (
+                (("other""key")) COLLATE /* comment , ) */ BINARY DESC,
+                "odd,key" COLLATE NOCASE ASC
+            ),
+            UNIQUE ("other""key" COLLATE "BINARY", "odd,key"),
+            UNIQUE (("other""key" COLLATE BINARY))
+        )"#,
+        )
+        .unwrap();
+        assert_eq!(declarations.len(), 4);
+        assert_eq!(declarations[0].columns, ["odd,key"]);
+        assert_eq!(declarations[0].collations, [None]);
+        assert!(!declarations[0].primary);
+        assert!(declarations[1].primary);
+        assert_eq!(declarations[1].columns, ["other\"key", "odd,key"]);
+        assert_eq!(
+            declarations[1].collations,
+            [Some("BINARY".into()), Some("NOCASE".into())]
+        );
+        assert_eq!(declarations[2].collations, [Some("BINARY".into()), None]);
+        assert_eq!(declarations[3].columns, ["other\"key"]);
+        assert_eq!(declarations[3].collations, [Some("BINARY".into())]);
+        let inline =
+            sqlite_key_declarations("CREATE TABLE t(id TEXT PRIMARY KEY COLLATE NOCASE)").unwrap();
+        assert!(inline[0].primary);
+        assert_eq!(inline[0].collations, [None]);
+    }
+
+    #[test]
+    fn sqlite_key_capture_keeps_redundant_explicit_policy_across_column_changes() {
+        let columns = ["x".to_owned()];
+        let effective = [Some("BINARY".to_owned())];
+        for primary in [false, true] {
+            let kind = if primary { "PRIMARY KEY" } else { "UNIQUE" };
+            let declarations = sqlite_key_declarations(&format!(
+                "CREATE TABLE t(x TEXT COLLATE BINARY, {kind} ((x) COLLATE BINARY))"
+            ))
+            .unwrap();
+            for default in [None, Some("BINARY"), Some("NOCASE"), Some("RTRIM")] {
+                let actual = sqlite_declared_key_collations(
+                    &declarations,
+                    &columns,
+                    &effective,
+                    &[sqlite_key_test_column("x", default)],
+                    primary,
+                )
+                .unwrap();
+                assert_eq!(actual, [Some("BINARY".to_owned())]);
+            }
+        }
+        let inherited =
+            sqlite_key_declarations("CREATE TABLE t(x TEXT UNIQUE COLLATE NOCASE)").unwrap();
+        assert!(
+            sqlite_declared_key_collations(
+                &inherited,
+                &columns,
+                &[Some("NOCASE".into())],
+                &[sqlite_key_test_column("x", Some("NOCASE"))],
+                false
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn sqlite_coalesced_keys_refuse_different_inheritance_policies() {
+        let columns = ["x".to_owned()];
+        let effective = [Some("BINARY".to_owned())];
+        let table_columns = [sqlite_key_test_column("x", None)];
+        for (sql, primary) in [
+            (
+                "CREATE TABLE t(x TEXT UNIQUE, UNIQUE(x COLLATE BINARY))",
+                false,
+            ),
+            (
+                "CREATE TABLE t(x TEXT, UNIQUE(x COLLATE BINARY), UNIQUE(x))",
+                false,
+            ),
+            (
+                "CREATE TABLE t(x TEXT PRIMARY KEY, UNIQUE(x COLLATE BINARY))",
+                true,
+            ),
+        ] {
+            let declarations = sqlite_key_declarations(sql).unwrap();
+            let error = sqlite_declared_key_collations(
+                &declarations,
+                &columns,
+                &effective,
+                &table_columns,
+                primary,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("coalesced keys have different collation inheritance policies")
+            );
+        }
+        let declarations = sqlite_key_declarations(
+            "CREATE TABLE t(x TEXT, y TEXT, UNIQUE(x COLLATE BINARY, y), UNIQUE(x, y COLLATE BINARY))"
+        ).unwrap();
+        assert!(
+            sqlite_declared_key_collations(
+                &declarations,
+                &["x".into(), "y".into()],
+                &[Some("BINARY".into()), Some("BINARY".into())],
+                &[
+                    sqlite_key_test_column("x", None),
+                    sqlite_key_test_column("y", None)
+                ],
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sqlite_equivalent_key_policies_and_distinct_collations_remain_representable() {
+        let columns = ["X".to_owned()];
+        let table_columns = [sqlite_key_test_column("x", None)];
+        for (sql, expected) in [
+            ("CREATE TABLE t(x TEXT UNIQUE, UNIQUE(x))", Vec::new()),
+            (
+                "CREATE TABLE t(x TEXT, UNIQUE(x COLLATE BINARY), UNIQUE(x COLLATE binary))",
+                vec![Some("BINARY".into())],
+            ),
+        ] {
+            let declarations = sqlite_key_declarations(sql).unwrap();
+            assert_eq!(
+                sqlite_declared_key_collations(
+                    &declarations,
+                    &columns,
+                    &[Some("BINARY".into())],
+                    &table_columns,
+                    false
+                )
+                .unwrap(),
+                expected
+            );
+        }
+        let declarations =
+            sqlite_key_declarations("CREATE TABLE t(x TEXT UNIQUE, UNIQUE(x COLLATE NOCASE))")
+                .unwrap();
+        assert!(
+            sqlite_declared_key_collations(
+                &declarations,
+                &columns,
+                &[Some("BINARY".into())],
+                &table_columns,
+                false
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            sqlite_declared_key_collations(
+                &declarations,
+                &columns,
+                &[Some("NOCASE".into())],
+                &table_columns,
+                false
+            )
+            .unwrap(),
+            [Some("NOCASE".into())]
+        );
+    }
+
+    #[test]
+    fn sqlite_rowid_primary_key_does_not_coalesce_with_a_unique_autoindex() {
+        let declarations = sqlite_key_declarations(
+            "CREATE TABLE t(x INTEGER PRIMARY KEY, UNIQUE(x COLLATE BINARY))",
+        )
+        .unwrap();
+        let mut column = sqlite_key_test_column("x", None);
+        column.sql_type = "INTEGER".into();
+        column.parsed_type = ParsedSqlType::parse("INTEGER");
+        column.primary_key = true;
+        column.auto_increment = true;
+        assert_eq!(
+            sqlite_declared_key_collations(
+                &declarations,
+                &["x".into()],
+                &[Some("BINARY".into())],
+                &[column],
+                false
+            )
+            .unwrap(),
+            [Some("BINARY".into())]
+        );
+    }
+
+    #[test]
+    fn sqlite_key_capture_refuses_incomplete_or_inconsistent_catalogs() {
+        for sql in [
+            "CREATE TABLE t(x TEXT, UNIQUE())",
+            "CREATE TABLE t(x TEXT, UNIQUE(x COLLATE))",
+            "CREATE TABLE t(x TEXT, UNIQUE(x,))",
+            "CREATE TABLE t(x TEXT, UNIQUE(lower(x)))",
+            "CREATE TABLE t(x TEXT, UNIQUE(x)",
+        ] {
+            assert!(sqlite_key_declarations(sql).is_err(), "{sql}");
+        }
+        let declarations =
+            sqlite_key_declarations("CREATE TABLE t(x TEXT, UNIQUE(x COLLATE BINARY))").unwrap();
+        let columns = ["x".to_owned()];
+        let table_columns = [sqlite_key_test_column("x", None)];
+        for effective in [vec![], vec![None], vec![Some("NOCASE".into())]] {
+            assert!(
+                sqlite_declared_key_collations(
+                    &declarations,
+                    &columns,
+                    &effective,
+                    &table_columns,
+                    false
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            sqlite_declared_key_collations(
+                &declarations,
+                &columns,
+                &[Some("BINARY".into())],
+                &table_columns,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            sqlite_declared_key_collations(
+                &declarations,
+                &columns,
+                &[Some("BINARY".into())],
+                &[],
+                false
+            )
+            .is_err()
         );
     }
 

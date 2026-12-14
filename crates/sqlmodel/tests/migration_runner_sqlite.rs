@@ -294,6 +294,143 @@ async fn recorded_ids(cx: &Cx, conn: &SqliteConnection, table: &str) -> Vec<Stri
 }
 
 #[test]
+fn sqlite_column_collation_rebuild_preserves_fixed_keys_generated_values_and_live_objects() {
+    use sqlmodel_schema::{
+        Dialect, Introspector, SqliteDdlGenerator,
+        diff::{SchemaOperation, schema_diff},
+    };
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE registry(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               code TEXT COLLATE BINARY NOT NULL,
+               slug TEXT GENERATED ALWAYS AS (lower(code)) STORED,
+               UNIQUE(code COLLATE BINARY)
+             );
+             CREATE INDEX registry_order ON registry(code COLLATE RTRIM);
+             CREATE TABLE registry_events(code TEXT);
+             CREATE VIEW registry_view AS SELECT id,code,slug FROM registry;
+             CREATE TRIGGER registry_updated AFTER UPDATE OF code ON registry
+               BEGIN INSERT INTO registry_events VALUES(NEW.code); END;
+             INSERT INTO registry(id,code) VALUES(1,'Alpha'),(2,'alpha'),(40,'removed');
+             DELETE FROM registry WHERE id=40;"
+        ).unwrap();
+        let inspector = Introspector::new(Dialect::Sqlite);
+        let before = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+        let mut expected = before.clone();
+        expected.tables.get_mut("registry").unwrap().columns[1].sqlite_collation = Some("NOCASE".into());
+        let changes = schema_diff(&before, &expected);
+        assert!(matches!(changes.operations.as_slice(), [SchemaOperation::AlterSqliteColumnCollation { .. }]));
+        let migration = Migration::from_operations(&changes.operations, &SqliteDdlGenerator, "compare registry codes without case");
+        let runner = MigrationRunner::new(vec![migration]);
+        for (forward, matches) in [(true, 2_i64), (false, 0_i64)] {
+            if forward { unwrap_outcome(runner.migrate(&cx, &conn).await); }
+            else { unwrap_outcome(runner.rollback(&cx, &conn).await); }
+            let rows = unwrap_outcome(conn.query(&cx, "SELECT COUNT(*) FROM registry_view WHERE code='ALPHA'", &[]).await);
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), matches);
+            let rows = unwrap_outcome(conn.query(&cx, "SELECT id,code,slug FROM registry_view ORDER BY id", &[]).await);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 1);
+            assert_eq!(rows[0].get_as::<String>(1).unwrap(), "Alpha");
+            assert_eq!(rows[1].get_as::<String>(1).unwrap(), "alpha");
+            assert!(rows.iter().all(|row| row.get_as::<String>(2).unwrap() == "alpha"));
+
+            // A redundant explicit BINARY key remains fixed through both
+            // rebuilds. The ordinary column comparisons can still be NOCASE.
+            conn.execute_raw("SAVEPOINT probe; INSERT INTO registry(code) VALUES('ALPHA'); UPDATE registry SET code='Beta' WHERE id=1").unwrap();
+            let rows = unwrap_outcome(conn.query(&cx, "SELECT id FROM registry WHERE code='ALPHA' COLLATE BINARY", &[]).await);
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 41);
+            let rows = unwrap_outcome(conn.query(&cx, "SELECT code FROM registry_events", &[]).await);
+            assert_eq!(rows[0].get_as::<String>(0).unwrap(), "Beta");
+            conn.execute_raw("ROLLBACK TO probe; RELEASE probe").unwrap();
+
+            let mut actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+            actual.tables.remove("_sqlmodel_migrations");
+            assert!(schema_diff(&actual, if forward { &expected } else { &before }).is_empty());
+            assert_eq!(actual.tables["registry"].unique_constraints[0].sqlite_key_collations, [Some("BINARY".into())]);
+            assert!(unwrap_outcome(conn.query(&cx, "PRAGMA foreign_key_check", &[]).await).is_empty());
+        }
+    });
+}
+
+#[test]
+fn sqlite_column_collation_failures_restore_rows_schema_history_and_foreign_keys() {
+    use sqlmodel_schema::{Dialect, Introspector, SqliteDdlGenerator, diff::schema_diff};
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            for foreign_key_case in [false, true] {
+                let conn = SqliteConnection::open_memory().unwrap();
+                conn.execute_raw("PRAGMA foreign_keys=ON").unwrap();
+                if foreign_key_case {
+                    conn.execute_raw(
+                    "CREATE TABLE codes(id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE UNIQUE);
+                     CREATE TABLE references_to_codes(code TEXT REFERENCES codes(code));
+                     INSERT INTO codes VALUES(1,'Alpha');
+                     INSERT INTO references_to_codes VALUES('alpha');"
+                ).unwrap();
+                } else {
+                    conn.execute_raw(
+                    "CREATE TABLE codes(id INTEGER PRIMARY KEY, code TEXT COLLATE BINARY UNIQUE);
+                     INSERT INTO codes VALUES(1,'Alpha'),(2,'alpha');"
+                ).unwrap();
+                }
+                let inspector = Introspector::new(Dialect::Sqlite);
+                let before = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+                let mut expected = before.clone();
+                expected.tables.get_mut("codes").unwrap().columns[1].sqlite_collation =
+                    Some(if foreign_key_case { "BINARY" } else { "NOCASE" }.into());
+                let changes = schema_diff(&before, &expected);
+                let migration = Migration::from_operations(
+                    &changes.operations,
+                    &SqliteDdlGenerator,
+                    "change code comparisons",
+                );
+                let runner = MigrationRunner::new(vec![migration]);
+                let result = runner.migrate(&cx, &conn).await;
+                assert!(matches!(&result, Outcome::Err(_)), "{result:?}");
+                let rows = unwrap_outcome(
+                    conn.query(&cx, "SELECT code FROM codes ORDER BY id", &[])
+                        .await,
+                );
+                let values: Vec<_> = rows
+                    .iter()
+                    .map(|row| row.get_as::<String>(0).unwrap())
+                    .collect();
+                assert_eq!(
+                    values,
+                    if foreign_key_case {
+                        vec!["Alpha"]
+                    } else {
+                        vec!["Alpha", "alpha"]
+                    }
+                );
+                assert!(
+                    recorded_ids(&cx, &conn, "_sqlmodel_migrations")
+                        .await
+                        .is_empty()
+                );
+                let mut actual = unwrap_outcome(inspector.introspect_all(&cx, &conn).await);
+                actual.tables.remove("_sqlmodel_migrations");
+                assert!(schema_diff(&actual, &before).is_empty());
+                assert!(
+                    unwrap_outcome(conn.query(&cx, "PRAGMA foreign_key_check", &[]).await)
+                        .is_empty()
+                );
+                let rows = unwrap_outcome(conn.query(&cx, "PRAGMA foreign_keys", &[]).await);
+                assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 1);
+            }
+        });
+}
+
+#[test]
 fn sqlite_rebuild_preserves_native_conflict_actions_and_refuses_lossy_copies() {
     use sqlmodel_schema::{Introspector, SqliteDdlGenerator, diff::SchemaOperation};
 

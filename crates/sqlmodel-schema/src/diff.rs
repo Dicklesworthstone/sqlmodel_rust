@@ -36,8 +36,7 @@ pub enum SchemaOperation {
     UnsupportedTableIdentity { name: String },
     /// The existing SQLite primary key cannot supply the model's generated ID.
     UnsupportedSqliteGeneratedKey { table: String, column: String },
-    /// An explicit SQLite column-collation change requires a hand-written
-    /// migration; ordinary column rebuilds preserve the existing declaration.
+    /// A SQLite column policy cannot be safely reconstructed from its snapshot.
     UnsupportedSqliteColumn { table: String, column: String },
     /// A PostgreSQL column policy cannot be safely reconstructed or reversed.
     UnsupportedPostgresColumn { table: String, column: String },
@@ -104,6 +103,16 @@ pub enum SchemaOperation {
         from_default: Option<String>,
         to_default: Option<String>,
         table_info: Option<TableInfo>,
+    },
+    /// Change a SQLite column's declared comparison policy by rebuilding the
+    /// table. Writable values are copied without casts; generated columns are
+    /// recomputed. Index and constraint overrides retain their own collations;
+    /// terms which inherit this column's policy follow the new declaration.
+    AlterSqliteColumnCollation {
+        column: String,
+        from_collation: Option<String>,
+        to_collation: Option<String>,
+        table_info: TableInfo,
     },
     /// Replace an ordinary MySQL/MariaDB column's complete definition. Native
     /// character, automatic-update, visibility and comment changes are folded
@@ -301,6 +310,7 @@ impl SchemaOperation {
                 | SchemaOperation::DropColumn { .. }
                 | SchemaOperation::DropSqliteColumns { .. }
                 | SchemaOperation::AlterColumnType { .. }
+                | SchemaOperation::AlterSqliteColumnCollation { .. }
                 | SchemaOperation::AlterSqliteGeneratedColumn { .. }
         )
     }
@@ -314,6 +324,7 @@ impl SchemaOperation {
             | SchemaOperation::DropSqliteColumns { table_info, .. }
             | SchemaOperation::AlterMysqlColumn { table_info, .. }
             | SchemaOperation::AlterPostgresColumn { table_info, .. }
+            | SchemaOperation::AlterSqliteColumnCollation { table_info, .. }
             | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
             | SchemaOperation::ReorderPrimaryKey { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. }
@@ -437,6 +448,17 @@ impl SchemaOperation {
                 from_default: to_default.clone(),
                 to_default: from_default.clone(),
                 table_info: self.table_info_after(),
+            }),
+            SchemaOperation::AlterSqliteColumnCollation {
+                column,
+                from_collation,
+                to_collation,
+                ..
+            } => Some(SchemaOperation::AlterSqliteColumnCollation {
+                column: column.clone(),
+                from_collation: to_collation.clone(),
+                to_collation: from_collation.clone(),
+                table_info: self.table_info_after()?,
             }),
             SchemaOperation::AlterMysqlColumn { from, to, .. } => {
                 Some(SchemaOperation::AlterMysqlColumn {
@@ -636,6 +658,7 @@ impl SchemaOperation {
             | SchemaOperation::DropSqliteColumns { table_info, .. }
             | SchemaOperation::AlterMysqlColumn { table_info, .. }
             | SchemaOperation::AlterPostgresColumn { table_info, .. }
+            | SchemaOperation::AlterSqliteColumnCollation { table_info, .. }
             | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
             | SchemaOperation::ReorderPrimaryKey { table_info, .. }
             | SchemaOperation::SetCompositeForeignKey { table_info, .. }
@@ -699,6 +722,7 @@ impl SchemaOperation {
             SchemaOperation::DropPrimaryKey { .. } => 4,
             SchemaOperation::DropColumn { .. } | SchemaOperation::DropSqliteColumns { .. } => 5,
             SchemaOperation::AlterColumnType { .. }
+            | SchemaOperation::AlterSqliteColumnCollation { .. }
             | SchemaOperation::AlterMysqlColumn { .. }
             | SchemaOperation::AlterPostgresColumn { .. } => 6,
             SchemaOperation::AlterColumnNullable { .. } => 7,
@@ -869,6 +893,7 @@ impl SchemaDiff {
                 | SchemaOperation::DropSqliteColumns { table_info, .. }
                 | SchemaOperation::AlterMysqlColumn { table_info, .. }
                 | SchemaOperation::AlterPostgresColumn { table_info, .. }
+                | SchemaOperation::AlterSqliteColumnCollation { table_info, .. }
                 | SchemaOperation::AlterSqliteGeneratedColumn { table_info, .. }
                 | SchemaOperation::ReorderPrimaryKey { table_info, .. }
                 | SchemaOperation::SetCompositeForeignKey { table_info, .. }
@@ -1442,7 +1467,7 @@ impl SchemaDiffer {
                 let first = diff.operations.len();
                 diff_unique_constraints(
                     before,
-                    &expected.tables[to].unique_constraints,
+                    &expected.tables[to],
                     expected.dialect,
                     &mut diff,
                 );
@@ -1806,6 +1831,15 @@ fn ambiguous_native_identity(
 
 fn apply_op_to_table_info(table: &mut TableInfo, op: &SchemaOperation) {
     match op {
+        SchemaOperation::AlterSqliteColumnCollation {
+            column,
+            to_collation,
+            ..
+        } => {
+            if let Some(col) = table.columns.iter_mut().find(|col| col.name == *column) {
+                col.sqlite_collation.clone_from(to_collation);
+            }
+        }
         SchemaOperation::AlterMysqlColumn { from, to, .. }
         | SchemaOperation::AlterPostgresColumn { from, to, .. } => {
             if let Some(column) = table
@@ -2031,6 +2065,7 @@ fn diff_table(current: &TableInfo, expected: &TableInfo, dialect: Dialect, diff:
         .filter_map(|op| match op {
             SchemaOperation::DropColumn { column, .. }
             | SchemaOperation::AlterColumnType { column, .. }
+            | SchemaOperation::AlterSqliteColumnCollation { column, .. }
             | SchemaOperation::AlterColumnDefault { column, .. } => Some(column.clone()),
             SchemaOperation::AlterColumnNullable { column, .. } => Some(column.name.clone()),
             SchemaOperation::RenameColumn { from, .. } => Some(from.clone()),
@@ -2049,7 +2084,7 @@ fn diff_table(current: &TableInfo, expected: &TableInfo, dialect: Dialect, diff:
     diff_foreign_keys(current, &expected.foreign_keys, dialect, diff);
 
     // Diff unique constraints
-    diff_unique_constraints(current, &expected.unique_constraints, dialect, diff);
+    diff_unique_constraints(current, expected, dialect, diff);
 
     // Diff indexes
     diff_indexes(
@@ -2925,16 +2960,16 @@ fn diff_column_details(
                     .eq_ignore_ascii_case(collation)
             })
     {
-        let index = diff.add_op(SchemaOperation::UnsupportedSqliteColumn {
-            table: table.to_owned(),
-            column: col.clone(),
-        });
-        diff.warn(
+        diff.add_destructive_op(
+            SchemaOperation::AlterSqliteColumnCollation {
+                column: col.clone(),
+                from_collation: current.sqlite_collation.clone(),
+                to_collation: expected.sqlite_collation.clone(),
+                table_info: current_table.clone(),
+            },
             WarningSeverity::Warning,
-            format!("Changing the declared SQLite collation on '{table}.{col}' requires an explicit migration"),
-            Some(index),
+            format!("Changing the SQLite collation of '{table}.{col}' changes comparison semantics and may conflict with existing unique or foreign keys"),
         );
-        return;
     }
 
     let comments_differ = current.comment.as_deref().unwrap_or_default()
@@ -3592,14 +3627,19 @@ fn fk_matches(
 /// collations must not cause repeated replacement after introspection.
 fn sqlite_unique_collations_match(
     table: &TableInfo,
+    expected_table: &TableInfo,
     current: &UniqueConstraintInfo,
     expected: &UniqueConstraintInfo,
 ) -> bool {
     expected.sqlite_key_collations.is_empty()
         || current.columns.iter().enumerate().all(|(index, name)| {
-            let inherited = table
+            // A column-collation rebuild also changes inherited key terms.
+            // Compare the definitions after that change, while an omitted
+            // column policy still preserves the captured native declaration.
+            let inherited = expected_table
                 .column(name)
                 .and_then(|column| column.sqlite_collation.as_deref())
+                .or_else(|| table.column(name).and_then(|column| column.sqlite_collation.as_deref()))
                 .unwrap_or("BINARY");
             let current = current
                 .sqlite_key_collations
@@ -3618,7 +3658,7 @@ fn sqlite_unique_collations_match(
 /// Compare unique constraints.
 fn diff_unique_constraints(
     current_table: &TableInfo,
-    expected: &[UniqueConstraintInfo],
+    expected_table: &TableInfo,
     dialect: Dialect,
     diff: &mut SchemaDiff,
 ) {
@@ -3629,7 +3669,7 @@ fn diff_unique_constraints(
     // snapshot for rollback. Names remain independent so model-generated names
     // and database-generated names continue to reach the same fixpoint.
     let mut matched = vec![false; current.len()];
-    let mut expected: Vec<_> = expected.iter().collect();
+    let mut expected: Vec<_> = expected_table.unique_constraints.iter().collect();
     if dialect == Dialect::Sqlite {
         // Match explicit native requests first, leaving omitted policies to
         // preserve the remaining constraints on the same ordered columns.
@@ -3656,7 +3696,7 @@ fn diff_unique_constraints(
                             .as_ref()
                             .filter(|options| !options.is_default())
                     && (dialect != Dialect::Sqlite
-                        || sqlite_unique_collations_match(current_table, candidate, constraint))
+                        || sqlite_unique_collations_match(current_table, expected_table, candidate, constraint))
             })
             // A named omitted policy should preserve that existing constraint
             // when possible. Catalog/model name differences still converge.
@@ -5175,7 +5215,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_explicit_column_collations_refuse_mixed_and_renamed_migrations() {
+    fn sqlite_column_collations_rebuild_and_reverse_mixed_and_renamed_migrations() {
         for case in 0..4 {
             let mut code = make_column("code", "TEXT", true);
             code.sqlite_collation = Some("NOCASE".into());
@@ -5207,7 +5247,7 @@ mod tests {
             let diff = schema_diff(&current, &expected);
             assert!(diff.operations.iter().any(|operation| matches!(
                 operation,
-                SchemaOperation::UnsupportedSqliteColumn { .. }
+                SchemaOperation::AlterSqliteColumnCollation { .. }
             )));
             if case == 2 {
                 assert!(
@@ -5222,15 +5262,91 @@ mod tests {
                         .any(|operation| matches!(operation, SchemaOperation::RenameColumn { .. }))
                 );
             }
+            let after = diff.operations.last().unwrap().table_info_after().unwrap();
+            let mut applied = DatabaseSchema::new(Dialect::Sqlite);
+            applied.tables.insert(after.name.clone(), after);
+            assert!(schema_diff(&applied, &expected).is_empty(), "case {case}");
             let ddl = crate::generator_for_dialect(Dialect::Sqlite);
-            assert_eq!(
-                ddl.generate_all(&diff.operations),
-                [crate::ddl::UNSUPPORTED_SQLITE_COLUMN]
-            );
-            assert_eq!(
-                ddl.generate_rollback(&diff.operations),
-                [crate::ddl::IRREVERSIBLE_DOWN]
-            );
+            let up = ddl.generate_all(&diff.operations).join(";\n");
+            let down = ddl.generate_rollback(&diff.operations).join(";\n");
+            assert!(up.contains("COLLATE \"RTRIM\""), "{up}");
+            assert!(down.contains("COLLATE \"NOCASE\""), "{down}");
+            assert!(!up.contains("__sqlmodel_unsupported"), "{up}");
+            assert!(!down.contains("__sqlmodel_unsupported"), "{down}");
+            assert!(!down.contains(crate::ddl::IRREVERSIBLE_DOWN), "{down}");
+        }
+    }
+
+    #[test]
+    fn sqlite_column_collations_preserve_omission_and_compare_future_unique_defaults() {
+        let mut code = make_column("code", "TEXT", true);
+        code.sqlite_collation = Some("NOCASE".into());
+        let table = make_table("accounts", vec![code]);
+        let mut current = DatabaseSchema::new(Dialect::Sqlite);
+        current.tables.insert(table.name.clone(), table);
+        for collation in [None, Some("nocase")] {
+            let mut expected = current.clone();
+            expected.tables.get_mut("accounts").unwrap().columns[0].sqlite_collation =
+                collation.map(str::to_owned);
+            assert!(schema_diff(&current, &expected).is_empty());
+        }
+        let mut expected = current.clone();
+        expected.tables.get_mut("accounts").unwrap().columns[0].sqlite_collation =
+            Some("BINARY".into());
+        let diff = schema_diff(&current, &expected);
+        assert!(matches!(
+            diff.operations.as_slice(),
+            [SchemaOperation::AlterSqliteColumnCollation { .. }]
+        ));
+        let inverse = diff.operations[0].inverse().unwrap();
+        assert_eq!(
+            inverse.table_info_after().unwrap().columns[0]
+                .sqlite_collation
+                .as_deref(),
+            Some("NOCASE")
+        );
+        assert!(diff.operations[0].is_destructive());
+
+        // Compare each key against the future column default: retaining a
+        // fixed policy and explicitly requesting inheritance are distinct edits.
+        for (source, target) in [
+            (vec![Some("NOCASE".into())], vec![None]),
+            (vec![None], vec![Some("NOCASE".into())]),
+        ] {
+            let mut before = current.clone();
+            before
+                .tables
+                .get_mut("accounts")
+                .unwrap()
+                .unique_constraints
+                .push(UniqueConstraintInfo {
+                    name: Some("sqlite_autoindex_accounts_1".into()),
+                    columns: vec!["code".into()],
+                    postgres: None,
+                    sqlite_key_collations: source,
+                });
+            let mut wanted = before.clone();
+            let table = wanted.tables.get_mut("accounts").unwrap();
+            table.columns[0].sqlite_collation = Some("BINARY".into());
+            table.unique_constraints[0].sqlite_key_collations = target;
+            let changes = schema_diff(&before, &wanted);
+            assert!(matches!(
+                changes.operations.as_slice(),
+                [
+                    SchemaOperation::DropUnique { .. },
+                    SchemaOperation::AlterSqliteColumnCollation { .. },
+                    SchemaOperation::AddUnique { .. },
+                ]
+            ));
+            let after = changes
+                .operations
+                .last()
+                .unwrap()
+                .table_info_after()
+                .unwrap();
+            let mut applied = DatabaseSchema::new(Dialect::Sqlite);
+            applied.tables.insert(after.name.clone(), after);
+            assert!(schema_diff(&applied, &wanted).is_empty());
         }
     }
 

@@ -81,6 +81,7 @@ impl DdlGenerator for MysqlDdlGenerator {
                 }
                 SchemaOperation::AddSqliteDefaultColumn { .. }
                 | SchemaOperation::AddSqliteColumns { .. }
+                | SchemaOperation::AlterSqliteColumnCollation { .. }
                 | SchemaOperation::DropSqliteColumns { .. } => {
                     vec![super::SQLITE_COLUMN_REBUILD_ONLY.to_owned()]
                 }

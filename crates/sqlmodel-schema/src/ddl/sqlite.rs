@@ -140,6 +140,35 @@ impl DdlGenerator for SqliteDdlGenerator {
             SchemaOperation::UnsupportedCompositeForeignKey { .. } => {
                 vec![super::UNSUPPORTED_COMPOSITE_FK.to_owned()]
             }
+            SchemaOperation::AlterSqliteColumnCollation {
+                column,
+                from_collation,
+                to_collation,
+                table_info,
+            } => {
+                let valid_collation = |value: &Option<String>| {
+                    value.as_ref().is_none_or(|name| {
+                        !name.trim().is_empty() && !name.contains('\0')
+                    })
+                };
+                let source_matches = table_info.column(column).is_some_and(|source| {
+                    source.sqlite_collation.as_deref().unwrap_or("BINARY")
+                        .eq_ignore_ascii_case(from_collation.as_deref().unwrap_or("BINARY"))
+                });
+                if !source_matches
+                    || !valid_collation(from_collation)
+                    || !valid_collation(to_collation)
+                {
+                    return vec![super::UNSUPPORTED_SQLITE_COLUMN.to_owned()];
+                }
+                let updated = op.table_info_after().expect("collation change carries its snapshot");
+                let replacement = format!(
+                    "__sqlmodel_new_{}_collation_{}",
+                    sanitize_temp_ident(&updated.name),
+                    sanitize_temp_ident(column)
+                );
+                sqlite_recreate_with_cast(table_info, &updated, &replacement, None)
+            }
             SchemaOperation::AlterSqliteGeneratedColumn {
                 from,
                 to,
@@ -979,6 +1008,60 @@ mod tests {
             sqlite_without_rowid: false,
             sqlite_inline_desc_pk: None,
             sqlite_conflict_policies: Default::default(),
+        }
+    }
+
+    #[test]
+    fn collation_rebuild_requires_current_metadata_and_quotes_custom_names() {
+        let mut column = make_column("code", "TEXT", true);
+        column.sqlite_collation = Some("NOCASE".into());
+        let table = make_table("accounts", vec![column], vec![]);
+        let change = SchemaOperation::AlterSqliteColumnCollation {
+            column: "code".into(),
+            from_collation: Some("nocase".into()),
+            to_collation: Some("custom\"comparison".into()),
+            table_info: table.clone(),
+        };
+        let up = SqliteDdlGenerator.generate(&change).join(";\n");
+        assert!(up.contains("COLLATE \"custom\"\"comparison\""), "{up}");
+        assert!(up.contains("INSERT OR ABORT INTO"), "{up}");
+        assert!(!up.contains("CAST("), "{up}");
+        let inverse = change.inverse().unwrap();
+        let down = SqliteDdlGenerator.generate(&inverse).join(";\n");
+        assert!(down.contains("COLLATE \"nocase\""), "{down}");
+
+        for (column, from, to) in [
+            ("missing", Some("NOCASE"), Some("BINARY")),
+            ("code", None, Some("BINARY")),
+            ("code", Some("NOCASE"), Some("")),
+            ("code", Some("NOCASE"), Some("bad\0collation")),
+        ] {
+            let invalid = SchemaOperation::AlterSqliteColumnCollation {
+                column: column.into(),
+                from_collation: from.map(str::to_owned),
+                to_collation: to.map(str::to_owned),
+                table_info: table.clone(),
+            };
+            assert_eq!(
+                SqliteDdlGenerator.generate_all(&[
+                    SchemaOperation::CreateTable(make_table(
+                        "earlier",
+                        vec![make_column("id", "INTEGER", false)],
+                        vec![]
+                    )),
+                    invalid,
+                ]),
+                [super::super::UNSUPPORTED_SQLITE_COLUMN]
+            );
+        }
+        for generator in [
+            crate::generator_for_dialect(Dialect::Mysql),
+            crate::generator_for_dialect(Dialect::Postgres),
+        ] {
+            assert_eq!(
+                generator.generate(&change),
+                [super::super::SQLITE_COLUMN_REBUILD_ONLY]
+            );
         }
     }
 
