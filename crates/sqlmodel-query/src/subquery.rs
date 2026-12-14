@@ -169,6 +169,11 @@ impl SelectQuery {
                 self.distinct,
                 !self.group_by.is_empty() || self.having.is_some(),
             )?;
+            if dialect == Dialect::Postgres {
+                for order in &self.order_by {
+                    order.expr.validate_locking_projection()?;
+                }
+            }
         }
         for predicate in [&self.where_clause, &self.having].into_iter().flatten() {
             predicate.expression().validate_for_query(dialect)?;
@@ -198,6 +203,8 @@ impl SelectQuery {
     }
 
     fn build_query(&self, dialect: Dialect, for_exists: bool) -> (String, Vec<Value>) {
+        self.validate_for_query(dialect)
+            .expect("invalid SELECT subquery");
         let mut sql = String::new();
         let mut params = Vec::new();
 

@@ -2284,6 +2284,83 @@ impl Expr {
         crate::builder::validate_expression(self, dialect, None, false)
     }
 
+    /// A nested SELECT has its own aggregate/window scope; its measures do
+    /// not prevent the enclosing physical table from being locked.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn validate_locking_projection(&self) -> sqlmodel_core::Result<()> {
+        if self.has_scoped_measure() {
+            Err(sqlmodel_core::Error::Custom(
+                "PostgreSQL row locks cannot lock aggregate or window results".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn has_scoped_measure(&self) -> bool {
+        match self {
+            Self::Aggregate(_) | Self::CountStar | Self::Window { .. } => true,
+            Self::Function { name, args } => {
+                ["AVG", "COUNT", "SUM", "MIN", "MAX"]
+                    .iter()
+                    .any(|aggregate| name.eq_ignore_ascii_case(aggregate))
+                    || args.iter().any(Self::has_scoped_measure)
+            }
+            Self::Binary { left, right, .. } | Self::IsDistinctFrom { left, right, .. } => {
+                left.has_scoped_measure() || right.has_scoped_measure()
+            }
+            Self::Paren(expr)
+            | Self::Unary { expr, .. }
+            | Self::IsNull { expr, .. }
+            | Self::Cast { expr, .. }
+            | Self::Like { expr, .. }
+            | Self::JsonExtract { expr, .. }
+            | Self::JsonExtractText { expr, .. }
+            | Self::JsonExtractPath { expr, .. }
+            | Self::JsonExtractPathText { expr, .. }
+            | Self::JsonHasKey { expr, .. }
+            | Self::JsonHasAnyKey { expr, .. }
+            | Self::JsonHasAllKeys { expr, .. }
+            | Self::JsonArrayLength { expr }
+            | Self::JsonTypeof { expr }
+            | Self::InQuery { expr, .. }
+            | Self::InModelSelect { expr, .. }
+            | Self::InSet { expr, .. } => expr.has_scoped_measure(),
+            Self::Tuple(fields) => fields.iter().any(Self::has_scoped_measure),
+            Self::Case {
+                when_clauses,
+                else_clause,
+            } => {
+                when_clauses.iter().any(|(condition, value)| {
+                    condition.has_scoped_measure() || value.has_scoped_measure()
+                }) || else_clause
+                    .as_ref()
+                    .is_some_and(|expr| expr.has_scoped_measure())
+            }
+            Self::In { expr, values, .. } => {
+                expr.has_scoped_measure() || values.iter().any(Self::has_scoped_measure)
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => expr.has_scoped_measure() || low.has_scoped_measure() || high.has_scoped_measure(),
+            Self::JsonContains { expr, other } | Self::JsonContainedBy { expr, other } => {
+                expr.has_scoped_measure() || other.has_scoped_measure()
+            }
+            Self::Column { .. }
+            | Self::TableColumn { .. }
+            | Self::Literal(_)
+            | Self::Placeholder(_)
+            | Self::Raw(_)
+            | Self::Subquery(_)
+            | Self::Exists { .. }
+            | Self::ExistsQuery { .. }
+            | Self::ModelScalar(_)
+            | Self::EagerExists { .. }
+            | Self::SetScalar(_)
+            | Self::SetExists { .. } => false,
+        }
+    }
+
     /// Build SQL string with specific dialect. Use [`Self::try_build_with_dialect`]
     /// to report invalid embedded typed queries as errors instead of panicking.
     pub fn build_with_dialect(

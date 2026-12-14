@@ -342,13 +342,18 @@ impl ModelSubquery {
         self.query.validate_for_query(dialect)?;
         if let Some(value) = &self.value {
             value.validate_for_query(dialect)?;
+            if dialect == Dialect::Postgres && self.query.row_lock.is_some() {
+                value.validate_locking_projection()?;
+            }
         }
         if self.query.row_lock.is_some_and(RowLock::skips_locked)
             && !self.includes.is_empty()
-            && (self.query.limit.is_some() || self.query.offset.is_some())
+            && (dialect == Dialect::Mysql
+                || self.query.limit.is_some()
+                || self.query.offset.is_some())
         {
             return Err(sqlmodel_core::Error::Custom(
-                "SKIP LOCKED cannot paginate eagerly loaded models; claim root models first, then load their relationships in the same transaction".into(),
+                "SKIP LOCKED cannot safely hydrate these eager relationships; claim root models first, then load their relationships in the same transaction".into(),
             ));
         }
         Ok(())
@@ -820,9 +825,13 @@ impl<M: Model> Select<M> {
     /// ```
     ///
     /// SQLite and unsupported backend policies return an error before query
-    /// execution. `SKIP LOCKED` with paginated eager model loading is refused:
-    /// claim the root models first, then load their relationships within the
+    /// execution. `SKIP LOCKED` is refused with eager pagination, and with any
+    /// MySQL/MariaDB eager loading: a skipped relationship row could otherwise
+    /// appear to be absent from a loaded collection.
+    /// Claim the root models first, then load their relationships within the
     /// same transaction. Eager loading on PostgreSQL locks only the root table.
+    /// Concrete polymorphic unions cannot lock their physical child rows;
+    /// lock each concrete child query separately.
     pub fn lock_rows(mut self, lock: RowLock) -> Self {
         self.row_lock = Some(lock);
         self
@@ -1148,10 +1157,18 @@ impl<M: Model> Select<M> {
                 self.distinct,
                 !self.group_by.is_empty() || self.having.is_some(),
             )?;
-            if lock.skips_locked() && self.has_eager_includes() && self.has_eager_pagination() {
+            if lock.skips_locked()
+                && self.has_eager_includes()
+                && (dialect == Dialect::Mysql || self.has_eager_pagination())
+            {
                 return Err(sqlmodel_core::Error::Custom(
-                    "SKIP LOCKED cannot paginate eagerly loaded models; claim root models first, then load their relationships in the same transaction".into(),
+                    "SKIP LOCKED cannot safely hydrate these eager relationships; claim root models first, then load their relationships in the same transaction".into(),
                 ));
+            }
+            if dialect == Dialect::Postgres {
+                for order in &self.order_by {
+                    order.expr.validate_locking_projection()?;
+                }
             }
         }
         for predicate in [&self.where_clause, &self.having].into_iter().flatten() {
@@ -1672,20 +1689,22 @@ impl<M: Model> Select<M> {
 
     /// Build the SQL query and parameters with a specific dialect.
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
+        self.validate_expressions(dialect)
+            .expect("invalid SELECT query");
         self.build_model_select(dialect, false)
     }
 
     /// Build a SELECT and report unsupported row locks or invalid embedded
-    /// typed queries before SQL. Other SQL semantic restrictions, such as
-    /// PostgreSQL's prohibition on locking aggregate/window projections,
-    /// remain native database errors.
+    /// typed queries before SQL. Structured aggregate/window projections and
+    /// ordering are checked in their own SELECT scope; raw SQL fragments remain
+    /// subject to native database validation.
     #[allow(clippy::result_large_err)]
     pub fn try_build_with_dialect(
         &self,
         dialect: Dialect,
     ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
         self.validate_expressions(dialect)?;
-        Ok(self.build_with_dialect(dialect))
+        Ok(self.build_model_select(dialect, false))
     }
 
     fn build_model_select(&self, dialect: Dialect, enumerate_model: bool) -> (String, Vec<Value>) {
@@ -1969,6 +1988,9 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Vec<M>, sqlmodel_core::Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         let plan = match self.prepare_model_select(conn.select_dialect(), self.has_eager_includes())
         {
             Ok(plan) => plan,
@@ -2003,6 +2025,9 @@ impl<M: Model> Select<M> {
         after: Option<&[Value]>,
         direction: crate::clause::OrderDirection,
     ) -> Outcome<KeysetPage<M>, sqlmodel_core::Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         let dialect = conn.select_dialect();
         let query = match self.primary_key_page_query(size, after, direction, dialect) {
             Ok(query) => query,
@@ -2113,6 +2138,9 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Option<M>, sqlmodel_core::Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         let query = self.capped_limit(1);
         if query.has_eager_includes() {
             return query
@@ -2158,6 +2186,9 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Option<M>, sqlmodel_core::Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         // Fetch up to two rows so we can enforce exact-one semantics without
         // scanning the full result set.
         let query = self.capped_limit(2);
@@ -2277,6 +2308,9 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<u64, sqlmodel_core::Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         if let Err(error) = self.validate_expressions(conn.select_dialect()) {
             return Outcome::Err(error);
         }
@@ -2328,6 +2362,9 @@ impl<M: Model> Select<M> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<bool, sqlmodel_core::Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         let (select, params) = match self.exists_sql(conn.select_dialect()) {
             Ok(query) => query,
             Err(error) => return Outcome::Err(error),
@@ -2368,6 +2405,9 @@ impl<M: Model> ProjectedSelect<M> {
         self.select.validate_expressions(dialect)?;
         for (_, expression) in &self.items {
             expression.validate_for_query(dialect)?;
+            if dialect == Dialect::Postgres && self.select.row_lock.is_some() {
+                expression.validate_locking_projection()?;
+            }
         }
         let plan = if self.select.has_eager_includes() {
             self.select.plan_eager_joins()?
@@ -2401,6 +2441,9 @@ impl<M: Model> ProjectedSelect<M> {
         cx: &Cx,
         conn: &impl SelectExecutor,
     ) -> Outcome<Vec<Row>, sqlmodel_core::Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         match self.build_with_dialect(conn.select_dialect()) {
             Ok((sql, params)) => conn.select_rows(cx, &sql, &params).await,
             Err(error) => Outcome::Err(error),
@@ -2453,6 +2496,10 @@ pub(crate) fn decode_projected_values<T: sqlmodel_core::row::FromValue>(
 
 impl<M: Model + 'static> crate::SetQuery for Select<M> {
     type Output = M;
+
+    fn locks_rows_in_scope(&self) -> bool {
+        self.row_lock.is_some()
+    }
 
     fn requires_subquery_scope(&self, exists: bool) -> bool {
         if exists {
@@ -2524,6 +2571,10 @@ impl<M: Model + 'static> crate::SetQuery for Select<M> {
 
 impl<M: Model + 'static> crate::SetQuery for ProjectedSelect<M> {
     type Output = Row;
+
+    fn locks_rows_in_scope(&self) -> bool {
+        self.select.row_lock.is_some()
+    }
 
     fn requires_subquery_scope(&self, exists: bool) -> bool {
         crate::SetQuery::requires_subquery_scope(&self.select, exists)
@@ -2746,6 +2797,9 @@ macro_rules! define_polymorphic_joined {
                 cx: &Cx,
                 conn: &C,
             ) -> Outcome<Vec<$enum_name<Base, $($child),+>>, sqlmodel_core::Error> {
+                if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+                    return Outcome::Cancelled(reason);
+                }
                 if let Err(e) = joined_base_check::<Base>($op) {
                     return Outcome::Err(e);
                 }
@@ -2988,6 +3042,7 @@ fn build_concrete_union_sql<Base: Model>(
     dialect: Dialect,
     branches: &[(&'static str, &'static [sqlmodel_core::FieldInfo])],
 ) -> (String, Vec<Value>) {
+    validate_concrete_select(select, dialect).expect("invalid concrete polymorphic SELECT");
     let unified = concrete_union_columns(&branches.iter().map(|(_, f)| *f).collect::<Vec<_>>());
     let tag_alias = dialect.quote_identifier(CONCRETE_TYPE_COLUMN);
 
@@ -3040,6 +3095,20 @@ fn build_concrete_union_sql<Base: Model>(
     );
     select.append_order_and_page(&mut sql, dialect, &mut params);
     (sql, params)
+}
+
+#[allow(clippy::result_large_err)]
+fn validate_concrete_select<Base: Model>(
+    select: &Select<Base>,
+    dialect: Dialect,
+) -> sqlmodel_core::Result<()> {
+    select.validate_expressions(dialect)?;
+    if select.row_lock.is_some() {
+        return Err(sqlmodel_core::Error::Custom(
+            "row locks cannot lock a concrete polymorphic union; lock concrete child queries individually".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Hydrate one union row by its variant tag.
@@ -3118,6 +3187,9 @@ impl<Base: Model, Child: Model> PolymorphicConcreteSelect<Base, Child> {
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Vec<PolymorphicConcrete<Child>>, sqlmodel_core::Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         if let Err(e) =
             concrete_hierarchy_check::<Base>("polymorphic_concrete", &[Child::TABLE_NAME])
         {
@@ -3126,7 +3198,7 @@ impl<Base: Model, Child: Model> PolymorphicConcreteSelect<Base, Child> {
         if let Err(e) = concrete_child_check::<Base, Child>("polymorphic_concrete") {
             return Outcome::Err(e);
         }
-        if let Err(error) = self.select.validate_expressions(conn.select_dialect()) {
+        if let Err(error) = validate_concrete_select(&self.select, conn.select_dialect()) {
             return Outcome::Err(error);
         }
 
@@ -3230,6 +3302,9 @@ impl<Base: Model, C1: Model, C2: Model> PolymorphicConcreteSelect2<Base, C1, C2>
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Vec<PolymorphicConcrete2<C1, C2>>, sqlmodel_core::Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         if let Err(e) = concrete_hierarchy_check::<Base>(
             "polymorphic_concrete2",
             &[C1::TABLE_NAME, C2::TABLE_NAME],
@@ -3242,7 +3317,7 @@ impl<Base: Model, C1: Model, C2: Model> PolymorphicConcreteSelect2<Base, C1, C2>
         if let Err(e) = concrete_child_check::<Base, C2>("polymorphic_concrete2") {
             return Outcome::Err(e);
         }
-        if let Err(error) = self.select.validate_expressions(conn.select_dialect()) {
+        if let Err(error) = validate_concrete_select(&self.select, conn.select_dialect()) {
             return Outcome::Err(error);
         }
 
@@ -3352,6 +3427,9 @@ impl<Base: Model, C1: Model, C2: Model, C3: Model> PolymorphicConcreteSelect3<Ba
         cx: &Cx,
         conn: &C,
     ) -> Outcome<Vec<PolymorphicConcrete3<C1, C2, C3>>, sqlmodel_core::Error> {
+        if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+            return Outcome::Cancelled(reason);
+        }
         if let Err(e) = concrete_hierarchy_check::<Base>(
             "polymorphic_concrete3",
             &[C1::TABLE_NAME, C2::TABLE_NAME, C3::TABLE_NAME],
@@ -3367,7 +3445,7 @@ impl<Base: Model, C1: Model, C2: Model, C3: Model> PolymorphicConcreteSelect3<Ba
         if let Err(e) = concrete_child_check::<Base, C3>("polymorphic_concrete3") {
             return Outcome::Err(e);
         }
-        if let Err(error) = self.select.validate_expressions(conn.select_dialect()) {
+        if let Err(error) = validate_concrete_select(&self.select, conn.select_dialect()) {
             return Outcome::Err(error);
         }
 
@@ -4178,7 +4256,7 @@ mod tests {
     }
 
     #[test]
-    fn eager_row_locks_target_the_postgres_root_and_reject_skipped_pages() {
+    fn eager_row_locks_target_roots_and_refuse_skipped_relationships() {
         let query = || Select::<EagerHero>::new().eager(EagerLoader::new().include("team"));
         let (sql, _, _) = query()
             .lock_rows(RowLock::share().nowait())
@@ -4192,16 +4270,37 @@ mod tests {
             .unwrap();
         assert!(sql.ends_with(" FOR KEY SHARE OF \"heroes\""), "{sql}");
         for dialect in [Dialect::Postgres, Dialect::Mysql] {
-            for page in [query().limit(1), query().offset(1)] {
-                let error = page
+            for page in [query(), query().limit(1), query().offset(1)] {
+                let safe = dialect == Dialect::Postgres && !page.has_eager_pagination();
+                let result = page
                     .lock_rows(RowLock::update().skip_locked())
-                    .build_eager_with_dialect(dialect)
-                    .unwrap_err();
-                assert!(
-                    error.to_string().contains("claim root models first"),
-                    "{error}"
-                );
+                    .build_eager_with_dialect(dialect);
+                if safe {
+                    assert!(
+                        result
+                            .unwrap()
+                            .0
+                            .ends_with(" FOR UPDATE OF \"heroes\" SKIP LOCKED")
+                    );
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.to_string().contains("claim root models first"),
+                        "{error}"
+                    );
+                }
             }
+            let value = query()
+                .lock_rows(RowLock::update().skip_locked())
+                .into_scalar(Expr::qualified("heroes", "id"));
+            let mut params = vec![Value::Int(99)];
+            assert_eq!(
+                value
+                    .try_build_with_dialect(dialect, &mut params, 0)
+                    .is_ok(),
+                dialect == Dialect::Postgres
+            );
+            assert_eq!(params, [Value::Int(99)]);
             assert!(
                 query()
                     .limit(1)
@@ -4210,6 +4309,287 @@ mod tests {
                     .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn locked_projection_validation_stops_at_nested_select_scopes() {
+        use crate::SetQuery;
+
+        for expression in [
+            Expr::count_star(),
+            Expr::col("id").count_distinct(),
+            Expr::function("coalesce", vec![Expr::col("id").max(), Expr::lit(0)]),
+            Expr::case()
+                .when(Expr::col("id").gt(0), Expr::col("id").sum())
+                .otherwise(0),
+            Expr::row_number()
+                .over()
+                .order_by(Expr::col("id").asc())
+                .build(),
+        ] {
+            let query = Select::<Hero>::new()
+                .for_update()
+                .project("value", expression.clone());
+            let error = query.build_with_dialect(Dialect::Postgres).unwrap_err();
+            assert!(error.to_string().contains("aggregate or window"), "{error}");
+            let value = Select::<Hero>::new().for_update().into_scalar(expression);
+            let mut params = vec![Value::Int(99)];
+            assert!(
+                value
+                    .try_build_with_dialect(Dialect::Postgres, &mut params, 0)
+                    .is_err()
+            );
+            assert_eq!(params, [Value::Int(99)]);
+        }
+        let order = Select::<Hero>::new()
+            .for_share()
+            .order_by(Expr::col("id").max().asc());
+        assert!(order.try_build_with_dialect(Dialect::Postgres).is_err());
+        assert!(
+            order
+                .into_query()
+                .try_build_with_dialect(Dialect::Postgres)
+                .is_err()
+        );
+
+        // A measure in another SELECT does not obscure the outer row identity.
+        let measure = Select::<Hero>::new()
+            .project("maximum", Expr::col("id").max())
+            .into_scalar();
+        let query = Select::<Hero>::new()
+            .order_by(measure.clone().asc())
+            .lock_rows(RowLock::update().nowait())
+            .project("maximum", measure);
+        let (sql, params) = query.build_with_dialect(Dialect::Postgres).unwrap();
+        assert_eq!(sql.matches("SELECT MAX(").count(), 2, "{sql}");
+        assert!(sql.ends_with(" FOR UPDATE NOWAIT"), "{sql}");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn postgres_compounds_preserve_lock_scope_boundaries() {
+        use crate::{SetOpType, SetQuery};
+
+        let plain = || Select::<Hero>::new().project("id", Expr::col("id"));
+        let locked = || {
+            Select::<Hero>::new()
+                .for_update()
+                .project("id", Expr::col("id"))
+        };
+        for op in [
+            SetOpType::Union,
+            SetOpType::UnionAll,
+            SetOpType::Intersect,
+            SetOpType::IntersectAll,
+            SetOpType::Except,
+            SetOpType::ExceptAll,
+        ] {
+            for query in [locked().combine(op, plain()), plain().combine(op, locked())] {
+                let error = query.build_with_dialect(Dialect::Postgres).unwrap_err();
+                assert!(
+                    error.to_string().contains("set-operation operands"),
+                    "{error}"
+                );
+            }
+        }
+        for query in [
+            locked().into_compound().limit(1).union_all(plain()),
+            locked()
+                .with_cte(plain().cte("metadata"))
+                .union_all(plain()),
+        ] {
+            assert!(query.build_with_dialect(Dialect::Postgres).is_err());
+            let mut params = vec![Value::Int(99)];
+            assert!(
+                query
+                    .into_exists()
+                    .try_build_with_dialect(Dialect::Postgres, &mut params, 0)
+                    .is_err()
+            );
+            assert_eq!(params, [Value::Int(99)]);
+        }
+        // Parentheses alone do not create another SELECT scope; a derived
+        // relation and a CTE do. Keep source row locks inside those relations.
+        for query in [
+            locked().derived("claimed").union_all(plain()),
+            locked().cte("claimed").select().union_all(plain()),
+        ] {
+            let (sql, _) = query.build_with_dialect(Dialect::Postgres).unwrap();
+            assert_eq!(sql.matches("FOR UPDATE").count(), 1, "{sql}");
+            assert!(sql.contains("FOR UPDATE)"), "{sql}");
+        }
+        assert!(
+            locked()
+                .into_compound()
+                .limit(1)
+                .build_with_dialect(Dialect::Postgres)
+                .is_ok()
+        );
+        assert!(
+            locked()
+                .union_all(plain())
+                .build_with_dialect(Dialect::Mysql)
+                .is_ok()
+        );
+    }
+
+    struct NoIoReader(Dialect);
+
+    impl SelectExecutor for NoIoReader {
+        fn select_dialect(&self) -> Dialect {
+            self.0
+        }
+
+        async fn select_rows(
+            &self,
+            _cx: &Cx,
+            _sql: &str,
+            _params: &[Value],
+        ) -> Outcome<Vec<Row>, Error> {
+            panic!("a rejected or cancelled query must not reach the executor")
+        }
+
+        async fn select_row(
+            &self,
+            _cx: &Cx,
+            _sql: &str,
+            _params: &[Value],
+        ) -> Outcome<Option<Row>, Error> {
+            panic!("a rejected or cancelled query must not reach the executor")
+        }
+    }
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("preflight must complete without I/O"),
+        }
+    }
+
+    #[test]
+    fn unsafe_lock_shapes_are_rejected_before_executor_access() {
+        use crate::SetQuery;
+
+        let cx = Cx::for_testing();
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let reader = NoIoReader(dialect);
+            let source = || Select::<ConcreteBase>::new().lock_rows(RowLock::update().nowait());
+            assert!(
+                matches!(ready(source().polymorphic_concrete::<ConcreteManager>().all(&cx, &reader)),
+                Outcome::Err(Error::Custom(message)) if message.contains("concrete polymorphic union"))
+            );
+            assert!(
+                matches!(ready(source().polymorphic_concrete2::<ConcreteManager, ConcreteEngineer>().all(&cx, &reader)),
+                Outcome::Err(Error::Custom(message)) if message.contains("concrete polymorphic union"))
+            );
+            assert!(
+                matches!(ready(source().polymorphic_concrete3::<ConcreteManager, ConcreteEngineer, ConcreteManager>().all(&cx, &reader)),
+                Outcome::Err(Error::Custom(message)) if message.contains("concrete polymorphic union"))
+            );
+            let eager = Select::<EagerHero>::new()
+                .eager(EagerLoader::new().include("team"))
+                .limit(1)
+                .lock_rows(RowLock::update().skip_locked());
+            assert!(matches!(ready(eager.all(&cx, &reader)), Outcome::Err(_)));
+        }
+        let eager = Select::<EagerHero>::new()
+            .eager(EagerLoader::new().include("team"))
+            .lock_rows(RowLock::update().skip_locked());
+        assert!(matches!(
+            ready(eager.all(&cx, &NoIoReader(Dialect::Mysql))),
+            Outcome::Err(_)
+        ));
+        let reader = NoIoReader(Dialect::Postgres);
+        let compound = Select::<Hero>::new()
+            .for_update()
+            .union_all(Select::<Hero>::new());
+        assert!(matches!(ready(compound.all(&cx, &reader)), Outcome::Err(_)));
+        let projected = Select::<Hero>::new()
+            .for_update()
+            .project("n", Expr::count_star());
+        assert!(matches!(
+            ready(projected.all(&cx, &reader)),
+            Outcome::Err(_)
+        ));
+    }
+
+    #[test]
+    fn pre_cancelled_select_terminals_never_acquire_row_locks() {
+        use crate::SetQuery;
+
+        let cx = Cx::for_testing();
+        cx.set_cancel_requested(true);
+        let reader = NoIoReader(Dialect::Postgres);
+        let source = || Select::<Hero>::new().lock_rows(RowLock::update().skip_locked());
+        assert!(matches!(
+            ready(source().all(&cx, &reader)),
+            Outcome::Cancelled(_)
+        ));
+        assert!(matches!(
+            ready(source().first(&cx, &reader)),
+            Outcome::Cancelled(_)
+        ));
+        assert!(matches!(
+            ready(source().one_or_none(&cx, &reader)),
+            Outcome::Cancelled(_)
+        ));
+        assert!(matches!(
+            ready(source().count_page(&cx, &reader)),
+            Outcome::Cancelled(_)
+        ));
+        assert!(matches!(
+            ready(source().exists(&cx, &reader)),
+            Outcome::Cancelled(_)
+        ));
+        assert!(matches!(
+            ready(source().project("id", Expr::col("id")).all(&cx, &reader)),
+            Outcome::Cancelled(_)
+        ));
+        let derived = || source().project("id", Expr::col("id")).derived("claimed");
+        assert!(matches!(
+            ready(derived().first(&cx, &reader)),
+            Outcome::Cancelled(_)
+        ));
+        assert!(matches!(
+            ready(derived().one_or_none(&cx, &reader)),
+            Outcome::Cancelled(_)
+        ));
+        assert!(matches!(
+            ready(derived().count_page(&cx, &reader)),
+            Outcome::Cancelled(_)
+        ));
+        assert!(matches!(
+            ready(derived().exists(&cx, &reader)),
+            Outcome::Cancelled(_)
+        ));
+        let cte = source()
+            .project("id", Expr::col("id"))
+            .cte("claimed")
+            .select();
+        assert!(matches!(
+            ready(cte.first(&cx, &reader)),
+            Outcome::Cancelled(_)
+        ));
+        assert!(matches!(
+            ready(
+                Select::<ConcreteBase>::new()
+                    .for_update()
+                    .polymorphic_concrete::<ConcreteManager>()
+                    .all(&cx, &reader)
+            ),
+            Outcome::Cancelled(_)
+        ));
+        assert!(matches!(
+            ready(
+                Select::<JoinedParent>::new()
+                    .for_update()
+                    .polymorphic_joined::<JoinedChild>()
+                    .all(&cx, &reader)
+            ),
+            Outcome::Cancelled(_)
+        ));
     }
 
     #[test]

@@ -491,6 +491,54 @@ fn run_row_lock_pair<C: Connection>(a: &C, b: &C) {
             ["ready", "running", "ready"]
         );
 
+        // A completed result can be combined only after the locking SELECT
+        // receives its own source scope. Both workers must retain the locks
+        // even when projections, CTEs, derived tables and UNION are composed.
+        let tx_a = expect_outcome(a.begin(&cx).await, "begin CTE claim worker");
+        let tx_b = expect_outcome(b.begin(&cx).await, "begin derived claim worker");
+        let absent = || {
+            select!(LockJob)
+                .filter(Expr::col("id").eq(99_i64))
+                .project("id", Expr::col("id"))
+        };
+        let cte_claim = select!(LockJob)
+            .filter(Expr::col("id").eq(1_i64))
+            .lock_rows(RowLock::update().nowait())
+            .project("id", Expr::col("id"))
+            .cte("claimed_job")
+            .select()
+            .union_all(absent());
+        let rows = expect_outcome(
+            cte_claim
+                .all(&cx, &TransactionReader::new(&tx_a, dialect))
+                .await,
+            "retain the CTE source lock through a compound result",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 1);
+        let derived_claim = claim()
+            .project("id", Expr::col("id"))
+            .derived("claimed_job")
+            .union_all(absent());
+        let rows = expect_outcome(
+            derived_claim
+                .all(&cx, &TransactionReader::new(&tx_b, dialect))
+                .await,
+            "skip CTE-owned row and retain derived source lock",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 3);
+        assert_native_lock_refusal(
+            select!(LockJob)
+                .filter(Expr::col("id").eq(3_i64))
+                .lock_rows(RowLock::update().nowait())
+                .one(&cx, &TransactionReader::new(&tx_a, dialect))
+                .await,
+            dialect,
+        );
+        expect_outcome(tx_a.rollback(&cx).await, "release CTE claim after NOWAIT");
+        expect_outcome(tx_b.rollback(&cx).await, "release derived claim");
+
         // The portable shared-lock form allows another shared reader but
         // continues to exclude an updating worker on either database family.
         let tx_a = expect_outcome(a.begin(&cx).await, "begin shared reader a");

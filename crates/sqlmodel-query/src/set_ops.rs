@@ -303,6 +303,13 @@ pub trait SetQuery: Send + Sync + 'static {
         None
     }
 
+    /// Whether this query's own SELECT scope has a row-lock clause. A derived
+    /// table or CTE creates another scope and leaves its source locks inside it.
+    #[doc(hidden)]
+    fn locks_rows_in_scope(&self) -> bool {
+        false
+    }
+
     /// Whether a predicate needs a separate result scope to preserve this
     /// query's cardinality. Custom and compound operands default to isolation.
     #[doc(hidden)]
@@ -344,6 +351,9 @@ pub trait SetQuery: Send + Sync + 'static {
         Self: Sized,
     {
         async move {
+            if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+                return Outcome::Cancelled(reason);
+            }
             let (sql, params) = match self.render_row_cap(reader.select_dialect(), 1) {
                 Ok(query) => query,
                 Err(error) => return Outcome::Err(error),
@@ -367,6 +377,9 @@ pub trait SetQuery: Send + Sync + 'static {
         Self: Sized,
     {
         async move {
+            if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+                return Outcome::Cancelled(reason);
+            }
             let (sql, params) = match self.render_row_cap(reader.select_dialect(), 2) {
                 Ok(query) => query,
                 Err(error) => return Outcome::Err(error),
@@ -611,6 +624,9 @@ async fn query_cardinality<Q: SetQuery, V: sqlmodel_core::row::FromValue + Defau
     reader: &(impl SelectExecutor + Sync),
     exists: bool,
 ) -> Outcome<V, sqlmodel_core::Error> {
+    if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
+        return Outcome::Cancelled(reason);
+    }
     let dialect = reader.select_dialect();
     let (sql, params) = match query.render_operand(dialect) {
         Ok(statement) => statement,
@@ -764,6 +780,18 @@ impl<T: 'static> CompoundSelect<T> {
 
     #[allow(clippy::result_large_err)]
     fn build_body(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        if dialect == Dialect::Postgres
+            && !self.rest.is_empty()
+            && (self.first.locks_rows_in_scope()
+                || self
+                    .rest
+                    .iter()
+                    .any(|(_, query)| query.locks_rows_in_scope()))
+        {
+            return Err(sqlmodel_core::Error::Custom(
+                "PostgreSQL set-operation operands cannot have row-lock clauses; place the locking SELECT inside a derived table or CTE".into(),
+            ));
+        }
         for order in &self.order_by {
             order.expr.validate_for_query(dialect)?;
         }
@@ -833,6 +861,10 @@ impl CompoundSelect<Row> {
 
 impl<T: 'static> SetQuery for CompoundSelect<T> {
     type Output = T;
+
+    fn locks_rows_in_scope(&self) -> bool {
+        self.rest.is_empty() && self.first.locks_rows_in_scope()
+    }
 
     fn render_operand(&self, dialect: Dialect) -> sqlmodel_core::Result<(String, Vec<Value>)> {
         self.build_with_dialect(dialect)
