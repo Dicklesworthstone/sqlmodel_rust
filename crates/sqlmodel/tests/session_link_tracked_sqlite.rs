@@ -734,3 +734,558 @@ fn composite_membership_resolves_database_collations_and_detects_ambiguous_refer
         assert_eq!(rows.len(), 1);
     });
 }
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "catalog_albums")]
+struct CatalogAlbum {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(column = "tenant_id", unique_group = "catalog_album_key")]
+    tenant: i64,
+    #[sqlmodel(column = "album_code", unique_group = "catalog_album_key", skip_insert)]
+    code: String,
+    #[sqlmodel(relationship(
+        model = "CatalogTrack", many_to_many,
+        local_keys = ["album_code", "tenant_id"], remote_keys = ["tenant_id", "track_code"],
+        link_table(table = "main.catalog_links", local_columns = ["album_key", "tenant"], remote_columns = ["tenant", "track_key"])
+    ))]
+    tracks: RelatedMany<CatalogTrack>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "catalog_tracks")]
+struct CatalogTrack {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(column = "tenant_id", unique_group = "catalog_track_key")]
+    tenant: i64,
+    #[sqlmodel(column = "track_code", unique_group = "catalog_track_key")]
+    code: Option<String>,
+}
+
+fn catalog_album(tenant: i64) -> CatalogAlbum {
+    CatalogAlbum {
+        id: None,
+        tenant,
+        code: "client value is not inserted".into(),
+        tracks: RelatedMany::default(),
+    }
+}
+
+fn catalog_track(tenant: i64, code: Option<&str>) -> CatalogTrack {
+    CatalogTrack {
+        id: None,
+        tenant,
+        code: code.map(str::to_owned),
+    }
+}
+
+async fn catalog_connection(cx: &Cx) -> SqliteConnection {
+    let conn = SqliteConnection::open_memory().unwrap();
+    for sql in [
+        "PRAGMA foreign_keys=ON",
+        "CREATE TABLE catalog_albums(id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, album_code TEXT COLLATE NOCASE NOT NULL DEFAULT 'server-default', UNIQUE(tenant_id, album_code))",
+        "CREATE TABLE catalog_tracks(id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, track_code TEXT COLLATE NOCASE, UNIQUE(tenant_id, track_code))",
+        "CREATE TABLE catalog_links(tenant INTEGER NOT NULL, album_key TEXT NOT NULL, track_key TEXT NOT NULL, PRIMARY KEY(tenant, album_key, track_key), FOREIGN KEY(tenant, album_key) REFERENCES catalog_albums(tenant_id, album_code) ON UPDATE CASCADE, FOREIGN KEY(tenant, track_key) REFERENCES catalog_tracks(tenant_id, track_code) ON UPDATE CASCADE)",
+        "CREATE TRIGGER normalize_catalog_track AFTER INSERT ON catalog_tracks BEGIN UPDATE catalog_tracks SET track_code=upper(NEW.track_code) WHERE id=NEW.id; END",
+        "CREATE TRIGGER normalize_catalog_link AFTER INSERT ON catalog_links BEGIN UPDATE catalog_links SET album_key=upper(NEW.album_key), track_key=lower(NEW.track_key) WHERE rowid=NEW.rowid; END",
+    ] {
+        ok(conn.execute(cx, sql, &[]).await);
+    }
+    conn
+}
+
+async fn unconstrained_catalog_connection(cx: &Cx) -> SqliteConnection {
+    let conn = SqliteConnection::open_memory().unwrap();
+    for sql in [
+        "CREATE TABLE catalog_albums(id INTEGER PRIMARY KEY, tenant_id INTEGER, album_code TEXT COLLATE NOCASE DEFAULT 'stored')",
+        "CREATE TABLE catalog_tracks(id INTEGER PRIMARY KEY, tenant_id INTEGER, track_code TEXT COLLATE NOCASE)",
+        "CREATE TABLE catalog_links(tenant INTEGER, album_key TEXT, track_key TEXT)",
+    ] {
+        ok(conn.execute(cx, sql, &[]).await);
+    }
+    conn
+}
+
+async fn catalog_links<C: Connection>(cx: &Cx, conn: &C) -> Vec<(i64, String, String)> {
+    ok(conn.query(cx, "SELECT tenant, album_key, track_key FROM catalog_links ORDER BY tenant, album_key, track_key", &[]).await)
+        .into_iter()
+        .map(|row| (row.get_as(0).unwrap(), row.get_as(1).unwrap(), row.get_as(2).unwrap()))
+        .collect()
+}
+
+#[test]
+fn alternate_graph_keys_use_stored_defaults_and_triggers_with_shared_tenants() {
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let cx = Cx::for_testing();
+            let mut session = Session::new(catalog_connection(&cx).await);
+            let album = session.add(&catalog_album(7));
+            let track = session.add(&catalog_track(7, Some("Blue")));
+            let other_album = session.add(&catalog_album(8));
+            let other_track = session.add(&catalog_track(8, Some("Blue")));
+            session
+                .link_tracked::<CatalogAlbum, CatalogTrack>(&album, "tracks", &track)
+                .unwrap();
+            session
+                .link_tracked::<CatalogAlbum, CatalogTrack>(&other_album, "tracks", &other_track)
+                .unwrap();
+            ok(session.commit(&cx).await);
+            assert_eq!(
+                catalog_links(&cx, session.connection()).await,
+                [
+                    (7, "SERVER-DEFAULT".into(), "blue".into()),
+                    (8, "SERVER-DEFAULT".into(), "blue".into()),
+                ]
+            );
+
+            let album_id = session.tracked::<CatalogAlbum>(&album).unwrap().id.unwrap();
+            let track_id = session.tracked::<CatalogTrack>(&track).unwrap().id.unwrap();
+            let mut albums = vec![ok(session.get::<CatalogAlbum>(&cx, album_id).await).unwrap()];
+            let link = CatalogAlbum::RELATIONSHIPS[0].link_table.unwrap();
+            assert_eq!(
+                ok(session
+                    .load_many_to_many_pk(
+                        &cx,
+                        &mut albums,
+                        |a| &mut a.tracks,
+                        |a| vec![a.id.unwrap().into()],
+                        &link
+                    )
+                    .await),
+                1
+            );
+            let loaded = &albums[0].tracks.get().unwrap()[0];
+            assert_eq!(loaded.id, Some(track_id));
+            assert_eq!(loaded.code.as_deref(), Some("BLUE"));
+
+            // Requeue the original stable tokens after a tracked alternate-key
+            // update. ON UPDATE CASCADE preserves the existing membership, and
+            // the native read sees that membership despite its earlier spelling.
+            ok(session.savepoint(&cx, "alternate_edit").await);
+            let mut changed = loaded.clone();
+            changed.code = Some("Remix".into());
+            session.mark_dirty(&changed);
+            session
+                .link_tracked::<CatalogAlbum, CatalogTrack>(&album, "tracks", &track)
+                .unwrap();
+            ok(session.flush(&cx).await);
+            assert_eq!(
+                catalog_links(&cx, session.connection()).await,
+                [
+                    (7, "SERVER-DEFAULT".into(), "Remix".into()),
+                    (8, "SERVER-DEFAULT".into(), "blue".into()),
+                ]
+            );
+            ok(session.rollback_to(&cx, "alternate_edit").await);
+            assert_eq!(
+                session
+                    .tracked::<CatalogTrack>(&track)
+                    .unwrap()
+                    .code
+                    .as_deref(),
+                Some("BLUE")
+            );
+            assert_eq!(catalog_links(&cx, session.connection()).await[0].2, "blue");
+            ok(session.commit(&cx).await);
+
+            session
+                .unlink_tracked::<CatalogAlbum, CatalogTrack>(&album, "tracks", &track)
+                .unwrap();
+            ok(session.savepoint(&cx, "alternate_remove").await);
+            ok(session.flush(&cx).await);
+            assert_eq!(
+                catalog_links(&cx, session.connection()).await,
+                [(8, "SERVER-DEFAULT".into(), "blue".into())]
+            );
+            ok(session.rollback_to(&cx, "alternate_remove").await);
+            assert_eq!(catalog_links(&cx, session.connection()).await.len(), 2);
+            ok(session.flush(&cx).await);
+            ok(session.commit(&cx).await);
+            assert_eq!(
+                catalog_links(&cx, session.connection()).await,
+                [(8, "SERVER-DEFAULT".into(), "blue".into())]
+            );
+            assert_eq!(
+                ok(session
+                    .connection()
+                    .query(&cx, "SELECT id FROM catalog_tracks", &[])
+                    .await)
+                .len(),
+                2
+            );
+            albums[0].tracks.reset();
+            assert_eq!(
+                ok(session
+                    .load_many_to_many_pk(
+                        &cx,
+                        &mut albums,
+                        |a| &mut a.tracks,
+                        |a| vec![a.id.unwrap().into()],
+                        &link
+                    )
+                    .await),
+                0
+            );
+        });
+}
+
+#[test]
+fn incomplete_or_conflicting_alternate_graph_keys_require_rollback_without_null_links() {
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let cx = Cx::for_testing();
+        for (tenant, code) in [(8, Some("wrong tenant")), (7, None)] {
+            let mut session = Session::new(catalog_connection(&cx).await);
+            let album = session.add(&catalog_album(7));
+            let track = session.add(&catalog_track(tenant, code));
+            session.link_tracked::<CatalogAlbum, CatalogTrack>(&album, "tracks", &track).unwrap();
+            ok(session.savepoint(&cx, "queued_graph").await);
+            assert!(matches!(session.flush(&cx).await,
+                Outcome::Err(Error::Custom(message)) if message.contains("did not uniquely connect")));
+            assert!(catalog_links(&cx, session.connection()).await.is_empty());
+            assert!(matches!(session.commit(&cx).await,
+                Outcome::Err(Error::Transaction(error)) if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            ok(session.rollback_to(&cx, "queued_graph").await);
+            assert_eq!(session.tracked::<CatalogAlbum>(&album).unwrap().id, None);
+            assert_eq!(session.tracked::<CatalogTrack>(&track).unwrap().id, None);
+            assert!(ok(session.connection().query(&cx, "SELECT id FROM catalog_albums", &[]).await).is_empty());
+            // Both the graph and its invalid intent were restored; a retry
+            // cannot acknowledge a silently discarded membership.
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+            ok(session.rollback_to(&cx, "queued_graph").await);
+            // Unlinking an absent association is still a no-op. Incomplete
+            // alternate tuples must not force insertion of a NULL link.
+            session.unlink_tracked::<CatalogAlbum, CatalogTrack>(&album, "tracks", &track).unwrap();
+            ok(session.commit(&cx).await);
+            assert!(catalog_links(&cx, session.connection()).await.is_empty());
+            assert_eq!(ok(session.connection().query(&cx, "SELECT id FROM catalog_tracks", &[]).await).len(), 1);
+        }
+    });
+}
+
+#[test]
+fn alternate_graph_keys_reject_native_ambiguity_and_later_trigger_rewrites() {
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let cx = Cx::for_testing();
+        for ambiguous in [true, false] {
+            let conn = unconstrained_catalog_connection(&cx).await;
+            if ambiguous {
+                ok(conn.execute(&cx, "INSERT INTO catalog_tracks VALUES(50, 7, 'FIRST')", &[]).await);
+            } else {
+                ok(conn.execute(&cx,
+                    "CREATE TRIGGER move_prior_key AFTER INSERT ON catalog_links WHEN NEW.track_key='second' BEGIN UPDATE catalog_tracks SET track_code='orphaned' WHERE tenant_id=NEW.tenant AND track_code='first'; END",
+                    &[]).await);
+            }
+            let mut session = Session::new(conn);
+            let album = session.add(&catalog_album(7));
+            let first = session.add(&catalog_track(7, Some("first")));
+            session.link_tracked::<CatalogAlbum, CatalogTrack>(&album, "tracks", &first).unwrap();
+            if !ambiguous {
+                let second = session.add(&catalog_track(7, Some("second")));
+                session.link_tracked::<CatalogAlbum, CatalogTrack>(&album, "tracks", &second).unwrap();
+            }
+            assert!(matches!(session.flush(&cx).await,
+                Outcome::Err(Error::Custom(message)) if message.contains("did not uniquely connect")));
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+            ok(session.rollback(&cx).await);
+            assert!(catalog_links(&cx, session.connection()).await.is_empty());
+            let rows = ok(session.connection().query(&cx, "SELECT id FROM catalog_tracks", &[]).await);
+            assert_eq!(rows.len(), usize::from(ambiguous));
+            assert!(ok(session.connection().query(&cx, "SELECT id FROM catalog_albums", &[]).await).is_empty());
+        }
+
+        let mut session = Session::new(unconstrained_catalog_connection(&cx).await);
+        let album = session.add(&catalog_album(7));
+        let track = session.add(&catalog_track(7, Some("first")));
+        session.link_tracked::<CatalogAlbum, CatalogTrack>(&album, "tracks", &track).unwrap();
+        ok(session.commit(&cx).await);
+        ok(session.connection().execute(&cx, "INSERT INTO catalog_tracks VALUES(50, 7, 'FIRST')", &[]).await);
+        session.unlink_tracked::<CatalogAlbum, CatalogTrack>(&album, "tracks", &track).unwrap();
+        assert!(matches!(session.flush(&cx).await,
+            Outcome::Err(Error::Custom(message)) if message.contains("more than one association or endpoint")));
+        ok(session.rollback(&cx).await);
+        assert_eq!(catalog_links(&cx, session.connection()).await.len(), 1);
+    });
+}
+
+#[test]
+fn alternate_shared_tuples_unlink_before_endpoint_deletes_and_replay_savepoints() {
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let cx = Cx::for_testing();
+            for (delete_owner, delete_target) in [(true, false), (false, true), (true, true)] {
+                let mut session = Session::new(catalog_connection(&cx).await);
+                let owner = session.add(&catalog_album(7));
+                let target = session.add(&catalog_track(7, Some("blue")));
+                let other_owner = session.add(&catalog_album(8));
+                let other_target = session.add(&catalog_track(8, Some("blue")));
+                session
+                    .link_tracked::<CatalogAlbum, CatalogTrack>(&owner, "tracks", &target)
+                    .unwrap();
+                session
+                    .link_tracked::<CatalogAlbum, CatalogTrack>(
+                        &other_owner,
+                        "tracks",
+                        &other_target,
+                    )
+                    .unwrap();
+                ok(session.commit(&cx).await);
+                // The stable tokens still identify these rows, but their cached
+                // alternate values cannot be used for the deletion proof.
+                ok(session
+                    .connection()
+                    .execute(
+                        &cx,
+                        "UPDATE catalog_tracks SET track_code='Live' WHERE tenant_id=7",
+                        &[],
+                    )
+                    .await);
+                session
+                    .unlink_tracked::<CatalogAlbum, CatalogTrack>(&owner, "tracks", &target)
+                    .unwrap();
+                if delete_owner {
+                    session.delete_tracked(&owner);
+                }
+                if delete_target {
+                    session.delete_tracked(&target);
+                }
+                ok(session.savepoint(&cx, "alternate_delete").await);
+                for replay in [false, true] {
+                    if replay {
+                        ok(session.rollback_to(&cx, "alternate_delete").await);
+                        assert_eq!(catalog_links(&cx, session.connection()).await.len(), 2);
+                        assert_eq!(
+                            session.pending_delete_count(),
+                            usize::from(delete_owner) + usize::from(delete_target)
+                        );
+                    }
+                    ok(session.flush(&cx).await);
+                    assert_eq!(
+                        catalog_links(&cx, session.connection()).await,
+                        [(8, "SERVER-DEFAULT".into(), "blue".into())]
+                    );
+                    assert_eq!(
+                        stored_count(&cx, &session, "catalog_albums").await,
+                        if delete_owner { 1 } else { 2 }
+                    );
+                    assert_eq!(
+                        stored_count(&cx, &session, "catalog_tracks").await,
+                        if delete_target { 1 } else { 2 }
+                    );
+                }
+                ok(session.rollback(&cx).await);
+                assert_eq!(catalog_links(&cx, session.connection()).await.len(), 2);
+                assert_eq!(stored_count(&cx, &session, "catalog_albums").await, 2);
+                assert_eq!(stored_count(&cx, &session, "catalog_tracks").await, 2);
+                assert_eq!(session.pending_delete_count(), 0);
+                // Queueing the explicit removal after deletion was scheduled is
+                // equally valid; the alternate association must disappear first.
+                if delete_owner {
+                    session.delete_tracked(&owner);
+                }
+                if delete_target {
+                    session.delete_tracked(&target);
+                }
+                session
+                    .unlink_tracked::<CatalogAlbum, CatalogTrack>(&owner, "tracks", &target)
+                    .unwrap();
+                ok(session.commit(&cx).await);
+                assert_eq!(
+                    catalog_links(&cx, session.connection()).await,
+                    [(8, "SERVER-DEFAULT".into(), "blue".into())]
+                );
+            }
+        });
+}
+
+#[test]
+fn alternate_unlink_delete_proofs_reject_ambiguity_and_restored_stored_memberships() {
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let cx = Cx::for_testing();
+        for failure in ["ambiguous", "delete trigger", "later insert"] {
+            let mut session = Session::new(unconstrained_catalog_connection(&cx).await);
+            let owner = session.add(&catalog_album(7));
+            let target = session.add(&catalog_track(7, Some("old")));
+            session.link_tracked::<CatalogAlbum, CatalogTrack>(&owner, "tracks", &target).unwrap();
+            ok(session.commit(&cx).await);
+            for sql in [
+                "UPDATE catalog_tracks SET track_code='Live' WHERE tenant_id=7",
+                "UPDATE catalog_links SET track_key='LIVE' WHERE tenant=7",
+            ] { ok(session.connection().execute(&cx, sql, &[]).await); }
+            match failure {
+                "ambiguous" => { ok(session.connection().execute(&cx,
+                    "INSERT INTO catalog_tracks VALUES(50, 7, 'live')", &[]).await); }
+                "delete trigger" => { ok(session.connection().execute(&cx,
+                    "CREATE TRIGGER restore_alternate AFTER DELETE ON catalog_tracks WHEN OLD.tenant_id=7 BEGIN INSERT INTO catalog_links VALUES(7, 'STORED', 'LiVe'); END", &[]).await); }
+                _ => {
+                    ok(session.connection().execute(&cx,
+                        "CREATE TRIGGER restore_alternate AFTER INSERT ON catalog_tracks WHEN NEW.tenant_id=8 BEGIN INSERT INTO catalog_links VALUES(7, 'STORED', 'LiVe'); END", &[]).await);
+                    session.add(&catalog_track(8, Some("later")));
+                }
+            }
+            session.unlink_tracked::<CatalogAlbum, CatalogTrack>(&owner, "tracks", &target).unwrap();
+            session.delete_tracked(&target);
+            let outcome = session.flush(&cx).await;
+            let expected = if failure == "ambiguous" { "more than one association or endpoint" }
+                else { "was restored after its endpoint deletion" };
+            assert!(matches!(outcome, Outcome::Err(Error::Custom(message)) if message.contains(expected)), "{failure}");
+            let target_rows = ok(session.connection().query(&cx,
+                "SELECT id FROM catalog_tracks WHERE tenant_id=7", &[]).await);
+            assert_eq!(target_rows.len(), if failure == "ambiguous" { 2 } else { 0 });
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error))
+                if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            ok(session.rollback(&cx).await);
+            assert_eq!(catalog_links(&cx, session.connection()).await.len(), 1);
+            assert_eq!(stored_count(&cx, &session, "catalog_tracks").await, if failure == "ambiguous" { 2 } else { 1 });
+            assert_eq!(stored_count(&cx, &session, "catalog_albums").await, 1);
+        }
+    });
+}
+
+#[test]
+fn unlink_delete_accepts_null_alternate_keys_but_refuses_unproven_stored_scalars() {
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let cx = Cx::for_testing();
+            for unsupported in [false, true] {
+                let mut session = Session::new(catalog_connection(&cx).await);
+                let owner = session.add(&catalog_album(7));
+                let target = session.add(&catalog_track(7, unsupported.then_some("blue")));
+                ok(session.commit(&cx).await);
+                if unsupported {
+                    ok(session
+                        .connection()
+                        .execute(
+                            &cx,
+                            "UPDATE catalog_tracks SET track_code=X'626C7565' WHERE tenant_id=7",
+                            &[],
+                        )
+                        .await);
+                }
+                session
+                    .unlink_tracked::<CatalogAlbum, CatalogTrack>(&owner, "tracks", &target)
+                    .unwrap();
+                session.delete_tracked(&target);
+                if unsupported {
+                    assert!(
+                        matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message))
+                    if message.contains("requires native integer or text keys"))
+                    );
+                    assert_eq!(stored_count(&cx, &session, "catalog_tracks").await, 1);
+                    assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+                    ok(session.rollback(&cx).await);
+                } else {
+                    ok(session.commit(&cx).await);
+                    assert_eq!(stored_count(&cx, &session, "catalog_tracks").await, 0);
+                }
+                assert!(catalog_links(&cx, session.connection()).await.is_empty());
+                assert_eq!(stored_count(&cx, &session, "catalog_albums").await, 1);
+            }
+        });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "shared_key_owners")]
+struct SharedKeyOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(column = "owner_code", unique)]
+    code: String,
+    #[sqlmodel(relationship(
+        model = "SharedKeyTarget",
+        many_to_many,
+        local_key = "owner_code",
+        remote_key = "target_code",
+        link_table(
+            table = "shared_key_links",
+            local_column = "common_key",
+            remote_column = "common_key"
+        )
+    ))]
+    targets: RelatedMany<SharedKeyTarget>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "shared_key_targets")]
+struct SharedKeyTarget {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(column = "target_code", unique)]
+    code: String,
+}
+
+#[test]
+fn shared_keys_use_each_endpoints_collation_for_insertion_idempotency_and_removal() {
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let cx = Cx::for_testing();
+        for (target_collation, owner_value, existing, expected) in [
+            ("BINARY", "blue", None, "BLUE"),
+            ("BINARY", "blue", Some("BLUE"), "BLUE"),
+            // Neither endpoint's stored spelling satisfies the other policy,
+            // but this third spelling is a valid already-stored association.
+            ("RTRIM", "blue ", Some("BLUE "), "BLUE "),
+        ] {
+            let conn = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "PRAGMA foreign_keys=ON".into(),
+                "CREATE TABLE shared_key_owners(id INTEGER PRIMARY KEY, owner_code TEXT COLLATE NOCASE NOT NULL UNIQUE)".into(),
+                format!("CREATE TABLE shared_key_targets(id INTEGER PRIMARY KEY, target_code TEXT COLLATE {target_collation} NOT NULL UNIQUE)"),
+                "CREATE TABLE shared_key_links(common_key TEXT NOT NULL UNIQUE, FOREIGN KEY(common_key) REFERENCES shared_key_owners(owner_code), FOREIGN KEY(common_key) REFERENCES shared_key_targets(target_code))".into(),
+            ] {
+                ok(conn.execute(&cx, &sql, &[]).await);
+            }
+            ok(conn.execute(&cx, "INSERT INTO shared_key_owners VALUES(1, ?1)", &[owner_value.into()]).await);
+            ok(conn.execute(&cx, "INSERT INTO shared_key_targets VALUES(2, 'BLUE')", &[]).await);
+            if let Some(existing) = existing {
+                ok(conn.execute(&cx, "INSERT INTO shared_key_links VALUES(?1)", &[existing.into()]).await);
+            }
+            let mut session = Session::new(conn);
+            let owner = ok(session.get::<SharedKeyOwner>(&cx, 1).await).unwrap();
+            let target = ok(session.get::<SharedKeyTarget>(&cx, 2).await).unwrap();
+            let owner = ObjectKey::from_model(&owner);
+            let target = ObjectKey::from_model(&target);
+            for _ in 0..2 {
+                session.link_tracked::<SharedKeyOwner, SharedKeyTarget>(&owner, "targets", &target).unwrap();
+                ok(session.commit(&cx).await);
+                let rows = ok(session.connection().query(&cx, "SELECT common_key FROM shared_key_links", &[]).await);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get_as::<String>(0).unwrap(), expected);
+            }
+            session.unlink_tracked::<SharedKeyOwner, SharedKeyTarget>(&owner, "targets", &target).unwrap();
+            ok(session.savepoint(&cx, "shared_remove").await);
+            ok(session.flush(&cx).await);
+            assert!(ok(session.connection().query(&cx, "SELECT common_key FROM shared_key_links", &[]).await).is_empty());
+            ok(session.rollback_to(&cx, "shared_remove").await);
+            let rows = ok(session.connection().query(&cx, "SELECT common_key FROM shared_key_links", &[]).await);
+            assert_eq!(rows[0].get_as::<String>(0).unwrap(), expected);
+            ok(session.commit(&cx).await);
+            assert!(ok(session.connection().query(&cx, "SELECT common_key FROM shared_key_links", &[]).await).is_empty());
+
+            // The two captured endpoint values must keep their independent
+            // comparison domains. In the RTRIM case the existing third
+            // spelling is accepted by both, while neither endpoint spelling
+            // can stand in for the other endpoint's captured value.
+            ok(session.connection().execute(&cx, "PRAGMA foreign_keys=OFF", &[]).await);
+            ok(session.connection().execute(&cx, "INSERT INTO shared_key_links VALUES(?1)", &[expected.into()]).await);
+            ok(session.connection().execute(&cx, &format!(
+                "CREATE TRIGGER restore_shared_key AFTER DELETE ON shared_key_targets BEGIN INSERT INTO shared_key_links VALUES('{expected}'); END"
+            ), &[]).await);
+            session.unlink_tracked::<SharedKeyOwner, SharedKeyTarget>(&owner, "targets", &target).unwrap();
+            session.delete_tracked(&target);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message))
+                if message.contains("was restored after its endpoint deletion")));
+            assert_eq!(stored_count(&cx, &session, "shared_key_targets").await, 0);
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+            ok(session.rollback(&cx).await);
+            assert_eq!(stored_count(&cx, &session, "shared_key_targets").await, 1);
+            let rows = ok(session.connection().query(&cx, "SELECT common_key FROM shared_key_links", &[]).await);
+            assert_eq!(rows[0].get_as::<String>(0).unwrap(), expected);
+        }
+    });
+}

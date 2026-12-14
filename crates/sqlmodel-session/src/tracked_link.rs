@@ -67,7 +67,7 @@ pub(super) struct UnlinkProof {
 fn unlink_key_kind(endpoint: &TrackedObject, column: &str) -> Result<UnlinkKeyKind, Error> {
     let unsupported = || {
         Error::Custom(
-            "unlinking and deleting an endpoint in one flush requires plain integer or text primary-key columns; flush the unlink separately for other key domains".into(),
+            "unlinking and deleting an endpoint in one flush requires plain integer or text primary-key columns or alternate association columns; flush the unlink separately for other key domains".into(),
         )
     };
     let field = endpoint
@@ -115,18 +115,22 @@ impl PendingLink {
                     "unlinking before an endpoint deletion requires both endpoints to be stored; flush new endpoints first".into(),
                 ));
             }
-            for column in columns {
-                let kind = unlink_key_kind(endpoint, column)?;
-                let value = endpoint
-                    .pk_columns
+            if endpoint.pk_columns.is_empty()
+                || endpoint.pk_columns.len() != endpoint.pk_values.len()
+                || endpoint
+                    .pk_values
                     .iter()
-                    .position(|name| name == column)
-                    .and_then(|index| endpoint.pk_values.get(index));
-                if !value.is_some_and(|value| kind.accepts(value)) {
-                    return Err(Error::Custom(
-                        "unlinking before an endpoint deletion requires complete integer or text primary-key values".into(),
-                    ));
-                }
+                    .any(|value| matches!(value, Value::Null | Value::Default))
+            {
+                return Err(Error::Custom(
+                    "unlinking before an endpoint deletion requires complete concrete primary-key values".into(),
+                ));
+            }
+            // Primary keys identify the stored rows. Association values can
+            // instead come from alternate columns, defaults or trigger writes;
+            // validate their domains now and their actual values after capture.
+            for column in columns {
+                unlink_key_kind(endpoint, column)?;
             }
         }
         Ok(())
@@ -207,8 +211,10 @@ impl PendingLink {
         let sqlite = dialect == Dialect::Sqlite;
         let mut params = Vec::new();
         let mut filters = Vec::new();
-        let mut values = Vec::new();
-        let mut columns = Vec::new();
+        let mut insert_filters = Vec::new();
+        let mut values: Vec<String> = Vec::new();
+        let mut columns: Vec<String> = Vec::new();
+        let mut captured_columns = Vec::new();
         let mut joins = Vec::new();
         let mut resolved_endpoints = Vec::new();
         for (alias, endpoint, keys, link_keys) in [
@@ -237,13 +243,39 @@ impl PendingLink {
             for (key, link_key) in keys.iter().zip(link_keys) {
                 let key = dialect.quote_identifier(key);
                 let destination = dialect.quote_identifier(link_key);
+                // The post-delete proof needs each endpoint's original value
+                // and comparison policy. Shared INSERT columns may be merged
+                // or normalized below, but the captured tuples must not be.
+                captured_columns.push(format!("{alias}.{key}"));
+                // NULL alternate keys cannot identify a membership. Do not
+                // insert a NULL link even when its table permits one. The
+                // actual-membership proof rejects a missing requested link;
+                // an unlink can still acknowledge that no membership exists.
+                insert_filters.push(format!("{alias}.{key} IS NOT NULL"));
                 // SQLite applies the referenced endpoint's affinity and collation.
                 let rhs = if sqlite { "+" } else { "" };
                 let reference = format!("{key} = {rhs}l.{destination}");
                 joins.push(format!("{alias}.{reference}"));
                 references.push(format!("resolved_{alias}.{reference}"));
-                values.push(format!("{alias}.{key}"));
-                columns.push(destination);
+                if let Some(index) = columns
+                    .iter()
+                    .position(|column| same_identifier(dialect, column, &destination))
+                {
+                    // A shared association column is written once. Prefer the
+                    // first endpoint's stored spelling if the second accepts
+                    // it; otherwise use the second spelling if the first
+                    // accepts it. Keep each referenced column on the left so
+                    // SQLite applies that endpoint's affinity and collation.
+                    let first = &values[index];
+                    let accept_first = format!("{alias}.{key} = {rhs}{first}");
+                    let accept_second = format!("{first} = {rhs}{alias}.{key}");
+                    insert_filters.push(format!("({accept_first} OR {accept_second})"));
+                    values[index] =
+                        format!("CASE WHEN {accept_first} THEN {first} ELSE {alias}.{key} END");
+                } else {
+                    values.push(format!("{alias}.{key}"));
+                    columns.push(destination);
+                }
             }
             resolved_endpoints.push(format!(
                 "JOIN {} AS resolved_{alias} ON {}",
@@ -258,6 +290,7 @@ impl PendingLink {
             dialect.quote_table(target.table_name),
         );
         let filter = filters.join(" AND ");
+        let insert_filter = insert_filters.join(" AND ");
         let membership = joins.join(" AND ");
         // Anchor each candidate link to the requested stored identities. Then
         // resolve that link without identity filters. Each ambiguous native match
@@ -265,13 +298,16 @@ impl PendingLink {
         // so a MySQL locking read uses current rows for every comparison.
         let resolution = resolved_endpoints.join(" ");
         let lock = if sqlite { "" } else { " FOR UPDATE" };
+        // A stored link can satisfy both endpoint policies even when their
+        // own spellings do not compare equal. Candidate-value guards belong
+        // only to INSERT, never to lookup, unlink, or final verification.
         let present = format!(
             "SELECT 1 FROM {endpoints} JOIN {table} AS l ON {membership} {resolution} WHERE {filter} LIMIT 2{lock}"
         );
         match self.action {
             LinkAction::Link => LinkStatements {
                 write: format!(
-                    "INSERT INTO {table} ({}) SELECT {} FROM {endpoints} LEFT JOIN {table} AS l ON {membership} WHERE {filter} AND l.{} IS NULL",
+                    "INSERT INTO {table} ({}) SELECT {} FROM {endpoints} LEFT JOIN {table} AS l ON {membership} WHERE {filter} AND {insert_filter} AND l.{} IS NULL",
                     columns.join(", "),
                     values.join(", "),
                     columns[0],
@@ -312,7 +348,7 @@ impl PendingLink {
                     preflight: Some(present),
                     capture: Some(format!(
                         "SELECT {} FROM {endpoints} WHERE {filter} LIMIT 2{}",
-                        values.join(", "),
+                        captured_columns.join(", "),
                         if sqlite { "" } else { " FOR UPDATE" },
                     )),
                     params,
@@ -322,8 +358,15 @@ impl PendingLink {
     }
 }
 
+fn same_identifier(dialect: Dialect, left: &str, right: &str) -> bool {
+    match dialect {
+        Dialect::Postgres => left == right,
+        Dialect::Sqlite | Dialect::Mysql => left.eq_ignore_ascii_case(right),
+    }
+}
+
 #[allow(clippy::result_large_err)]
-fn primary_mapping<M: Model>(
+fn association_mapping<M: Model>(
     mapped: &[&str],
     link: &[&str],
     dialect: Dialect,
@@ -336,12 +379,9 @@ fn primary_mapping<M: Model>(
         },
         dialect,
     )?;
-    if keys.len() != link.len()
-        || keys.len() != M::PRIMARY_KEY.len()
-        || !M::PRIMARY_KEY.iter().all(|column| keys.contains(column))
-    {
+    if keys.len() != link.len() {
         return Err(Error::Custom(format!(
-            "tracked links require the complete primary key of {}",
+            "tracked link mapping on {} must supply one stored key column for each link column",
             M::TABLE_NAME
         )));
     }
@@ -357,12 +397,21 @@ impl<C: Connection> Session<C> {
     /// [`Self::link_tracked`] or [`Self::unlink_tracked`] request wins.
     ///
     /// Supply tokens from [`Session::add`] or [`ObjectKey::from_model`] for a
-    /// loaded row. The model mapping may reorder a composite primary key.
-    /// Both endpoints must map their complete primary keys to disjoint link
-    /// columns on ordinary or single-table models. Additional association data
-    /// must be supplied by database defaults. Use a UNIQUE constraint on the
-    /// association tuple for concurrent writers. A conflicting concurrent insert
-    /// may require rollback and retry. On MySQL, use permanent tables.
+    /// loaded row. Ordinary and single-table endpoints are anchored by their
+    /// complete primary keys. Their declared association mappings can instead
+    /// use alternate keys, including reordered composite tuples and renamed
+    /// physical columns. Omitted mappings use the complete primary key.
+    /// Flush reads association values from the stored endpoint rows after their
+    /// writes, including defaults and trigger changes, rather than cached models.
+    /// Each tuple must be non-NULL and resolve to exactly one stored endpoint
+    /// under its database comparison rules; missing or ambiguous memberships
+    /// require rollback. A shared link column, such as a tenant key, is written
+    /// once using an endpoint value accepted by both endpoints. Existing links
+    /// are resolved using their actual stored values. Additional association
+    /// data must be supplied by database defaults. Use UNIQUE constraints on
+    /// endpoint keys and the association tuple for concurrent writers. A
+    /// conflicting concurrent insert may require rollback and retry. On MySQL,
+    /// use permanent tables.
     ///
     /// Deleting an endpoint withdraws queued links. Explicit unlinks of stored
     /// endpoints run before their deletion; expunging withdraws both actions.
@@ -383,11 +432,13 @@ impl<C: Connection> Session<C> {
     /// endpoints. Flush removes only the association; both endpoint models
     /// remain stored. An absent membership is a successful no-op.
     ///
-    /// Uses the same complete primary-key mapping and endpoint restrictions as
+    /// Uses the same declared association mappings and endpoint restrictions as
     /// [`Self::link_tracked`]. Native endpoint equality resolves stored link
     /// values, including normalized spellings and reordered composite keys.
     /// An existing association must uniquely resolve to the requested pair;
     /// duplicate or ambiguous associations are rejected before deletion.
+    /// NULL alternate keys have no matching association and therefore produce
+    /// an idempotent no-op, provided both primary-key identities still exist.
     ///
     /// The latest link/unlink request for the same endpoints and relationship
     /// replaces earlier intent. New endpoints are still inserted by flush, even
@@ -400,8 +451,11 @@ impl<C: Connection> Session<C> {
     /// An unlink and deletion of either stored endpoint can share one flush:
     /// membership removal is verified before deletes, then checked again after
     /// all writes using captured stored keys even when the endpoints are gone.
-    /// This composition requires both endpoints already stored and plain integer
-    /// or text primary-key fields without SQL type overrides. Unsupported keys
+    /// This composition requires both endpoints already stored with complete
+    /// primary-key identities. Mapped association columns must use plain integer
+    /// or text fields without SQL type overrides; their values are captured from
+    /// the database, including alternate keys and each side of a shared column.
+    /// NULL association values prove an absent membership. Unsupported domains
     /// or a still-new counterpart are rejected before DML; flush the unlink
     /// separately in those cases. Deleting a new endpoint or expunging either
     /// endpoint withdraws its requests. Reset previously cached collections
@@ -465,23 +519,27 @@ impl<C: Connection> Session<C> {
             Error::Custom("tracked links require a declared association table".into())
         })?;
         let dialect = self.connection.dialect();
-        let owner_columns =
-            primary_mapping::<Owner>(relationship.local_key_cols(), link.local_cols(), dialect)?;
-        let target_columns =
-            primary_mapping::<Target>(relationship.remote_key_cols(), link.remote_cols(), dialect)?;
-        let mut seen = Vec::<&str>::new();
-        for column in link.local_cols().iter().chain(link.remote_cols()) {
-            if column.is_empty()
-                || seen.iter().any(|previous| match dialect {
-                    Dialect::Postgres => previous == column,
-                    _ => previous.eq_ignore_ascii_case(column),
-                })
-            {
+        let owner_columns = association_mapping::<Owner>(
+            relationship.local_key_cols(),
+            link.local_cols(),
+            dialect,
+        )?;
+        let target_columns = association_mapping::<Target>(
+            relationship.remote_key_cols(),
+            link.remote_cols(),
+            dialect,
+        )?;
+        for columns in [link.local_cols(), link.remote_cols()] {
+            if columns.iter().enumerate().any(|(index, column)| {
+                column.is_empty()
+                    || columns[..index]
+                        .iter()
+                        .any(|previous| same_identifier(dialect, previous, column))
+            }) {
                 return Err(Error::Custom(
-                    "tracked link columns must be named, distinct and disjoint".into(),
+                    "each tracked link endpoint requires named, distinct link columns".into(),
                 ));
             }
-            seen.push(column);
         }
         if link.table_name.is_empty() {
             return Err(Error::Custom(
@@ -511,7 +569,8 @@ impl<C: Connection> Session<C> {
                     "tracked links do not support joined-table endpoints".into(),
                 ));
             }
-            if tracked.pk_values.len() != tracked.pk_columns.len() {
+            if tracked.pk_columns.is_empty() || tracked.pk_values.len() != tracked.pk_columns.len()
+            {
                 return Err(Error::Custom(
                     "tracked link endpoint has an incomplete primary key".into(),
                 ));
@@ -693,7 +752,10 @@ impl<C: Connection> Session<C> {
                     }
                     for (index, kind) in proof.key_kinds.iter().enumerate() {
                         let value = row.get(index).expect("validated captured tuple width");
-                        if !kind.accepts(value) {
+                        // NULL alternate keys match no association under SQL
+                        // equality. Preserve the NULL seed so the same absence
+                        // proof remains valid after either endpoint is removed.
+                        if !matches!(value, Value::Null) && !kind.accepts(value) {
                             return Outcome::Err(Error::Custom(
                                 "stored unlink endpoint capture requires native integer or text keys".into(),
                             ));

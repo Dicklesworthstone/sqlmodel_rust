@@ -209,6 +209,32 @@ struct Student {
     grade: String,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_cancel_link_owners")]
+struct TrackedLinkOwner {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    tenant: i64,
+    #[sqlmodel(column = "owner_code", skip_insert)]
+    code: String,
+    #[sqlmodel(relationship(
+        model = "TrackedLinkTarget", many_to_many,
+        local_keys = ["owner_code", "tenant"], remote_keys = ["tenant", "target_code"],
+        link_table(table = "e2e_cancel_tracked_links", local_columns = ["owner_key", "tenant"], remote_columns = ["tenant", "target_key"])
+    ))]
+    targets: RelatedMany<TrackedLinkTarget>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_cancel_link_targets")]
+struct TrackedLinkTarget {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    tenant: i64,
+    #[sqlmodel(column = "target_code")]
+    code: String,
+}
+
 struct Fixture {
     ddl: Vec<&'static str>,
     seed: Vec<&'static str>,
@@ -253,6 +279,19 @@ fn inheritance_fixture() -> Fixture {
             "INSERT INTO people (id, name) VALUES (1, 'ada'), (2, 'bob'), (3, 'cyd')",
             "INSERT INTO students (id, grade) VALUES (2, 'A')",
         ],
+    }
+}
+
+fn tracked_link_fixture() -> Fixture {
+    Fixture {
+        ddl: vec![
+            "PRAGMA foreign_keys=ON",
+            "CREATE TABLE e2e_cancel_link_owners(id INTEGER PRIMARY KEY, tenant INTEGER NOT NULL, owner_code TEXT COLLATE NOCASE NOT NULL DEFAULT 'stored-owner', UNIQUE(tenant, owner_code))",
+            "CREATE TABLE e2e_cancel_link_targets(id INTEGER PRIMARY KEY, tenant INTEGER NOT NULL, target_code TEXT COLLATE NOCASE NOT NULL, UNIQUE(tenant, target_code))",
+            "CREATE TABLE e2e_cancel_tracked_links(tenant INTEGER NOT NULL, owner_key TEXT NOT NULL, target_key TEXT NOT NULL, PRIMARY KEY(tenant, owner_key, target_key), FOREIGN KEY(tenant, owner_key) REFERENCES e2e_cancel_link_owners(tenant, owner_code) ON UPDATE CASCADE, FOREIGN KEY(tenant, target_key) REFERENCES e2e_cancel_link_targets(tenant, target_code) ON UPDATE CASCADE)",
+            "CREATE TRIGGER normalize_tracked_link_target AFTER INSERT ON e2e_cancel_link_targets BEGIN UPDATE e2e_cancel_link_targets SET target_code=upper(NEW.target_code) WHERE id=NEW.id; END",
+        ],
+        seed: Vec::new(),
     }
 }
 
@@ -322,6 +361,18 @@ async fn inheritance_state(cx: &Cx, conn: &SqliteConnection) -> Vec<String> {
     for sql in [
         "SELECT CAST(id AS TEXT), name FROM people ORDER BY id",
         "SELECT CAST(id AS TEXT), grade FROM students ORDER BY id",
+    ] {
+        out.extend(snapshot_table(cx, conn, sql).await);
+    }
+    out
+}
+
+async fn tracked_link_state(cx: &Cx, conn: &SqliteConnection) -> Vec<String> {
+    let mut out = Vec::new();
+    for sql in [
+        "SELECT CAST(id AS TEXT), CAST(tenant AS TEXT), owner_code FROM e2e_cancel_link_owners ORDER BY id",
+        "SELECT CAST(id AS TEXT), CAST(tenant AS TEXT), target_code FROM e2e_cancel_link_targets ORDER BY id",
+        "SELECT CAST(tenant AS TEXT), owner_key, target_key FROM e2e_cancel_tracked_links ORDER BY tenant, owner_key, target_key",
     ] {
         out.extend(snapshot_table(cx, conn, sql).await);
     }
@@ -1398,6 +1449,103 @@ fn parent(id: i64, name: &str) -> Parent {
             "tag_id",
         )),
     }
+}
+
+#[test]
+fn session_tracked_alternate_links_cancel_at_each_database_call() {
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        for (remove, delete_target) in [(false, false), (true, false), (true, true)] {
+            let mut fixture = tracked_link_fixture();
+            if remove {
+                fixture.seed = vec![
+                    "INSERT INTO e2e_cancel_link_owners(id, tenant) VALUES(1, 7)",
+                    "INSERT INTO e2e_cancel_link_targets VALUES(1, 7, 'first'), (2, 7, 'second')",
+                    "INSERT INTO e2e_cancel_tracked_links VALUES(7, 'stored-owner', 'FIRST')",
+                ];
+            }
+            sweep_session(
+                if delete_target { "session tracked alternate-key unlink-delete and changed owner" }
+                else if remove { "session tracked alternate-key unlink and changed owner" }
+                else { "session tracked alternate-key generated graph links" },
+                &fixture,
+                tracked_link_state,
+                async |session, cx| {
+                    let owner = if remove {
+                        let mut owner = match session.get::<TrackedLinkOwner>(cx, 1).await {
+                            Outcome::Ok(Some(owner)) => owner,
+                            Outcome::Ok(None) => panic!("missing seeded owner"),
+                            failure => return failure.map(|_| ()),
+                        };
+                        owner.code = "changed-owner".into();
+                        session.mark_dirty(&owner);
+                        ObjectKey::from_model(&owner)
+                    } else {
+                        session.add(&TrackedLinkOwner {
+                            id: None,
+                            tenant: 7,
+                            code: "ignored client key".into(),
+                            targets: RelatedMany::default(),
+                        })
+                    };
+                    for (index, code) in ["first", "second"].into_iter().enumerate() {
+                        let target = if remove {
+                            match session.get::<TrackedLinkTarget>(cx, i64::try_from(index + 1).unwrap()).await {
+                                Outcome::Ok(Some(target)) => ObjectKey::from_model(&target),
+                                Outcome::Ok(None) => panic!("missing seeded target"),
+                                failure => return failure.map(|_| ()),
+                            }
+                        } else {
+                            session.add(&TrackedLinkTarget {
+                                id: None,
+                                tenant: 7,
+                                code: code.into(),
+                            })
+                        };
+                        let queued = if remove && index == 0 {
+                            session.unlink_tracked::<TrackedLinkOwner, TrackedLinkTarget>(&owner, "targets", &target)
+                        } else {
+                            session.link_tracked::<TrackedLinkOwner, TrackedLinkTarget>(&owner, "targets", &target)
+                        };
+                        if let Err(error) = queued {
+                            return Outcome::Err(error);
+                        }
+                        if delete_target && index == 0 {
+                            session.delete_tracked(&target);
+                        }
+                    }
+                    match session.flush(cx).await {
+                        Outcome::Ok(()) => {}
+                        failure => return failure,
+                    }
+                    let rows = match session.connection().query(
+                        cx,
+                        "SELECT tenant, owner_key, target_key FROM e2e_cancel_tracked_links ORDER BY target_key",
+                        &[],
+                    ).await {
+                        Outcome::Ok(rows) => rows,
+                        failure => return failure.map(|_| ()),
+                    };
+                    let expected: &[&str] = if remove { &["SECOND"] } else { &["FIRST", "SECOND"] };
+                    assert_eq!(rows.len(), expected.len());
+                    for (row, expected) in rows.iter().zip(expected) {
+                        assert_eq!(row.get_as::<i64>(0).unwrap(), 7);
+                        assert_eq!(row.get_as::<String>(1).unwrap(), if remove { "changed-owner" } else { "stored-owner" });
+                        assert_eq!(row.get_as::<String>(2).unwrap(), *expected);
+                    }
+                    if delete_target {
+                        let rows = match session.connection().query(cx,
+                            "SELECT id FROM e2e_cancel_link_targets ORDER BY id", &[]).await {
+                            Outcome::Ok(rows) => rows,
+                            failure => return failure.map(|_| ()),
+                        };
+                        assert_eq!(rows.len(), 1);
+                        assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 2);
+                    }
+                    session.commit(cx).await
+                },
+            ).await;
+        }
+    });
 }
 
 #[test]
