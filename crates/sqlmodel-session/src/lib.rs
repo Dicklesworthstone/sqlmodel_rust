@@ -4361,7 +4361,7 @@ impl<C: Connection> Session<C> {
     /// table; generated base keys reach
     /// both halves before dependent rows are inserted. Shared-primary-key
     /// relationships, overlapping assignments, dirty parents, pending writes
-    /// through possible parent aliases,
+    /// through possible child or parent aliases,
     /// and dependency cycles are rejected before SQL. Existing aliases sharing a
     /// table require distinct complete integer identities to prove separation.
     /// Changing a bound local value after registration requires rebinding.
@@ -4671,51 +4671,56 @@ impl<C: Connection> Session<C> {
                 }
             }
         }
-        // A validated generated identity does not yet identify any stored row.
-        if parent.state == ObjectState::New
-            && parent
-                .pk_values
-                .iter()
-                .any(|value| matches!(value, Value::Null | Value::Default))
-        {
-            return Ok(());
-        }
         // Another model view can write the same physical row even though this
         // token is clean. A joined view also writes/deletes its base table.
         // Without SQL, non-integer keys may alias through collation/coercion;
         // only matching complete integer key shapes can prove separation.
         let dialect = self.connection.dialect();
-        let parent_base = parent
-            .inheritance
-            .parent
-            .filter(|_| parent.inheritance.strategy.requires_join());
-        let overlaps_parent_table = |table: &str| {
-            std::iter::once(parent.table_name)
-                .chain(parent_base)
-                .any(|physical| may_share_physical_table(dialect, table, physical))
-        };
-        for alias in self
-            .pending_dirty
-            .iter()
-            .chain(&self.pending_delete)
-            .filter_map(|key| self.identity_map.get(key))
+        for (endpoint_key, endpoint, role) in
+            [(child_key, child, "child"), (parent_key, parent, "parent")]
         {
-            let touches_parent = overlaps_parent_table(alias.table_name)
-                || (alias.inheritance.strategy.requires_join()
-                    && alias.inheritance.parent.is_some_and(overlaps_parent_table));
-            let same_key_columns = parent.pk_columns.len() == alias.pk_columns.len()
-                && parent
-                    .pk_columns
+            // A validated generated identity does not yet identify a stored row.
+            if endpoint.state == ObjectState::New
+                && endpoint
+                    .pk_values
                     .iter()
-                    .all(|column| alias.pk_columns.contains(column));
-            let provably_separate = same_key_columns
-                && parent.has_integer_identity()
-                && alias.has_integer_identity()
-                && !parent.same_primary_key(alias);
-            if touches_parent && !provably_separate {
-                return Err(Error::Custom(
-                    "relationship binding parent has a pending write through a possibly overlapping model view".into(),
-                ));
+                    .any(|value| matches!(value, Value::Null | Value::Default))
+            {
+                continue;
+            }
+            let base = endpoint
+                .inheritance
+                .parent
+                .filter(|_| endpoint.inheritance.strategy.requires_join());
+            let overlaps = |table: &str| {
+                std::iter::once(endpoint.table_name)
+                    .chain(base)
+                    .any(|physical| may_share_physical_table(dialect, table, physical))
+            };
+            for key in self.pending_dirty.iter().chain(&self.pending_delete) {
+                if key == endpoint_key {
+                    continue;
+                }
+                let Some(alias) = self.identity_map.get(key) else {
+                    continue;
+                };
+                let touches = overlaps(alias.table_name)
+                    || (alias.inheritance.strategy.requires_join()
+                        && alias.inheritance.parent.is_some_and(overlaps));
+                let same_key_columns = endpoint.pk_columns.len() == alias.pk_columns.len()
+                    && endpoint
+                        .pk_columns
+                        .iter()
+                        .all(|column| alias.pk_columns.contains(column));
+                let provably_separate = same_key_columns
+                    && endpoint.has_integer_identity()
+                    && alias.has_integer_identity()
+                    && !endpoint.same_primary_key(alias);
+                if touches && !provably_separate {
+                    return Err(Error::Custom(format!(
+                        "relationship binding {role} has a pending write through a possibly overlapping model view"
+                    )));
+                }
             }
         }
         Ok(())

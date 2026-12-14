@@ -813,6 +813,73 @@ fn persistent_joined_bindings_move_both_physical_foreign_keys_before_deleting_th
 }
 
 #[test]
+fn joined_reparenting_rejects_base_alias_writes_and_embedded_identity_changes() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    runtime.block_on(async {
+        for delete_alias in [false, true] {
+            let cx = Cx::for_testing();
+            let mut session = Session::new(joined_binding_fixture(&cx).await);
+            let (child, _) = bind_joined_graph(&mut session);
+            ok(session.commit(&cx).await);
+            let original = session.tracked::<BoundMember>(&child).unwrap();
+            let mut alias = ok(session
+                .get::<BoundMemberBase>(&cx, original.id.unwrap())
+                .await)
+            .unwrap();
+            if delete_alias {
+                session.delete(&alias);
+            } else {
+                alias.label = "competing base edit".into();
+                session.mark_dirty(&alias);
+            }
+            let replacement = session.add(&bound_owner(8, "beta"));
+            assert!(matches!(
+                session.bind_relationship::<BoundMember, BoundOwner>(
+                    &child, "owner", &replacement, assign_bound_owner,
+                ),
+                Err(Error::Custom(message)) if message.contains("overlapping model view")
+            ));
+            assert!(!session.in_transaction());
+            session.expunge(&alias);
+            session
+                .bind_relationship::<BoundMember, BoundOwner>(
+                    &child,
+                    "owner",
+                    &replacement,
+                    |member, owner| {
+                        assign_bound_owner(member, owner)?;
+                        member.base.id = Some(999);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            ok(session.savepoint(&cx, "invalid_identity").await);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+            let pending = session.tracked::<BoundMember>(&child).unwrap();
+            assert_eq!(
+                (pending.id, pending.base.id),
+                (original.id, original.base.id)
+            );
+            assert_eq!(pending.base.owner_code, original.base.owner_code);
+            assert_eq!(session.pending_dirty_count(), 1);
+            ok(session.rollback_to(&cx, "invalid_identity").await);
+            session
+                .bind_relationship::<BoundMember, BoundOwner>(
+                    &child,
+                    "owner",
+                    &replacement,
+                    assign_bound_owner,
+                )
+                .unwrap();
+            ok(session.commit(&cx).await);
+            let stored = ok(session.get::<BoundMember>(&cx, original.id.unwrap()).await).unwrap();
+            assert_eq!((stored.id, stored.base.id), (original.id, original.base.id));
+            assert_eq!(stored.base.owner_code.as_deref(), Some("BETA"));
+        }
+    });
+}
+
+#[test]
 fn persistent_joined_bindings_reject_update_hook_rewiring_and_lost_physical_identity() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     runtime.block_on(async {

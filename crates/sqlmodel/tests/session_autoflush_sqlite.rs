@@ -183,10 +183,13 @@ async fn batch_refresh_fixture(cx: &Cx) -> Session<SqliteConnection> {
     ] {
         ok(connection.execute(cx, sql, &[]).await);
     }
-    let mut session = Session::with_config(connection, SessionConfig {
-        auto_flush: true,
-        ..SessionConfig::default()
-    });
+    let mut session = Session::with_config(
+        connection,
+        SessionConfig {
+            auto_flush: true,
+            ..SessionConfig::default()
+        },
+    );
     session.enable_model_events::<BatchRefreshRow>();
     session
 }
@@ -197,37 +200,80 @@ fn batch_refresh_discards_only_selected_edits_and_preserves_native_aliases() {
     let cx = Cx::for_testing();
     runtime.block_on(async {
         let mut session = batch_refresh_fixture(&cx).await;
-        let originals = ok(session.get_many_by_pk::<BatchRefreshRow>(&cx, &[
-            refresh_row_key("Alpha"), refresh_row_key("Beta"), refresh_row_key("Gone"),
-        ]).await);
+        let originals = ok(session
+            .get_many_by_pk::<BatchRefreshRow>(
+                &cx,
+                &[
+                    refresh_row_key("Alpha"),
+                    refresh_row_key("Beta"),
+                    refresh_row_key("Gone"),
+                ],
+            )
+            .await);
         for row in originals.iter().flatten() {
             let mut edit = row.clone();
             edit.label = "local".into();
             session.mark_dirty(&edit);
         }
         ok(session.begin(&cx).await);
-        ok(session.connection().execute(&cx, "UPDATE refresh_rows SET label='database value' WHERE code='alpha'", &[]).await);
-        ok(session.connection().execute(&cx, "DELETE FROM refresh_rows WHERE code='Gone'", &[]).await);
+        ok(session
+            .connection()
+            .execute(
+                &cx,
+                "UPDATE refresh_rows SET label='database value' WHERE code='alpha'",
+                &[],
+            )
+            .await);
+        ok(session
+            .connection()
+            .execute(&cx, "DELETE FROM refresh_rows WHERE code='Gone'", &[])
+            .await);
         BATCH_REFRESH_CALLS.with(|calls| calls.set(0));
-        let rows = ok(session.refresh_many_by_pk::<BatchRefreshRow>(&cx, &[
-            refresh_row_key("aLpHa"), refresh_row_key("missing"), refresh_row_key("ALPHA"),
-            refresh_row_key("ALPHA"), refresh_row_key("Gone"),
-        ]).await);
+        let rows = ok(session
+            .refresh_many_by_pk::<BatchRefreshRow>(
+                &cx,
+                &[
+                    refresh_row_key("aLpHa"),
+                    refresh_row_key("missing"),
+                    refresh_row_key("ALPHA"),
+                    refresh_row_key("ALPHA"),
+                    refresh_row_key("Gone"),
+                ],
+            )
+            .await);
         assert_eq!(rows.len(), 5);
         for index in [0, 2, 3] {
             let row = rows[index].as_ref().unwrap();
-            assert_eq!((row.code.as_str(), row.label.as_str(), row.refresh_call), ("Alpha", "database value", 1));
+            assert_eq!(
+                (row.code.as_str(), row.label.as_str(), row.refresh_call),
+                ("Alpha", "database value", 1)
+            );
         }
         assert!(rows[1].is_none() && rows[4].is_none());
         assert_eq!(BATCH_REFRESH_CALLS.with(|calls| calls.get()), 1);
         assert_eq!(session.pending_dirty_count(), 1);
         assert_eq!(session.tracked_count(), 2);
-        let beta = ok(session.connection().query_one(&cx, "SELECT label FROM refresh_rows WHERE code='Beta'", &[]).await).unwrap();
+        let beta = ok(session
+            .connection()
+            .query_one(&cx, "SELECT label FROM refresh_rows WHERE code='Beta'", &[])
+            .await)
+        .unwrap();
         assert_eq!(beta.get_named::<String>("label").unwrap(), "second");
-        let cached = ok(session.get_by_pk::<BatchRefreshRow>(&cx, &refresh_row_key("Alpha")).await).unwrap();
-        assert_eq!((cached.label.as_str(), cached.refresh_call), ("database value", 1));
+        let cached = ok(session
+            .get_by_pk::<BatchRefreshRow>(&cx, &refresh_row_key("Alpha"))
+            .await)
+        .unwrap();
+        assert_eq!(
+            (cached.label.as_str(), cached.refresh_call),
+            ("database value", 1)
+        );
         ok(session.rollback(&cx).await);
-        let restored = ok(session.get_many_by_pk::<BatchRefreshRow>(&cx, &[refresh_row_key("Alpha"), refresh_row_key("Gone")]).await);
+        let restored = ok(session
+            .get_many_by_pk::<BatchRefreshRow>(
+                &cx,
+                &[refresh_row_key("Alpha"), refresh_row_key("Gone")],
+            )
+            .await);
         assert_eq!(restored[0].as_ref().unwrap().label, "first");
         assert_eq!(restored[1].as_ref().unwrap().label, "original");
     });
@@ -1410,6 +1456,14 @@ struct BoundNode {
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "bound_nodes")]
+struct BoundChildAlias {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    payload: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "bound_nodes")]
 struct BoundCascadeOwner {
     #[sqlmodel(primary_key)]
     id: i64,
@@ -1526,6 +1580,65 @@ fn assign_bound_parent(child: &mut BoundNode, parent: &BoundNode) -> sqlmodel_co
     child.parent_id = Some(id);
     child.parent = Lazy::from_fk(id);
     Ok(())
+}
+
+#[test]
+fn persistent_bindings_reject_pending_child_alias_writes_before_any_sql() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let cx = Cx::for_testing();
+    runtime.block_on(async {
+        for delete_alias in [false, true] {
+            for alias_after_binding in [false, true] {
+                let connection = bound_connection(&cx).await;
+                ok(connection.execute(&cx,
+                    "INSERT INTO bound_nodes VALUES (1,NULL,'old','parent'),(2,1,'child','original')", &[],
+                ).await);
+                let mut session = Session::new(connection);
+                let mut child = ok(session.get::<BoundNode>(&cx, 2_i64).await).unwrap();
+                let mut alias = ok(session.get::<BoundChildAlias>(&cx, 2_i64).await).unwrap();
+                child.payload = "retained child edit".into();
+                session.mark_dirty(&child);
+                let child_key = ObjectKey::from_model(&child);
+                let target = session.add(&BoundNode::new("replacement"));
+                if alias_after_binding {
+                    session.bind_relationship::<BoundNode, BoundNode>(
+                        &child_key, "parent", &target, assign_bound_parent,
+                    ).unwrap();
+                }
+                if delete_alias {
+                    session.delete(&alias);
+                } else {
+                    alias.payload = "competing alias edit".into();
+                    session.mark_dirty(&alias);
+                }
+                assert!(matches!(session.bind_relationship::<BoundNode, BoundNode>(
+                    &child_key, "parent", &target, assign_bound_parent,
+                ), Err(Error::Custom(message)) if message.contains("child has a pending write")));
+                if alias_after_binding {
+                    assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message))
+                        if message.contains("child has a pending write")));
+                }
+                assert!(!session.in_transaction(), "alias conflict is a preflight refusal");
+                let pending = session.tracked::<BoundNode>(&child_key).unwrap();
+                assert_eq!(pending.parent_id, Some(1));
+                assert_eq!(pending.payload, "retained child edit");
+                assert_eq!(session.tracked::<BoundNode>(&target).unwrap().id, None);
+                let row = ok(session.connection().query_one(&cx,
+                    "SELECT parent_id, payload FROM bound_nodes WHERE id=2", &[],
+                ).await).unwrap();
+                assert_eq!(row.get_named::<i64>("parent_id").unwrap(), 1);
+                assert_eq!(row.get_named::<String>("payload").unwrap(), "original");
+                session.expunge(&alias);
+                session.bind_relationship::<BoundNode, BoundNode>(
+                    &child_key, "parent", &target, assign_bound_parent,
+                ).unwrap();
+                ok(session.commit(&cx).await);
+                let stored = ok(session.get::<BoundNode>(&cx, 2_i64).await).unwrap();
+                assert_eq!(stored.parent_id, session.tracked::<BoundNode>(&target).unwrap().id);
+                assert_eq!(stored.payload, "retained child edit");
+            }
+        }
+    });
 }
 
 #[test]
@@ -4061,10 +4174,18 @@ fn bulk_update_returning_hydrates_joined_fields_and_expires_tracked_base() {
         assert_eq!(returned[0].base.tag_code, "changed base");
         assert_eq!(returned[0].label, "changed child");
         assert!(session.is_expired(&original));
-        assert_eq!(ok(session.get::<MappedTagBase>(&cx, 11_i64).await).unwrap().tag_code, "changed base");
+        assert_eq!(
+            ok(session.get::<MappedTagBase>(&cx, 11_i64).await)
+                .unwrap()
+                .tag_code,
+            "changed base"
+        );
         ok(session.rollback(&cx).await);
         let restored = ok(session.get::<MappedTag>(&cx, 11_i64).await).unwrap();
-        assert_eq!((restored.base.tag_code, restored.label), ("red".into(), "first tenant".into()));
+        assert_eq!(
+            (restored.base.tag_code, restored.label),
+            ("red".into(), "first tenant".into())
+        );
     });
 }
 
