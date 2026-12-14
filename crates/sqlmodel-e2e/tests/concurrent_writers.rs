@@ -334,6 +334,34 @@ struct LockJob {
     state: String,
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_poly_lock_jobs", inheritance = "joined")]
+struct PolymorphicLockJob {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    state: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_poly_lock_emails", inherits = "PolymorphicLockJob")]
+struct EmailLockJob {
+    #[sqlmodel(parent)]
+    job: PolymorphicLockJob,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    recipient: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[sqlmodel(table = "e2e_poly_lock_batches", inherits = "PolymorphicLockJob")]
+struct BatchLockJob {
+    #[sqlmodel(parent)]
+    job: PolymorphicLockJob,
+    #[sqlmodel(primary_key)]
+    id: i64,
+    batch_size: i64,
+}
+
 fn assert_native_lock_refusal<T>(outcome: Outcome<T, Error>, dialect: Dialect) {
     let Outcome::Err(Error::Query(error)) = outcome else {
         panic!("NOWAIT must return the database's row-lock error");
@@ -529,6 +557,107 @@ fn run_row_lock_pair<C: Connection>(a: &C, b: &C) {
     });
 }
 
+fn run_polymorphic_row_lock_pair<C: Connection>(a: &C, b: &C) {
+    let cx = Cx::for_testing();
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let dialect = a.dialect();
+    assert_eq!(dialect, Dialect::Postgres);
+    rt.block_on(async {
+        for sql in [
+            "DROP TABLE IF EXISTS e2e_poly_lock_batches",
+            "DROP TABLE IF EXISTS e2e_poly_lock_emails",
+            "DROP TABLE IF EXISTS e2e_poly_lock_jobs",
+            "CREATE TABLE e2e_poly_lock_jobs (id BIGINT PRIMARY KEY, state TEXT NOT NULL)",
+            "CREATE TABLE e2e_poly_lock_emails (id BIGINT PRIMARY KEY REFERENCES e2e_poly_lock_jobs(id), recipient TEXT NOT NULL)",
+            "CREATE TABLE e2e_poly_lock_batches (id BIGINT PRIMARY KEY REFERENCES e2e_poly_lock_jobs(id), batch_size BIGINT NOT NULL)",
+            "INSERT INTO e2e_poly_lock_jobs VALUES (1, 'ready'), (2, 'ready'), (3, 'ready')",
+            "INSERT INTO e2e_poly_lock_emails VALUES (2, 'worker@example.test')",
+            "INSERT INTO e2e_poly_lock_batches VALUES (3, 25)",
+        ] {
+            expect_outcome(a.execute(&cx, sql, &[]).await, "prepare polymorphic jobs");
+        }
+        let claim = || {
+            select!(PolymorphicLockJob)
+                .polymorphic_joined2::<EmailLockJob, BatchLockJob>()
+                .filter(Expr::qualified(PolymorphicLockJob::TABLE_NAME, "state").eq("ready"))
+                .order_by(Expr::qualified(PolymorphicLockJob::TABLE_NAME, "id").asc())
+                .limit(1)
+                .lock_rows(RowLock::update().skip_locked())
+        };
+        let tx_a = expect_outcome(a.begin(&cx).await, "begin base worker");
+        let first = expect_outcome(
+            claim().all(&cx, &TransactionReader::new(&tx_a, dialect)).await,
+            "claim polymorphic base without locking nullable children",
+        );
+        assert!(matches!(
+            first.as_slice(),
+            [PolymorphicJoined2::Base(job)] if job.id == 1 && job.state == "ready"
+        ));
+
+        let tx_b = expect_outcome(b.begin(&cx).await, "begin email worker");
+        let second = expect_outcome(
+            claim().all(&cx, &TransactionReader::new(&tx_b, dialect)).await,
+            "skip claimed base and hydrate email child",
+        );
+        assert!(matches!(
+            second.as_slice(),
+            [PolymorphicJoined2::C1(email)] if email.id == 2
+                && email.job.id == 2 && email.recipient == "worker@example.test"
+        ));
+        expect_outcome(
+            sqlmodel::UpdateBuilder::<PolymorphicLockJob>::empty()
+                .set("state", "running")
+                .filter(Expr::col("id").eq(2_i64))
+                .execute_in_transaction(&cx, &tx_b, dialect)
+                .await,
+            "persist email claim",
+        );
+        expect_outcome(tx_b.commit(&cx).await, "commit email worker");
+
+        let tx_b = expect_outcome(b.begin(&cx).await, "begin polymorphic NOWAIT contender");
+        assert_native_lock_refusal(
+            claim()
+                .filter(Expr::qualified(PolymorphicLockJob::TABLE_NAME, "id").eq(1_i64))
+                .lock_rows(RowLock::update().nowait())
+                .all(&cx, &TransactionReader::new(&tx_b, dialect))
+                .await,
+            dialect,
+        );
+        expect_outcome(tx_b.rollback(&cx).await, "recover polymorphic NOWAIT");
+
+        let tx_b = expect_outcome(b.begin(&cx).await, "begin batch worker");
+        let third = expect_outcome(
+            claim().all(&cx, &TransactionReader::new(&tx_b, dialect)).await,
+            "skip locked base and completed email to hydrate batch child",
+        );
+        assert!(matches!(
+            third.as_slice(),
+            [PolymorphicJoined2::C2(batch)] if batch.id == 3
+                && batch.job.id == 3 && batch.batch_size == 25
+        ));
+        expect_outcome(tx_b.rollback(&cx).await, "release batch claim");
+        expect_outcome(tx_a.rollback(&cx).await, "release base claim");
+
+        let tx_b = expect_outcome(b.begin(&cx).await, "begin reclaimed base worker");
+        let reclaimed = expect_outcome(
+            claim().all(&cx, &TransactionReader::new(&tx_b, dialect)).await,
+            "reclaim rolled-back polymorphic base",
+        );
+        assert!(matches!(
+            reclaimed.as_slice(),
+            [PolymorphicJoined2::Base(job)] if job.id == 1
+        ));
+        expect_outcome(tx_b.rollback(&cx).await, "release reclaimed base");
+        for sql in [
+            "DROP TABLE e2e_poly_lock_batches",
+            "DROP TABLE e2e_poly_lock_emails",
+            "DROP TABLE e2e_poly_lock_jobs",
+        ] {
+            expect_outcome(a.execute(&cx, sql, &[]).await, "remove polymorphic fixture");
+        }
+    });
+}
+
 #[test]
 fn typed_row_locks_claim_distinct_jobs_and_release_after_rollback() {
     let cx = Cx::for_testing();
@@ -540,7 +669,10 @@ fn typed_row_locks_claim_distinct_jobs_and_release_after_rollback() {
         }
         let pair = open_connection_pair(&cx, &rt, &driver).expect("network connection pair");
         match &pair {
-            ConnectionPair::Postgres(a, b) => run_row_lock_pair(a, b),
+            ConnectionPair::Postgres(a, b) => {
+                run_row_lock_pair(a, b);
+                run_polymorphic_row_lock_pair(a, b);
+            }
             ConnectionPair::MySql(a, b) => run_row_lock_pair(a, b),
             _ => unreachable!("network drivers only"),
         }

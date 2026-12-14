@@ -727,7 +727,6 @@ pub mod prelude {
         ObjectState,
         OrderBy,
         OrderDirection,
-        RowLock,
         Outcome,
         PolymorphicConcrete,
         PolymorphicConcrete2,
@@ -763,6 +762,7 @@ pub mod prelude {
         // Retry-on-conflict for MVCC transactions
         RetryPolicy,
         Row,
+        RowLock,
         Select,
         // ORM Session (unit of work / identity map)
         Session,

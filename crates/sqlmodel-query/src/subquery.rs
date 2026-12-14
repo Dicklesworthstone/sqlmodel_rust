@@ -116,6 +116,9 @@ pub struct SelectQuery {
     pub distinct: bool,
     /// Row lock strength and waiting policy.
     pub row_lock: Option<RowLock>,
+    /// Restrict PostgreSQL locks to the FROM relation when generated joins
+    /// contain nullable children. Preserve this when composing model queries.
+    pub lock_root_only: bool,
 }
 
 /// SQLite accepts `schema.table.column` but rejects `schema.table.*`. Using
@@ -262,8 +265,12 @@ impl SelectQuery {
         append_pagination(&mut sql, dialect, self.limit, self.offset);
 
         if let Some(lock) = self.row_lock {
-            lock.append(&mut sql, dialect, None)
-                .expect("invalid SELECT row-lock policy");
+            lock.append(
+                &mut sql,
+                dialect,
+                self.lock_root_only.then_some(self.table.as_str()),
+            )
+            .expect("invalid SELECT row-lock policy");
         }
 
         (sql, params)

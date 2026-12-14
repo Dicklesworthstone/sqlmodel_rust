@@ -380,6 +380,7 @@ impl ModelSubquery {
             having: q.having.clone(),
             distinct: q.distinct,
             row_lock: q.row_lock,
+            lock_root_only: q.lock_root_only,
             eager_loader: Some(EagerLoader::from_paths(self.includes.clone())),
             _marker: PhantomData,
         };
@@ -438,6 +439,8 @@ pub struct Select<M: Model> {
     distinct: bool,
     /// Row lock strength and waiting policy.
     row_lock: Option<RowLock>,
+    /// Generated outer joins must lock the root identity, not nullable children.
+    lock_root_only: bool,
     /// Eager loading configuration
     eager_loader: Option<EagerLoader<M>>,
     /// Model type marker
@@ -595,6 +598,7 @@ macro_rules! polymorphic_joined_entry {
                 );
             )+
             self.aliased_projection = [table_columns::<M>(), $(table_columns::<$child>()),+].concat();
+            self.lock_root_only = true;
             $(
                 if let Some(join) = polymorphic_joined_left_join::<M, $child>() {
                     self.joins.push(join);
@@ -635,6 +639,7 @@ impl<M: Model> Select<M> {
             having: None,
             distinct: false,
             row_lock: None,
+            lock_root_only: false,
             eager_loader: None,
             _marker: PhantomData,
         }
@@ -1604,7 +1609,7 @@ impl<M: Model> Select<M> {
         Ok(())
     }
 
-/// Execute the query with eager loading and return hydrated models.
+    /// Execute the query with eager loading and return hydrated models.
     ///
     /// This method fetches the parent models along with their eagerly loaded
     /// relationships in a single query using JOINs. Results are deduplicated
@@ -1753,7 +1758,7 @@ impl<M: Model> Select<M> {
             lock.append(
                 sql,
                 dialect,
-                self.has_eager_includes().then_some(M::TABLE_NAME),
+                (self.lock_root_only || self.has_eager_includes()).then_some(M::TABLE_NAME),
             )
             .expect("invalid SELECT row-lock policy");
         }
@@ -1922,6 +1927,7 @@ impl<M: Model> Select<M> {
     }
 
     fn into_unscoped_query(self) -> SelectQuery {
+        let lock_root_only = self.lock_root_only || self.has_eager_includes();
         let Select {
             columns,
             // Polymorphic projections are not meaningful inside a subquery.
@@ -1935,6 +1941,7 @@ impl<M: Model> Select<M> {
             having,
             distinct,
             row_lock,
+            lock_root_only: _,
             eager_loader: _,
             _marker: _,
         } = self;
@@ -1952,6 +1959,7 @@ impl<M: Model> Select<M> {
             having,
             distinct,
             row_lock,
+            lock_root_only,
         }
     }
 
@@ -2692,6 +2700,26 @@ macro_rules! define_polymorphic_joined {
             pub fn offset(mut self, n: u64) -> Self {
                 self.select = self.select.offset(n);
                 self
+            }
+
+            /// Lock matching identities using the requested strength and wait policy.
+            /// On PostgreSQL this locks the base rows only: nullable child rows
+            /// cannot be locking targets. Use the same transaction when updating
+            /// a claimed object; independent child-only updates are not blocked.
+            #[must_use]
+            pub fn lock_rows(mut self, lock: RowLock) -> Self {
+                self.select = self.select.lock_rows(lock);
+                self
+            }
+
+            /// Validate the lock policy and build SQL without executing a query.
+            #[allow(clippy::result_large_err)]
+            pub fn try_build_with_dialect(
+                &self,
+                dialect: Dialect,
+            ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+                self.select.validate_expressions(dialect)?;
+                Ok(self.build_with_dialect(dialect))
             }
 
             /// Build the SQL query and parameters.
@@ -4181,6 +4209,97 @@ mod tests {
                     .build_eager_with_dialect(dialect)
                     .is_ok()
             );
+        }
+    }
+
+    #[test]
+    fn polymorphic_row_locks_claim_base_identities_and_keep_their_scope() {
+        use crate::SetQuery;
+
+        let query = || {
+            Select::<JoinedParent>::new()
+                .polymorphic_joined::<JoinedChild>()
+                .filter(Expr::qualified("persons", "name").eq("ready"))
+                .order_by(Expr::qualified("persons", "id").asc())
+                .limit(2)
+                .lock_rows(RowLock::update().skip_locked())
+        };
+        let (sql, params) = query().try_build_with_dialect(Dialect::Postgres).unwrap();
+        assert!(sql.contains("LEFT JOIN \"employees\""), "{sql}");
+        assert!(
+            sql.ends_with(" LIMIT 2 FOR UPDATE OF \"persons\" SKIP LOCKED"),
+            "{sql}"
+        );
+        assert_eq!(params, [Value::Text("ready".into())]);
+        assert!(query().try_build_with_dialect(Dialect::Sqlite).is_err());
+        let (mysql, _) = query().try_build_with_dialect(Dialect::Mysql).unwrap();
+        assert!(
+            mysql.ends_with(" LIMIT 2 FOR UPDATE SKIP LOCKED"),
+            "{mysql}"
+        );
+
+        // Scope is explicit query metadata, independent of the prefixed
+        // polymorphic projection that conversion to a subquery discards.
+        let deferred = query().select.into_query();
+        let (sql, params) = deferred.try_build_with_dialect(Dialect::Postgres).unwrap();
+        assert!(
+            sql.ends_with(" FOR UPDATE OF \"persons\" SKIP LOCKED"),
+            "{sql}"
+        );
+        assert_eq!(params, [Value::Text("ready".into())]);
+        for expression in [
+            query().select.into_exists(),
+            query().select.into_scalar(Expr::qualified("persons", "id")),
+            query()
+                .select
+                .project("id", Expr::qualified("persons", "id"))
+                .cte("claimed")
+                .into_scalar(),
+            query()
+                .select
+                .project("id", Expr::qualified("persons", "id"))
+                .derived("claimed")
+                .into_exists(),
+        ] {
+            let mut params = vec![Value::Int(99)];
+            let sql = expression
+                .try_build_with_dialect(Dialect::Postgres, &mut params, 0)
+                .unwrap();
+            assert!(
+                sql.contains(" FOR UPDATE OF \"persons\" SKIP LOCKED"),
+                "{sql}"
+            );
+            assert_eq!(params, [Value::Int(99), Value::Text("ready".into())]);
+        }
+    }
+
+    #[test]
+    fn every_polymorphic_arity_uses_root_only_postgres_lock_strengths() {
+        for (lock, suffix) in [
+            (
+                RowLock::update().nowait(),
+                "FOR UPDATE OF \"persons\" NOWAIT",
+            ),
+            (RowLock::share(), "FOR SHARE OF \"persons\""),
+            (RowLock::no_key_update(), "FOR NO KEY UPDATE OF \"persons\""),
+            (RowLock::key_share(), "FOR KEY SHARE OF \"persons\""),
+        ] {
+            let query = Select::<JoinedParent>::new()
+                .polymorphic_joined8::<
+                    JoinedChildA,
+                    JoinedChildB,
+                    JoinedChildC,
+                    JoinedChildD,
+                    JoinedChildE,
+                    JoinedChildF,
+                    JoinedChildG,
+                    JoinedChildH,
+                >()
+                .lock_rows(lock);
+            let (sql, params) = query.try_build_with_dialect(Dialect::Postgres).unwrap();
+            assert_eq!(sql.matches("LEFT JOIN").count(), 8);
+            assert!(sql.ends_with(suffix), "{sql}");
+            assert!(params.is_empty());
         }
     }
 
