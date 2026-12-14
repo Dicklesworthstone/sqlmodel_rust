@@ -21,12 +21,12 @@ serde_json.workspace = true
 # Keep the engine family aligned so diagnostics identify one qualified version.
 # The query builder exposes JSON extraction and predicates for both SQLite
 # drivers. Native storage alone does not register FrankenSQLite's JSON functions.
-fsqlite = { version = "0.5.1", default-features = false, features = ["native", "async-api", "json"] }
-fsqlite-core = { version = "0.5.1", default-features = false, features = ["native"] }
-fsqlite-ast = "0.5.1"
-fsqlite-parser = "0.5.1"
-fsqlite-types = { version = "0.5.1", default-features = false, features = ["native"] }
-fsqlite-error = { version = "0.5.1", default-features = false }
+fsqlite = { version = "0.6.0", default-features = false, features = ["native", "async-api", "json"] }
+fsqlite-core = { version = "0.6.0", default-features = false, features = ["native"] }
+fsqlite-ast = "0.6.0"
+fsqlite-parser = "0.6.0"
+fsqlite-types = { version = "0.6.0", default-features = false, features = ["native"] }
+fsqlite-error = { version = "0.6.0", default-features = false }
 
 [dev-dependencies]
 asupersync = { workspace = true, features = ["test-internals"] }
