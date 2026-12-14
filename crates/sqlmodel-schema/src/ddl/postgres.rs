@@ -549,6 +549,7 @@ mod tests {
                 stored,
             }),
             identity: None,
+            generation_only: false,
         });
         column
     }

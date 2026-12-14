@@ -55,6 +55,9 @@ impl<M: Model> CreateTable<M> {
     /// checks these statements before executing any DDL in its batch.
     pub fn build(&self) -> String {
         let fields = M::fields();
+        if unsupported_model_generated_policy::<M>(self.dialect) {
+            return crate::ddl::UNSUPPORTED_GENERATED_COLUMN.into();
+        }
         if let Some(refusal) = unsupported_model_unique_policy::<M>(self.dialect) {
             return refusal.into();
         }
@@ -269,6 +272,10 @@ impl<M: Model> CreateTable<M> {
             }
         } else {
             def.push_str(&field.effective_sql_type_for(self.dialect));
+            if let Some(generated) = field.generated {
+                def.push(' ');
+                def.push_str(&generated.sql_clause());
+            }
             if !field.nullable && !field.auto_increment {
                 def.push_str(" NOT NULL");
             }
@@ -301,6 +308,16 @@ impl<M: Model> CreateTable<M> {
 
         def
     }
+}
+
+fn unsupported_model_generated_policy<M: Model>(dialect: Dialect) -> bool {
+    sqlmodel_core::validate_model_generated_columns::<M>().is_err()
+        || (dialect == Dialect::Mysql
+            && M::fields().iter().any(|field| {
+                field
+                    .generated
+                    .is_some_and(|generated| generated.expression.contains('\\'))
+            }))
 }
 
 fn constraint_names_equal(dialect: Dialect, left: &str, right: &str) -> bool {
@@ -1177,14 +1194,27 @@ mod tests {
             if dialect == Dialect::Sqlite {
                 // The SQLite migration generator installs named UNIQUE indexes
                 // separately so the inverse can drop each one by name.
-                let index = |name, columns: &[&str]| format!(
-                    "CREATE UNIQUE INDEX main.{} ON {}({})",
-                    q(name), q("unique_members"),
-                    columns.iter().map(|name| q(name)).collect::<Vec<_>>().join(", ")
-                );
+                let index = |name, columns: &[&str]| {
+                    format!(
+                        "CREATE UNIQUE INDEX main.{} ON {}({})",
+                        q(name),
+                        q("unique_members"),
+                        columns
+                            .iter()
+                            .map(|name| q(name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
                 assert_eq!(generated.matches("CREATE UNIQUE INDEX").count(), 2);
-                assert!(generated.contains(&index("uq_tenant_code", &["tenant_ref", "member_code"])), "{generated}");
-                assert!(generated.contains(&index("uk_unique_members_member_code", &["member_code"])), "{generated}");
+                assert!(
+                    generated.contains(&index("uq_tenant_code", &["tenant_ref", "member_code"])),
+                    "{generated}"
+                );
+                assert!(
+                    generated.contains(&index("uk_unique_members_member_code", &["member_code"])),
+                    "{generated}"
+                );
             } else {
                 inline.push(&generated);
             }
@@ -2466,6 +2496,11 @@ impl SchemaBuilder {
     /// one ALTER. SQLite cannot add a composite constraint this way and refuses the
     /// complete batch; use a generated table-rebuild migration for that change.
     pub fn create_table<M: Model>(mut self) -> Self {
+        if unsupported_model_generated_policy::<M>(self.dialect) {
+            self.statements
+                .push(crate::ddl::UNSUPPORTED_GENERATED_COLUMN.into());
+            return self;
+        }
         if let Some(refusal) = unsupported_model_unique_policy::<M>(self.dialect) {
             self.statements.push(refusal.into());
             return self;
@@ -2490,6 +2525,20 @@ impl SchemaBuilder {
             // that redeclares them (the natural way to give a child model access to
             // inherited columns such as `name`) must not try to ADD them again.
             let parent_columns: &[FieldInfo] = inheritance.parent_fields_fn.map_or(&[], |f| f());
+            if self.dialect == Dialect::Sqlite
+                && M::fields().iter().any(|field| {
+                    field.generated.is_some_and(|generated| generated.stored)
+                        && !parent_columns
+                            .iter()
+                            .any(|parent| parent.column_name == field.column_name)
+                })
+            {
+                // SQLite cannot ADD a STORED column to an existing table.
+                // The migration planner can rebuild it with all old values.
+                self.statements
+                    .push(crate::ddl::UNSUPPORTED_GENERATED_COLUMN.into());
+                return self;
+            }
             let additions = match sti_group_additions::<M>(self.dialect) {
                 Ok(additions) => additions,
                 Err(()) => {
@@ -2501,7 +2550,8 @@ impl SchemaBuilder {
             let unique_additions = match sti_unique_additions::<M>(self.dialect) {
                 Ok(additions) => additions,
                 Err(()) => {
-                    self.statements.push(crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION.into());
+                    self.statements
+                        .push(crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION.into());
                     return self;
                 }
             };
@@ -2645,6 +2695,7 @@ impl SchemaBuilder {
                     | crate::ddl::UNSUPPORTED_COMPOSITE_FK
                     | crate::ddl::UNSUPPORTED_UNIQUE_DEFINITION
                     | crate::ddl::UNSUPPORTED_INDEX_DEFINITION
+                    | crate::ddl::UNSUPPORTED_GENERATED_COLUMN
             )
         }) {
             return vec![refusal.clone()];
@@ -2661,6 +2712,11 @@ fn alter_table_add_column(dialect: Dialect, table: &str, field: &FieldInfo) -> S
         dialect.quote_identifier(field.column_name),
         sql_type
     );
+
+    if let Some(generated) = field.generated {
+        stmt.push(' ');
+        stmt.push_str(&generated.sql_clause());
+    }
 
     if !field.nullable && !field.auto_increment {
         stmt.push_str(" NOT NULL");

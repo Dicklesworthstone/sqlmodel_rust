@@ -6,7 +6,8 @@
 
 use crate::introspect::{
     CheckConstraintInfo, ColumnInfo, DatabaseSchema, Dialect, ForeignKeyInfo, IndexInfo,
-    ParsedSqlType, TableInfo, UniqueConstraintInfo,
+    MysqlColumnInfo, ParsedSqlType, PostgresColumnInfo, PostgresGeneratedColumn, TableInfo,
+    UniqueConstraintInfo,
 };
 use sqlmodel_core::{Error, FieldInfo, InheritanceStrategy, Model, Result};
 
@@ -76,6 +77,7 @@ pub fn table_schema_from_model<M: Model>(dialect: Dialect) -> TableInfo {
 /// including the implicit parent constraint of a joined child.
 #[allow(clippy::result_large_err)]
 pub fn try_table_schema_from_model<M: Model>(dialect: Dialect) -> Result<TableInfo> {
+    sqlmodel_core::validate_model_generated_columns::<M>()?;
     validate_inherited_unique_groups::<M>(dialect)?;
     let mut table =
         try_table_schema_from_fields(dialect, M::TABLE_NAME, M::fields(), M::PRIMARY_KEY)?;
@@ -213,6 +215,7 @@ pub fn try_table_schema_from_fields(
     fields: &[FieldInfo],
     primary_key_cols: &[&str],
 ) -> Result<TableInfo> {
+    sqlmodel_core::validate_generated_columns(fields, primary_key_cols)?;
     let mut columns = Vec::with_capacity(fields.len());
     let foreign_keys = model_foreign_keys(dialect, table_name, fields)?;
     let unique_constraints = model_unique_constraints(dialect, table_name, fields)?;
@@ -222,6 +225,16 @@ pub fn try_table_schema_from_fields(
     // Keep schema planning consistent with model DML and CREATE TABLE:
     // computed/hybrid metadata belongs to serialization, not storage.
     for field in fields.iter().filter(|field| !field.computed) {
+        if dialect == Dialect::Mysql
+            && field
+                .generated
+                .is_some_and(|generated| generated.expression.contains('\\'))
+        {
+            return Err(Error::Custom(format!(
+                "generated expression for '{}' contains a backslash whose MySQL meaning depends on SQL mode; use a mode-independent expression",
+                field.column_name
+            )));
+        }
         // Convert FieldInfo to ColumnInfo
         // The model CREATE builder uses a rowid alias for this field. SQLite
         // requires the exact declared type INTEGER even when Rust uses i64.
@@ -239,9 +252,31 @@ pub fn try_table_schema_from_fields(
             sql_type: sql_type.clone(),
             parsed_type: ParsedSqlType::parse(&sql_type),
             sqlite_collation: None,
-            sqlite_generated: None,
-            mysql: None,
-            postgres: None,
+            sqlite_generated: (dialect == Dialect::Sqlite)
+                .then(|| {
+                    field
+                        .generated
+                        .map(sqlmodel_core::GeneratedColumn::sql_clause)
+                })
+                .flatten(),
+            // Even an ordinary model field declares absence of generation.
+            // Otherwise removing its generated attribute would preserve a live
+            // generated column while the model starts trying to write it.
+            mysql: (dialect == Dialect::Mysql).then(|| MysqlColumnInfo {
+                generation_only: true,
+                generated: field
+                    .generated
+                    .map(sqlmodel_core::GeneratedColumn::sql_clause),
+                ..Default::default()
+            }),
+            postgres: (dialect == Dialect::Postgres).then(|| PostgresColumnInfo {
+                generation_only: true,
+                generated: field.generated.map(|generated| PostgresGeneratedColumn {
+                    expression: generated.expression.to_owned(),
+                    stored: generated.stored,
+                }),
+                ..Default::default()
+            }),
             // A primary-key column is NOT NULL by definition, whatever the Rust
             // field type says: `id: Option<i64>` is the idiomatic "assigned by
             // the database" key, not a nullable column.
@@ -785,6 +820,296 @@ pub(crate) fn normalize_postgres_type(sql_type: &str, upper: &str) -> String {
 mod tests {
     use super::*;
     use sqlmodel_core::{ReferentialAction, Row, SqlType, Value};
+
+    #[derive(sqlmodel_macros::Model)]
+    #[sqlmodel(table = "generated_invoices")]
+    struct GeneratedInvoice {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        #[sqlmodel(column = "units")]
+        quantity: i64,
+        unit_price: i64,
+        code: String,
+        #[sqlmodel(generated = "units * unit_price")]
+        total: i64,
+        #[sqlmodel(generated = "code")]
+        copied_code: String,
+        #[sqlmodel(computed)]
+        display: String,
+    }
+
+    #[derive(sqlmodel_macros::Model)]
+    #[sqlmodel(table = "generated_virtual")]
+    struct VirtualInvoice {
+        id: i64,
+        units: i64,
+        #[sqlmodel(generated = "units * 2", generated_storage = "virtual")]
+        preview: i64,
+    }
+
+    #[test]
+    fn model_generation_reaches_direct_and_migration_ddl_without_becoming_computed() {
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let table = GeneratedInvoice::try_table_schema(dialect).unwrap();
+            assert_eq!(table.columns.len(), 6);
+            assert!(table.column("total").unwrap().is_generated(dialect));
+            assert!(!table.column("units").unwrap().is_generated(dialect));
+            let direct = crate::create_table::<GeneratedInvoice>()
+                .dialect(dialect)
+                .build();
+            let migration = crate::generator_for_dialect(dialect)
+                .generate(&crate::diff::SchemaOperation::CreateTable(table))
+                .join("\n");
+            for sql in [direct, migration] {
+                assert!(
+                    sql.contains("GENERATED ALWAYS AS (units * unit_price) STORED"),
+                    "{sql}"
+                );
+                assert!(sql.contains("GENERATED ALWAYS AS (code) STORED"), "{sql}");
+                assert!(!sql.contains("display"), "{sql}");
+            }
+            // This is a syntax-generation assertion. Executing VIRTUAL on
+            // PostgreSQL requires 18+, unlike the portable STORED default.
+            let virtual_sql = crate::create_table::<VirtualInvoice>()
+                .dialect(dialect)
+                .build();
+            assert!(
+                virtual_sql.contains("GENERATED ALWAYS AS (units * 2) VIRTUAL"),
+                "{virtual_sql}"
+            );
+            assert!(
+                VirtualInvoice::table_schema(dialect)
+                    .column("preview")
+                    .unwrap()
+                    .is_generated(dialect)
+            );
+        }
+        let field = GeneratedInvoice::fields()
+            .iter()
+            .find(|field| field.column_name == "total")
+            .unwrap();
+        assert!(field.skip_insert && field.skip_update && !field.computed);
+    }
+
+    #[test]
+    fn invalid_manual_generated_metadata_never_produces_an_expected_schema() {
+        let source = FieldInfo::new("units", "units", SqlType::BigInt);
+        let generated =
+            FieldInfo::new("total", "total", SqlType::BigInt).generated_stored("units * 2");
+        for invalid in [
+            generated.clone().default("0"),
+            generated.clone().computed(true),
+            generated.primary_key(true),
+        ] {
+            for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+                assert!(
+                    try_table_schema_from_fields(
+                        dialect,
+                        "bad",
+                        &[source.clone(), invalid.clone()],
+                        &[]
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generated_model_native_fixpoints_preserve_catalog_policies_and_real_changes() {
+        use crate::diff::schema_diff;
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let expected = expected_schema::<GeneratedInvoice>(dialect);
+            let mut current = expected.clone();
+            for column in &mut current
+                .tables
+                .get_mut("generated_invoices")
+                .unwrap()
+                .columns
+            {
+                match dialect {
+                    Dialect::Postgres => {
+                        if let Some(native) = &mut column.postgres {
+                            native.generation_only = false;
+                            if let Some(generated) = &mut native.generated {
+                                generated.expression = match column.name.as_str() {
+                                    "total" => "(\"units\" * \"unit_price\")".into(),
+                                    _ => "\"code\"".into(),
+                                };
+                            }
+                            if matches!(column.name.as_str(), "code" | "copied_code") {
+                                native.collation = Some("tenant.case_sensitive".into());
+                            }
+                            if column.name == "id" {
+                                column.auto_increment = true;
+                                native.identity = Some(crate::PostgresIdentityInfo {
+                                    always: false,
+                                    start: 1,
+                                    increment: 1,
+                                    minimum: 1,
+                                    maximum: i64::MAX,
+                                    cache: 1,
+                                    cycle: false,
+                                });
+                            }
+                        }
+                    }
+                    Dialect::Mysql => {
+                        if let Some(native) = &mut column.mysql {
+                            native.generation_only = false;
+                            if native.generated.is_some() {
+                                native.generated = Some(match column.name.as_str() {
+                                    "total" => {
+                                        "GENERATED ALWAYS AS ((`units` * `unit_price`)) STORED"
+                                            .into()
+                                    }
+                                    _ => "GENERATED ALWAYS AS (`code`) STORED".into(),
+                                });
+                            }
+                            if matches!(column.name.as_str(), "code" | "copied_code") {
+                                native.character_set = Some("utf8mb4".into());
+                                native.collation = Some("utf8mb4_bin".into());
+                                native.invisible = true;
+                            }
+                            if column.name == "id" {
+                                column.auto_increment = true;
+                            }
+                        }
+                    }
+                    Dialect::Sqlite => unreachable!(),
+                }
+                if column.name == "copied_code" {
+                    column.comment = Some("catalog-owned comment".into());
+                }
+            }
+            assert!(schema_diff(&current, &expected).is_empty(), "{dialect:?}");
+            if dialect == Dialect::Postgres {
+                let mut serial = current.clone();
+                let key = serial
+                    .tables
+                    .get_mut("generated_invoices")
+                    .unwrap()
+                    .columns
+                    .iter_mut()
+                    .find(|column| column.name == "id")
+                    .unwrap();
+                key.postgres.as_mut().unwrap().identity = None;
+                key.default = Some("nextval('generated_invoices_id_seq'::regclass)".into());
+                assert!(
+                    schema_diff(&serial, &expected).is_empty(),
+                    "portable generation intent must retain a serial allocator"
+                );
+            }
+
+            // Removing generation must be detected, even though unrelated
+            // native attributes remain catalog-owned. A native backend needs
+            // an explicit migration for this change, not an empty fixpoint.
+            let fields: Vec<_> = GeneratedInvoice::fields()
+                .iter()
+                .cloned()
+                .map(|mut field| {
+                    if field.column_name == "total" {
+                        field.generated = None;
+                        field.skip_insert = false;
+                        field.skip_update = false;
+                    }
+                    field
+                })
+                .collect();
+            let mut ordinary = DatabaseSchema::new(dialect);
+            ordinary.tables.insert(
+                "generated_invoices".into(),
+                try_table_schema_from_fields(dialect, "generated_invoices", &fields, &["id"])
+                    .unwrap(),
+            );
+            let removal = schema_diff(&current, &ordinary);
+            assert!(
+                !removal.is_empty(),
+                "{dialect:?}: generation removal cannot be ignored"
+            );
+            assert!(
+                crate::generator_for_dialect(dialect)
+                    .generate_all(&removal.operations)
+                    .iter()
+                    .any(|sql| sql.contains("__sqlmodel_unsupported"))
+            );
+
+            let mut changed = expected.clone();
+            let column = changed
+                .tables
+                .get_mut("generated_invoices")
+                .unwrap()
+                .columns
+                .iter_mut()
+                .find(|column| column.name == "copied_code")
+                .unwrap();
+            column.sql_type = "VARCHAR(40)".into();
+            column.parsed_type = ParsedSqlType::parse(&column.sql_type);
+            column.nullable = true;
+            let changes = schema_diff(&current, &changed);
+            assert!(!changes.is_empty(), "{dialect:?}");
+            let generator = crate::generator_for_dialect(dialect);
+            for sql in generator
+                .generate_all(&changes.operations)
+                .into_iter()
+                .chain(generator.generate_rollback(&changes.operations))
+            {
+                assert!(!sql.contains("__sqlmodel_unsupported"), "{sql}");
+            }
+
+            let column = changed
+                .tables
+                .get_mut("generated_invoices")
+                .unwrap()
+                .columns
+                .iter_mut()
+                .find(|column| column.name == "total")
+                .unwrap();
+            match dialect {
+                Dialect::Postgres => {
+                    column
+                        .postgres
+                        .as_mut()
+                        .unwrap()
+                        .generated
+                        .as_mut()
+                        .unwrap()
+                        .expression = "units + unit_price".into()
+                }
+                Dialect::Mysql => {
+                    column.mysql.as_mut().unwrap().generated =
+                        Some("GENERATED ALWAYS AS (units + unit_price) STORED".into())
+                }
+                Dialect::Sqlite => unreachable!(),
+            }
+            let changes = schema_diff(&current, &changed);
+            assert!(
+                generator
+                    .generate_all(&changes.operations)
+                    .iter()
+                    .any(|sql| sql.contains("__sqlmodel_unsupported")),
+                "a changed generation expression needs an explicit native migration"
+            );
+
+            // A full native policy still requests changes, unlike a model's
+            // generation-only declaration. Do not silently retain a reset.
+            let mut full = expected.clone();
+            let column = full
+                .tables
+                .get_mut("generated_invoices")
+                .unwrap()
+                .columns
+                .iter_mut()
+                .find(|column| column.name == "copied_code")
+                .unwrap();
+            match dialect {
+                Dialect::Postgres => column.postgres.as_mut().unwrap().generation_only = false,
+                Dialect::Mysql => column.mysql.as_mut().unwrap().generation_only = false,
+                Dialect::Sqlite => unreachable!(),
+            }
+            assert!(!schema_diff(&current, &full).is_empty());
+        }
+    }
 
     // Test model
     struct TestHero;

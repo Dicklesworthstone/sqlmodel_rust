@@ -125,6 +125,12 @@ pub(crate) fn resolve_query_crate(explicit: Option<&syn::Path>) -> proc_macro2::
 ///   unique constraint, ordered by field declaration. Scalar `unique` remains
 ///   independent, including when supplied through `sa_column`.
 /// - `#[sqlmodel(default = "expr")]` - Set default SQL expression
+/// - `#[sqlmodel(generated = "units * price")]` - Declare a readable database
+///   generated column. The expression uses physical database column names;
+///   inserts, updates, and upserts omit this field automatically.
+/// - `#[sqlmodel(generated_storage = "virtual")]` - Choose virtual storage for
+///   a generated column. The default is `"stored"`. PostgreSQL virtual columns
+///   require PostgreSQL 18 or later; stored columns also support PostgreSQL 16.
 /// - `#[sqlmodel(foreign_key = "table.column")]` - Add foreign key reference
 /// - `#[sqlmodel(foreign_key_group = "fk_name")]` - Group annotated column pairs
 ///   into one named composite foreign key, ordered by field declaration. All
@@ -134,6 +140,14 @@ pub(crate) fn resolve_query_crate(explicit: Option<&syn::Path>) -> proc_macro2::
 /// - `#[sqlmodel(index = "name")]` - Add this stored column to the named index.
 ///   Fields sharing a name form a composite index in declaration order.
 /// - `#[sqlmodel(skip)]` - Skip this field in database operations
+///
+/// Database-generated expressions follow the target database's expression
+/// restrictions. A generated field cannot also be a primary key, SQL default,
+/// auto-incrementing field, Rust computed field, or relationship. Unlike
+/// `computed`, it remains part of row decoding and ordinary SELECT projections.
+/// Executing a write does not mutate the input Rust value: use `RETURNING` or a
+/// subsequent SELECT to read the generated result. A Session retains its cached
+/// field values until `refresh`, just as it does for database defaults.
 ///
 /// # Example
 ///
@@ -611,6 +625,12 @@ fn generate_field_infos(
         } else {
             quote::quote! { None }
         };
+        let generated_ts = if let Some(expression) = &field.generated {
+            let stored = field.generated_stored;
+            quote::quote! { Some(#core::GeneratedColumn { expression: #expression, stored: #stored }) }
+        } else {
+            quote::quote! { None }
+        };
 
         // Foreign key (validation prevents use with sa_column, so field value is always used)
         let fk_ts = if let Some(fk) = &field.foreign_key {
@@ -784,6 +804,7 @@ fn generate_field_infos(
                 .unique(#unique)
                 .unique_group_opt(#unique_group_ts)
                 .default_opt(#default_ts)
+                .generated_opt(#generated_ts)
                 .foreign_key_opt(#fk_ts)
                 .foreign_key_group_opt(#fk_group_ts)
                 .foreign_key_deferrability_opt(#fk_deferrability_ts)

@@ -400,15 +400,18 @@ pub struct ColumnInfo {
     /// into a new table by INSERT.
     pub sqlite_generated: Option<String>,
     /// Native MySQL/MariaDB attributes that must survive a full-column MODIFY.
-    /// Model-derived snapshots leave this unset, preserving the live column's
-    /// attributes when changing its type, nullability, or default.
+    /// Model-derived snapshots set `generation_only`, preserving the live
+    /// character, visibility, update and allocation policies when changing
+    /// type, nullability or default. Their generated definition is explicit,
+    /// including absence of generation on an ordinary stored field.
     /// Explicit ordinary-column policies are applied as one complete MODIFY.
     /// `Some(Default::default())` clears automatic updates/visibility; character
     /// columns must retain an explicit charset/collation pair. Generation and
     /// allocator transitions require a hand-written migration.
     pub mysql: Option<MysqlColumnInfo>,
     /// Native PostgreSQL generation, identity and collation attributes.
-    /// Model-derived snapshots leave this unset to preserve the live definition.
+    /// Model-derived snapshots set `generation_only` to declare generation
+    /// while preserving the live collation and allocation policy.
     /// Explicit ordinary-column collations/comments and existing identity
     /// options are reversible. Generation and ownership transitions require
     /// an explicit migration; changed collations must be namespace-qualified.
@@ -428,6 +431,11 @@ pub struct ColumnInfo {
 /// MySQL/MariaDB attributes outside the portable column definition.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MysqlColumnInfo {
+    /// Specify only the generated definition, preserving captured character,
+    /// visibility and update policies. Model-derived fields set this flag,
+    /// including ordinary columns with `generated: None`; catalog snapshots
+    /// and explicit complete native policies leave it false.
+    pub generation_only: bool,
     /// Character set and collation are both retained, including column overrides.
     pub character_set: Option<String>,
     pub collation: Option<String>,
@@ -442,6 +450,10 @@ pub struct MysqlColumnInfo {
 /// PostgreSQL attributes outside the portable column definition.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PostgresColumnInfo {
+    /// Specify only the generated definition while preserving the live native
+    /// collation and identity policy. `generated: None` explicitly declares an
+    /// ordinary column. Complete native snapshots leave this false.
+    pub generation_only: bool,
     /// Effective catalog collation, including its namespace and type defaults.
     /// Retaining a domain's default preserves it when the column changes type.
     /// `None` represents a column whose type is not collatable.
@@ -3541,6 +3553,7 @@ fn decode_postgres_columns(rows: &[sqlmodel_core::Row]) -> Result<Vec<ColumnInfo
                 sqlite_generated: None,
                 mysql: None,
                 postgres: Some(PostgresColumnInfo {
+                    generation_only: false,
                     collation,
                     generated,
                     identity,

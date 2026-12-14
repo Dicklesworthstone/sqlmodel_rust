@@ -319,6 +319,106 @@ pub fn split_foreign_key_reference(reference: &str) -> Option<(&str, &str)> {
     (!column.is_empty()).then_some((table, column))
 }
 
+/// A database expression evaluated when its source columns change.
+///
+/// Generated columns remain readable model fields. Unlike Rust-only computed
+/// fields, they participate in SELECTs and schema definitions, while INSERT
+/// and UPDATE leave their values to the database. Expressions use physical
+/// column names and the target database's SQL syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeneratedColumn {
+    /// SQL expression, without the surrounding `GENERATED ALWAYS AS (...)`.
+    pub expression: &'static str,
+    /// STORED is supported by SQLite, PostgreSQL and MySQL/MariaDB. VIRTUAL
+    /// requires PostgreSQL 18 or later when targeting PostgreSQL.
+    pub stored: bool,
+}
+
+impl GeneratedColumn {
+    /// Render the generation clause shared by SQLite, PostgreSQL and MySQL.
+    /// The caller remains responsible for the server version and expression
+    /// capabilities (PostgreSQL VIRTUAL requires version 18 or later).
+    pub fn sql_clause(self) -> String {
+        let storage = if self.stored { "STORED" } else { "VIRTUAL" };
+        format!("GENERATED ALWAYS AS ({}) {storage}", self.expression)
+    }
+}
+
+/// Validate database-generation metadata, including hand-written models.
+#[allow(clippy::result_large_err)]
+pub fn validate_generated_columns(fields: &[FieldInfo], primary_key: &[&str]) -> crate::Result<()> {
+    for field in fields {
+        let Some(generated) = field.generated else {
+            continue;
+        };
+        if generated.expression.trim().is_empty()
+            || generated.expression.contains('\0')
+            || field.primary_key
+            || primary_key.contains(&field.column_name)
+            || field.auto_increment
+            || field.default.is_some()
+            || field.computed
+            || !field.skip_insert
+            || !field.skip_update
+        {
+            return Err(crate::Error::Custom(format!(
+                "database-generated column '{}' needs a nonempty expression and protected INSERT/UPDATE metadata, without primary-key, default, auto-increment or Rust computed policies",
+                field.column_name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate generated columns and shared-table inheritance declarations.
+/// A subtype that maps an inherited generated column must retain its complete
+/// definition and write protection instead of silently treating it as writable.
+#[allow(clippy::result_large_err)]
+pub fn validate_model_generated_columns<M: crate::Model>() -> crate::Result<()> {
+    validate_generated_columns(M::fields(), M::PRIMARY_KEY)?;
+    let inheritance = M::inheritance();
+    let parent_fields = inheritance.parent_fields_fn.map(|fields| fields());
+    if let Some(fields) = parent_fields {
+        let keys = if inheritance.strategy == InheritanceStrategy::Joined {
+            M::PRIMARY_KEY
+        } else {
+            &[]
+        };
+        validate_generated_columns(fields, keys)?;
+    }
+    if M::fields()
+        .iter()
+        .chain(parent_fields.unwrap_or(&[]))
+        .any(|field| {
+            field.generated.is_some() && inheritance.discriminator_column == Some(field.column_name)
+        })
+    {
+        return Err(crate::Error::Custom(
+            "database-generated columns cannot be inheritance discriminators".into(),
+        ));
+    }
+    if inheritance.strategy == InheritanceStrategy::None
+        && inheritance.discriminator_value.is_some()
+        && let Some(parent_fields) = parent_fields
+    {
+        for field in M::fields() {
+            if let Some(parent) = parent_fields
+                .iter()
+                .find(|parent| parent.column_name == field.column_name && !parent.computed)
+                && parent.generated != field.generated
+                && (parent.generated.is_some() || field.generated.is_some())
+            {
+                return Err(crate::Error::Custom(format!(
+                    "shared-table model {} changes inherited generated column '{}'; repeat its generated definition and storage policy",
+                    M::TABLE_NAME,
+                    field.column_name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Metadata about a model field/column.
 #[derive(Debug, Clone)]
 pub struct FieldInfo {
@@ -351,6 +451,9 @@ pub struct FieldInfo {
     pub unique_group: Option<&'static str>,
     /// Default value expression (SQL)
     pub default: Option<&'static str>,
+    /// Database-computed expression. This is a physical, readable column whose
+    /// values cannot be supplied by INSERT, UPDATE or conflict assignments.
+    pub generated: Option<GeneratedColumn>,
     /// Foreign key reference (table.column)
     pub foreign_key: Option<&'static str>,
     /// Name of the table-level foreign-key constraint containing this column.
@@ -468,6 +571,7 @@ impl FieldInfo {
             unique: false,
             unique_group: None,
             default: None,
+            generated: None,
             foreign_key: None,
             foreign_key_group: None,
             foreign_key_deferrability: None,
@@ -971,13 +1075,41 @@ impl FieldInfo {
 
     /// Exclude the column from INSERT statements (the database supplies it).
     pub const fn skip_insert(mut self, value: bool) -> Self {
-        self.skip_insert = value;
+        self.skip_insert = value || self.generated.is_some();
         self
     }
 
     /// Exclude the column from UPDATE statements.
     pub const fn skip_update(mut self, value: bool) -> Self {
-        self.skip_update = value;
+        self.skip_update = value || self.generated.is_some();
+        self
+    }
+
+    /// Declare a stored database-generated expression and protect it from writes.
+    pub const fn generated_stored(self, expression: &'static str) -> Self {
+        self.generated_opt(Some(GeneratedColumn {
+            expression,
+            stored: true,
+        }))
+    }
+
+    /// Declare a virtual database-generated expression and protect it from writes.
+    /// PostgreSQL requires version 18 or later for virtual generated columns.
+    pub const fn generated_virtual(self, expression: &'static str) -> Self {
+        self.generated_opt(Some(GeneratedColumn {
+            expression,
+            stored: false,
+        }))
+    }
+
+    /// Set database generation metadata. A generated column is always omitted
+    /// from implicit INSERT and UPDATE assignments, regardless of builder order.
+    pub const fn generated_opt(mut self, generated: Option<GeneratedColumn>) -> Self {
+        self.generated = generated;
+        if generated.is_some() {
+            self.skip_insert = true;
+            self.skip_update = true;
+        }
         self
     }
 
@@ -1344,6 +1476,50 @@ impl InheritanceInfo {
 mod tests {
     use super::*;
     use crate::SqlType;
+
+    #[test]
+    fn generated_columns_remain_readable_and_cannot_be_unprotected_by_builder_order() {
+        const TOTAL: FieldInfo = FieldInfo::new("total", "stored_total", SqlType::BigInt)
+            .generated_stored("units * unit_price")
+            .skip_insert(false)
+            .skip_update(false);
+        assert!(!TOTAL.computed);
+        assert!(TOTAL.skip_insert && TOTAL.skip_update);
+        assert_eq!(
+            TOTAL.generated.unwrap().sql_clause(),
+            "GENERATED ALWAYS AS (units * unit_price) STORED"
+        );
+        validate_generated_columns(&[TOTAL], &["id"]).unwrap();
+        let virtual_column = FieldInfo::new("total", "total", SqlType::BigInt)
+            .generated_virtual("units * unit_price");
+        assert!(!virtual_column.generated.unwrap().stored);
+        assert!(
+            virtual_column
+                .generated
+                .unwrap()
+                .sql_clause()
+                .ends_with(" VIRTUAL")
+        );
+        assert!(validate_generated_columns(&[virtual_column], &["total"]).is_err());
+    }
+
+    #[test]
+    fn generated_columns_reject_inconsistent_manual_metadata() {
+        let field = FieldInfo::new("total", "total", SqlType::BigInt).generated_stored("units * 2");
+        let mut unprotected = field.clone();
+        unprotected.skip_update = false;
+        for invalid in [
+            field.clone().default("9"),
+            field.clone().primary_key(true),
+            field.clone().auto_increment(true),
+            field.clone().computed(true),
+            field.clone().generated_stored(" "),
+            field.generated_stored("units\0*2"),
+            unprotected,
+        ] {
+            assert!(validate_generated_columns(&[invalid], &["id"]).is_err());
+        }
+    }
 
     #[test]
     fn unique_groups_preserve_order_aliases_and_independent_scalar_constraints() {

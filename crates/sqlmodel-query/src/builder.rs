@@ -112,6 +112,7 @@ type JoinedSetPairs = Vec<(&'static str, Value)>;
 #[allow(clippy::result_large_err)]
 fn joined_parent_meta<M: Model>()
 -> Result<(&'static str, &'static [FieldInfo]), sqlmodel_core::Error> {
+    sqlmodel_core::validate_model_generated_columns::<M>()?;
     let inh = M::inheritance();
     let Some(parent_table) = inh.parent else {
         return Err(sqlmodel_core::Error::Custom(
@@ -123,7 +124,9 @@ fn joined_parent_meta<M: Model>()
             "joined-table inheritance child missing parent_fields_fn metadata".to_string(),
         ));
     };
-    Ok((parent_table, parent_fields_fn()))
+    let fields = parent_fields_fn();
+    sqlmodel_core::validate_generated_columns(fields, M::PRIMARY_KEY)?;
+    Ok((parent_table, fields))
 }
 
 #[allow(clippy::result_large_err)]
@@ -385,6 +388,14 @@ fn split_explicit_joined_sets<M: Model>(
             JoinedTableTarget::Parent => (parent_table, parent_fields, &mut parent_sets),
             JoinedTableTarget::Child => (M::TABLE_NAME, M::fields(), &mut child_sets),
         };
+        if fields
+            .iter()
+            .any(|field| field.column_name == col && field.generated.is_some())
+        {
+            return Err(sqlmodel_core::Error::Custom(format!(
+                "cannot assign database-generated column '{table}.{col}'"
+            )));
+        }
         validate_expression(&set.expression, dialect, Some((table, fields)), true)?;
         sets.push(SetClause {
             column: col.to_string(),
@@ -2797,6 +2808,10 @@ impl ConflictExpressions {
         dialect: Dialect,
         conflict: Option<&OnConflict>,
     ) -> sqlmodel_core::Result<()> {
+        sqlmodel_core::validate_model_generated_columns::<M>()?;
+        if !is_joined_inheritance_child::<M>() {
+            validate_upsert_columns::<M>(conflict)?;
+        }
         if !self.is_active() {
             return Ok(());
         }
@@ -3703,7 +3718,11 @@ impl<'a, M: Model> InsertManyBuilder<'a, M> {
             batch_bindings += bindings;
         }
         if !batch_rows.is_empty() {
-            statements.push(self.build_values_batch_sql(dialect, &batch_columns, &mut batch_rows)?);
+            statements.push(self.build_values_batch_sql(
+                dialect,
+                &batch_columns,
+                &mut batch_rows,
+            )?);
         }
         Ok(statements)
     }
@@ -5008,6 +5027,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         &self,
         dialect: Dialect,
     ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.validate_generated_assignments(dialect)?;
         let assignments = self.assignments(dialect);
         let (set_clauses, mut params) = build_set_clauses(dialect, &assignments)?;
 
@@ -5044,10 +5064,32 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
     }
 
     #[allow(clippy::result_large_err)]
+    fn validate_generated_assignments(&self, dialect: Dialect) -> sqlmodel_core::Result<()> {
+        sqlmodel_core::validate_model_generated_columns::<M>()?;
+        for set in &self.explicit_sets {
+            if M::fields().iter().any(|field| {
+                field.generated.is_some()
+                    && if dialect == Dialect::Postgres {
+                        field.column_name == set.column
+                    } else {
+                        field.column_name.eq_ignore_ascii_case(&set.column)
+                    }
+            }) {
+                return Err(sqlmodel_core::Error::Custom(format!(
+                    "cannot assign database-generated column '{}'",
+                    set.column
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
     fn build_joined_explicit_update(
         &self,
         dialect: Dialect,
     ) -> Result<JoinedExplicitUpdate, sqlmodel_core::Error> {
+        self.validate_generated_assignments(dialect)?;
         if self.explicit_sets.is_empty() {
             return Err(sqlmodel_core::Error::Custom(
                 "joined-table inheritance explicit update requires at least one SET clause"
@@ -5078,6 +5120,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         &self,
         dialect: Dialect,
     ) -> Result<JoinedModelUpdate, sqlmodel_core::Error> {
+        self.validate_generated_assignments(dialect)?;
         if !self.explicit_sets.is_empty() {
             return Err(sqlmodel_core::Error::Custom(
                 "joined-table inheritance update with a model supports model-based updates only; use UpdateBuilder::empty().set(...).filter(...) for explicit assignments"
@@ -5240,6 +5283,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
 
     #[allow(clippy::result_large_err)]
     fn plan_returning(mut self, dialect: Dialect) -> Result<ReturningUpdate, sqlmodel_core::Error> {
+        self.validate_generated_assignments(dialect)?;
         if is_joined_inheritance_child::<M>() {
             if self.model.is_none() {
                 return self
@@ -5930,6 +5974,114 @@ mod tests {
         match future.as_mut().poll(&mut context) {
             std::task::Poll::Ready(result) => result,
             std::task::Poll::Pending => panic!("scripted DML unexpectedly suspended"),
+        }
+    }
+
+    struct GeneratedWrite;
+
+    impl Model for GeneratedWrite {
+        const TABLE_NAME: &'static str = "generated_writes";
+        const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+        fn fields() -> &'static [FieldInfo] {
+            static FIELDS: &[FieldInfo] = &[
+                FieldInfo::new("id", "id", SqlType::BigInt).primary_key(true),
+                FieldInfo::new("units", "units", SqlType::BigInt),
+                FieldInfo::new("total", "total", SqlType::BigInt).generated_stored("units * 2"),
+            ];
+            FIELDS
+        }
+
+        fn to_row(&self) -> Vec<(&'static str, Value)> {
+            vec![
+                ("id", 1_i64.into()),
+                ("units", 2_i64.into()),
+                ("total", (-999_i64).into()),
+            ]
+        }
+
+        fn from_row(_row: &Row) -> sqlmodel_core::Result<Self> {
+            Err(sqlmodel_core::Error::Custom(
+                "not decoded in preflight tests".into(),
+            ))
+        }
+
+        fn primary_key_value(&self) -> Vec<Value> {
+            vec![1_i64.into()]
+        }
+        fn is_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn generated_write_protection_rejects_every_borrowed_terminal_before_io() {
+        use crate::set_ops::SetQuery;
+        let cx = Cx::for_testing();
+        let models = [GeneratedWrite];
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql] {
+            let executor = RecordingDml::new([]);
+            for result in [
+                ready_dml(
+                    UpdateBuilder::<GeneratedWrite>::empty()
+                        .set("total", 9_i64)
+                        .execute_in_transaction(&cx, &executor, dialect),
+                )
+                .map(|_| ()),
+                ready_dml(
+                    UpdateBuilder::<GeneratedWrite>::empty()
+                        .set_expr("total", Expr::col("units").add(1_i64))
+                        .execute_returning_in_transaction(&cx, &executor, dialect),
+                )
+                .map(|_| ()),
+                ready_dml(
+                    InsertBuilder::new(&models[0])
+                        .on_conflict_do_update(&["total"])
+                        .execute_returning_in_transaction(&cx, &executor, dialect),
+                )
+                .map(|_| ()),
+                ready_dml(
+                    InsertManyBuilder::new(&models)
+                        .on_conflict_do_update(&["total"])
+                        .execute_in_transaction(&cx, &executor, dialect),
+                )
+                .map(|_| ()),
+                ready_dml(
+                    InsertManyBuilder::new(&models)
+                        .on_conflict_do_update(&["total"])
+                        .execute_returning_in_transaction(&cx, &executor, dialect),
+                )
+                .map(|_| ()),
+                ready_dml(
+                    crate::Select::<GeneratedWrite>::new()
+                        .project("total", Expr::lit(9_i64))
+                        .insert_into::<GeneratedWrite>(&["total"])
+                        .execute_in_transaction(&cx, &executor, dialect),
+                )
+                .map(|_| ()),
+            ] {
+                assert!(matches!(result, Outcome::Err(_)), "{dialect:?}: {result:?}");
+            }
+            assert!(executor.calls.lock().unwrap().is_empty());
+            for (sql, params) in [
+                InsertBuilder::new(&models[0])
+                    .try_build_with_dialect(dialect)
+                    .unwrap(),
+                UpdateBuilder::new(&models[0])
+                    .try_build_with_dialect(dialect)
+                    .unwrap(),
+            ] {
+                assert!(!sql.contains("total"), "{sql}");
+                assert!(!params.contains(&Value::BigInt(-999)), "{params:?}");
+            }
+            if dialect != Dialect::Postgres {
+                assert!(
+                    UpdateBuilder::<GeneratedWrite>::empty()
+                        .set("TOTAL", 9_i64)
+                        .try_build_with_dialect(dialect)
+                        .is_err()
+                );
+            }
         }
     }
 

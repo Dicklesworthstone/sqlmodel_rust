@@ -247,6 +247,146 @@ fn mysql_policy_matches(left: &crate::MysqlColumnInfo, right: &crate::MysqlColum
         && left.invisible == right.invisible
 }
 
+/// Read the expression and storage mode without interpreting quoted SQL or
+/// confusing inner parentheses with the generated clause's closing delimiter.
+fn mysql_generated_parts(clause: &str) -> Option<(&str, bool)> {
+    let tokens: Vec<_> = crate::introspect::expression_tokens(clause, Dialect::Mysql).collect();
+    let start = match tokens.as_slice() {
+        [(_, generated), (_, always), (_, keyword), ..]
+            if generated.eq_ignore_ascii_case("GENERATED")
+                && always.eq_ignore_ascii_case("ALWAYS")
+                && keyword.eq_ignore_ascii_case("AS") =>
+        {
+            3
+        }
+        [(_, keyword), ..] if keyword.eq_ignore_ascii_case("AS") => 1,
+        _ => return None,
+    };
+    let &(open, "(") = tokens.get(start)? else {
+        return None;
+    };
+    let mut depth = 1;
+    for (index, &(offset, token)) in tokens.iter().enumerate().skip(start + 1) {
+        match token {
+            "(" => depth += 1,
+            ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    let stored = match &tokens[index + 1..] {
+                        [] => false,
+                        [(_, storage)] if storage.eq_ignore_ascii_case("STORED") => true,
+                        [(_, storage)] if storage.eq_ignore_ascii_case("VIRTUAL") => false,
+                        _ => return None,
+                    };
+                    return Some((&clause[open + 1..offset], stored));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn mysql_generated_matches(
+    left: Option<&str>,
+    right: Option<&str>,
+    columns: &[ColumnInfo],
+) -> bool {
+    if left == right {
+        return true;
+    }
+    let (Some((left, left_stored)), Some((right, right_stored))) = (
+        left.and_then(mysql_generated_parts),
+        right.and_then(mysql_generated_parts),
+    ) else {
+        return false;
+    };
+    left_stored == right_stored
+        && check_expression_signature(left, columns, Dialect::Mysql)
+            == check_expression_signature(right, columns, Dialect::Mysql)
+}
+
+fn postgres_generated_matches(
+    left: Option<&crate::PostgresGeneratedColumn>,
+    right: Option<&crate::PostgresGeneratedColumn>,
+    columns: &[ColumnInfo],
+) -> bool {
+    if left == right {
+        return true;
+    }
+    let (Some(left), Some(right)) = (left, right) else {
+        return false;
+    };
+    left.stored == right.stored
+        && check_expression_signature(&left.expression, columns, Dialect::Postgres)
+            == check_expression_signature(&right.expression, columns, Dialect::Postgres)
+}
+
+/// A model declares generation without redeclaring the catalog's character or
+/// visibility policies. Resolve that partial intent to a complete definition
+/// before planning native changes, so any inverse retains the captured policy.
+fn resolve_model_generation(
+    current: &ColumnInfo,
+    expected: &ColumnInfo,
+    columns: &[ColumnInfo],
+    dialect: Dialect,
+) -> Option<ColumnInfo> {
+    let mut resolved = expected.clone();
+    match dialect {
+        Dialect::Mysql => {
+            let requested = expected
+                .mysql
+                .as_ref()
+                .filter(|native| native.generation_only)?;
+            let mut native = current.mysql.clone().unwrap_or_default();
+            if !mysql_generated_matches(
+                native.generated.as_deref(),
+                requested.generated.as_deref(),
+                columns,
+            ) {
+                native.generated.clone_from(&requested.generated);
+            }
+            native.generation_only = false;
+            resolved.mysql = Some(native);
+        }
+        Dialect::Postgres => {
+            let requested = expected
+                .postgres
+                .as_ref()
+                .filter(|native| native.generation_only)?;
+            let mut native = current.postgres.clone().unwrap_or_default();
+            if !postgres_generated_matches(
+                native.generated.as_ref(),
+                requested.generated.as_ref(),
+                columns,
+            ) {
+                native.generated.clone_from(&requested.generated);
+            }
+            native.generation_only = false;
+            resolved.postgres = Some(native);
+        }
+        Dialect::Sqlite => return None,
+    }
+    if expected.comment.is_none() {
+        resolved.comment.clone_from(&current.comment);
+    }
+    // A portable model cannot request clearing an allocator by omitting its
+    // auto_increment marker. Preserve native identities and serial defaults
+    // just as the previous native=None representation did.
+    resolved.auto_increment |= current.auto_increment;
+    if dialect == Dialect::Postgres
+        && current.auto_increment
+        && expected.default.is_none()
+        && current
+            .default
+            .as_deref()
+            .is_some_and(|value| value.starts_with("nextval("))
+    {
+        resolved.default.clone_from(&current.default);
+    }
+    Some(resolved)
+}
+
 fn mysql_column_conversion(from: &ColumnInfo, to: &ColumnInfo) -> bool {
     let empty = crate::MysqlColumnInfo::default();
     let before = from.mysql.as_ref().unwrap_or(&empty);
@@ -2972,6 +3112,8 @@ fn diff_column_details(
         );
     }
 
+    let generation = resolve_model_generation(current, expected, &current_table.columns, dialect);
+    let expected = generation.as_ref().unwrap_or(expected);
     let comments_differ = current.comment.as_deref().unwrap_or_default()
         != expected.comment.as_deref().unwrap_or_default();
     let mysql_policy_changed = dialect == Dialect::Mysql

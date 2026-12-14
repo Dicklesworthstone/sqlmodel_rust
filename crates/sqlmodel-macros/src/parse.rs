@@ -122,6 +122,10 @@ pub struct FieldDef {
     pub on_update: Option<String>,
     /// SQL DEFAULT expression.
     pub default: Option<String>,
+    /// Database-generated expression; this remains a readable physical column.
+    pub generated: Option<String>,
+    /// Whether a generated column uses STORED rather than VIRTUAL storage.
+    pub generated_stored: bool,
     /// Index name if this field is part of an index.
     pub index: Option<String>,
     /// Skip this field entirely in database operations.
@@ -506,6 +510,18 @@ pub fn parse_model(input: &DeriveInput) -> Result<ModelDef> {
         })
     {
         field.primary_key = true;
+    }
+
+    for field in &fields {
+        if field.generated.is_some()
+            && (field.primary_key
+                || config.discriminator_column.as_deref() == Some(field.column_name.as_str()))
+        {
+            return Err(Error::new_spanned(
+                &field.name,
+                "database-generated columns cannot be primary keys or inheritance discriminators",
+            ));
+        }
     }
 
     let model = ModelDef {
@@ -1011,6 +1027,8 @@ fn parse_field(field: &Field) -> Result<FieldDef> {
         on_delete: attrs.on_delete,
         on_update: attrs.on_update,
         default: attrs.default,
+        generated: attrs.generated,
+        generated_stored: attrs.generated_stored.unwrap_or(true),
         index: attrs.index,
         skip: attrs.skip,
         skip_insert: attrs.skip_insert,
@@ -1056,6 +1074,8 @@ struct FieldAttrs {
     on_delete: Option<String>,
     on_update: Option<String>,
     default: Option<String>,
+    generated: Option<String>,
+    generated_stored: Option<bool>,
     index: Option<String>,
     skip: bool,
     skip_insert: bool,
@@ -1174,6 +1194,32 @@ fn parse_field_attrs(
                 result.skip_insert = true;
             } else if path.is_ident("skip_update") {
                 result.skip_update = true;
+            } else if path.is_ident("generated") {
+                if result.generated.is_some() {
+                    return Err(meta.error("duplicate generated expression"));
+                }
+                let value: syn::LitStr = meta.value()?.parse()?;
+                let expression = value.value();
+                if expression.trim().is_empty() || expression.contains('\0') {
+                    return Err(Error::new_spanned(
+                        value,
+                        "generated requires a nonempty SQL expression without NUL characters",
+                    ));
+                }
+                result.generated = Some(expression);
+            } else if path.is_ident("generated_storage") {
+                if result.generated_stored.is_some() {
+                    return Err(meta.error("duplicate generated_storage"));
+                }
+                let value: syn::LitStr = meta.value()?.parse()?;
+                result.generated_stored = Some(match value.value().as_str() {
+                    "stored" => true,
+                    "virtual" => false,
+                    _ => return Err(Error::new_spanned(
+                        value,
+                        "generated_storage must be \"stored\" or \"virtual\"",
+                    )),
+                });
             } else if path.is_ident("column") {
                 let value: Lit = meta.value()?.parse()?;
                 if let Lit::Str(lit_str) = value {
@@ -1502,7 +1548,7 @@ fn parse_field_attrs(
                     format!(
                         "unknown sqlmodel attribute `{attr_name}`. \
                          Valid attributes are: primary_key, auto_increment, column, nullable, \
-                         unique, unique_group, foreign_key, foreign_key_group, foreign_key_deferrability, on_delete, on_update, default, sql_type, index, \
+                         unique, unique_group, foreign_key, foreign_key_group, foreign_key_deferrability, on_delete, on_update, default, generated, generated_storage, sql_type, index, \
                          skip, skip_insert, skip_update, relationship, alias, validation_alias, \
                          serialization_alias, computed, max_digits, decimal_places, default_json, repr, \
                          const_field, column_constraints, column_comment, column_info, sa_column, \
@@ -1517,6 +1563,10 @@ fn parse_field_attrs(
 
     // Validate attribute combinations
     validate_field_attrs(&result, field_name, field_type)?;
+    if result.generated.is_some() {
+        result.skip_insert = true;
+        result.skip_update = true;
+    }
 
     Ok(result)
 }
@@ -2027,6 +2077,32 @@ fn parse_sa_column_content(meta: &syn::meta::ParseNestedMeta<'_>) -> Result<SaCo
 
 /// Validate that attribute combinations make sense.
 fn validate_field_attrs(attrs: &FieldAttrs, field_name: &Ident, field_type: &Type) -> Result<()> {
+    if attrs.generated_stored.is_some() && attrs.generated.is_none() {
+        return Err(Error::new_spanned(
+            field_name,
+            "generated_storage requires a generated expression",
+        ));
+    }
+    if attrs.generated.is_some()
+        && (attrs.primary_key
+            || attrs.auto_increment
+            || attrs.default.is_some()
+            || attrs
+                .sa_column
+                .as_ref()
+                .is_some_and(|column| column.server_default.is_some())
+            || attrs.skip
+            || attrs.computed
+            || attrs.hybrid
+            || attrs.parent
+            || attrs.relationship.is_some()
+            || detect_relationship_kind(field_type).is_some())
+    {
+        return Err(Error::new_spanned(
+            field_name,
+            "database-generated columns cannot combine with primary_key, auto_increment, SQL defaults, skip, computed/hybrid, parent or relationship fields",
+        ));
+    }
     if attrs.unique_group.is_some()
         && (attrs.skip
             || attrs.computed
@@ -2238,6 +2314,84 @@ pub fn is_option_type(ty: &Type) -> bool {
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn generated_columns_keep_read_projections_and_imply_write_protection() {
+        let model = parse_model(&parse_quote! {
+            struct Invoice {
+                id: i64,
+                units: i64,
+                #[sqlmodel(column = "stored_total", generated = "units * 2")]
+                total: i64,
+                #[sqlmodel(generated = "units + 1", generated_storage = "virtual")]
+                preview: i64,
+                #[sqlmodel(computed)]
+                display: String,
+            }
+        })
+        .unwrap();
+        for field in &model.fields[2..4] {
+            assert!(!field.computed);
+            assert!(field.skip_insert && field.skip_update);
+        }
+        assert!(model.fields[2].generated_stored);
+        assert!(!model.fields[3].generated_stored);
+        assert_eq!(model.fields[2].generated.as_deref(), Some("units * 2"));
+        assert_eq!(model.insert_fields().len(), 2);
+        assert_eq!(model.update_fields().len(), 1);
+        assert_eq!(model.select_fields().len(), 4);
+    }
+
+    #[test]
+    fn generated_attributes_reject_conflicting_or_incomplete_declarations() {
+        for attributes in [
+            quote::quote!(generated = ""),
+            quote::quote!(generated = "\0"),
+            quote::quote!(generated_storage = "stored"),
+            quote::quote!(generated = "units * 2", generated_storage = "automatic"),
+            quote::quote!(generated = "units * 2", generated = "units * 3"),
+            quote::quote!(
+                generated = "units * 2",
+                generated_storage = "stored",
+                generated_storage = "virtual"
+            ),
+            quote::quote!(generated = "units * 2", primary_key),
+            quote::quote!(generated = "units * 2", auto_increment),
+            quote::quote!(generated = "units * 2", default = "0"),
+            quote::quote!(generated = "units * 2", sa_column(server_default = "0")),
+            quote::quote!(generated = "units * 2", skip),
+            quote::quote!(generated = "units * 2", computed),
+            quote::quote!(generated = "units * 2", hybrid, sql = "units * 2"),
+            quote::quote!(generated = "units * 2", parent),
+        ] {
+            let input = parse_quote! {
+                struct Bad { id: i64, units: i64, #[sqlmodel(#attributes)] total: i64 }
+            };
+            assert!(parse_model(&input).is_err(), "{attributes}");
+        }
+        assert!(
+            parse_model(&parse_quote! {
+                struct Bad { #[sqlmodel(generated = "1")] id: i64 }
+            })
+            .is_err(),
+            "an inferred primary key cannot be generated"
+        );
+        assert!(
+            parse_model(&parse_quote! {
+                #[sqlmodel(inheritance = "single", discriminator = "kind")]
+                struct Bad { id: i64, #[sqlmodel(generated = "'base'")] kind: String }
+            })
+            .is_err(),
+            "the inheritance discriminator must remain writable"
+        );
+        assert!(
+            parse_model(&parse_quote! {
+                struct Bad { id: i64, #[sqlmodel(generated = "1")] child: Lazy<Child> }
+            })
+            .is_err(),
+            "relationships are not generated columns"
+        );
+    }
 
     #[test]
     fn unique_groups_preserve_order_names_and_independent_scalar_uniqueness() {
@@ -2905,8 +3059,14 @@ mod tests {
         for (attrs, expected) in [
             (quote::quote!(local_keys = []), "at least one column"),
             (quote::quote!(local_key = " "), "empty column"),
-            (quote::quote!(local_key = "id", local_keys = ["id"]), "duplicate relationship local_keys"),
-            (quote::quote!(local_keys = ["id"], local_key = "id"), "duplicate relationship local_keys"),
+            (
+                quote::quote!(local_key = "id", local_keys = ["id"]),
+                "duplicate relationship local_keys",
+            ),
+            (
+                quote::quote!(local_keys = ["id"], local_key = "id"),
+                "duplicate relationship local_keys",
+            ),
             (quote::quote!(remote_keys = []), "at least one column"),
             (quote::quote!(local_keys = ["tenant", ""]), "empty column"),
             (

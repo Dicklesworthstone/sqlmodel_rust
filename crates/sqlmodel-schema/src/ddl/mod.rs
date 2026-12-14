@@ -53,6 +53,8 @@ pub(crate) const UNSUPPORTED_MYSQL_COLUMN: &str =
     "SELECT __sqlmodel_unsupported_mysql_column_definition__()";
 pub(crate) const UNSUPPORTED_POSTGRES_COLUMN: &str =
     "SELECT __sqlmodel_unsupported_postgres_column_definition__()";
+pub(crate) const UNSUPPORTED_GENERATED_COLUMN: &str =
+    "SELECT __sqlmodel_unsupported_model_generated_column__()";
 
 use crate::diff::{SchemaOperation, named_composite_keys};
 use crate::introspect::{
@@ -664,7 +666,8 @@ pub(crate) fn postgres_column_is_supported(column: &ColumnInfo) -> bool {
         return false;
     }
     column.postgres.as_ref().is_none_or(|native| {
-        native.collation.as_ref().is_none_or(|name| {
+        (!native.generation_only || (native.collation.is_none() && native.identity.is_none()))
+        && native.collation.as_ref().is_none_or(|name| {
             crate::introspect::identifier_parts(name, Dialect::Postgres).is_some_and(|parts| {
                 (1..=2).contains(&parts.len())
                     && parts
@@ -866,7 +869,9 @@ pub(crate) fn mysql_column_is_supported(column: &ColumnInfo) -> bool {
         return false;
     }
     column.mysql.as_ref().is_none_or(|mysql| {
-        mysql.character_set.is_some() == mysql.collation.is_some()
+        (!mysql.generation_only || (mysql.character_set.is_none()
+            && mysql.collation.is_none() && mysql.on_update.is_none() && !mysql.invisible))
+            && mysql.character_set.is_some() == mysql.collation.is_some()
             && [&mysql.character_set, &mysql.collation]
                 .into_iter()
                 .flatten()

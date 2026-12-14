@@ -436,12 +436,12 @@ where
                 || field.is_some_and(|field| field.primary_key)
                 || inheritance.discriminator_column == Some(*column);
             let writable = match event {
-                ModelEvent::BeforeInsert => {
-                    field.is_some_and(|field| !field.computed && !field.skip_insert)
-                }
-                ModelEvent::BeforeUpdate => {
-                    field.is_some_and(|field| !field.computed && !field.skip_update)
-                }
+                ModelEvent::BeforeInsert => field.is_some_and(|field| {
+                    !field.computed && field.generated.is_none() && !field.skip_insert
+                }),
+                ModelEvent::BeforeUpdate => field.is_some_and(|field| {
+                    !field.computed && field.generated.is_none() && !field.skip_update
+                }),
                 _ => false,
             };
             if protected || !writable {
@@ -829,6 +829,9 @@ struct TrackedObject {
     /// Convert raw driver key values using this concrete model's checked hook,
     /// without mutating its tracked object or discarding non-key fields.
     normalize_key: NormalizeTrackedKey,
+    /// Validate generation policies while the model type and inherited
+    /// definitions are still available through a monomorphized callback.
+    validate_generated: fn() -> Result<(), Error>,
     /// Subtype identity used by writes after the concrete model is erased.
     inheritance: sqlmodel_core::InheritanceInfo,
     /// A different tracked model wrote this row. Reattaching an older clone
@@ -2958,6 +2961,7 @@ impl TrackedObject {
             snapshot_row: self.snapshot_row,
             snapshot_query: self.snapshot_query,
             normalize_key: self.normalize_key,
+            validate_generated: self.validate_generated,
             inheritance: self.inheritance,
             shared_row_stale: self.shared_row_stale,
             state: self.state,
@@ -4261,6 +4265,7 @@ impl<C: Connection> Session<C> {
             snapshot_row: snapshot_model_row::<M>,
             snapshot_query: model_lookup_query::<M>,
             normalize_key: normalize_tracked_key::<M>,
+            validate_generated: sqlmodel_core::validate_model_generated_columns::<M>,
             inheritance: M::inheritance(),
             shared_row_stale: false,
             state: ObjectState::New,
@@ -4471,6 +4476,7 @@ impl<C: Connection> Session<C> {
             if field.primary_key
                 || Child::PRIMARY_KEY.contains(column)
                 || field.computed
+                || field.generated.is_some()
                 || (child.state == ObjectState::New && field.skip_insert)
                 || (child.state != ObjectState::New && (field.skip_update || field.const_field))
                 || field.auto_increment
@@ -4636,7 +4642,10 @@ impl<C: Connection> Session<C> {
             ));
         }
         for endpoint in [child, parent] {
-            if endpoint.pk_columns.is_empty() {
+            (endpoint.validate_generated)()?;
+            if endpoint.pk_columns.is_empty()
+                || endpoint.pk_columns.len() != endpoint.pk_values.len()
+            {
                 return Err(Error::Custom(
                     "relationship bindings require primary-key identities on both models".into(),
                 ));
@@ -5975,6 +5984,7 @@ impl<C: Connection> Session<C> {
             snapshot_row: snapshot_model_row::<M>,
             snapshot_query: model_lookup_query::<M>,
             normalize_key: normalize_tracked_key::<M>,
+            validate_generated: sqlmodel_core::validate_model_generated_columns::<M>,
             inheritance: M::inheritance(),
             shared_row_stale: false,
             state: ObjectState::Persistent,
@@ -9596,6 +9606,9 @@ impl<C: Connection> Session<C> {
             let Some(tracked) = self.identity_map.get(key) else {
                 continue;
             };
+            if let Err(error) = (tracked.validate_generated)() {
+                return Outcome::Err(error);
+            }
             let parent_fields = tracked
                 .inheritance
                 .parent_fields_fn
@@ -11748,6 +11761,7 @@ impl<C: Connection> Session<C> {
             snapshot_row: snapshot_model_row::<Child>,
             snapshot_query: model_lookup_query::<Child>,
             normalize_key: normalize_tracked_key::<Child>,
+            validate_generated: sqlmodel_core::validate_model_generated_columns::<Child>,
             inheritance: Child::inheritance(),
             shared_row_stale: false,
             state: ObjectState::Persistent,
@@ -13335,7 +13349,7 @@ impl<C: Connection> Session<C> {
         models: &[M],
         batch_size: usize,
     ) -> Outcome<u64, Error> {
-        match self.begin_bulk_write(cx, models.is_empty()).await {
+        match self.begin_bulk_write::<M>(cx, models.is_empty()).await {
             Outcome::Ok(()) => {}
             failure => return failure.map(|()| 0),
         }
@@ -13389,7 +13403,7 @@ impl<C: Connection> Session<C> {
         models: &[M],
         batch_size: usize,
     ) -> Outcome<Vec<M>, Error> {
-        match self.begin_bulk_write(cx, models.is_empty()).await {
+        match self.begin_bulk_write::<M>(cx, models.is_empty()).await {
             Outcome::Ok(()) => {}
             failure => return failure.map(|()| Vec::new()),
         }
@@ -13419,7 +13433,7 @@ impl<C: Connection> Session<C> {
 
     /// Arm recovery before dispatching any part of a bulk write. An empty
     /// batch still reports cancellation or a failed transaction, without BEGIN.
-    async fn begin_bulk_write(&mut self, cx: &Cx, empty: bool) -> Outcome<(), Error> {
+    async fn begin_bulk_write<M: Model>(&mut self, cx: &Cx, empty: bool) -> Outcome<(), Error> {
         if let Some(reason) = sqlmodel_core::cancel_requested(cx) {
             return Outcome::Cancelled(reason);
         }
@@ -13427,6 +13441,9 @@ impl<C: Connection> Session<C> {
             return Outcome::Err(error);
         }
         if !empty {
+            if let Err(error) = sqlmodel_core::validate_model_generated_columns::<M>() {
+                return Outcome::Err(error);
+            }
             match self.ensure_transaction(cx).await {
                 Outcome::Ok(()) => self.rollback_required = true,
                 failure => return failure,
@@ -13596,7 +13613,7 @@ impl<C: Connection> Session<C> {
     }
 
     async fn begin_bulk_update<M: Model>(&mut self, cx: &Cx, models: &[M]) -> Outcome<(), Error> {
-        match self.begin_bulk_write(cx, models.is_empty()).await {
+        match self.begin_bulk_write::<M>(cx, models.is_empty()).await {
             Outcome::Ok(()) => {
                 // A lost response may follow a completed UPDATE. Expire before
                 // dispatch, keeping dirty snapshots for changed-column flushes.
@@ -22657,6 +22674,7 @@ mod tests {
                 snapshot_row: snapshot_model_row::<TeamComposite>,
                 snapshot_query: model_lookup_query::<TeamComposite>,
                 normalize_key: normalize_tracked_key::<TeamComposite>,
+                validate_generated: sqlmodel_core::validate_model_generated_columns::<TeamComposite>,
                 inheritance: TeamComposite::inheritance(),
                 shared_row_stale: false,
                 column_names: vec!["id1", "id2"],
@@ -22696,6 +22714,9 @@ mod tests {
                     snapshot_row: snapshot_model_row::<HeroCompositeChild>,
                     snapshot_query: model_lookup_query::<HeroCompositeChild>,
                     normalize_key: normalize_tracked_key::<HeroCompositeChild>,
+                    validate_generated: sqlmodel_core::validate_model_generated_columns::<
+                        HeroCompositeChild,
+                    >,
                     inheritance: HeroCompositeChild::inheritance(),
                     shared_row_stale: false,
                     column_names: vec!["id", "team_id1", "team_id2"],
@@ -22774,6 +22795,9 @@ mod tests {
                 snapshot_row: snapshot_model_row::<TeamCompositePassive>,
                 snapshot_query: model_lookup_query::<TeamCompositePassive>,
                 normalize_key: normalize_tracked_key::<TeamCompositePassive>,
+                validate_generated: sqlmodel_core::validate_model_generated_columns::<
+                    TeamCompositePassive,
+                >,
                 inheritance: TeamCompositePassive::inheritance(),
                 shared_row_stale: false,
                 column_names: vec!["id1", "id2"],
@@ -22804,6 +22828,9 @@ mod tests {
                 snapshot_row: snapshot_model_row::<HeroCompositeChild>,
                 snapshot_query: model_lookup_query::<HeroCompositeChild>,
                 normalize_key: normalize_tracked_key::<HeroCompositeChild>,
+                validate_generated: sqlmodel_core::validate_model_generated_columns::<
+                    HeroCompositeChild,
+                >,
                 inheritance: HeroCompositeChild::inheritance(),
                 shared_row_stale: false,
                 column_names: vec!["id", "team_id1", "team_id2"],
@@ -22984,6 +23011,9 @@ mod tests {
                 snapshot_row: snapshot_model_row::<MmParentComposite>,
                 snapshot_query: model_lookup_query::<MmParentComposite>,
                 normalize_key: normalize_tracked_key::<MmParentComposite>,
+                validate_generated: sqlmodel_core::validate_model_generated_columns::<
+                    MmParentComposite,
+                >,
                 inheritance: MmParentComposite::inheritance(),
                 shared_row_stale: false,
                 column_names: vec!["id1", "id2"],

@@ -86,6 +86,9 @@ pub async fn create_all<C: Connection>(
             ddl::UNSUPPORTED_INDEX_DEFINITION => {
                 "CREATE TABLE batch contains an incompatible model index definition"
             }
+            ddl::UNSUPPORTED_GENERATED_COLUMN => {
+                "CREATE TABLE batch contains invalid or incompatible generated-column metadata; adding a STORED column to an existing SQLite table requires a rebuild migration"
+            }
             ddl::UNSUPPORTED_COMPOSITE_FK => {
                 "CREATE TABLE batch contains invalid grouped foreign-key metadata or an unsupported inherited constraint change"
             }

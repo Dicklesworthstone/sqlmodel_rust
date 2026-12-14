@@ -1,6 +1,7 @@
 #![cfg(feature = "c-sqlite-tests")]
 
 use asupersync::runtime::RuntimeBuilder;
+use serde::{Deserialize, Serialize};
 use sqlmodel::UpdateBuilder;
 use sqlmodel::prelude::*;
 use sqlmodel_sqlite::SqliteConnection;
@@ -13,6 +14,300 @@ fn ok<T>(outcome: Outcome<T, Error>) -> T {
         Outcome::Cancelled(reason) => panic!("cancelled: {reason:?}"),
         Outcome::Panicked(panic) => panic!("panicked: {panic:?}"),
     }
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "generated_lines")]
+struct GeneratedLine {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(column = "units")]
+    quantity: i64,
+    price: i64,
+    #[sqlmodel(generated = "units * price")]
+    total: i64,
+    #[sqlmodel(generated = "units + price", generated_storage = "virtual")]
+    preview: i64,
+    #[sqlmodel(computed)]
+    display: String,
+}
+
+fn generated_line(id: Option<i64>, quantity: i64, price: i64) -> GeneratedLine {
+    GeneratedLine {
+        id,
+        quantity,
+        price,
+        total: -999,
+        preview: -999,
+        display: "Rust only".into(),
+    }
+}
+
+#[derive(sqlmodel::Model, Debug)]
+#[sqlmodel(table = "generated_lines")]
+struct GeneratedLineV2 {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(column = "units")]
+    quantity: i64,
+    price: i64,
+    #[sqlmodel(generated = "units * price + 1")]
+    total: i64,
+    #[sqlmodel(generated = "units + price", generated_storage = "virtual")]
+    preview: i64,
+    #[sqlmodel(generated = "units * price - 1")]
+    net: i64,
+}
+
+#[test]
+fn generated_model_migrations_recompute_existing_rows_and_restore_the_old_definition() {
+    use sqlmodel_schema::{
+        DatabaseSchema, Introspector, SqliteDdlGenerator, diff::schema_diff, expected_schema,
+    };
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = SqliteConnection::open_memory().unwrap();
+            ok(db
+                .execute(
+                    &cx,
+                    &sqlmodel_schema::create_table::<GeneratedLine>().build(),
+                    &[],
+                )
+                .await);
+            ok(insert!(&generated_line(Some(1), 2, 3))
+                .execute(&cx, &db)
+                .await);
+            let inspector = Introspector::new(Dialect::Sqlite);
+            let snapshot = |table: sqlmodel_schema::TableInfo| {
+                let mut schema = DatabaseSchema::new(Dialect::Sqlite);
+                schema.tables.insert(table.name.clone(), table);
+                schema
+            };
+            let before = snapshot(ok(inspector.table_info(&cx, &db, "generated_lines").await));
+            assert!(
+                schema_diff(&before, &expected_schema::<GeneratedLine>(Dialect::Sqlite)).is_empty()
+            );
+            let target = expected_schema::<GeneratedLineV2>(Dialect::Sqlite);
+            let changes = schema_diff(&before, &target);
+            assert!(!changes.is_empty());
+            let migration = Migration::from_operations(
+                &changes.operations,
+                &SqliteDdlGenerator,
+                "recompute generated invoice values",
+            );
+            let runner = MigrationRunner::new(vec![migration]).table_name("generated_history");
+            ok(runner.migrate(&cx, &db).await);
+            let after = snapshot(ok(inspector.table_info(&cx, &db, "generated_lines").await));
+            assert!(schema_diff(&after, &target).is_empty());
+            let row = ok(select!(GeneratedLineV2).one(&cx, &db).await);
+            assert_eq!(
+                (row.quantity, row.price, row.total, row.preview, row.net),
+                (2, 3, 7, 5, 5)
+            );
+            ok(runner.rollback(&cx, &db).await);
+            let restored = snapshot(ok(inspector.table_info(&cx, &db, "generated_lines").await));
+            assert!(schema_diff(&restored, &before).is_empty());
+            let row = ok(select!(GeneratedLine).one(&cx, &db).await);
+            assert_eq!(
+                (row.quantity, row.price, row.total, row.preview),
+                (2, 3, 6, 5)
+            );
+        });
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct InvalidGenerated {
+    id: i64,
+}
+
+impl Model for InvalidGenerated {
+    const TABLE_NAME: &'static str = "invalid_generated";
+    const PRIMARY_KEY: &'static [&'static str] = &["id"];
+
+    fn fields() -> &'static [sqlmodel::FieldInfo] {
+        static FIELDS: &[sqlmodel::FieldInfo] = &[
+            sqlmodel::FieldInfo::new("id", "id", sqlmodel::SqlType::BigInt).primary_key(true),
+            sqlmodel::FieldInfo::new("total", "total", sqlmodel::SqlType::BigInt)
+                .generated_stored("id * 2")
+                .default("0"),
+        ];
+        FIELDS
+    }
+
+    fn to_row(&self) -> Vec<(&'static str, Value)> {
+        vec![("id", self.id.into()), ("total", (-1_i64).into())]
+    }
+    fn from_row(_row: &Row) -> sqlmodel_core::Result<Self> {
+        Err(Error::Custom(
+            "invalid metadata must never be decoded".into(),
+        ))
+    }
+    fn primary_key_value(&self) -> Vec<Value> {
+        vec![self.id.into()]
+    }
+    fn is_new(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn malformed_generated_metadata_refuses_schema_batches_and_session_writes_before_sql() {
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let db = SqliteConnection::open_memory().unwrap();
+        let statements = sqlmodel_schema::SchemaBuilder::new()
+            .raw("CREATE TABLE must_not_run (id INTEGER)")
+            .create_table::<InvalidGenerated>().build();
+        let borrowed: Vec<_> = statements.iter().map(String::as_str).collect();
+        assert!(matches!(sqlmodel_schema::create_all(&cx, &db, &borrowed).await, Outcome::Err(Error::Custom(_))));
+        assert!(ok(db.query(&cx, "SELECT name FROM sqlite_master WHERE type='table'", &[]).await).is_empty());
+        let mut session = Session::new(db);
+        let models = [InvalidGenerated { id: 1 }];
+        for path in 0..4 {
+            let result = match path {
+                0 => session.bulk_insert(&cx, &models).await.map(|_| ()),
+                1 => session.bulk_insert_returning(&cx, &models).await.map(|_| ()),
+                2 => session.bulk_update(&cx, &models).await.map(|_| ()),
+                _ => session.bulk_update_returning(&cx, &models).await.map(|_| ()),
+            };
+            assert!(matches!(&result, Outcome::Err(Error::Custom(message)) if message.contains("database-generated column")), "path {path}: {result:?}");
+            assert!(!session.in_transaction());
+        }
+        let cancelled = Cx::for_testing();
+        cancelled.cancel_with(asupersync::CancelKind::User, Some("before invalid model preflight"));
+        assert!(matches!(session.bulk_insert(&cancelled, &models).await, Outcome::Cancelled(_)));
+        assert!(!session.in_transaction());
+        session.add(&InvalidGenerated { id: 1 });
+        let result = session.flush(&cx).await;
+        assert!(matches!(&result, Outcome::Err(Error::Custom(message)) if message.contains("database-generated column")), "{result:?}");
+        assert!(!session.in_transaction());
+        assert!(ok(session.connection().query(&cx, "SELECT name FROM sqlite_master WHERE type='table'", &[]).await).is_empty());
+    });
+}
+
+#[test]
+fn generated_fields_follow_database_values_in_returning_queries_and_session_refresh() {
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = SqliteConnection::open_memory().unwrap();
+            for sql in sqlmodel_schema::SchemaBuilder::new()
+                .create_table::<GeneratedLine>()
+                .build()
+            {
+                ok(db.execute(&cx, &sql, &[]).await);
+            }
+            let input = generated_line(None, 2, 3);
+            let row = ok(insert!(&input).execute_returning(&cx, &db).await).unwrap();
+            let mut stored = GeneratedLine::from_row(&row).unwrap();
+            assert_eq!((stored.id, stored.total, stored.preview), (Some(1), 6, 5));
+            assert!(stored.display.is_empty());
+            assert_eq!(
+                input.total, -999,
+                "input Rust values are not mutated implicitly"
+            );
+
+            stored.quantity = 4;
+            stored.total = -123;
+            stored.preview = -123;
+            let rows = ok(update!(&stored).execute_returning(&cx, &db).await);
+            assert_eq!(rows[0].get_named::<i64>("total").unwrap(), 12);
+            let rows = ok(UpdateBuilder::<GeneratedLine>::empty()
+                .set_expr("price", Expr::col("price").add(2_i64))
+                .filter(Expr::col("id").eq(1_i64))
+                .execute_returning(&cx, &db)
+                .await);
+            assert_eq!(
+                (
+                    rows[0].get_named::<i64>("total").unwrap(),
+                    rows[0].get_named::<i64>("preview").unwrap()
+                ),
+                (20, 9)
+            );
+
+            let rows = [generated_line(Some(1), 2, 11), generated_line(None, 5, 4)];
+            let returned = ok(insert_many!(&rows)
+                .on_conflict_do_update(&[])
+                .execute_returning(&cx, &db)
+                .await);
+            assert_eq!(returned.len(), 2);
+            assert_eq!(returned[0].get_named::<i64>("total").unwrap(), 22);
+            assert_eq!(returned[1].get_named::<i64>("total").unwrap(), 20);
+            let delta = generated_line(Some(1), 4, 1);
+            let row = ok(insert!(&delta)
+                .on_conflict_do_update_exprs([(
+                    "units",
+                    Expr::qualified("insert_target", "units")
+                        .add(Expr::qualified("excluded", "units")),
+                )])
+                .on_conflict_update_where(Expr::qualified("excluded", "price").gt(0_i64))
+                .execute_returning(&cx, &db)
+                .await)
+            .unwrap();
+            assert_eq!(row.get_named::<i64>("total").unwrap(), 66);
+            let copied = select!(GeneratedLine)
+                .filter(Expr::col("id").eq(1_i64))
+                .project("units", Expr::lit(9_i64))
+                .project("price", Expr::col("price"))
+                .insert_into::<GeneratedLine>(&["units", "price"]);
+            let rows = ok(copied.execute_returning(&cx, &db).await);
+            assert_eq!(rows[0].get_named::<i64>("total").unwrap(), 99);
+
+            let tx = ok(db.begin(&cx).await);
+            let changes = [generated_line(Some(1), 8, 3), generated_line(None, 9, 2)];
+            let rows = ok(insert_many!(&changes)
+                .on_conflict_do_update(&[])
+                .execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite)
+                .await);
+            assert_eq!(rows[0].get_named::<i64>("total").unwrap(), 24);
+            assert_eq!(rows[1].get_named::<i64>("total").unwrap(), 18);
+            assert!(matches!(
+                UpdateBuilder::<GeneratedLine>::empty()
+                    .set("total", 0_i64)
+                    .execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite)
+                    .await,
+                Outcome::Err(Error::Custom(_))
+            ));
+            assert!(matches!(
+                insert!(&changes[0])
+                    .on_conflict_do_update(&["total"])
+                    .execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite)
+                    .await,
+                Outcome::Err(Error::Custom(_))
+            ));
+            let row = ok(tx
+                .query_one(&cx, "SELECT total FROM generated_lines WHERE id=1", &[])
+                .await)
+            .unwrap();
+            assert_eq!(row.get_named::<i64>("total").unwrap(), 24);
+            ok(tx.rollback(&cx).await);
+            let stored = ok(select!(GeneratedLine)
+                .filter(Expr::col("id").eq(1_i64))
+                .one(&cx, &db)
+                .await);
+            assert_eq!((stored.quantity, stored.total, stored.preview), (6, 66, 17));
+            assert_eq!(ok(select!(GeneratedLine).count(&cx, &db).await), 3);
+
+            // Session follows its established server-default visibility contract:
+            // flush writes sources; explicit refresh replaces cached generated values.
+            let mut session = Session::new(db);
+            let input = generated_line(Some(99), 7, 6);
+            session.add(&input);
+            ok(session.flush(&cx).await);
+            let mut refreshed = ok(session.refresh(&cx, &input).await).unwrap();
+            assert_eq!((refreshed.total, refreshed.preview), (42, 13));
+            refreshed.quantity = 9;
+            session.mark_dirty(&refreshed);
+            ok(session.flush(&cx).await);
+            let refreshed = ok(session.refresh(&cx, &refreshed).await).unwrap();
+            assert_eq!((refreshed.total, refreshed.preview), (54, 15));
+            ok(session.commit(&cx).await);
+        });
 }
 
 #[derive(sqlmodel::Model, Debug, Clone)]

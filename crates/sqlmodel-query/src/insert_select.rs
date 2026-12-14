@@ -48,6 +48,7 @@ pub(crate) fn native_conflict_clause<M: Model>(
     predicate: Option<&Expr>,
     params: &mut Vec<Value>,
 ) -> sqlmodel_core::Result<String> {
+    sqlmodel_core::validate_model_generated_columns::<M>()?;
     if dialect == Dialect::Mysql {
         return Err(Error::Custom(
             "native ON CONFLICT policies require SQLite or PostgreSQL".into(),
@@ -333,6 +334,7 @@ impl<M: Model, Q: SetQuery<Output = Row>> InsertSelect<M, Q> {
         &self,
         dialect: Dialect,
     ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        sqlmodel_core::validate_model_generated_columns::<M>()?;
         if self.conflict_filter.is_some() && self.conflict.is_none() {
             return Err(Error::Custom(
                 "a conflict update predicate requires an updating conflict action".into(),
