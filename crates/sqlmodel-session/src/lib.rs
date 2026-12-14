@@ -4443,7 +4443,7 @@ impl<C: Connection> Session<C> {
         Ok(())
     }
 
-    fn withdraw_relationships_for(&mut self, key: &ObjectKey) {
+    fn withdraw_relationships_for(&mut self, key: &ObjectKey, retain_unlinks: bool) {
         let token = self
             .identity_map
             .get(key)
@@ -4451,7 +4451,8 @@ impl<C: Connection> Session<C> {
             .map_or(*key, |insert| insert.key);
         self.pending_relationships
             .retain(|binding| binding.child != token);
-        self.pending_links.retain(|link| !link.involves(&token));
+        self.pending_links
+            .retain(|link| !link.involves(&token) || (retain_unlinks && link.is_unlink()));
     }
 
     /// Delete an object from the session.
@@ -4496,13 +4497,21 @@ impl<C: Connection> Session<C> {
     ///
     /// Before insertion this withdraws only that queued clone. After insertion
     /// it schedules a DELETE using the generated primary key. Unknown tokens
-    /// have no effect.
+    /// have no effect. Explicit tracked unlinks for stored endpoints are kept
+    /// and verified before deletion; queued links are withdrawn. See
+    /// [`Self::unlink_tracked`] for the supported key domains of this composition.
     pub fn delete_tracked(&mut self, key: &ObjectKey) {
         let Some(key) = self.resolve_tracked_key(key) else {
             return;
         };
 
-        self.withdraw_relationships_for(&key);
+        let retain_unlinks = self.identity_map.get(&key).is_some_and(|tracked| {
+            matches!(
+                tracked.state,
+                ObjectState::Persistent | ObjectState::Expired | ObjectState::Deleted
+            )
+        });
+        self.withdraw_relationships_for(&key, retain_unlinks);
 
         if let Some(tracked) = self.identity_map.get_mut(&key) {
             match tracked.state {
@@ -5731,7 +5740,7 @@ impl<C: Connection> Session<C> {
         let Some(key) = self.resolve_tracked_key(key) else {
             return;
         };
-        self.withdraw_relationships_for(&key);
+        self.withdraw_relationships_for(&key, false);
         if let Some(tracked) = self.identity_map.get_mut(&key) {
             tracked.state = ObjectState::Detached;
         }
@@ -9241,6 +9250,14 @@ impl<C: Connection> Session<C> {
             return Outcome::Err(error);
         }
 
+        // Stored endpoints scheduled for deletion retain explicit membership
+        // removals. Reject unsupported/new counterparts before any DML, rather
+        // than moving their INSERTs ahead of deletes that release unique keys.
+        let pre_delete_unlinks = match self.tracked_unlinks_before_deletes() {
+            Ok(unlinks) => unlinks,
+            Err(error) => return Outcome::Err(error),
+        };
+
         // Plan both write groups before a cascading DELETE can detach rows.
         // Keep the original queues owned by the session across every await.
         let inserts =
@@ -9575,6 +9592,17 @@ impl<C: Connection> Session<C> {
         // Cascade cache cleanup must compare the FK that was just written,
         // including shared columns preserved from the locked database row.
         locked_snapshots.extend(saves.snapshots);
+
+        // Association FKs may forbid deleting either endpoint. Remove the
+        // explicitly requested memberships before every cascade/DELETE, then
+        // retain immutable native-key proofs for verification after all DML.
+        let unlinked_before_deletes = match self
+            .flush_tracked_unlinks_before_deletes(cx, &pre_delete_unlinks)
+            .await
+        {
+            Outcome::Ok(proofs) => proofs,
+            failure => return failure.map(|_| ()),
+        };
 
         // A joined DELETE owns its base row. Exclude separately queued aliases
         // before ranking so their cached FKs cannot introduce spurious edges.
@@ -9980,13 +10008,22 @@ impl<C: Connection> Session<C> {
             Outcome::Ok(()) => {}
             failure => return failure,
         }
-        match self.flush_tracked_links(cx).await {
+        match self.flush_tracked_links(cx, &pre_delete_unlinks).await {
             Outcome::Ok(()) => {}
             failure => return failure,
         }
         // A later sibling INSERT, UPDATE or cascade can undo an earlier
         // binding even when each individual INSERT acknowledged its identity.
         match self.verify_insert_bindings(cx).await {
+            Outcome::Ok(()) => {}
+            failure => return failure,
+        }
+        // Endpoint rows may be gone now. A later delete/insert/update trigger
+        // must still not recreate a membership that this flush removed.
+        match self
+            .verify_tracked_unlinks(cx, &unlinked_before_deletes)
+            .await
+        {
             Outcome::Ok(()) => {}
             failure => return failure,
         }

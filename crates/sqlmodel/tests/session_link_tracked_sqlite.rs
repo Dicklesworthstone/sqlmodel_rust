@@ -71,6 +71,16 @@ async fn track_titles(cx: &Cx, session: &Session<SqliteConnection>) -> Vec<Strin
         .into_iter().map(|row| row.get_as::<String>(0).unwrap()).collect()
 }
 
+async fn stored_count(cx: &Cx, session: &Session<SqliteConnection>, table: &str) -> i64 {
+    ok(session
+        .connection()
+        .query_one(cx, &format!("SELECT COUNT(*) FROM {table}"), &[])
+        .await)
+    .unwrap()
+    .get_as(0)
+    .unwrap()
+}
+
 #[test]
 fn generated_graph_membership_survives_commit_and_link_only_autoflush() {
     RuntimeBuilder::current_thread()
@@ -252,6 +262,148 @@ fn tracked_unlink_savepoints_restore_pending_intent_and_preserve_other_membershi
 }
 
 #[test]
+fn tracked_unlink_and_endpoint_delete_share_flush_savepoints_and_rollback() {
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let cx = Cx::for_testing();
+            for (delete_owner, delete_target) in [(true, false), (false, true), (true, true)] {
+                let mut session = Session::new(connection(&cx).await);
+                let owner = session.add(&album());
+                let other_owner = session.add(&album());
+                let target = session.add(&track("removed"));
+                let other_target = session.add(&track("retained"));
+                session
+                    .link_tracked::<Album, Track>(&owner, "tracks", &target)
+                    .unwrap();
+                session
+                    .link_tracked::<Album, Track>(&other_owner, "tracks", &other_target)
+                    .unwrap();
+                ok(session.commit(&cx).await);
+                let owner_key = ObjectKey::from_model(&session.tracked::<Album>(&owner).unwrap());
+                let target_key = ObjectKey::from_model(&session.tracked::<Track>(&target).unwrap());
+
+                // These links must be withdrawn by endpoint deletion. Original
+                // generated tokens and complete current identities share intent.
+                if delete_owner {
+                    session
+                        .link_tracked::<Album, Track>(&owner, "tracks", &other_target)
+                        .unwrap();
+                } else {
+                    session
+                        .link_tracked::<Album, Track>(&other_owner, "tracks", &target)
+                        .unwrap();
+                }
+                session
+                    .unlink_tracked::<Album, Track>(&owner_key, "tracks", &target)
+                    .unwrap();
+                if delete_owner {
+                    session.delete_tracked(&owner);
+                }
+                if delete_target {
+                    session.delete_tracked(&target_key);
+                }
+                ok(session.savepoint(&cx, "unlink_delete").await);
+                for replay in [false, true] {
+                    if replay {
+                        ok(session.rollback_to(&cx, "unlink_delete").await);
+                        assert_eq!(stored_count(&cx, &session, "main.album_tracks").await, 2);
+                        assert_eq!(
+                            session.pending_delete_count(),
+                            usize::from(delete_owner) + usize::from(delete_target)
+                        );
+                    }
+                    ok(session.flush(&cx).await);
+                    assert_eq!(stored_count(&cx, &session, "main.album_tracks").await, 1);
+                    assert_eq!(track_titles(&cx, &session).await, ["retained"]);
+                    assert_eq!(
+                        stored_count(&cx, &session, "albums").await,
+                        if delete_owner { 1 } else { 2 }
+                    );
+                    assert_eq!(
+                        stored_count(&cx, &session, "tracks").await,
+                        if delete_target { 1 } else { 2 }
+                    );
+                }
+                ok(session.rollback(&cx).await);
+                assert_eq!(stored_count(&cx, &session, "main.album_tracks").await, 2);
+                assert_eq!(stored_count(&cx, &session, "albums").await, 2);
+                assert_eq!(stored_count(&cx, &session, "tracks").await, 2);
+                assert!(session.tracked::<Album>(&owner).is_some());
+                assert!(session.tracked::<Track>(&target).is_some());
+                assert_eq!(session.pending_delete_count(), 0);
+
+                // A caller may also queue the explicit unlink after scheduling
+                // deletion. Links cannot resurrect a scheduled endpoint.
+                if delete_owner {
+                    session.delete_tracked(&owner_key);
+                }
+                if delete_target {
+                    session.delete_tracked(&target);
+                }
+                assert!(
+                    session
+                        .link_tracked::<Album, Track>(&owner, "tracks", &target)
+                        .is_err()
+                );
+                session
+                    .unlink_tracked::<Album, Track>(&owner, "tracks", &target_key)
+                    .unwrap();
+                ok(session.commit(&cx).await);
+                assert_eq!(stored_count(&cx, &session, "main.album_tracks").await, 1);
+                assert_eq!(track_titles(&cx, &session).await, ["retained"]);
+            }
+        });
+}
+
+#[test]
+fn unlink_delete_failure_keeps_recovery_and_new_counterparts_preflight_without_writes() {
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let cx = Cx::for_testing();
+        for trigger in [
+            "CREATE TRIGGER reject_change BEFORE DELETE ON album_tracks BEGIN SELECT RAISE(IGNORE); END",
+            "CREATE TRIGGER reject_change BEFORE DELETE ON tracks BEGIN SELECT RAISE(ABORT, 'endpoint retained'); END",
+        ] {
+            let mut session = Session::new(connection(&cx).await);
+            let owner = session.add(&album());
+            let target = session.add(&track("removed"));
+            session.link_tracked::<Album, Track>(&owner, "tracks", &target).unwrap();
+            ok(session.commit(&cx).await);
+            ok(session.connection().execute(&cx, trigger, &[]).await);
+            session.unlink_tracked::<Album, Track>(&owner, "tracks", &target).unwrap();
+            session.delete_tracked(&target);
+            ok(session.savepoint(&cx, "failed_removal").await);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error)) if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+            ok(session.rollback_to(&cx, "failed_removal").await);
+            assert_eq!(stored_count(&cx, &session, "main.album_tracks").await, 1);
+            assert_eq!(stored_count(&cx, &session, "tracks").await, 1);
+            ok(session.connection().execute(&cx, "DROP TRIGGER reject_change", &[]).await);
+            ok(session.commit(&cx).await);
+            assert_eq!(stored_count(&cx, &session, "main.album_tracks").await, 0);
+            assert_eq!(stored_count(&cx, &session, "tracks").await, 0);
+        }
+
+        let mut session = Session::new(connection(&cx).await);
+        let owner = session.add(&album());
+        ok(session.commit(&cx).await);
+        let new_target = session.add(&track("not yet stored"));
+        session.unlink_tracked::<Album, Track>(&owner, "tracks", &new_target).unwrap();
+        session.delete_tracked(&owner);
+        assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message)) if message.contains("both endpoints to be stored")));
+        assert!(!session.in_transaction(), "preflight precedes BEGIN and all DML");
+        assert_eq!(stored_count(&cx, &session, "albums").await, 1);
+        assert_eq!(stored_count(&cx, &session, "tracks").await, 0);
+        assert_eq!(session.tracked::<Track>(&new_target).unwrap().id, None);
+        // Deleting the new counterpart withdraws the now-unnecessary unlink.
+        session.delete_tracked(&new_target);
+        ok(session.commit(&cx).await);
+        assert_eq!(stored_count(&cx, &session, "albums").await, 0);
+    });
+}
+
+#[test]
 fn tracked_unlink_rejects_suppressed_restored_and_sibling_trigger_memberships() {
     RuntimeBuilder::current_thread()
         .build()
@@ -338,6 +490,7 @@ fn rejected_unlink_keeps_prior_intent_and_endpoint_withdrawal_removes_it() {
             session
                 .unlink_tracked::<Album, Track>(&album, "tracks", &first)
                 .unwrap();
+            session.delete_tracked(&first);
             session.expunge_tracked(&first);
             ok(session.commit(&cx).await);
             assert_eq!(track_titles(&cx, &session).await, ["first"]);
@@ -396,6 +549,15 @@ struct Label {
 }
 
 #[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "labels")]
+struct OverrideLabel {
+    #[sqlmodel(primary_key)]
+    tenant: i64,
+    #[sqlmodel(primary_key, sql_type = "TEXT")]
+    code: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
 #[sqlmodel(table = "entries")]
 struct Entry {
     #[sqlmodel(primary_key)]
@@ -407,6 +569,113 @@ struct Entry {
         link_table(table = "entry_labels", local_columns = ["entry_number", "entry_tenant"], remote_columns = ["label_code", "label_tenant"])
     ))]
     labels: RelatedMany<Label>,
+}
+
+#[test]
+fn unlink_delete_rejects_unproven_key_domains_without_restricting_normal_unlink() {
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let cx = Cx::for_testing();
+        let conn = SqliteConnection::open_memory().unwrap();
+        for sql in [
+            "CREATE TABLE entries(tenant INTEGER, number INTEGER, PRIMARY KEY(tenant, number))",
+            "CREATE TABLE labels(tenant INTEGER, code TEXT, PRIMARY KEY(tenant, code))",
+            "CREATE TABLE entry_labels(entry_number INTEGER, entry_tenant INTEGER, label_code TEXT, label_tenant INTEGER)",
+        ] { ok(conn.execute(&cx, sql, &[]).await); }
+        let mut session = Session::new(conn);
+        let owner = session.add(&Entry { tenant: 7, number: 41, labels: RelatedMany::default() });
+        let model = OverrideLabel { tenant: 23, code: "Blue".into() };
+        let target = session.add(&model);
+        session.link_tracked::<Entry, OverrideLabel>(&owner, "labels", &target).unwrap();
+        ok(session.commit(&cx).await);
+        let extra = session.add(&Entry { tenant: 8, number: 42, labels: RelatedMany::default() });
+        session.unlink_tracked::<Entry, OverrideLabel>(&owner, "labels", &target).unwrap();
+        session.delete_tracked(&target);
+        assert!(matches!(session.flush(&cx).await, Outcome::Err(Error::Custom(message)) if message.contains("plain integer or text primary-key columns")));
+        assert!(!session.in_transaction());
+        assert_eq!(stored_count(&cx, &session, "entries").await, 1);
+        assert_eq!(stored_count(&cx, &session, "labels").await, 1);
+        assert_eq!(stored_count(&cx, &session, "entry_labels").await, 1);
+        session.expunge_tracked(&extra);
+        // Re-adding the stored endpoint cancels its deletion. The ordinary
+        // unlink retains its existing support for explicit SQL type mappings.
+        session.add(&model);
+        ok(session.commit(&cx).await);
+        assert_eq!(stored_count(&cx, &session, "labels").await, 1);
+        assert_eq!(stored_count(&cx, &session, "entry_labels").await, 0);
+    });
+}
+
+#[test]
+fn unlink_delete_final_proof_retains_native_composite_keys_after_endpoints_are_gone() {
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let cx = Cx::for_testing();
+        for (delete_owner, delete_target) in [(true, false), (false, true), (true, true)] {
+            for restoration in ["none", "delete", "sibling"] {
+                let conn = SqliteConnection::open_memory().unwrap();
+                // No association FKs: the final proof itself must catch a
+                // trigger restoring a dangling, differently spelled link.
+                for sql in [
+                    "CREATE TABLE entries(tenant INTEGER, number INTEGER, PRIMARY KEY(tenant, number))",
+                    "CREATE TABLE labels(tenant INTEGER, code TEXT COLLATE NOCASE, PRIMARY KEY(tenant, code COLLATE BINARY))",
+                    "CREATE TABLE entry_labels(entry_number TEXT, entry_tenant INTEGER, label_code TEXT COLLATE BINARY, label_tenant INTEGER)",
+                ] {
+                    ok(conn.execute(&cx, sql, &[]).await);
+                }
+                let mut session = Session::new(conn);
+                let owner = session.add(&Entry { tenant: 7, number: 41, labels: RelatedMany::default() });
+                let target = session.add(&Label { tenant: 23, code: "Blue".into() });
+                session.link_tracked::<Entry, Label>(&owner, "labels", &target).unwrap();
+                ok(session.commit(&cx).await);
+                for sql in [
+                    "UPDATE entry_labels SET entry_number='041', label_code='blue'",
+                    "INSERT INTO entries VALUES (8, 41)",
+                    "INSERT INTO labels VALUES (24, 'Blue')",
+                    "INSERT INTO entry_labels VALUES ('041', 8, 'blue', 23), ('041', 7, 'blue', 24)",
+                ] {
+                    ok(session.connection().execute(&cx, sql, &[]).await);
+                }
+                if restoration == "delete" {
+                    let table = if delete_target { "labels" } else { "entries" };
+                    ok(session.connection().execute(&cx, &format!(
+                        "CREATE TRIGGER restore_link AFTER DELETE ON {table} BEGIN INSERT INTO entry_labels VALUES ('041', 7, 'BLUE', 23); END"
+                    ), &[]).await);
+                } else if restoration == "sibling" {
+                    ok(session.connection().execute(&cx,
+                        "CREATE TRIGGER restore_link AFTER INSERT ON entries WHEN NEW.tenant=55 BEGIN INSERT INTO entry_labels VALUES ('041', 7, 'bLuE', 23); END", &[]).await);
+                    session.add(&Entry { tenant: 55, number: 99, labels: RelatedMany::default() });
+                }
+                session.unlink_tracked::<Entry, Label>(&owner, "labels", &target).unwrap();
+                if delete_owner { session.delete_tracked(&owner); }
+                if delete_target { session.delete_tracked(&target); }
+                let outcome = session.flush(&cx).await;
+                if restoration == "none" {
+                    ok(outcome);
+                    let rows = ok(session.connection().query(&cx,
+                        "SELECT entry_tenant, label_tenant FROM entry_labels ORDER BY entry_tenant, label_tenant", &[]).await);
+                    assert_eq!(rows.len(), 2);
+                    assert_eq!((rows[0].get_as::<i64>(0).unwrap(), rows[0].get_as::<i64>(1).unwrap()), (7, 24));
+                    assert_eq!((rows[1].get_as::<i64>(0).unwrap(), rows[1].get_as::<i64>(1).unwrap()), (8, 23));
+                } else {
+                    assert!(matches!(outcome, Outcome::Err(Error::Custom(message)) if message.contains("was restored after its endpoint deletion")), "{delete_owner} {delete_target} {restoration}");
+                    assert!(matches!(session.commit(&cx).await, Outcome::Err(Error::Transaction(error)) if error.kind == sqlmodel_core::TransactionErrorKind::RollbackRequired));
+                }
+                // The rows were really deleted before the last membership
+                // check; a join to those endpoints could no longer detect it.
+                if delete_owner {
+                    assert_eq!(ok(session.connection().query(&cx, "SELECT 1 FROM entries WHERE tenant=7 AND number=41", &[]).await).len(), 0);
+                }
+                if delete_target {
+                    assert_eq!(ok(session.connection().query(&cx, "SELECT 1 FROM labels WHERE tenant=23 AND code COLLATE BINARY='Blue'", &[]).await).len(), 0);
+                }
+                ok(session.rollback(&cx).await);
+                assert_eq!(stored_count(&cx, &session, "entry_labels").await, 3);
+                assert_eq!(stored_count(&cx, &session, "entries").await, 2);
+                assert_eq!(stored_count(&cx, &session, "labels").await, 2);
+                assert!(session.tracked::<Entry>(&owner).is_some());
+                assert!(session.tracked::<Label>(&target).is_some());
+            }
+        }
+    });
 }
 
 #[test]

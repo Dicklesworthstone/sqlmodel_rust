@@ -3748,6 +3748,38 @@ impl OwnedScenario for TrackedMemberships {
             .unwrap();
             assert_eq!(row.get_as::<i64>(0).unwrap(), expected);
         }
+        // The association must disappear before its referenced tag, while
+        // the same pending work remains replayable after a savepoint rollback.
+        session
+            .unlink_tracked::<Author, Tag>(&author, "tags", &second)
+            .unwrap();
+        session.delete_tracked(&second);
+        expect_outcome(session.savepoint(cx, "unlink_delete").await, d);
+        expect_outcome(session.flush(cx).await, d);
+        assert!(
+            tracked_membership_ids(cx, session.connection())
+                .await
+                .is_empty()
+        );
+        expect_outcome(session.rollback_to(cx, "unlink_delete").await, d);
+        assert_eq!(tracked_membership_ids(cx, session.connection()).await, [2]);
+        expect_outcome(session.flush(cx).await, d);
+        expect_outcome(session.release(cx, "unlink_delete").await, d);
+        expect_outcome(session.commit(cx).await, d);
+        assert!(
+            tracked_membership_ids(cx, session.connection())
+                .await
+                .is_empty()
+        );
+        let remaining = expect_outcome(
+            session
+                .connection()
+                .query(cx, "SELECT id FROM e2e_session_tags ORDER BY id", &[])
+                .await,
+            d,
+        );
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].get_as::<i64>(0).unwrap(), 1);
         for table in [AuthorTag::TABLE_NAME, Tag::TABLE_NAME, Author::TABLE_NAME] {
             expect_outcome(
                 session

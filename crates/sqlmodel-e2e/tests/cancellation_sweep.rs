@@ -1682,6 +1682,77 @@ fn cancellation_sweep_tracked_membership_changes_on_c_sqlite_memory() {
 }
 
 #[test]
+fn cancellation_sweep_unlink_before_endpoint_delete_on_c_sqlite_memory() {
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let family = family_fixture();
+        for replay in [false, true] {
+            sweep_session(
+                &format!("Session unlink before endpoint deletion replay={replay}"),
+                &family,
+                family_state,
+                async |session, cx| {
+                    let owner = match session.get::<Parent>(cx, 1_i64).await {
+                        Outcome::Ok(Some(parent)) => ObjectKey::from_model(&parent),
+                        Outcome::Ok(None) => panic!("seeded parent is missing"),
+                        failure => return failure.map(|_| ()),
+                    };
+                    let target = match session.get::<Tag>(cx, 7_i64).await {
+                        Outcome::Ok(Some(tag)) => ObjectKey::from_model(&tag),
+                        Outcome::Ok(None) => panic!("seeded tag is missing"),
+                        failure => return failure.map(|_| ()),
+                    };
+                    if let Err(error) = session.unlink_tracked::<Parent, Tag>(&owner, "tags", &target) {
+                        return Outcome::Err(error);
+                    }
+                    session.delete_tracked(&target);
+                    if replay {
+                        match session.savepoint(cx, "unlink_delete").await {
+                            Outcome::Ok(()) => {}
+                            failure => return failure,
+                        }
+                    }
+                    match session.flush(cx).await {
+                        Outcome::Ok(()) => {}
+                        failure => return failure,
+                    }
+                    if replay {
+                        match session.rollback_to(cx, "unlink_delete").await {
+                            Outcome::Ok(()) => {}
+                            failure => return failure,
+                        }
+                        match session.flush(cx).await {
+                            Outcome::Ok(()) => {}
+                            failure => return failure,
+                        }
+                        match session.release(cx, "unlink_delete").await {
+                            Outcome::Ok(()) => {}
+                            failure => return failure,
+                        }
+                    }
+                    let rows = match session.connection().query(cx,
+                        "SELECT tag_id FROM e2e_cancel_parent_tags WHERE parent_id=1 ORDER BY tag_id", &[]).await {
+                        Outcome::Ok(rows) => rows,
+                        failure => return failure.map(|_| ()),
+                    };
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].get_as::<i64>(0).unwrap(), 8);
+                    let deleted = match session
+                        .connection()
+                        .query(cx, "SELECT id FROM e2e_cancel_tags WHERE id = 7", &[])
+                        .await
+                    {
+                        Outcome::Ok(rows) => rows,
+                        failure => return failure.map(|_| ()),
+                    };
+                    assert!(deleted.is_empty(), "the same flush must delete the endpoint");
+                    Outcome::Ok(())
+                },
+            ).await;
+        }
+    });
+}
+
+#[test]
 fn cancellation_sweep_session_ops_on_c_sqlite_memory() {
     let rt = RuntimeBuilder::current_thread()
         .build()
