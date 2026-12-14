@@ -543,6 +543,492 @@ impl sqlmodel_core::Model for ManualUuidBase {
     }
 }
 
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.bound_owner_bases", inheritance = "joined")]
+struct BoundOwnerBase {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(column = "owner_code", unique_group = "bound_owner_key")]
+    code: String,
+    #[sqlmodel(unique_group = "bound_owner_key")]
+    scope: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.bound_owners", inherits = "BoundOwnerBase")]
+struct BoundOwner {
+    #[sqlmodel(parent)]
+    base: BoundOwnerBase,
+    #[sqlmodel(primary_key)]
+    id: Option<i64>,
+    role: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.bound_member_bases", inheritance = "joined")]
+struct BoundMemberBase {
+    #[sqlmodel(primary_key, auto_increment)]
+    id: Option<i64>,
+    #[sqlmodel(
+        column = "owner_ref",
+        foreign_key = "main.bound_owner_bases.owner_code",
+        foreign_key_group = "bound_member_owner"
+    )]
+    owner_code: Option<String>,
+    #[sqlmodel(
+        foreign_key = "main.bound_owner_bases.scope",
+        foreign_key_group = "bound_member_owner"
+    )]
+    owner_scope: Option<i64>,
+    label: String,
+    #[sqlmodel(relationship(model = "BoundOwner", local_keys = ["owner_ref", "owner_scope"], remote_keys = ["owner_code", "scope"]))]
+    owner: Lazy<BoundOwner>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.bound_members", inherits = "BoundMemberBase")]
+struct BoundMember {
+    #[sqlmodel(parent)]
+    base: BoundMemberBase,
+    #[sqlmodel(primary_key)]
+    id: Option<i64>,
+    #[sqlmodel(foreign_key = "main.bound_owners.id")]
+    reviewer_id: Option<i64>,
+    #[sqlmodel(relationship(model = "BoundOwner", local_key = "reviewer_id"))]
+    reviewer: Lazy<BoundOwner>,
+    #[sqlmodel(skip)]
+    tamper_in_hook: bool,
+}
+
+impl sqlmodel_core::ModelEvents for BoundMember {
+    fn before_insert(&mut self) -> Result<(), Error> {
+        if self.tamper_in_hook {
+            self.base.owner_code = Some("hook rewired the dependency".into());
+        }
+        Ok(())
+    }
+}
+
+fn bound_owner(scope: i64, code: &str) -> BoundOwner {
+    BoundOwner {
+        base: BoundOwnerBase {
+            id: None,
+            code: code.into(),
+            scope,
+        },
+        id: None,
+        role: "owner".into(),
+    }
+}
+
+fn bound_member() -> BoundMember {
+    BoundMember {
+        base: BoundMemberBase {
+            id: None,
+            owner_code: None,
+            owner_scope: None,
+            label: "unchanged".into(),
+            owner: Lazy::empty(),
+        },
+        id: None,
+        reviewer_id: None,
+        reviewer: Lazy::empty(),
+        tamper_in_hook: false,
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)] // Typed setter signature used by bind_relationship.
+fn assign_bound_owner(member: &mut BoundMember, owner: &BoundOwner) -> Result<(), Error> {
+    member.base.owner_code = Some(owner.base.code.clone());
+    member.base.owner_scope = Some(owner.base.scope);
+    Ok(())
+}
+
+async fn joined_binding_fixture(cx: &Cx) -> SqliteConnection {
+    let conn = SqliteConnection::open_memory().unwrap();
+    for sql in [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE main.bound_owner_bases (id INTEGER PRIMARY KEY, owner_code TEXT COLLATE NOCASE NOT NULL, scope INTEGER NOT NULL, UNIQUE(owner_code,scope))",
+        "CREATE TABLE main.bound_owners (id INTEGER PRIMARY KEY REFERENCES bound_owner_bases(id), role TEXT NOT NULL)",
+        "CREATE TABLE main.bound_member_bases (id INTEGER PRIMARY KEY, owner_ref TEXT, owner_scope INTEGER, label TEXT NOT NULL, FOREIGN KEY(owner_ref,owner_scope) REFERENCES bound_owner_bases(owner_code,scope))",
+        "CREATE TABLE main.bound_members (id INTEGER PRIMARY KEY REFERENCES bound_member_bases(id), reviewer_id INTEGER REFERENCES bound_owners(id))",
+        "CREATE TRIGGER main.normalize_bound_owner AFTER INSERT ON bound_owner_bases BEGIN UPDATE bound_owner_bases SET owner_code=upper(NEW.owner_code) WHERE id=NEW.id; END",
+        "CREATE TEMP TABLE bound_owner_bases (id INTEGER, owner_code TEXT, scope INTEGER)",
+        "CREATE TEMP TABLE bound_owners (id INTEGER, role TEXT)",
+    ] {
+        ok(conn.execute(cx, sql, &[]).await);
+    }
+    conn
+}
+
+fn bind_joined_graph<C: Connection>(
+    session: &mut Session<C>,
+) -> (sqlmodel_session::ObjectKey, sqlmodel_session::ObjectKey) {
+    let child = session.add(&bound_member());
+    let owner = session.add(&bound_owner(7, "alpha"));
+    session
+        .bind_relationship::<BoundMember, BoundOwner>(&child, "owner", &owner, assign_bound_owner)
+        .unwrap();
+    session
+        .bind_relationship::<BoundMember, BoundOwner>(
+            &child,
+            "reviewer",
+            &owner,
+            |child, parent| {
+                child.reviewer_id = parent.id;
+                Ok(())
+            },
+        )
+        .unwrap();
+    (child, owner)
+}
+
+#[test]
+fn joined_relationship_bindings_propagate_generated_keys_and_stored_composite_keys() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    runtime.block_on(async {
+        let cx = Cx::for_testing();
+        let mut session = Session::new(joined_binding_fixture(&cx).await);
+        let (child, owner) = bind_joined_graph(&mut session);
+        ok(session.savepoint(&cx, "before_graph").await);
+        ok(session.flush(&cx).await);
+        let saved = session.tracked::<BoundMember>(&child).unwrap();
+        let parent = session.tracked::<BoundOwner>(&owner).unwrap();
+        assert!(saved.id.is_some());
+        assert_eq!(saved.id, saved.base.id);
+        assert_eq!(parent.id, parent.base.id);
+        assert_eq!(saved.reviewer_id, parent.id);
+        assert_eq!(saved.base.owner_scope, Some(7));
+        assert_eq!(saved.base.owner_code.as_deref(), Some("ALPHA"));
+        assert_eq!(saved.base.label, "unchanged");
+        ok(session.rollback_to(&cx, "before_graph").await);
+        let pending = session.tracked::<BoundMember>(&child).unwrap();
+        assert_eq!(
+            (pending.id, pending.base.id, pending.reviewer_id),
+            (None, None, None)
+        );
+        assert!(pending.base.owner_code.is_none());
+        assert!(session.tracked::<BoundOwner>(&owner).unwrap().id.is_none());
+        for table in [
+            "main.bound_owner_bases",
+            "main.bound_owners",
+            "main.bound_member_bases",
+            "main.bound_members",
+        ] {
+            assert_eq!(table_count(&cx, session.connection(), table).await, 0);
+        }
+        ok(session.flush(&cx).await);
+        ok(session.release(&cx, "before_graph").await);
+        ok(session.commit(&cx).await);
+        let saved = session.tracked::<BoundMember>(&child).unwrap();
+        let loaded = ok(session.get::<BoundMember>(&cx, saved.id.unwrap()).await).unwrap();
+        assert_eq!(loaded.base.owner_code.as_deref(), Some("ALPHA"));
+        assert_eq!(
+            loaded.reviewer_id,
+            session.tracked::<BoundOwner>(&owner).unwrap().id
+        );
+        assert!(
+            ok(session
+                .connection()
+                .query(&cx, "PRAGMA foreign_key_check", &[])
+                .await)
+            .is_empty()
+        );
+    });
+}
+
+#[test]
+fn joined_bindings_reject_unrelated_parent_setter_edits_and_deferred_hook_rewiring() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    runtime.block_on(async {
+        for hook in [false, true] {
+            let cx = Cx::for_testing();
+            let mut session = Session::new(joined_binding_fixture(&cx).await);
+            session.enable_model_events::<BoundMember>();
+            let mut model = bound_member();
+            model.tamper_in_hook = hook;
+            let child = session.add(&model);
+            let owner = session.add(&bound_owner(7, "alpha"));
+            session
+                .bind_relationship::<BoundMember, BoundOwner>(
+                    &child,
+                    "owner",
+                    &owner,
+                    move |child, parent| {
+                        assign_bound_owner(child, parent)?;
+                        if !hook {
+                            child.base.label = "illegal unrelated edit".into();
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+            let pending = session.tracked::<BoundMember>(&child).unwrap();
+            assert_eq!(pending.base.label, "unchanged");
+            assert!(pending.base.owner_code.is_none());
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.bound_member_bases").await,
+                0
+            );
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+            ok(session.rollback(&cx).await);
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.bound_owner_bases").await,
+                0
+            );
+        }
+    });
+}
+
+#[test]
+fn joined_bindings_verify_the_final_target_identity_and_reject_pending_base_aliases() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    runtime.block_on(async {
+        for orphan in [false, true] {
+            let cx = Cx::for_testing();
+            let mut session = Session::new(joined_binding_fixture(&cx).await);
+            let owner = session.add(&bound_owner(7, "alpha"));
+            session.add(&bound_owner(7, "beta"));
+            ok(session.commit(&cx).await);
+            let id = session.tracked::<BoundOwner>(&owner).unwrap().id.unwrap();
+            let mut alias = ok(session.get::<BoundOwnerBase>(&cx, id).await).unwrap();
+            let child = session.add(&bound_member());
+            alias.code = "pending alias".into();
+            session.mark_dirty(&alias);
+            assert!(session.bind_relationship::<BoundMember, BoundOwner>(
+                &child, "owner", &owner, assign_bound_owner,
+            ).is_err(), "the joined target's base is the same physical entity");
+            session.expunge(&alias);
+            session.bind_relationship::<BoundMember, BoundOwner>(
+                &child, "owner", &owner, assign_bound_owner,
+            ).unwrap();
+            let action = if orphan {
+                format!("DELETE FROM bound_owners WHERE id={id}")
+            } else {
+                "UPDATE bound_member_bases SET owner_ref='BETA' WHERE id=NEW.id".into()
+            };
+            ok(session.connection().execute(&cx, &format!(
+                "CREATE TRIGGER main.redirect_bound_member AFTER INSERT ON bound_members BEGIN {action}; END"
+            ), &[]).await);
+            assert!(matches!(session.flush(&cx).await, Outcome::Err(_)));
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+            ok(session.rollback(&cx).await);
+            assert_eq!(table_count(&cx, session.connection(), "main.bound_member_bases").await, 0);
+            assert_eq!(table_count(&cx, session.connection(), "main.bound_members").await, 0);
+            assert_eq!(table_count(&cx, session.connection(), "main.bound_owners").await, 2);
+        }
+    });
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.final_bound_owners")]
+struct FinalBoundOwner {
+    #[sqlmodel(primary_key)]
+    id: i64,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.final_bound_bases", inheritance = "joined")]
+struct FinalBoundBase {
+    #[sqlmodel(primary_key)]
+    id: String,
+    #[sqlmodel(unique)]
+    code: Option<String>,
+    #[sqlmodel(foreign_key = "main.final_bound_owners.id")]
+    owner_id: Option<i64>,
+    #[sqlmodel(relationship(model = "FinalBoundOwner", local_key = "owner_id"))]
+    owner: Lazy<FinalBoundOwner>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.final_bound_rows", inherits = "FinalBoundBase")]
+struct FinalBoundJoined {
+    #[sqlmodel(parent)]
+    base: FinalBoundBase,
+    #[sqlmodel(primary_key)]
+    id: String,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone, Serialize, Deserialize)]
+#[sqlmodel(table = "main.final_bound_consumers")]
+struct FinalBoundConsumer {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    #[sqlmodel(foreign_key = "main.final_bound_bases.code")]
+    target_code: Option<String>,
+    #[sqlmodel(relationship(
+        model = "FinalBoundJoined",
+        local_key = "target_code",
+        remote_key = "code"
+    ))]
+    target: Lazy<FinalBoundJoined>,
+}
+
+#[test]
+fn joined_bindings_reject_late_base_ambiguity_hidden_by_relationship_filters() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    runtime.block_on(async {
+        for joined_is_parent in [false, true] {
+            let cx = Cx::for_testing();
+            let conn = SqliteConnection::open_memory().unwrap();
+            for sql in [
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE main.final_bound_owners (id INTEGER PRIMARY KEY)",
+                // The index distinguishes stored identities that the native
+                // joined-key comparison considers equal. Keep the physical
+                // child unconstrained to exercise malformed external schemas.
+                "CREATE TABLE main.final_bound_bases (id TEXT COLLATE NOCASE NOT NULL, code TEXT UNIQUE, owner_id INTEGER REFERENCES final_bound_owners(id), PRIMARY KEY(id COLLATE BINARY))",
+                "CREATE TABLE main.final_bound_rows (id TEXT PRIMARY KEY)",
+                "CREATE TABLE main.final_bound_consumers (id INTEGER PRIMARY KEY, target_code TEXT REFERENCES final_bound_bases(code))",
+                "INSERT INTO main.final_bound_owners VALUES (1)",
+                "CREATE TRIGGER main.add_ambiguous_bound_base AFTER INSERT ON final_bound_consumers BEGIN INSERT INTO final_bound_bases VALUES ('A',NULL,NULL); END",
+            ] {
+                ok(conn.execute(&cx, sql, &[]).await);
+            }
+            if joined_is_parent {
+                ok(conn
+                    .execute(
+                        &cx,
+                        "INSERT INTO main.final_bound_bases VALUES ('a','primary',NULL)",
+                        &[],
+                    )
+                    .await);
+                ok(conn
+                    .execute(&cx, "INSERT INTO main.final_bound_rows VALUES ('a')", &[])
+                    .await);
+            }
+            let mut session = Session::new(conn);
+            if joined_is_parent {
+                let joined = ok(session.get::<FinalBoundJoined>(&cx, "a").await).unwrap();
+                let parent = sqlmodel_session::ObjectKey::from_model(&joined);
+                let consumer = session.add(&FinalBoundConsumer {
+                    id: 1,
+                    target_code: None,
+                    target: Lazy::empty(),
+                });
+                session
+                    .bind_relationship::<FinalBoundConsumer, FinalBoundJoined>(
+                        &consumer,
+                        "target",
+                        &parent,
+                        |child, parent| {
+                            child.target_code = parent.base.code.clone();
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+            } else {
+                let owner = ok(session.get::<FinalBoundOwner>(&cx, 1).await).unwrap();
+                let parent = sqlmodel_session::ObjectKey::from_model(&owner);
+                let child = session.add(&FinalBoundJoined {
+                    base: FinalBoundBase {
+                        id: "a".into(),
+                        code: Some("primary".into()),
+                        owner_id: None,
+                        owner: Lazy::empty(),
+                    },
+                    id: "a".into(),
+                });
+                session
+                    .bind_relationship::<FinalBoundJoined, FinalBoundOwner>(
+                        &child,
+                        "owner",
+                        &parent,
+                        |child, parent| {
+                            child.base.owner_id = Some(parent.id);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                // This FK orders the consumer after both physical inserts and
+                // their acknowledgement, without adding a second binding.
+                session.add(&FinalBoundConsumer {
+                    id: 1,
+                    target_code: Some("primary".into()),
+                    target: Lazy::empty(),
+                });
+            }
+            let outcome = session.flush(&cx).await;
+            assert!(
+                matches!(&outcome, Outcome::Err(Error::Custom(message))
+                    if message.contains("joined relationship endpoint")
+                        && message.contains("one complete physical identity")),
+                "joined_is_parent={joined_is_parent}: {outcome:?}"
+            );
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.final_bound_bases").await,
+                2,
+                "the late trigger must have introduced the ambiguity"
+            );
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.final_bound_consumers").await,
+                1
+            );
+            assert!(matches!(session.commit(&cx).await, Outcome::Err(_)));
+            ok(session.rollback(&cx).await);
+            for table in ["main.final_bound_bases", "main.final_bound_rows"] {
+                assert_eq!(
+                    table_count(&cx, session.connection(), table).await,
+                    if joined_is_parent { 1 } else { 0 }
+                );
+            }
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.final_bound_consumers").await,
+                0
+            );
+            assert_eq!(
+                table_count(&cx, session.connection(), "main.final_bound_owners").await,
+                1
+            );
+        }
+    });
+}
+
+#[test]
+fn joined_binding_cancellation_sweep_restores_every_physical_table() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    runtime.block_on(async {
+        let cx = Cx::for_testing();
+        let mut baseline = Session::new(CascadeProbe::new(joined_binding_fixture(&cx).await));
+        bind_joined_graph(&mut baseline);
+        ok(baseline.flush(&cx).await);
+        let checkpoints = baseline.connection().calls.load(SeqCst);
+        assert!(
+            checkpoints >= 8,
+            "both physical inserts, stored readbacks and bindings must run"
+        );
+        ok(baseline.rollback(&cx).await);
+        for checkpoint in 1..=checkpoints {
+            let cx = Cx::for_testing();
+            let mut session = Session::new(CascadeProbe::new(joined_binding_fixture(&cx).await));
+            bind_joined_graph(&mut session);
+            session.connection().arm(checkpoint);
+            let outcome = session.flush(&cx).await;
+            assert!(
+                matches!(outcome, Outcome::Cancelled(_)),
+                "checkpoint {checkpoint}: {outcome:?}"
+            );
+            session.connection().arm(0);
+            let recovery = Cx::for_testing();
+            ok(session.rollback(&recovery).await);
+            for table in [
+                "main.bound_owner_bases",
+                "main.bound_owners",
+                "main.bound_member_bases",
+                "main.bound_members",
+            ] {
+                assert_eq!(
+                    table_count(&recovery, session.connection(), table).await,
+                    0,
+                    "checkpoint {checkpoint}: {table}"
+                );
+            }
+        }
+    });
+}
+
 fn ok<T: std::fmt::Debug>(outcome: Outcome<T, Error>) -> T {
     match outcome {
         Outcome::Ok(value) => value,

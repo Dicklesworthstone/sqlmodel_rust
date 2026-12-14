@@ -303,6 +303,14 @@ jobs:
         with:
           key: integration
 
+      # The facade's C SQLite integration tests are feature-gated, so the
+      # default workspace run does not exercise these relationship scenarios.
+      - name: Run facade C SQLite session regressions
+        run: >-
+          cargo test --locked -p sqlmodel --features c-sqlite-tests
+          --test session_link_tracked_sqlite
+          --test session_joined_foreign_keys_sqlite
+
       - name: Run driver integration suites against live services
         run: |
           set -euo pipefail

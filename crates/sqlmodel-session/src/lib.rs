@@ -871,6 +871,9 @@ struct PendingRelationshipBinding {
     relationship: &'static str,
     local_columns: Vec<&'static str>,
     remote_columns: Vec<&'static str>,
+    /// A joined target's shared key can be referenced through either physical
+    /// table. Retain its actual foreign-key source and native comparison policy.
+    remote_tables: Vec<&'static str>,
     queued_values: Vec<Value>,
     prepare: Arc<RelationshipBindingSetter>,
 }
@@ -878,12 +881,13 @@ struct PendingRelationshipBinding {
 impl PendingRelationshipBinding {
     /// Resolve the *stored* child FK to its typed parent. The two-row limit
     /// distinguishes an ambiguous alternate key from a unique relationship.
+    #[allow(clippy::result_large_err)]
     fn verification_query(
         &self,
         dialect: sqlmodel_core::Dialect,
         child: &TrackedObject,
         parent: &TrackedObject,
-    ) -> (String, Vec<Value>) {
+    ) -> Result<(String, Vec<Value>), Error> {
         let sqlite = dialect == sqlmodel_core::Dialect::Sqlite;
         let mut params = Vec::new();
         let mut key_filter = |alias: &str, object: &TrackedObject| {
@@ -923,24 +927,151 @@ impl PendingRelationshipBinding {
         let join = self
             .remote_columns
             .iter()
+            .zip(&self.remote_tables)
             .zip(&self.local_columns)
-            .map(|(remote, local)| {
-                format!(
-                    "p.{} = {rhs}c.{}",
-                    dialect.quote_identifier(remote),
-                    dialect.quote_identifier(local)
-                )
+            .map(|((remote, table), local)| {
+                let remote = binding_column_expression(parent, table, remote, "p", dialect)?;
+                let local =
+                    binding_column_expression(child, child.table_name, local, "c", dialect)?;
+                Ok(format!("{remote} = {rhs}{local}"))
             })
-            .collect::<Vec<_>>()
+            .collect::<Result<Vec<_>, Error>>()?
             .join(" AND ");
         let lock = if sqlite { "" } else { " FOR UPDATE" };
         let sql = format!(
-            "SELECT CASE WHEN {expected_parent} THEN 1 ELSE 0 END FROM {} AS c JOIN {} AS p ON {join} WHERE {filter} LIMIT 2{lock}",
-            dialect.quote_table(child.table_name),
-            dialect.quote_table(parent.table_name)
+            "SELECT CASE WHEN {expected_parent} THEN 1 ELSE 0 END FROM {} JOIN {} ON {join} WHERE {filter} LIMIT 2{lock}",
+            binding_table_source(child, "c", dialect)?,
+            binding_table_source(parent, "p", dialect)?
         );
-        (sql, params)
+        Ok((sql, params))
     }
+}
+
+/// Keep every physical endpoint in the locking query block. A derived table
+/// would not inherit an outer MySQL FOR UPDATE lock. Joining the base also
+/// prevents an orphaned child from acknowledging a complete typed identity.
+#[allow(clippy::result_large_err)]
+fn binding_table_source(
+    tracked: &TrackedObject,
+    alias: &str,
+    dialect: sqlmodel_core::Dialect,
+) -> Result<String, Error> {
+    let own = format!("{} AS {alias}", dialect.quote_table(tracked.table_name));
+    let Some(parent) = tracked
+        .inheritance
+        .parent
+        .filter(|_| tracked.inheritance.strategy.requires_join())
+    else {
+        return Ok(own);
+    };
+    let fields = tracked.inheritance.parent_fields_fn.ok_or_else(|| {
+        Error::Custom("joined relationship binding requires parent fields".into())
+    })?();
+    if parent == tracked.table_name
+        || tracked.pk_columns.is_empty()
+        || tracked.pk_columns.iter().any(|column| {
+            !fields
+                .iter()
+                .any(|field| field.column_name == *column && field.primary_key && !field.computed)
+        })
+    {
+        return Err(Error::Custom(
+            "joined relationship binding requires distinct tables and complete shared primary keys"
+                .into(),
+        ));
+    }
+    let rhs = if dialect == sqlmodel_core::Dialect::Sqlite {
+        "+"
+    } else {
+        ""
+    };
+    let join = tracked
+        .pk_columns
+        .iter()
+        .map(|column| {
+            let column = dialect.quote_identifier(column);
+            format!("{alias}_base.{column} = {rhs}{alias}.{column}")
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    Ok(format!(
+        "({own} JOIN {} AS {alias}_base ON {join})",
+        dialect.quote_table(parent)
+    ))
+}
+
+/// Prove the complete joined identity before filtering by its relationship.
+/// An extra native-equivalent base row with a NULL or dangling foreign key
+/// would otherwise disappear from the relationship join and hide ambiguity.
+#[allow(clippy::result_large_err)]
+fn binding_identity_query(
+    tracked: &TrackedObject,
+    dialect: sqlmodel_core::Dialect,
+) -> Result<(String, Vec<Value>), Error> {
+    if tracked.pk_columns.is_empty()
+        || tracked.pk_columns.len() != tracked.pk_values.len()
+        || tracked
+            .pk_values
+            .iter()
+            .any(|value| matches!(value, Value::Null | Value::Default))
+    {
+        return Err(Error::Custom(
+            "joined relationship endpoint requires a complete stored primary key".into(),
+        ));
+    }
+    let sqlite = dialect == sqlmodel_core::Dialect::Sqlite;
+    let mut params = tracked.pk_values.clone();
+    let collation = if sqlite { " COLLATE BINARY" } else { "" };
+    let mut filters: Vec<_> = tracked
+        .pk_columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            format!(
+                "endpoint.{}{collation} = {}",
+                dialect.quote_identifier(column),
+                dialect.placeholder(index + 1)
+            )
+        })
+        .collect();
+    if let Some((column, value)) = tracked.discriminator() {
+        params.push(Value::from(value));
+        filters.push(format!(
+            "endpoint.{} = {}",
+            dialect.quote_identifier(column),
+            dialect.placeholder(params.len())
+        ));
+    }
+    let lock = if sqlite { "" } else { " FOR UPDATE" };
+    Ok((
+        format!(
+            "SELECT 1 FROM {} WHERE {} LIMIT 2{lock}",
+            binding_table_source(tracked, "endpoint", dialect)?,
+            filters.join(" AND ")
+        ),
+        params,
+    ))
+}
+
+#[allow(clippy::result_large_err)]
+fn binding_column_expression(
+    tracked: &TrackedObject,
+    table: &str,
+    column: &str,
+    alias: &str,
+    dialect: sqlmodel_core::Dialect,
+) -> Result<String, Error> {
+    let (physical, _) = flush_reference_field(tracked, table, column).ok_or_else(|| {
+        Error::Custom(format!(
+            "relationship binding cannot resolve physical column {table}.{column}"
+        ))
+    })?;
+    let source = if physical == tracked.table_name {
+        alias.to_string()
+    } else {
+        format!("{alias}_base")
+    };
+    Ok(format!("{source}.{}", dialect.quote_identifier(column)))
 }
 
 type RelationshipBindingSetter = dyn Fn(&TrackedObject, &TrackedObject, &sqlmodel_core::Row) -> Result<PreparedModelEvent, Error>
@@ -949,6 +1080,7 @@ type RelationshipBindingSetter = dyn Fn(&TrackedObject, &TrackedObject, &sqlmode
 
 #[allow(clippy::result_large_err)]
 fn binding_column_values(tracked: &TrackedObject, columns: &[&str]) -> Result<Vec<Value>, Error> {
+    let parent = (tracked.parent_row)(tracked).unwrap_or_default();
     columns
         .iter()
         .map(|column| {
@@ -957,6 +1089,12 @@ fn binding_column_values(tracked: &TrackedObject, columns: &[&str]) -> Result<Ve
                 .iter()
                 .position(|name| name == column)
                 .and_then(|index| tracked.values.get(index))
+                .or_else(|| {
+                    parent
+                        .iter()
+                        .find(|(name, _)| name == column)
+                        .map(|(_, value)| value)
+                })
                 .cloned()
                 .ok_or_else(|| {
                     Error::Custom(format!(
@@ -965,6 +1103,21 @@ fn binding_column_values(tracked: &TrackedObject, columns: &[&str]) -> Result<Ve
                     ))
                 })
         })
+        .collect()
+}
+
+/// Include both physical copies of a shared column when guarding a deferred
+/// hook. A child's own field must not hide a changed embedded-parent field.
+fn binding_dependency_values(tracked: &TrackedObject, columns: &[&str]) -> Vec<Value> {
+    let parent = (tracked.parent_row)(tracked).unwrap_or_default();
+    tracked
+        .column_names
+        .iter()
+        .copied()
+        .zip(&tracked.values)
+        .chain(parent.iter().map(|(column, value)| (*column, value)))
+        .filter(|(column, _)| columns.contains(column))
+        .map(|(_, value)| value.clone())
         .collect()
 }
 
@@ -982,7 +1135,7 @@ fn prepare_relationship_binding<Child, Parent>(
     parent: &TrackedObject,
     stored_parent: &sqlmodel_core::Row,
     local_columns: &[&str],
-    remote_columns: &[&str],
+    remote: (&[&str], &[&str]),
     dialect: sqlmodel_core::Dialect,
     setter: &impl Fn(&mut Child, &Parent) -> Result<(), Error>,
 ) -> Result<PreparedModelEvent, Error>
@@ -1001,7 +1154,38 @@ where
             "relationship target readback changed its acknowledged primary key".into(),
         ));
     }
-    let expected = relationship_key_values(&target, remote_columns, dialect)?;
+    let (remote_columns, remote_tables) = remote;
+    let target_own = target.to_row();
+    let target_parent = target.joined_parent_row().unwrap_or_default();
+    let target_keys = target.primary_key_value();
+    let expected = remote_columns
+        .iter()
+        .zip(remote_tables)
+        .map(|(column, table)| {
+            let value = if *table == Parent::TABLE_NAME {
+                Parent::PRIMARY_KEY
+                    .iter()
+                    .position(|key| key == column)
+                    .and_then(|index| target_keys.get(index))
+                    .or_else(|| {
+                        target_own
+                            .iter()
+                            .find(|(name, _)| name == column)
+                            .map(|(_, value)| value)
+                    })
+            } else {
+                target_parent
+                    .iter()
+                    .find(|(name, _)| name == column)
+                    .map(|(_, value)| value)
+            };
+            value.cloned().ok_or_else(|| {
+                Error::Custom(format!(
+                    "relationship target omitted physical column {table}.{column}"
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if expected
         .iter()
         .any(|value| matches!(value, Value::Null | Value::Default))
@@ -1014,36 +1198,52 @@ where
     // Skipped Rust fields and relationship caches are deliberately preserved by
     // the typed clone; they have no SQL representation to compare here.
     let previous_pk = original.primary_key_value();
-    let before = original.to_row();
+    let before = [
+        original.to_row(),
+        original.joined_parent_row().unwrap_or_default(),
+    ];
     let mut candidate = original.clone();
     setter(&mut candidate, &target)?;
     let pk_values = candidate.primary_key_value();
-    let after = candidate.to_row();
+    let after = [
+        candidate.to_row(),
+        candidate.joined_parent_row().unwrap_or_default(),
+    ];
     if previous_pk.len() != pk_values.len()
         || !previous_pk
             .iter()
             .zip(&pk_values)
             .all(|(old, new)| same_bound_value(old, new))
-        || before.len() != after.len()
-        || before
-            .iter()
-            .zip(&after)
-            .any(|((old, _), (new, _))| old != new)
     {
         return Err(Error::Custom(
             "relationship setter cannot change the child identity or mapped column shape".into(),
         ));
     }
-    for ((column, old), (_, new)) in before.iter().zip(&after) {
-        let stored = !child
-            .fields
-            .iter()
-            .find(|field| field.column_name == *column)
-            .is_some_and(|field| field.computed);
-        if stored && !local_columns.contains(column) && !same_bound_value(old, new) {
-            return Err(Error::Custom(format!(
-                "relationship setter cannot change unrelated mapped column {column}"
-            )));
+    let parent_fields = child
+        .inheritance
+        .parent_fields_fn
+        .map_or(&[][..], |fields| fields());
+    for ((before, after), fields) in before.iter().zip(&after).zip([child.fields, parent_fields]) {
+        if before.len() != after.len()
+            || before
+                .iter()
+                .zip(after)
+                .any(|((old, _), (new, _))| old != new)
+        {
+            return Err(Error::Custom(
+                "relationship setter cannot change the mapped column shape".into(),
+            ));
+        }
+        for ((column, old), (_, new)) in before.iter().zip(after) {
+            let stored = !fields
+                .iter()
+                .find(|field| field.column_name == *column)
+                .is_some_and(|field| field.computed);
+            if stored && !local_columns.contains(column) && !same_bound_value(old, new) {
+                return Err(Error::Custom(format!(
+                    "relationship setter cannot change unrelated mapped column {column}"
+                )));
+            }
         }
     }
     let actual = relationship_key_values(&candidate, local_columns, dialect)?;
@@ -1052,7 +1252,12 @@ where
             "relationship setter must assign the complete declared target tuple".into(),
         ));
     }
-    let (column_names, values) = after.into_iter().unzip();
+    let (column_names, values) = after
+        .into_iter()
+        .next()
+        .expect("child row exists")
+        .into_iter()
+        .unzip();
     Ok(PreparedModelEvent {
         object: Box::new(candidate),
         column_names,
@@ -4132,9 +4337,11 @@ impl<C: Connection> Session<C> {
     /// The named `ManyToOne` or owning `OneToOne` mapping supplies column order;
     /// an omitted remote mapping means the parent's complete primary key.
     /// Explicit alternate and composite mappings are supported. Local columns
-    /// must be writable, stored, non-key columns on an ordinary or single-table
-    /// model. Joined participants, shared-primary-key relationships, overlapping
-    /// assignments, dirty parents, pending writes through possible parent aliases,
+    /// must be writable, stored, non-key columns. Joined models may keep their
+    /// relationship columns in either physical table; generated base keys reach
+    /// both halves before dependent rows are inserted. Shared-primary-key
+    /// relationships, overlapping assignments, dirty parents, pending writes
+    /// through possible parent aliases,
     /// and dependency cycles are rejected before SQL. Existing aliases sharing a
     /// table require distinct complete integer identities to prove separation.
     /// Changing a bound local value after registration requires rebinding.
@@ -4210,6 +4417,18 @@ impl<C: Connection> Session<C> {
                     .into(),
             ));
         }
+        let declared = (relationship.related_inheritance_fn)();
+        let requested = Parent::inheritance();
+        let declared_pk = (relationship.related_primary_key_fn)();
+        if (!declared_pk.is_empty() && declared_pk != Parent::PRIMARY_KEY)
+            || declared.discriminator_column != requested.discriminator_column
+            || declared.discriminator_value != requested.discriminator_value
+        {
+            return Err(Error::Custom(
+                "relationship binding target disagrees with its declared identity or subtype"
+                    .into(),
+            ));
+        }
         let dialect = self.connection.dialect();
         let local_columns =
             relationship_key_columns::<Child>(relationship.local_key_cols(), dialect)?;
@@ -4228,10 +4447,8 @@ impl<C: Connection> Session<C> {
             ));
         }
         for column in &local_columns {
-            let field = Child::fields()
-                .iter()
-                .find(|field| field.column_name == *column)
-                .ok_or_else(|| {
+            let (_, field) =
+                flush_reference_field(child, child.table_name, column).ok_or_else(|| {
                     Error::Custom("relationship binding has an unmapped local column".into())
                 })?;
             if field.primary_key
@@ -4248,44 +4465,75 @@ impl<C: Connection> Session<C> {
         }
         // A declared composite constraint cannot be reduced to a scalar edge,
         // nor can relationship metadata silently point its members elsewhere.
-        for group in foreign_key_groups(Child::fields())? {
-            if !group
-                .fields
-                .iter()
-                .any(|field| local_columns.contains(&field.column_name))
-            {
-                continue;
-            }
-            let target = resolve_flush_foreign_table(
-                dialect,
-                Child::TABLE_NAME,
-                group.foreign_table,
-                [Parent::TABLE_NAME],
-            )?;
-            if target != Some(Parent::TABLE_NAME)
-                || group
-                    .fields
-                    .iter()
-                    .zip(&group.foreign_columns)
-                    .any(|(field, remote)| {
-                        local_columns
-                            .iter()
-                            .position(|column| *column == field.column_name)
-                            .is_none_or(|index| {
-                                if dialect == sqlmodel_core::Dialect::Postgres {
-                                    remote_columns[index] != *remote
-                                } else {
-                                    !remote_columns[index].eq_ignore_ascii_case(remote)
-                                }
-                            })
-                    })
-            {
-                return Err(Error::Custom(
-                    "relationship binding must preserve every member of its declared foreign key"
-                        .into(),
-                ));
+        let parent_base = parent
+            .inheritance
+            .parent
+            .filter(|_| parent.inheritance.strategy.requires_join());
+        let child_base = child
+            .inheritance
+            .parent
+            .filter(|_| child.inheritance.strategy.requires_join())
+            .zip(child.inheritance.parent_fields_fn);
+        let mut declared_tables = vec![None; remote_columns.len()];
+        for (table, fields) in std::iter::once((child.table_name, child.fields))
+            .chain(child_base.map(|(table, fields)| (table, fields())))
+        {
+            for group in foreign_key_groups(fields)? {
+                if !group.fields.iter().any(|field| {
+                    local_columns.contains(&field.column_name)
+                        && flush_reference_field(child, child.table_name, field.column_name)
+                            .is_some_and(|(physical, _)| physical == table)
+                }) {
+                    continue;
+                }
+                let target = resolve_flush_foreign_table(
+                    dialect,
+                    table,
+                    group.foreign_table,
+                    std::iter::once(parent.table_name).chain(parent_base),
+                )?;
+                let invalid = || {
+                    Error::Custom(
+                        "relationship binding must preserve every member of its declared foreign key"
+                            .into(),
+                    )
+                };
+                let target = target.ok_or_else(invalid)?;
+                for (field, remote) in group.fields.iter().zip(&group.foreign_columns) {
+                    let index = local_columns
+                        .iter()
+                        .position(|column| *column == field.column_name)
+                        .ok_or_else(invalid)?;
+                    let same_remote = if dialect == sqlmodel_core::Dialect::Postgres {
+                        remote_columns[index] == *remote
+                    } else {
+                        remote_columns[index].eq_ignore_ascii_case(remote)
+                    };
+                    let physical = flush_reference_field(parent, target, remote_columns[index]);
+                    if !same_remote
+                        || !physical.is_some_and(|(physical, _)| physical == target)
+                        || declared_tables[index].is_some_and(|previous| previous != target)
+                    {
+                        return Err(invalid());
+                    }
+                    declared_tables[index] = Some(target);
+                }
             }
         }
+        let remote_tables = remote_columns
+            .iter()
+            .zip(declared_tables)
+            .map(|(column, declared)| {
+                declared
+                    .or_else(|| {
+                        flush_reference_field(parent, parent.table_name, column)
+                            .map(|(table, _)| table)
+                    })
+                    .ok_or_else(|| {
+                        Error::Custom("relationship binding has an unmapped remote column".into())
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let child_token = child.insert_tracking.map_or(child_key, |insert| insert.key);
         let parent_token = parent
             .insert_tracking
@@ -4305,12 +4553,14 @@ impl<C: Connection> Session<C> {
         let queued_values = binding_column_values(child, &local_columns)?;
         let setter_local = local_columns.clone();
         let setter_remote = remote_columns.clone();
+        let setter_tables = remote_tables.clone();
         let binding = PendingRelationshipBinding {
             child: child_token,
             parent: parent_token,
             relationship: relationship.name,
             local_columns,
             remote_columns,
+            remote_tables,
             queued_values,
             prepare: Arc::new(move |child, parent, row| {
                 prepare_relationship_binding::<Child, Parent>(
@@ -4318,7 +4568,7 @@ impl<C: Connection> Session<C> {
                     parent,
                     row,
                     &setter_local,
-                    &setter_remote,
+                    (&setter_remote, &setter_tables),
                     dialect,
                     &setter,
                 )
@@ -4356,24 +4606,24 @@ impl<C: Connection> Session<C> {
             ));
         }
         for endpoint in [child, parent] {
-            if endpoint.inheritance.strategy.requires_join()
-                && endpoint.inheritance.parent.is_some()
-            {
-                return Err(Error::Custom(
-                    "relationship bindings do not support joined-table participants".into(),
-                ));
-            }
             if endpoint.pk_columns.is_empty() {
                 return Err(Error::Custom(
                     "relationship bindings require primary-key identities on both models".into(),
                 ));
             }
-            let insert = endpoint.insert_statement(self.connection.dialect())?;
+            binding_table_source(endpoint, "endpoint", self.connection.dialect())?;
+            let generated_column = if endpoint.state == ObjectState::New {
+                let insert = endpoint
+                    .parent_insert(self.connection.dialect())?
+                    .map_or_else(|| endpoint.insert_statement(self.connection.dialect()), Ok)?;
+                insert.generated_column
+            } else {
+                None
+            };
             for column in &endpoint.pk_columns {
                 let value = binding_column_values(endpoint, std::slice::from_ref(column))?;
                 if matches!(value[0], Value::Null | Value::Default)
-                    && (endpoint.state != ObjectState::New
-                        || insert.generated_column != Some(*column))
+                    && (endpoint.state != ObjectState::New || generated_column != Some(*column))
                 {
                     return Err(Error::Custom(
                         "relationship binding requires complete or database-generated primary keys"
@@ -4396,25 +4646,14 @@ impl<C: Connection> Session<C> {
         // Without SQL, non-integer keys may alias through collation/coercion;
         // only matching complete integer key shapes can prove separation.
         let dialect = self.connection.dialect();
-        let same_identifier = |left: &str, right: &str| {
-            if dialect == sqlmodel_core::Dialect::Postgres {
-                left == right
-            } else {
-                left.eq_ignore_ascii_case(right)
-            }
-        };
-        let overlaps_parent_table = |table: &str| match (
-            flush_table_parts(table),
-            flush_table_parts(parent.table_name),
-        ) {
-            (Some((left_schema, left)), Some((right_schema, right))) => {
-                same_identifier(left, right)
-                    && match (left_schema, right_schema) {
-                        (Some(left), Some(right)) => same_identifier(left, right),
-                        _ => true,
-                    }
-            }
-            _ => same_identifier(table, parent.table_name),
+        let parent_base = parent
+            .inheritance
+            .parent
+            .filter(|_| parent.inheritance.strategy.requires_join());
+        let overlaps_parent_table = |table: &str| {
+            std::iter::once(parent.table_name)
+                .chain(parent_base)
+                .any(|physical| may_share_physical_table(dialect, table, physical))
         };
         for alias in self
             .pending_dirty
@@ -4648,7 +4887,11 @@ impl<C: Connection> Session<C> {
         };
 
         let refresh_clean = plan.loads_relationships() || plan.locks_rows();
-        let mode = if refresh_clean { SelectedRowMode::ReloadClean } else { SelectedRowMode::Reuse };
+        let mode = if refresh_clean {
+            SelectedRowMode::ReloadClean
+        } else {
+            SelectedRowMode::Reuse
+        };
         let aliases = match self
             .pending_write_aliases(cx, &models, plan.locks_rows())
             .await
@@ -4705,7 +4948,11 @@ impl<C: Connection> Session<C> {
             let entry = match staged.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let event = if mode == SelectedRowMode::Refresh { ModelEvent::Refresh } else { ModelEvent::Load };
+                    let event = if mode == SelectedRowMode::Refresh {
+                        ModelEvent::Refresh
+                    } else {
+                        ModelEvent::Load
+                    };
                     let model = self.prepare_loaded_model(model, event)?;
                     entry.insert((model, pk))
                 }
@@ -4798,7 +5045,8 @@ impl<C: Connection> Session<C> {
     where
         M: Model + Clone + Send + Sync + 'static,
     {
-        self.read_many_by_pk(cx, keys, SelectedRowMode::Refresh).await
+        self.read_many_by_pk(cx, keys, SelectedRowMode::Refresh)
+            .await
     }
 
     #[allow(clippy::result_large_err)]
@@ -4986,13 +5234,20 @@ impl<C: Connection> Session<C> {
         }
         let actual: HashSet<_> = models.iter().map(ObjectKey::from_model).collect();
         let exact = relationship_columns_are_integer::<M>(M::PRIMARY_KEY)
-            && models.iter().all(|model| model.primary_key_value().iter().all(|v| matches!(
-                v, Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
-            )));
+            && models.iter().all(|model| {
+                model.primary_key_value().iter().all(|v| {
+                    matches!(
+                        v,
+                        Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_)
+                    )
+                })
+            });
         let mut candidates = Vec::new();
         let mut values = Vec::new();
         for (key, row) in &self.identity_map {
-            if key.type_id() != TypeId::of::<M>() || key.is_transient() || actual.contains(key)
+            if key.type_id() != TypeId::of::<M>()
+                || key.is_transient()
+                || actual.contains(key)
                 || (exact && row.has_integer_identity())
             {
                 continue;
@@ -5011,10 +5266,17 @@ impl<C: Connection> Session<C> {
         // can normalize UUIDs or integer widths differently from the driver.
         let pk_columns = projected_primary_key_columns::<M>();
         let stored_key = |row: &sqlmodel_core::Row| {
-            let key = pk_columns.iter().map(|column| row.get_named::<Value>(column)).collect::<Result<Vec<_>, _>>()?;
+            let key = pk_columns
+                .iter()
+                .map(|column| row.get_named::<Value>(column))
+                .collect::<Result<Vec<_>, _>>()?;
             ObjectKey::try_from_pk::<M>(&key)
         };
-        let refreshed = match rows.iter().map(&stored_key).collect::<Result<HashSet<_>, _>>() {
+        let refreshed = match rows
+            .iter()
+            .map(&stored_key)
+            .collect::<Result<HashSet<_>, _>>()
+        {
             Ok(keys) => keys,
             Err(error) => return Outcome::Err(error),
         };
@@ -5340,8 +5602,11 @@ impl<C: Connection> Session<C> {
         };
         for (index, request) in positions {
             if let Some(position) = matches[request] {
-                if refresh && self.identity_map.contains_key(&identities[index])
-                    && selected[position].as_ref().is_some_and(|model| ObjectKey::from_model(model) != identities[index])
+                if refresh
+                    && self.identity_map.contains_key(&identities[index])
+                    && selected[position]
+                        .as_ref()
+                        .is_some_and(|model| ObjectKey::from_model(model) != identities[index])
                 {
                     absent.insert(identities[index]);
                 }
@@ -5637,7 +5902,10 @@ impl<C: Connection> Session<C> {
         }
 
         let refresh_aliases = if refresh {
-            match self.refresh_aliases(cx, &rows, std::slice::from_ref(&obj)).await {
+            match self
+                .refresh_aliases(cx, &rows, std::slice::from_ref(&obj))
+                .await
+            {
                 Outcome::Ok(aliases) => aliases,
                 failure => return failure.map(|_| None),
             }
@@ -7423,10 +7691,20 @@ impl<C: Connection> Session<C> {
     ) -> Result<Vec<&'static str>, Error> {
         let mut columns = HashSet::new();
         let dialect = self.connection.dialect();
+        let parent = child
+            .inheritance
+            .parent
+            .filter(|_| child.inheritance.strategy.requires_join());
+        let parent_fields = child
+            .inheritance
+            .parent_fields_fn
+            .filter(|_| parent.is_some())
+            .map_or(&[][..], |fields| fields());
         let mapped_field = |name: &str| {
             child
                 .fields
                 .iter()
+                .chain(parent_fields)
                 .find(|field| {
                     !field.computed
                         && if dialect == sqlmodel_core::Dialect::Postgres {
@@ -7439,11 +7717,14 @@ impl<C: Connection> Session<C> {
                     child
                         .fields
                         .iter()
+                        .chain(parent_fields)
                         .find(|field| !field.computed && field.name == name)
                 })
         };
-        for group in foreign_key_groups(child.fields)? {
-            columns.extend(group.fields.iter().map(|field| field.column_name));
+        for fields in [child.fields, parent_fields] {
+            for group in foreign_key_groups(fields)? {
+                columns.extend(group.fields.iter().map(|field| field.column_name));
+            }
         }
         for relationship in child.relationships {
             if matches!(
@@ -7495,8 +7776,9 @@ impl<C: Connection> Session<C> {
                     dialect,
                     reference.child_table,
                     reference.parent_table,
-                    [child.table_name],
-                )? == Some(child.table_name)
+                    std::iter::once(child.table_name).chain(parent),
+                )?
+                .is_some()
                 {
                     columns.extend(
                         reference
@@ -7519,8 +7801,9 @@ impl<C: Connection> Session<C> {
                         self.connection.dialect(),
                         table,
                         group.foreign_table,
-                        [child.table_name],
-                    )? == Some(child.table_name)
+                        std::iter::once(child.table_name).chain(parent),
+                    )?
+                    .is_some()
                     {
                         columns.extend(
                             group.foreign_columns.iter().filter_map(|name| {
@@ -7605,24 +7888,19 @@ impl<C: Connection> Session<C> {
                 Err(error) => return Outcome::Err(error),
             }
         }
-        let before = match binding_column_values(&candidate, &protected) {
-            Ok(values) => values,
-            Err(error) => return Outcome::Err(error),
-        };
+        let before = binding_dependency_values(&candidate, &protected);
         if let Err(error) =
             self.model_events
                 .fire(key.type_id, &mut candidate, ModelEvent::BeforeInsert)
         {
             return Outcome::Err(error);
         }
-        let after = match binding_column_values(&candidate, &protected) {
-            Ok(values) => values,
-            Err(error) => return Outcome::Err(error),
-        };
-        if !before
-            .iter()
-            .zip(&after)
-            .all(|(before, after)| same_bound_value(before, after))
+        let after = binding_dependency_values(&candidate, &protected);
+        if before.len() != after.len()
+            || !before
+                .iter()
+                .zip(&after)
+                .all(|(before, after)| same_bound_value(before, after))
         {
             return Outcome::Err(Error::Custom(
                 "a dependent before_insert hook cannot change planned relationship columns".into(),
@@ -7633,6 +7911,50 @@ impl<C: Connection> Session<C> {
     }
 
     async fn verify_insert_bindings(&mut self, cx: &Cx) -> Outcome<(), Error> {
+        let mut verified_joined = HashSet::new();
+        for token in self
+            .pending_relationships
+            .iter()
+            .flat_map(|binding| [&binding.child, &binding.parent])
+        {
+            if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                return outcome;
+            }
+            let Some(key) = self.resolve_tracked_key(token) else {
+                return Outcome::Err(Error::Custom(
+                    "flush lost an explicitly bound relationship endpoint".into(),
+                ));
+            };
+            let tracked = &self.identity_map[&key];
+            if !tracked.inheritance.strategy.requires_join()
+                || tracked.inheritance.parent.is_none()
+                || !verified_joined.insert(key)
+            {
+                continue;
+            }
+            if !matches!(
+                tracked.state,
+                ObjectState::Persistent | ObjectState::Expired
+            ) {
+                return Outcome::Err(Error::Custom(
+                    "flush did not acknowledge a joined relationship endpoint".into(),
+                ));
+            }
+            let (sql, params) = match binding_identity_query(tracked, self.connection.dialect()) {
+                Ok(query) => query,
+                Err(error) => return Outcome::Err(error),
+            };
+            let table = tracked.table_name;
+            let rows = match self.connection.query(cx, &sql, &params).await {
+                Outcome::Ok(rows) => rows,
+                failure => return failure.map(|_| ()),
+            };
+            if rows.len() != 1 || !matches!(rows[0].get_as::<i64>(0), Ok(1)) {
+                return Outcome::Err(Error::Custom(format!(
+                    "stored joined relationship endpoint in {table} no longer has one complete physical identity"
+                )));
+            }
+        }
         for binding in &self.pending_relationships {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
@@ -7648,14 +7970,19 @@ impl<C: Connection> Session<C> {
                             )
                         })
                 };
-                let (Some(child), Some(parent)) = (endpoint(&binding.child), endpoint(&binding.parent))
+                let (Some(child), Some(parent)) =
+                    (endpoint(&binding.child), endpoint(&binding.parent))
                 else {
                     return Outcome::Err(Error::Custom(
-                        "flush did not acknowledge both explicitly bound relationship endpoints".into(),
+                        "flush did not acknowledge both explicitly bound relationship endpoints"
+                            .into(),
                     ));
                 };
                 let (sql, params) =
-                    binding.verification_query(self.connection.dialect(), child, parent);
+                    match binding.verification_query(self.connection.dialect(), child, parent) {
+                        Ok(query) => query,
+                        Err(error) => return Outcome::Err(error),
+                    };
                 (sql, params, child.table_name, parent.table_name)
             };
             let rows = match self.connection.query(cx, &sql, &params).await {
@@ -11550,7 +11877,12 @@ impl<C: Connection> Session<C> {
             let rows = match self
                 .query_relationship_batches(
                     cx,
-                    relationship_batch_capacity(dialect, link_columns.len(), source_params.len(), 500),
+                    relationship_batch_capacity(
+                        dialect,
+                        link_columns.len(),
+                        source_params.len(),
+                        500,
+                    ),
                     true,
                     &keys.values,
                     |chunk| {
@@ -11905,7 +12237,12 @@ impl<C: Connection> Session<C> {
         let rows = match self
             .query_relationship_batches(
                 cx,
-                relationship_batch_capacity(dialect, columns.len(), reserved, if exact_integer { usize::MAX } else { 500 }),
+                relationship_batch_capacity(
+                    dialect,
+                    columns.len(),
+                    reserved,
+                    if exact_integer { usize::MAX } else { 500 },
+                ),
                 true,
                 &keys.values[..requested_count],
                 |chunk| {
@@ -16211,7 +16548,11 @@ mod tests {
                     .collect();
                 // Only a successful dependency plan may reach the verification
                 // read for the moved child. An interrupted plan performs no DML.
-                assert_eq!(recorded.queried.len(), 1 + usize::from(case == "success"), "{case}");
+                assert_eq!(
+                    recorded.queried.len(),
+                    1 + usize::from(case == "success"),
+                    "{case}"
+                );
                 let (sql, parameters) = &recorded.queried[0];
                 assert!(
                     sql.contains("FOR UPDATE) AS"),
@@ -16228,7 +16569,10 @@ mod tests {
                 if case == "success" {
                     assert_eq!(statements, ["BEGIN", "UPDATE", "DELETE"]);
                     let (verification, bindings) = &recorded.queried[1];
-                    assert!(verification.contains("__sqlmodel_updated"), "{verification}");
+                    assert!(
+                        verification.contains("__sqlmodel_updated"),
+                        "{verification}"
+                    );
                     assert_eq!(bindings, &[Value::from("Child")]);
                 } else {
                     assert_eq!(
@@ -19442,11 +19786,12 @@ mod tests {
             const TABLE_NAME: &'static str = "rounded_keys";
             const PRIMARY_KEY: &'static [&'static str] = &["id"];
             fn fields() -> &'static [sqlmodel_core::FieldInfo] {
-                static FIELDS: &[sqlmodel_core::FieldInfo] = &[
-                    sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
-                        .primary_key(true)
-                        .sql_type_override("NUMERIC(2, -1)"),
-                ];
+                static FIELDS: &[sqlmodel_core::FieldInfo] =
+                    &[
+                        sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::BigInt)
+                            .primary_key(true)
+                            .sql_type_override("NUMERIC(2, -1)"),
+                    ];
                 FIELDS
             }
             fn to_row(&self) -> Vec<(&'static str, Value)> {
@@ -19500,10 +19845,11 @@ mod tests {
             const TABLE_NAME: &'static str = "boolean_keys";
             const PRIMARY_KEY: &'static [&'static str] = &["id"];
             fn fields() -> &'static [sqlmodel_core::FieldInfo] {
-                static FIELDS: &[sqlmodel_core::FieldInfo] = &[
-                    sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::Boolean)
-                        .primary_key(true),
-                ];
+                static FIELDS: &[sqlmodel_core::FieldInfo] =
+                    &[
+                        sqlmodel_core::FieldInfo::new("id", "id", sqlmodel_core::SqlType::Boolean)
+                            .primary_key(true),
+                    ];
                 FIELDS
             }
             fn to_row(&self) -> Vec<(&'static str, Value)> {
