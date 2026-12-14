@@ -348,7 +348,7 @@ impl<T: 'static> DerivedSelect<T> {
         for join in &self.joins {
             let (alias, kind) = match join {
                 DerivedJoin::Relation(join) => {
-                    join.visit_expressions(&mut |expr| expr.validate_for_query(dialect))?;
+                    join.validate_for_query(dialect)?;
                     if dialect == Dialect::Sqlite && join.lateral {
                         return Err(Error::Custom(
                             "SQLite does not support LATERAL joins".into(),

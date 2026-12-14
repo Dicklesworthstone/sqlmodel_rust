@@ -325,3 +325,226 @@ fn driver_cleanup(driver: &DriverUnderTest) {
         sqlmodel_e2e::remove_db_family(p);
     }
 }
+
+#[derive(sqlmodel::Model, Debug, Clone, PartialEq)]
+#[sqlmodel(table = "e2e_row_lock_jobs")]
+struct LockJob {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    state: String,
+}
+
+fn assert_native_lock_refusal<T>(outcome: Outcome<T, Error>, dialect: Dialect) {
+    let Outcome::Err(Error::Query(error)) = outcome else {
+        panic!("NOWAIT must return the database's row-lock error");
+    };
+    if dialect == Dialect::Postgres {
+        assert_eq!(error.sqlstate.as_deref(), Some("55P03"), "{error:?}");
+    } else {
+        let code = error
+            .source
+            .as_deref()
+            .and_then(|source| source.downcast_ref::<sqlmodel_core::error::MySqlServerErrorCode>())
+            .map(|code| code.0);
+        // MySQL uses ER_LOCK_NOWAIT; MariaDB reports ER_LOCK_WAIT_TIMEOUT.
+        assert!(matches!(code, Some(3572 | 1205)), "{error:?}");
+    }
+}
+
+fn run_row_lock_pair<C: Connection>(a: &C, b: &C) {
+    let cx = Cx::for_testing();
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let dialect = a.dialect();
+    let table = dialect.quote_table(LockJob::TABLE_NAME);
+    rt.block_on(async {
+        let timeout = if dialect == Dialect::Postgres {
+            "SET lock_timeout = '2s'"
+        } else {
+            "SET SESSION innodb_lock_wait_timeout = 2"
+        };
+        expect_outcome(
+            a.execute(&cx, timeout, &[]).await,
+            "set lock test timeout a",
+        );
+        expect_outcome(
+            b.execute(&cx, timeout, &[]).await,
+            "set lock test timeout b",
+        );
+        expect_outcome(
+            a.execute(&cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await,
+            "drop stale lock jobs",
+        );
+        expect_outcome(
+            a.execute(
+                &cx,
+                &format!(
+                    "CREATE TABLE {table} (id BIGINT PRIMARY KEY, state VARCHAR(32) NOT NULL)"
+                ),
+                &[],
+            )
+            .await,
+            "create lock jobs",
+        );
+        expect_outcome(
+            a.execute(
+                &cx,
+                &format!("INSERT INTO {table} VALUES (1, 'ready'), (2, 'ready'), (3, 'ready')"),
+                &[],
+            )
+            .await,
+            "seed lock jobs",
+        );
+
+        let claim = || {
+            select!(LockJob)
+                .filter(Expr::col("state").eq("ready"))
+                .order_by(Expr::col("id").asc())
+                .limit(1)
+                .lock_rows(RowLock::update().skip_locked())
+        };
+        let tx_a = expect_outcome(a.begin(&cx).await, "begin first worker");
+        let reader_a = TransactionReader::new(&tx_a, dialect);
+        let first = expect_outcome(claim().one(&cx, &reader_a).await, "claim first job");
+        assert_eq!(first.id, 1);
+        expect_outcome(
+            sqlmodel::UpdateBuilder::<LockJob>::empty()
+                .set("state", "running")
+                .filter(Expr::col("id").eq(first.id))
+                .execute_in_transaction(&cx, &tx_a, dialect)
+                .await,
+            "mark first job running",
+        );
+
+        let tx_b = expect_outcome(b.begin(&cx).await, "begin second worker");
+        let reader_b = TransactionReader::new(&tx_b, dialect);
+        let second = expect_outcome(claim().one(&cx, &reader_b).await, "skip locked first job");
+        assert_eq!(second.id, 2, "LIMIT must apply after SKIP LOCKED");
+        expect_outcome(
+            sqlmodel::UpdateBuilder::<LockJob>::empty()
+                .set("state", "running")
+                .filter(Expr::col("id").eq(second.id))
+                .execute_in_transaction(&cx, &tx_b, dialect)
+                .await,
+            "mark second job running",
+        );
+        expect_outcome(tx_b.commit(&cx).await, "commit second worker");
+
+        let tx_b = expect_outcome(b.begin(&cx).await, "begin NOWAIT contender");
+        let reader_b = TransactionReader::new(&tx_b, dialect);
+        assert_native_lock_refusal(
+            select!(LockJob)
+                .filter(Expr::col("id").eq(1_i64))
+                .lock_rows(RowLock::update().nowait())
+                .one(&cx, &reader_b)
+                .await,
+            dialect,
+        );
+        expect_outcome(tx_b.rollback(&cx).await, "recover NOWAIT transaction");
+        expect_outcome(tx_a.rollback(&cx).await, "release failed worker's claim");
+
+        let tx_b = expect_outcome(b.begin(&cx).await, "begin reclaimed worker");
+        let reader_b = TransactionReader::new(&tx_b, dialect);
+        let reclaimed = expect_outcome(claim().one(&cx, &reader_b).await, "reclaim released job");
+        assert_eq!(reclaimed.id, 1);
+        assert_eq!(reclaimed.state, "ready");
+        expect_outcome(tx_b.rollback(&cx).await, "release reclaimed job");
+        let rows = expect_outcome(
+            select!(LockJob)
+                .order_by(Expr::col("id").asc())
+                .all(&cx, a)
+                .await,
+            "read committed job states",
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.state.as_str())
+                .collect::<Vec<_>>(),
+            ["ready", "running", "ready"]
+        );
+
+        // The portable shared-lock form allows another shared reader but
+        // continues to exclude an updating worker on either database family.
+        let tx_a = expect_outcome(a.begin(&cx).await, "begin shared reader a");
+        let tx_b = expect_outcome(b.begin(&cx).await, "begin shared reader b");
+        let shared = || {
+            select!(LockJob)
+                .filter(Expr::col("id").eq(1_i64))
+                .for_share()
+        };
+        expect_outcome(
+            shared()
+                .one(&cx, &TransactionReader::new(&tx_a, dialect))
+                .await,
+            "first shared row lock",
+        );
+        expect_outcome(
+            shared()
+                .one(&cx, &TransactionReader::new(&tx_b, dialect))
+                .await,
+            "compatible shared row lock",
+        );
+        expect_outcome(tx_b.rollback(&cx).await, "release second shared lock");
+        let tx_b = expect_outcome(b.begin(&cx).await, "begin writer against shared lock");
+        assert_native_lock_refusal(
+            select!(LockJob)
+                .filter(Expr::col("id").eq(1_i64))
+                .lock_rows(RowLock::update().nowait())
+                .one(&cx, &TransactionReader::new(&tx_b, dialect))
+                .await,
+            dialect,
+        );
+        expect_outcome(
+            tx_b.rollback(&cx).await,
+            "recover writer against shared lock",
+        );
+        expect_outcome(tx_a.rollback(&cx).await, "release first shared lock");
+
+        if dialect == Dialect::Postgres {
+            let tx_a = expect_outcome(a.begin(&cx).await, "begin referenced key reader");
+            let tx_b = expect_outcome(b.begin(&cx).await, "begin non-key updater");
+            expect_outcome(
+                select!(LockJob)
+                    .filter(Expr::col("id").eq(1_i64))
+                    .for_key_share()
+                    .one(&cx, &TransactionReader::new(&tx_a, dialect))
+                    .await,
+                "protect referenced key",
+            );
+            expect_outcome(
+                select!(LockJob)
+                    .filter(Expr::col("id").eq(1_i64))
+                    .lock_rows(RowLock::no_key_update().nowait())
+                    .one(&cx, &TransactionReader::new(&tx_b, dialect))
+                    .await,
+                "allow compatible non-key updater",
+            );
+            expect_outcome(tx_b.rollback(&cx).await, "release non-key updater");
+            expect_outcome(tx_a.rollback(&cx).await, "release referenced key");
+        }
+        expect_outcome(
+            a.execute(&cx, &format!("DROP TABLE {table}"), &[]).await,
+            "drop lock jobs",
+        );
+    });
+}
+
+#[test]
+fn typed_row_locks_claim_distinct_jobs_and_release_after_rollback() {
+    let cx = Cx::for_testing();
+    let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut exercised = Vec::new();
+    for driver in DriverUnderTest::available_multi_connection() {
+        if !matches!(driver.dialect(), Dialect::Postgres | Dialect::Mysql) {
+            continue;
+        }
+        let pair = open_connection_pair(&cx, &rt, &driver).expect("network connection pair");
+        match &pair {
+            ConnectionPair::Postgres(a, b) => run_row_lock_pair(a, b),
+            ConnectionPair::MySql(a, b) => run_row_lock_pair(a, b),
+            _ => unreachable!("network drivers only"),
+        }
+        exercised.push(driver.name());
+    }
+    eprintln!("sqlmodel-e2e: typed row locks exercised on {exercised:?}");
+}

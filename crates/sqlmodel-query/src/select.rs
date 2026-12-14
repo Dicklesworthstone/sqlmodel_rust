@@ -1,7 +1,7 @@
 //! SELECT query builder.
 
 use crate::builder::DmlExecutor;
-use crate::clause::{Limit, Offset, OrderBy, Where, append_pagination};
+use crate::clause::{Limit, Offset, OrderBy, RowLock, Where, append_pagination};
 use crate::eager::{
     EagerJoinAliases, EagerJoinBase, EagerLoader, IncludePath, build_aliased_column_parts,
     build_aliased_join_clause, build_prefixed_column_parts, related_primary_key,
@@ -337,15 +337,21 @@ pub struct ModelSubquery {
 }
 
 impl ModelSubquery {
-    /// Inspect the scalar projection and query predicates before rendering.
-    pub(crate) fn visit_expressions<E>(
-        &self,
-        visit: &mut impl FnMut(&Expr) -> Result<(), E>,
-    ) -> Result<(), E> {
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn validate_for_query(&self, dialect: Dialect) -> sqlmodel_core::Result<()> {
+        self.query.validate_for_query(dialect)?;
         if let Some(value) = &self.value {
-            visit(value)?;
+            value.validate_for_query(dialect)?;
         }
-        self.query.visit_expressions(visit)
+        if self.query.row_lock.is_some_and(RowLock::skips_locked)
+            && !self.includes.is_empty()
+            && (self.query.limit.is_some() || self.query.offset.is_some())
+        {
+            return Err(sqlmodel_core::Error::Custom(
+                "SKIP LOCKED cannot paginate eagerly loaded models; claim root models first, then load their relationships in the same transaction".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn value_arity(&self) -> Option<usize> {
@@ -373,7 +379,7 @@ impl ModelSubquery {
             group_by: q.group_by.clone(),
             having: q.having.clone(),
             distinct: q.distinct,
-            for_update: q.for_update,
+            row_lock: q.row_lock,
             eager_loader: Some(EagerLoader::from_paths(self.includes.clone())),
             _marker: PhantomData,
         };
@@ -430,8 +436,8 @@ pub struct Select<M: Model> {
     having: Option<Where>,
     /// DISTINCT flag
     distinct: bool,
-    /// FOR UPDATE flag
-    for_update: bool,
+    /// Row lock strength and waiting policy.
+    row_lock: Option<RowLock>,
     /// Eager loading configuration
     eager_loader: Option<EagerLoader<M>>,
     /// Model type marker
@@ -455,7 +461,7 @@ pub struct ModelSelectPlan<M: Model> {
     params: Vec<Value>,
     includes: Vec<EagerRelation>,
     prefixed_roots: bool,
-    for_update: bool,
+    row_lock: Option<RowLock>,
     _marker: PhantomData<M>,
 }
 
@@ -467,7 +473,7 @@ impl<M: Model> ModelSelectPlan<M> {
 
     /// Whether the statement requests row locks.
     pub fn locks_rows(&self) -> bool {
-        self.for_update
+        self.row_lock.is_some()
     }
 
     /// Whether relationship joins will be hydrated into the root models.
@@ -628,7 +634,7 @@ impl<M: Model> Select<M> {
             group_by: Vec::new(),
             having: None,
             distinct: false,
-            for_update: false,
+            row_lock: None,
             eager_loader: None,
             _marker: PhantomData,
         }
@@ -651,11 +657,6 @@ impl<M: Model> Select<M> {
         if M::PRIMARY_KEY.is_empty() {
             return Err(sqlmodel_core::Error::Custom(
                 "a tracked SELECT requires a model primary key".into(),
-            ));
-        }
-        if self.for_update && dialect == Dialect::Sqlite {
-            return Err(sqlmodel_core::Error::Custom(
-                "SQLite does not support SELECT FOR UPDATE".into(),
             ));
         }
         if !self.columns.is_empty()
@@ -693,7 +694,7 @@ impl<M: Model> Select<M> {
             params,
             includes,
             prefixed_roots,
-            for_update: self.for_update,
+            row_lock: self.row_lock,
             _marker: PhantomData,
         })
     }
@@ -778,9 +779,47 @@ impl<M: Model> Select<M> {
         self
     }
 
-    /// Add FOR UPDATE lock.
-    pub fn for_update(mut self) -> Self {
-        self.for_update = true;
+    /// Add a blocking FOR UPDATE lock. Use [`Self::lock_rows`] to choose
+    /// `NOWAIT`, `SKIP LOCKED`, or a different lock strength.
+    pub fn for_update(self) -> Self {
+        self.lock_rows(RowLock::update())
+    }
+
+    /// Acquire shared row locks, waiting for incompatible writers.
+    pub fn for_share(self) -> Self {
+        self.lock_rows(RowLock::share())
+    }
+
+    /// Acquire PostgreSQL's weaker update lock, allowing key-share readers.
+    pub fn for_no_key_update(self) -> Self {
+        self.lock_rows(RowLock::no_key_update())
+    }
+
+    /// Protect PostgreSQL keys while allowing updates to non-key columns.
+    pub fn for_key_share(self) -> Self {
+        self.lock_rows(RowLock::key_share())
+    }
+
+    /// Choose the row locks and their waiting policy. Replaces an earlier
+    /// lock policy. Execute through an active transaction so the locks remain
+    /// held while the application processes or updates the selected rows.
+    ///
+    /// ```ignore
+    /// let reader = TransactionReader::new(&tx, conn.dialect());
+    /// let jobs = select!(Job)
+    ///     .filter(Expr::col("state").eq("ready"))
+    ///     .order_by(Expr::col("id").asc())
+    ///     .limit(10)
+    ///     .lock_rows(RowLock::update().skip_locked())
+    ///     .all(cx, &reader).await?;
+    /// ```
+    ///
+    /// SQLite and unsupported backend policies return an error before query
+    /// execution. `SKIP LOCKED` with paginated eager model loading is refused:
+    /// claim the root models first, then load their relationships within the
+    /// same transaction. Eager loading on PostgreSQL locks only the root table.
+    pub fn lock_rows(mut self, lock: RowLock) -> Self {
+        self.row_lock = Some(lock);
         self
     }
 
@@ -1098,6 +1137,18 @@ impl<M: Model> Select<M> {
 
     #[allow(clippy::result_large_err)]
     fn validate_expressions(&self, dialect: Dialect) -> sqlmodel_core::Result<()> {
+        if let Some(lock) = self.row_lock {
+            lock.validate_select(
+                dialect,
+                self.distinct,
+                !self.group_by.is_empty() || self.having.is_some(),
+            )?;
+            if lock.skips_locked() && self.has_eager_includes() && self.has_eager_pagination() {
+                return Err(sqlmodel_core::Error::Custom(
+                    "SKIP LOCKED cannot paginate eagerly loaded models; claim root models first, then load their relationships in the same transaction".into(),
+                ));
+            }
+        }
         for predicate in [&self.where_clause, &self.having].into_iter().flatten() {
             predicate.expression().validate_for_query(dialect)?;
         }
@@ -1105,7 +1156,7 @@ impl<M: Model> Select<M> {
             order.expr.validate_for_query(dialect)?;
         }
         for join in &self.joins {
-            join.visit_expressions(&mut |expr| expr.validate_for_query(dialect))?;
+            join.validate_for_query(dialect)?;
         }
         Ok(())
     }
@@ -1411,6 +1462,7 @@ impl<M: Model> Select<M> {
         &self,
         dialect: Dialect,
     ) -> sqlmodel_core::Result<(String, Vec<Value>, Vec<EagerJoinInfo>)> {
+        self.validate_expressions(dialect)?;
         let mut sql = String::new();
         let mut params = Vec::new();
         let join_info = self.plan_eager_joins()?;
@@ -1515,7 +1567,7 @@ impl<M: Model> Select<M> {
                 sql.push_str(" ORDER BY ");
                 sql.push_str(&order);
             }
-            self.append_eager_lock(&mut sql, dialect);
+            self.append_eager_lock(&mut sql, dialect)?;
             return Ok((sql, params, join_info));
         }
 
@@ -1540,22 +1592,19 @@ impl<M: Model> Select<M> {
 
         append_pagination(&mut sql, dialect, self.limit, self.offset);
 
-        self.append_eager_lock(&mut sql, dialect);
+        self.append_eager_lock(&mut sql, dialect)?;
         Ok((sql, params, join_info))
     }
 
-    fn append_eager_lock(&self, sql: &mut String, dialect: Dialect) {
-        if self.for_update {
-            sql.push_str(" FOR UPDATE");
-            // PostgreSQL cannot lock the nullable side of the eager LEFT JOINs.
-            if dialect == Dialect::Postgres {
-                sql.push_str(" OF ");
-                sql.push_str(&dialect.quote_table(M::TABLE_NAME));
-            }
+    #[allow(clippy::result_large_err)]
+    fn append_eager_lock(&self, sql: &mut String, dialect: Dialect) -> sqlmodel_core::Result<()> {
+        if let Some(lock) = self.row_lock {
+            lock.append(sql, dialect, Some(M::TABLE_NAME))?;
         }
+        Ok(())
     }
 
-    /// Execute the query with eager loading and return hydrated models.
+/// Execute the query with eager loading and return hydrated models.
     ///
     /// This method fetches the parent models along with their eagerly loaded
     /// relationships in a single query using JOINs. Results are deduplicated
@@ -1621,7 +1670,10 @@ impl<M: Model> Select<M> {
         self.build_model_select(dialect, false)
     }
 
-    /// Build a SELECT and report invalid embedded typed queries before SQL.
+    /// Build a SELECT and report unsupported row locks or invalid embedded
+    /// typed queries before SQL. Other SQL semantic restrictions, such as
+    /// PostgreSQL's prohibition on locking aggregate/window projections,
+    /// remain native database errors.
     #[allow(clippy::result_large_err)]
     pub fn try_build_with_dialect(
         &self,
@@ -1697,9 +1749,13 @@ impl<M: Model> Select<M> {
 
         append_pagination(sql, dialect, self.limit, self.offset);
 
-        // FOR UPDATE
-        if self.for_update {
-            sql.push_str(" FOR UPDATE");
+        if let Some(lock) = self.row_lock {
+            lock.append(
+                sql,
+                dialect,
+                self.has_eager_includes().then_some(M::TABLE_NAME),
+            )
+            .expect("invalid SELECT row-lock policy");
         }
     }
 
@@ -1878,7 +1934,7 @@ impl<M: Model> Select<M> {
             group_by,
             having,
             distinct,
-            for_update,
+            row_lock,
             eager_loader: _,
             _marker: _,
         } = self;
@@ -1895,7 +1951,7 @@ impl<M: Model> Select<M> {
             group_by,
             having,
             distinct,
-            for_update,
+            row_lock,
         }
     }
 
@@ -1985,7 +2041,7 @@ impl<M: Model> Select<M> {
             || !self.group_by.is_empty()
             || self.having.is_some()
             || !self.columns.is_empty()
-            || self.for_update
+            || self.row_lock.is_some()
         {
             return Err(Error::Custom(
                 "primary-key paging requires an unpaged, unordered, full-model SELECT without grouping or row locks".into(),
@@ -2140,7 +2196,7 @@ impl<M: Model> Select<M> {
             ));
         }
 
-        if self.for_update || keyless {
+        if self.row_lock.is_some() || keyless {
             // Keep row locks on the original ordered page. Keyless hydration
             // groups by mapped values and skips all-NULL root projections.
             let (query, params, _) = self.build_eager_with_dialect(dialect)?;
@@ -3977,6 +4033,155 @@ mod tests {
 
         assert_eq!(sql, "SELECT * FROM \"heroes\" WHERE \"id\" = $1 FOR UPDATE");
         assert_eq!(params, vec![Value::Int(1)]);
+    }
+
+    #[test]
+    fn row_lock_policy_follows_pagination_projection_and_deferred_queries() {
+        use crate::SetQuery;
+
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            let query = Select::<Hero>::new()
+                .filter(Expr::col("id").gt(7_i64))
+                .order_by(Expr::col("id").asc())
+                .limit(2)
+                .lock_rows(RowLock::update().skip_locked());
+            let (sql, params) = query.try_build_with_dialect(dialect).unwrap();
+            assert!(sql.ends_with(" LIMIT 2 FOR UPDATE SKIP LOCKED"), "{sql}");
+            assert_eq!(params, [Value::BigInt(7)]);
+            let (deferred, deferred_params) =
+                query.clone().into_query().build_with_dialect(dialect);
+            assert_eq!((deferred, deferred_params), (sql, params));
+
+            let projected = query.project("id", Expr::col("id").add(3_i64));
+            let (sql, params) = projected.build_with_dialect(dialect).unwrap();
+            assert!(sql.ends_with(" LIMIT 2 FOR UPDATE SKIP LOCKED"), "{sql}");
+            assert_eq!(params, [Value::BigInt(3), Value::BigInt(7)]);
+            let cte = projected.cte("claimed");
+            let (sql, params) = cte.render_operand(dialect).unwrap();
+            assert!(sql.contains("LIMIT 2 FOR UPDATE SKIP LOCKED)"), "{sql}");
+            assert_eq!(params, [Value::BigInt(3), Value::BigInt(7)]);
+            let nested = cte.into_scalar();
+            let mut params = vec![Value::Int(99)];
+            let sql = nested
+                .try_build_with_dialect(dialect, &mut params, 0)
+                .unwrap();
+            assert!(sql.contains("FOR UPDATE SKIP LOCKED"), "{sql}");
+            assert_eq!(params, [Value::Int(99), Value::BigInt(3), Value::BigInt(7)]);
+        }
+        for query in [
+            Select::<Hero>::new().for_share(),
+            Select::<Hero>::new().for_no_key_update(),
+            Select::<Hero>::new().for_key_share(),
+        ] {
+            assert!(
+                query
+                    .prepare_for_tracking(Dialect::Postgres)
+                    .unwrap()
+                    .locks_rows()
+            );
+        }
+        assert!(
+            !Select::<Hero>::new()
+                .prepare_for_tracking(Dialect::Postgres)
+                .unwrap()
+                .locks_rows()
+        );
+    }
+
+    #[test]
+    fn row_locks_reject_unsupported_shapes_and_nested_dialects() {
+        use crate::SetQuery;
+
+        let locked = || Select::<Hero>::new().lock_rows(RowLock::update().nowait());
+        assert!(locked().try_build_with_dialect(Dialect::Sqlite).is_err());
+        for query in [
+            locked().distinct(),
+            locked().group_by(&["id"]),
+            locked().having(Expr::col("id").gt(0_i64)),
+        ] {
+            assert!(query.try_build_with_dialect(Dialect::Postgres).is_err());
+        }
+        for expression in [
+            locked().into_exists(),
+            locked().into_scalar(Expr::col("id")),
+            Expr::col("id").in_query(locked().columns(&["id"]).into_query()),
+            Expr::col("id").in_select(locked(), Expr::col("id")),
+            locked()
+                .project("id", Expr::col("id"))
+                .cte("locked")
+                .into_scalar(),
+            locked()
+                .project("id", Expr::col("id"))
+                .derived("locked")
+                .into_exists(),
+        ] {
+            let mut params = vec![Value::Int(99)];
+            let error = expression
+                .try_build_with_dialect(Dialect::Sqlite, &mut params, 0)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("SQLite does not support SELECT row locks"),
+                "{error}"
+            );
+            assert_eq!(params, [Value::Int(99)]);
+        }
+        let join = Join::lateral_query(
+            JoinType::Inner,
+            locked().into_query(),
+            "claimed",
+            Expr::lit(true),
+        );
+        assert!(
+            Select::<Hero>::new()
+                .join(join.clone())
+                .try_build_with_dialect(Dialect::Sqlite)
+                .is_err()
+        );
+        assert!(
+            Select::<Hero>::new()
+                .project("id", Expr::col("id"))
+                .derived("base")
+                .join(join)
+                .build_with_dialect(Dialect::Sqlite)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn eager_row_locks_target_the_postgres_root_and_reject_skipped_pages() {
+        let query = || Select::<EagerHero>::new().eager(EagerLoader::new().include("team"));
+        let (sql, _, _) = query()
+            .lock_rows(RowLock::share().nowait())
+            .build_eager_with_dialect(Dialect::Postgres)
+            .unwrap();
+        assert!(sql.ends_with(" FOR SHARE OF \"heroes\" NOWAIT"), "{sql}");
+        let (sql, _) = query()
+            .for_key_share()
+            .project("id", Expr::qualified("heroes", "id"))
+            .build_with_dialect(Dialect::Postgres)
+            .unwrap();
+        assert!(sql.ends_with(" FOR KEY SHARE OF \"heroes\""), "{sql}");
+        for dialect in [Dialect::Postgres, Dialect::Mysql] {
+            for page in [query().limit(1), query().offset(1)] {
+                let error = page
+                    .lock_rows(RowLock::update().skip_locked())
+                    .build_eager_with_dialect(dialect)
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("claim root models first"),
+                    "{error}"
+                );
+            }
+            assert!(
+                query()
+                    .limit(1)
+                    .lock_rows(RowLock::update().nowait())
+                    .build_eager_with_dialect(dialect)
+                    .is_ok()
+            );
+        }
     }
 
     #[test]

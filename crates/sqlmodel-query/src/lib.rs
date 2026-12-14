@@ -32,7 +32,7 @@ pub use builder::{
     UpdateBuilder,
 };
 pub use cache::{StatementCache, cache_key};
-pub use clause::{Limit, Offset, OrderBy, OrderDirection, Where};
+pub use clause::{Limit, Offset, OrderBy, OrderDirection, RowLock, Where};
 pub use cte::{Cte, CteDefinition, CteRef, TypedCte, WithQuery};
 pub use derived::{DerivedSelect, JoinedSelect, ProjectedDerivedSelect};
 pub use eager::{EagerLoader, IncludePath};

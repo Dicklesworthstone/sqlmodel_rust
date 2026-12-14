@@ -3958,11 +3958,11 @@ pub(crate) fn validate_expression(
         }
         Expr::InQuery { expr, subquery, .. } if joined_table.is_none() => {
             visit(expr)?;
-            subquery.visit_expressions(&mut visit)
+            subquery.validate_for_query(dialect)
         }
         Expr::InModelSelect { expr, subquery, .. } if joined_table.is_none() => {
             visit(expr)?;
-            subquery.visit_expressions(&mut visit)
+            subquery.validate_for_query(dialect)
         }
         Expr::InSet { expr, subquery, .. } if joined_table.is_none() => {
             visit(expr)?;
@@ -3978,12 +3978,12 @@ pub(crate) fn validate_expression(
             subquery.prepare(dialect, None).map(|_| ())
         }
         Expr::ExistsQuery { subquery, .. } if joined_table.is_none() => {
-            subquery.visit_expressions(&mut visit)
+            subquery.validate_for_query(dialect)
         }
         Expr::ModelScalar(subquery) | Expr::EagerExists { subquery, .. }
             if joined_table.is_none() =>
         {
-            subquery.visit_expressions(&mut visit)
+            subquery.validate_for_query(dialect)
         }
         Expr::Subquery(_)
         | Expr::Exists { .. }

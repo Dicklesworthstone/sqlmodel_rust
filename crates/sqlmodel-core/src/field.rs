@@ -254,7 +254,9 @@ pub fn unique_groups(fields: &[FieldInfo]) -> crate::Result<Vec<UniqueGroup<'_>>
 
 /// Keep dots inside quoted identifiers out of the table/column separator.
 /// Dialect-specific decoding and namespace resolution belongs to the consumer.
-fn split_foreign_key_reference(reference: &'static str) -> Option<(&'static str, &'static str)> {
+/// Also used for the final relation component of qualified row-lock targets.
+#[doc(hidden)]
+pub fn split_foreign_key_reference(reference: &str) -> Option<(&str, &str)> {
     let reference = reference.trim();
     let bytes = reference.as_bytes();
     let mut cursor = 0;

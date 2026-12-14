@@ -3,6 +3,174 @@
 use crate::expr::{Dialect, Expr};
 use sqlmodel_core::Value;
 
+/// The locks acquired by a SELECT and how it handles rows locked elsewhere.
+///
+/// Execute locking reads inside a transaction, for example through
+/// [`crate::TransactionReader`], and keep that transaction open while updating
+/// the claimed rows. `SKIP LOCKED` is useful for competing queue workers; it
+/// deliberately omits unavailable rows and does not provide a complete snapshot.
+///
+/// Update locks support `NOWAIT` and `SKIP LOCKED` on PostgreSQL, MySQL 8+ and
+/// MariaDB 10.6+. Shared locks use `FOR SHARE` on PostgreSQL and the portable
+/// `LOCK IN SHARE MODE` on MySQL/MariaDB. Nonblocking shared locks are PostgreSQL
+/// only because MySQL and MariaDB require different syntax for them. SQLite
+/// does not support these row locks and is rejected before query execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowLock {
+    strength: RowLockStrength,
+    wait: RowLockWait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowLockStrength {
+    Update,
+    NoKeyUpdate,
+    Share,
+    KeyShare,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowLockWait {
+    Wait,
+    NoWait,
+    SkipLocked,
+}
+
+impl RowLock {
+    /// Lock selected rows against concurrent updates and other locking reads.
+    pub const fn update() -> Self {
+        Self {
+            strength: RowLockStrength::Update,
+            wait: RowLockWait::Wait,
+        }
+    }
+
+    /// Protect rows from changes while allowing other shared locking reads.
+    pub const fn share() -> Self {
+        Self {
+            strength: RowLockStrength::Share,
+            wait: RowLockWait::Wait,
+        }
+    }
+
+    /// PostgreSQL update locks that still allow foreign-key key-share locks.
+    pub const fn no_key_update() -> Self {
+        Self {
+            strength: RowLockStrength::NoKeyUpdate,
+            wait: RowLockWait::Wait,
+        }
+    }
+
+    /// PostgreSQL locks protecting a referenced key while allowing non-key updates.
+    pub const fn key_share() -> Self {
+        Self {
+            strength: RowLockStrength::KeyShare,
+            wait: RowLockWait::Wait,
+        }
+    }
+
+    /// Fail immediately if another transaction holds an incompatible row lock.
+    /// Replaces an earlier `skip_locked` or `wait` policy.
+    pub const fn nowait(mut self) -> Self {
+        self.wait = RowLockWait::NoWait;
+        self
+    }
+
+    /// Omit rows with incompatible locks instead of waiting for them.
+    /// Replaces an earlier `nowait` or `wait` policy.
+    pub const fn skip_locked(mut self) -> Self {
+        self.wait = RowLockWait::SkipLocked;
+        self
+    }
+
+    /// Wait for incompatible locks, restoring the default policy.
+    pub const fn wait(mut self) -> Self {
+        self.wait = RowLockWait::Wait;
+        self
+    }
+
+    pub(crate) const fn skips_locked(self) -> bool {
+        matches!(self.wait, RowLockWait::SkipLocked)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn validate(self, dialect: Dialect) -> sqlmodel_core::Result<()> {
+        use sqlmodel_core::Error;
+        if dialect == Dialect::Sqlite {
+            return Err(Error::Custom(
+                "SQLite does not support SELECT row locks".into(),
+            ));
+        }
+        if dialect == Dialect::Mysql {
+            if matches!(
+                self.strength,
+                RowLockStrength::NoKeyUpdate | RowLockStrength::KeyShare
+            ) {
+                return Err(Error::Custom(
+                    "NO KEY UPDATE and KEY SHARE locks require PostgreSQL".into(),
+                ));
+            }
+            if self.strength == RowLockStrength::Share && self.wait != RowLockWait::Wait {
+                return Err(Error::Custom(
+                    "nonblocking shared locks require PostgreSQL; MySQL and MariaDB use different shared-lock syntax".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn validate_select(
+        self,
+        dialect: Dialect,
+        distinct: bool,
+        grouped: bool,
+    ) -> sqlmodel_core::Result<()> {
+        self.validate(dialect)?;
+        if dialect == Dialect::Postgres && (distinct || grouped) {
+            return Err(sqlmodel_core::Error::Custom(
+                "PostgreSQL row locks cannot be combined with DISTINCT, GROUP BY or HAVING".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn append(
+        self,
+        sql: &mut String,
+        dialect: Dialect,
+        eager_root: Option<&str>,
+    ) -> sqlmodel_core::Result<()> {
+        self.validate(dialect)?;
+        sql.push_str(match (self.strength, dialect) {
+            (RowLockStrength::Update, _) => " FOR UPDATE",
+            (RowLockStrength::NoKeyUpdate, _) => " FOR NO KEY UPDATE",
+            (RowLockStrength::Share, Dialect::Mysql) => " LOCK IN SHARE MODE",
+            (RowLockStrength::Share, _) => " FOR SHARE",
+            (RowLockStrength::KeyShare, _) => " FOR KEY SHARE",
+        });
+        // PostgreSQL cannot lock the nullable sides of eager LEFT JOINs.
+        if dialect == Dialect::Postgres
+            && let Some(table) = eager_root
+        {
+            sql.push_str(" OF ");
+            // PostgreSQL requires an unqualified relation here even when
+            // FROM names its schema. Reuse the identifier-aware splitter:
+            // dots and escaped quotes inside the final identifier are data.
+            let relation = sqlmodel_core::field::split_foreign_key_reference(table)
+                .map_or(table.trim(), |(_, relation)| relation);
+            sql.push_str(&dialect.quote_table(relation));
+        }
+        sql.push_str(match self.wait {
+            RowLockWait::Wait => "",
+            RowLockWait::NoWait => " NOWAIT",
+            RowLockWait::SkipLocked => " SKIP LOCKED",
+        });
+        Ok(())
+    }
+}
+
 /// WHERE clause.
 #[derive(Debug, Clone)]
 pub struct Where {
@@ -211,6 +379,104 @@ impl GroupBy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_locks_render_backend_strengths_and_exclusive_wait_policies() {
+        for (dialect, lock, expected) in [
+            (Dialect::Postgres, RowLock::update(), " FOR UPDATE"),
+            (
+                Dialect::Postgres,
+                RowLock::update().skip_locked(),
+                " FOR UPDATE SKIP LOCKED",
+            ),
+            (
+                Dialect::Postgres,
+                RowLock::share().nowait(),
+                " FOR SHARE NOWAIT",
+            ),
+            (
+                Dialect::Postgres,
+                RowLock::no_key_update().skip_locked(),
+                " FOR NO KEY UPDATE SKIP LOCKED",
+            ),
+            (
+                Dialect::Postgres,
+                RowLock::key_share().nowait(),
+                " FOR KEY SHARE NOWAIT",
+            ),
+            (
+                Dialect::Mysql,
+                RowLock::update().nowait(),
+                " FOR UPDATE NOWAIT",
+            ),
+            (
+                Dialect::Mysql,
+                RowLock::update().skip_locked(),
+                " FOR UPDATE SKIP LOCKED",
+            ),
+            (Dialect::Mysql, RowLock::share(), " LOCK IN SHARE MODE"),
+        ] {
+            let mut sql = String::from("SELECT 1");
+            lock.append(&mut sql, dialect, None).unwrap();
+            assert_eq!(sql, format!("SELECT 1{expected}"));
+        }
+        let mut sql = String::new();
+        RowLock::update()
+            .nowait()
+            .skip_locked()
+            .append(&mut sql, Dialect::Postgres, Some("tenant.order"))
+            .unwrap();
+        assert_eq!(sql, " FOR UPDATE OF \"order\" SKIP LOCKED");
+        let mut sql = String::new();
+        RowLock::share()
+            .skip_locked()
+            .nowait()
+            .wait()
+            .append(&mut sql, Dialect::Mysql, None)
+            .unwrap();
+        assert_eq!(sql, " LOCK IN SHARE MODE");
+    }
+
+    #[test]
+    fn postgres_eager_lock_targets_preserve_quoted_dots_and_escaped_quotes() {
+        for (table, target) in [
+            ("tenant.order", "\"order\""),
+            (r#""tenant.one"."order.queue""#, r#""order.queue""#),
+            (r#""tenant"."or""der.queue""#, r#""or""der.queue""#),
+            (r#""order.queue""#, r#""order.queue""#),
+            (r#" "tenant" . "order.queue" "#, r#""order.queue""#),
+        ] {
+            let mut sql = String::new();
+            RowLock::share()
+                .nowait()
+                .append(&mut sql, Dialect::Postgres, Some(table))
+                .unwrap();
+            assert_eq!(sql, format!(" FOR SHARE OF {target} NOWAIT"));
+        }
+    }
+
+    #[test]
+    fn unsupported_row_locks_fail_before_appending_any_sql() {
+        for dialect in [Dialect::Sqlite, Dialect::Mysql] {
+            for lock in [
+                RowLock::update(),
+                RowLock::share(),
+                RowLock::share().nowait(),
+                RowLock::share().skip_locked(),
+                RowLock::no_key_update(),
+                RowLock::key_share(),
+            ] {
+                if dialect == Dialect::Mysql
+                    && [RowLock::update(), RowLock::share()].contains(&lock)
+                {
+                    continue;
+                }
+                let mut sql = String::from("before");
+                assert!(lock.append(&mut sql, dialect, None).is_err());
+                assert_eq!(sql, "before");
+            }
+        }
+    }
 
     #[test]
     fn mysql_null_ordering_preserves_positional_expression_bindings() {

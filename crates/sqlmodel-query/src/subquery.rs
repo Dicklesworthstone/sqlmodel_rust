@@ -1,6 +1,6 @@
 //! Dialect-aware subquery builders.
 
-use crate::clause::{Limit, Offset, OrderBy, Where, append_pagination};
+use crate::clause::{Limit, Offset, OrderBy, RowLock, Where, append_pagination};
 use crate::expr::{Dialect, Expr};
 use crate::join::Join;
 use sqlmodel_core::{FieldInfo, Value};
@@ -114,8 +114,8 @@ pub struct SelectQuery {
     pub having: Option<Where>,
     /// DISTINCT flag
     pub distinct: bool,
-    /// FOR UPDATE flag
-    pub for_update: bool,
+    /// Row lock strength and waiting policy.
+    pub row_lock: Option<RowLock>,
 }
 
 /// SQLite accepts `schema.table.column` but rejects `schema.table.*`. Using
@@ -157,20 +157,24 @@ pub(crate) fn mapped_projection(dialect: Dialect, source: &str, fields: &[FieldI
 }
 
 impl SelectQuery {
-    /// Visit structured expressions, including recursively deferred JOINs.
-    /// Raw SQL projections and fragments have no expression tree to inspect.
-    pub(crate) fn visit_expressions<E>(
-        &self,
-        visit: &mut impl FnMut(&Expr) -> Result<(), E>,
-    ) -> Result<(), E> {
+    /// Preflight query policies and recursively nested expressions and JOINs.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn validate_for_query(&self, dialect: Dialect) -> sqlmodel_core::Result<()> {
+        if let Some(lock) = self.row_lock {
+            lock.validate_select(
+                dialect,
+                self.distinct,
+                !self.group_by.is_empty() || self.having.is_some(),
+            )?;
+        }
         for predicate in [&self.where_clause, &self.having].into_iter().flatten() {
-            visit(predicate.expression())?;
+            predicate.expression().validate_for_query(dialect)?;
         }
         for order in &self.order_by {
-            visit(&order.expr)?;
+            order.expr.validate_for_query(dialect)?;
         }
         for join in &self.joins {
-            join.visit_expressions(visit)?;
+            join.validate_for_query(dialect)?;
         }
         Ok(())
     }
@@ -178,6 +182,16 @@ impl SelectQuery {
     /// Build the SQL query and parameters with a specific dialect.
     pub fn build_with_dialect(&self, dialect: Dialect) -> (String, Vec<Value>) {
         self.build_query(dialect, false)
+    }
+
+    /// Preflight row-lock policies and nested queries before rendering SQL.
+    #[allow(clippy::result_large_err)]
+    pub fn try_build_with_dialect(
+        &self,
+        dialect: Dialect,
+    ) -> sqlmodel_core::Result<(String, Vec<Value>)> {
+        self.validate_for_query(dialect)?;
+        Ok(self.build_with_dialect(dialect))
     }
 
     fn build_query(&self, dialect: Dialect, for_exists: bool) -> (String, Vec<Value>) {
@@ -247,9 +261,9 @@ impl SelectQuery {
 
         append_pagination(&mut sql, dialect, self.limit, self.offset);
 
-        // FOR UPDATE
-        if self.for_update {
-            sql.push_str(" FOR UPDATE");
+        if let Some(lock) = self.row_lock {
+            lock.append(&mut sql, dialect, None)
+                .expect("invalid SELECT row-lock policy");
         }
 
         (sql, params)

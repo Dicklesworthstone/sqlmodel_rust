@@ -324,13 +324,22 @@ fn corpus(dialect: Dialect) -> Vec<(&'static str, String, Vec<Value>)> {
             )
             .build_with_dialect(dialect),
     );
-    push(
-        "select_for_update",
-        select!(Team)
-            .filter(Expr::col("id").eq(1))
-            .for_update()
-            .build_with_dialect(dialect),
-    );
+    let locked = select!(Team)
+        .filter(Expr::col("id").eq(1))
+        .for_update();
+    if dialect == Dialect::Sqlite {
+        // SQLite has no row-lock syntax. Its former FOR UPDATE snapshot was
+        // unexecutable; prove that the typed query now refuses it before SQL.
+        let error = locked.try_build_with_dialect(dialect).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("SQLite does not support SELECT row locks"),
+            "{error}"
+        );
+    } else {
+        push("select_for_update", locked.build_with_dialect(dialect));
+    }
     let mut window_params = Vec::new();
     let ranked = Expr::row_number()
         .over()

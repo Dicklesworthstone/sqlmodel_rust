@@ -51,16 +51,13 @@ impl JoinType {
 }
 
 impl Join {
-    /// Inspect only expressions that this join will actually render.
-    pub(crate) fn visit_expressions<E>(
-        &self,
-        visit: &mut impl FnMut(&Expr) -> Result<(), E>,
-    ) -> Result<(), E> {
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn validate_for_query(&self, dialect: Dialect) -> sqlmodel_core::Result<()> {
         if self.join_type != JoinType::Cross {
-            visit(&self.on)?;
+            self.on.validate_for_query(dialect)?;
         }
         if let Some(query) = &self.subquery {
-            query.visit_expressions(visit)?;
+            query.validate_for_query(dialect)?;
         }
         Ok(())
     }

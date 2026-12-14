@@ -33,6 +33,112 @@ fn ok<T>(outcome: Outcome<T, Error>) -> T {
 }
 
 #[test]
+fn sqlite_refuses_row_locks_through_composed_reads_before_dispatch() {
+    fn refused<T>(outcome: Outcome<T, Error>) {
+        match outcome {
+            Outcome::Err(Error::Custom(message)) => assert!(
+                message.contains("SQLite does not support SELECT row locks"),
+                "{message}"
+            ),
+            _ => panic!("expected the row-lock preflight error, not an SQL execution result"),
+        }
+    }
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = SqliteConnection::open_memory().unwrap();
+            db.execute_raw(
+                "CREATE TABLE scores(id INTEGER PRIMARY KEY, team_id INTEGER, points INTEGER);
+             CREATE TABLE teams(id INTEGER PRIMARY KEY);
+             INSERT INTO scores VALUES (1, 1, 7);
+             INSERT INTO teams VALUES (1);",
+            )
+            .unwrap();
+            let tx = ok(db.begin(&cx).await);
+            ok(tx
+                .execute(&cx, "UPDATE scores SET points = 9 WHERE id = 1", &[])
+                .await);
+            let reader = TransactionReader::new(&tx, Dialect::Sqlite);
+            let locked = || select!(Score).lock_rows(RowLock::update().skip_locked());
+            refused(locked().all(&cx, &reader).await);
+            refused(locked().first(&cx, &reader).await);
+            refused(locked().one(&cx, &reader).await);
+            refused(locked().one_or_none(&cx, &reader).await);
+            refused(locked().count(&cx, &reader).await);
+            refused(locked().count_page(&cx, &reader).await);
+            refused(locked().exists(&cx, &reader).await);
+            refused(
+                select!(Team)
+                    .for_share()
+                    .eager(EagerLoader::new().include("scores"))
+                    .all(&cx, &reader)
+                    .await,
+            );
+            refused(
+                locked()
+                    .project("points", Expr::col("points"))
+                    .all(&cx, &reader)
+                    .await,
+            );
+            refused(
+                locked()
+                    .project("points", Expr::col("points"))
+                    .derived("claimed")
+                    .all(&cx, &reader)
+                    .await,
+            );
+            refused(
+                locked()
+                    .project("points", Expr::col("points"))
+                    .cte("claimed")
+                    .all(&cx, &reader)
+                    .await,
+            );
+
+            for predicate in [
+                locked().into_exists(),
+                locked().into_scalar(Expr::col("points")).gt(0_i64),
+                Expr::col("id").in_query(locked().columns(&["id"]).into_query()),
+                Expr::col("id").in_select(locked(), Expr::col("id")),
+                Expr::col("id").in_set(locked().project("id", Expr::col("id")).cte("claimed")),
+            ] {
+                refused(select!(Score).filter(predicate).all(&cx, &reader).await);
+            }
+            let nested_join = sqlmodel::Join::lateral_query(
+                sqlmodel::JoinType::Inner,
+                locked().into_query(),
+                "claimed",
+                Expr::lit(true),
+            );
+            refused(select!(Score).join(nested_join).all(&cx, &reader).await);
+            refused(
+                sqlmodel::UpdateBuilder::<Score>::empty()
+                    .set_expr(
+                        "points",
+                        locked()
+                            .project("points", Expr::col("points"))
+                            .into_scalar(),
+                    )
+                    .execute_in_transaction(&cx, &tx, Dialect::Sqlite)
+                    .await,
+            );
+            refused(
+                sqlmodel::DeleteBuilder::<Score>::new()
+                    .filter(locked().into_exists())
+                    .execute_in_transaction(&cx, &tx, Dialect::Sqlite)
+                    .await,
+            );
+
+            assert_eq!(ok(select!(Score).one(&cx, &reader).await).points, 9);
+            ok(tx.rollback(&cx).await);
+            assert_eq!(ok(select!(Score).one(&cx, &db).await).points, 7);
+        });
+}
+
+#[test]
 fn completed_queries_drive_correlated_reads_and_atomic_mutations() {
     use sqlmodel::{DeleteBuilder, UpdateBuilder};
 
