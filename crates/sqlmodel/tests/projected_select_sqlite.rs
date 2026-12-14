@@ -540,6 +540,172 @@ fn expression_projections_retain_joins_groups_and_parameter_order() {
 }
 
 #[test]
+fn sqlite_json_mutations_preserve_values_mixed_paths_and_native_missing_rules() {
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let conn = SqliteConnection::open_memory().unwrap();
+            conn.execute_raw(
+                "CREATE TABLE scores(id INTEGER PRIMARY KEY, team_id INTEGER, points INTEGER);
+            INSERT INTO scores VALUES (1, 1, NULL);",
+            )
+            .unwrap();
+            let member = [JsonPath::Key("value".into())];
+            let nested = [
+                JsonPath::Key("items".into()),
+                JsonPath::Index(0),
+                JsonPath::Key("value".into()),
+            ];
+            for (expression, expected) in [
+                (
+                    Expr::lit("{}").json_set(&member, "[true,null]"),
+                    serde_json::json!({"value":"[true,null]"}),
+                ),
+                (
+                    Expr::lit("{}").json_set_json(&member, "[true,null]"),
+                    serde_json::json!({"value":[true,null]}),
+                ),
+                (
+                    Expr::lit("{}").json_set(&member, true),
+                    serde_json::json!({"value":true}),
+                ),
+                (
+                    Expr::lit("{}").json_set(
+                        &member,
+                        Value::Json(serde_json::json!({"nested":[false,null]})),
+                    ),
+                    serde_json::json!({"value":{"nested":[false,null]}}),
+                ),
+                (
+                    Expr::lit("{}").json_set_json(
+                        &member,
+                        Value::Array(vec![Value::Bool(false), Value::Null]),
+                    ),
+                    serde_json::json!({"value":[false,null]}),
+                ),
+                (
+                    Expr::lit("{}").json_set_json(&member, 7_i64),
+                    serde_json::json!({"value":7}),
+                ),
+                (
+                    Expr::lit("{}").json_set(&member, Expr::col("points")),
+                    serde_json::json!({"value":null}),
+                ),
+                (
+                    Expr::lit("{}").json_set_json(&member, Expr::col("points")),
+                    serde_json::json!({"value":null}),
+                ),
+                (
+                    Expr::lit(r#"{"value":0}"#).json_replace_json(&member, "null"),
+                    serde_json::json!({"value":null}),
+                ),
+                (
+                    Expr::lit(r#"{"items":[{"value":0}],"keep":9}"#)
+                        .json_replace(&nested, "changed"),
+                    serde_json::json!({"items":[{"value":"changed"}],"keep":9}),
+                ),
+                (
+                    Expr::lit(r#"{"items":[{"value":0}],"keep":9}"#)
+                        .json_replace_json(&nested, "[1,2]"),
+                    serde_json::json!({"items":[{"value":[1,2]}],"keep":9}),
+                ),
+                (
+                    Expr::lit("{}").json_replace(&member, 1_i64),
+                    serde_json::json!({}),
+                ),
+                (
+                    Expr::lit("{}").json_set(
+                        &[
+                            JsonPath::Key("parent".into()),
+                            JsonPath::Key("child".into()),
+                        ],
+                        1_i64,
+                    ),
+                    serde_json::json!({"parent":{"child":1}}),
+                ),
+                (
+                    Expr::lit("[0,1]").json_set(&[JsonPath::Index(2)], 2_i64),
+                    serde_json::json!([0, 1, 2]),
+                ),
+                (
+                    Expr::lit("[0,1]").json_set(&[JsonPath::Index(3)], 3_i64),
+                    serde_json::json!([0, 1]),
+                ),
+                (
+                    Expr::lit("[0,1,2]").json_remove(&[JsonPath::Index(1)]),
+                    serde_json::json!([0, 2]),
+                ),
+                (
+                    Expr::lit(r#"{"value":0,"keep":9}"#).json_remove(&member),
+                    serde_json::json!({"keep":9}),
+                ),
+                (
+                    Expr::lit(r#"{"keep":9}"#).json_remove(&member),
+                    serde_json::json!({"keep":9}),
+                ),
+            ] {
+                let values = ok(select!(Score)
+                    .filter(Expr::col("id").eq(1_i64))
+                    .project("changed", expression)
+                    .values::<String>(&cx, &conn)
+                    .await);
+                assert_eq!(values.len(), 1);
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&values[0]).unwrap(),
+                    expected
+                );
+            }
+            for key in [
+                "",
+                "a.b",
+                "quote\"\\key",
+                "雪",
+                "line\nbreak",
+                "x'); DROP TABLE scores; --",
+            ] {
+                let expression =
+                    Expr::lit("{}").json_set(&[JsonPath::Key(key.into())], "literal key");
+                let values = ok(select!(Score)
+                    .project("changed", expression)
+                    .values::<String>(&cx, &conn)
+                    .await);
+                let actual = serde_json::from_str::<serde_json::Value>(&values[0]).unwrap();
+                assert_eq!(actual.as_object().unwrap().len(), 1);
+                assert_eq!(actual[key], "literal key");
+            }
+            for expression in [
+                Expr::null().json_set(&member, true),
+                Expr::null().json_replace_json(&member, "null"),
+                Expr::null().json_remove(&member),
+            ] {
+                let values = ok(select!(Score)
+                    .project("changed", expression)
+                    .values::<Option<String>>(&cx, &conn)
+                    .await);
+                assert_eq!(
+                    values,
+                    [None],
+                    "a SQL NULL document must not become a JSON null document"
+                );
+            }
+            for expression in [
+                Expr::lit("not JSON").json_set(&member, 1_i64),
+                Expr::lit("{}").json_set_json(&member, "not JSON"),
+            ] {
+                assert!(matches!(
+                    select!(Score)
+                        .project("changed", expression)
+                        .all(&cx, &conn)
+                        .await,
+                    Outcome::Err(_)
+                ));
+            }
+        });
+}
+
+#[test]
 fn sqlite_json_containment_preserves_complete_structure_and_scalar_types() {
     let cx = Cx::for_testing();
     RuntimeBuilder::current_thread()

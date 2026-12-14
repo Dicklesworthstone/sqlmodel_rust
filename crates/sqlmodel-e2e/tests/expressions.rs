@@ -7,7 +7,7 @@
 
 use asupersync::Cx;
 use sqlmodel::prelude::*;
-use sqlmodel::{Dialect, SchemaBuilder, Select};
+use sqlmodel::{Dialect, SchemaBuilder, Select, UpdateBuilder};
 use sqlmodel_e2e::{DriverUnderTest, Scenario, expect_outcome, run_on_every_driver};
 use sqlmodel_query::{Cte, SetOperation, WithQuery};
 
@@ -21,6 +21,15 @@ struct Item {
     price: i32,
     #[sqlmodel(nullable)]
     weight: Option<i32>,
+}
+
+#[derive(sqlmodel::Model, Debug, Clone)]
+#[sqlmodel(table = "e2e_json_mutations")]
+struct JsonMutationRecord {
+    #[sqlmodel(primary_key)]
+    id: i64,
+    data: Option<serde_json::Value>,
+    sql_null: Option<i64>,
 }
 
 fn item(id: i64, name: &str, category: &str, price: i32, weight: Option<i32>) -> Item {
@@ -275,6 +284,141 @@ async fn assert_json_extraction<C: Connection>(cx: &Cx, conn: &C, driver: &Drive
     }
 }
 
+/// Existing containers and in-range indexes have the same mutation meaning
+/// on all four drivers. All document contents, keys, indexes and values bind.
+async fn assert_json_mutations<C: Connection>(cx: &Cx, conn: &C, driver: &DriverUnderTest) {
+    let dialect = driver.dialect();
+    let d = driver.name();
+    let table = dialect.quote_table(JsonMutationRecord::TABLE_NAME);
+    expect_outcome(
+        conn.execute(cx, &format!("DROP TABLE IF EXISTS {table}"), &[])
+            .await,
+        "drop stale JSON mutation fixture",
+    );
+    for statement in SchemaBuilder::new()
+        .dialect(dialect)
+        .create_table::<JsonMutationRecord>()
+        .build()
+    {
+        expect_outcome(
+            conn.execute(cx, &statement, &[]).await,
+            "create JSON mutation fixture",
+        );
+    }
+    let document = serde_json::json!({
+        "count":4,"keep":"safe","object":{"old":1},
+        "items":[{"name":"old"},0],"obsolete":true,
+    });
+    for record in [
+        JsonMutationRecord {
+            id: 1,
+            data: Some(document),
+            sql_null: None,
+        },
+        JsonMutationRecord {
+            id: 2,
+            data: None,
+            sql_null: None,
+        },
+    ] {
+        expect_outcome(
+            insert!(&record).execute(cx, conn).await,
+            "insert JSON mutation fixture",
+        );
+    }
+    let key = |name: &str| [JsonPath::Key(name.to_owned())];
+    let integer_cast = if dialect == Dialect::Mysql {
+        "SIGNED"
+    } else {
+        "BIGINT"
+    };
+    let increment = Expr::col("data")
+        .json_get_text("count")
+        .cast(integer_cast)
+        .add(1_i64);
+    let changed = Expr::col("data")
+        .json_set(&key("count"), increment)
+        .json_set(&key("string"), "[true,null]")
+        .json_set_json(&key("object"), r#"{"flag":true}"#)
+        .json_set_json(
+            &key("array"),
+            Value::Array(vec![Value::Bool(false), Value::Null, Value::from(2_i64)]),
+        )
+        .json_set(&key("boolean"), true)
+        .json_set(&key("sql_null"), Expr::col("sql_null"))
+        .json_set_json(&key("json_null"), Value::Json(serde_json::Value::Null))
+        .json_replace(
+            &[
+                JsonPath::Key("items".into()),
+                JsonPath::Index(0),
+                JsonPath::Key("name".into()),
+            ],
+            "changed",
+        )
+        .json_replace_json(
+            &[JsonPath::Key("items".into()), JsonPath::Index(1)],
+            r#"{"leaf":7}"#,
+        )
+        .json_replace(&key("absent"), "must not appear")
+        .json_remove(&key("obsolete"));
+    expect_outcome(
+        UpdateBuilder::<JsonMutationRecord>::empty()
+            .set_expr("data", changed)
+            .filter(Expr::col("id").ge(1_i64))
+            .execute(cx, conn)
+            .await,
+        "atomic mixed JSON mutation",
+    );
+    let records = expect_outcome(
+        select!(JsonMutationRecord)
+            .order_by(Expr::col("id").asc())
+            .all(cx, conn)
+            .await,
+        "read JSON mutation results",
+    );
+    assert_eq!(records.len(), 2, "{d}");
+    assert_eq!(
+        records[0].data,
+        Some(serde_json::json!({
+            "count":5,"keep":"safe","string":"[true,null]","object":{"flag":true},
+            "array":[false,null,2],"boolean":true,"sql_null":null,"json_null":null,
+            "items":[{"name":"changed"},{"leaf":7}],
+        })),
+        "{d}: scalar/JSON types and unrelated members must survive one UPDATE"
+    );
+    assert!(
+        records[1].data.is_none(),
+        "{d}: a SQL NULL document stays SQL NULL"
+    );
+
+    let projected = expect_outcome(
+        select!(JsonMutationRecord)
+            .filter(Expr::col("id").eq(1_i64))
+            .project(
+                "changed",
+                Expr::col("data")
+                    .json_replace_json(&key("object"), r#""a JSON string""#)
+                    .json_remove(&[JsonPath::Key("items".into()), JsonPath::Index(0)]),
+            )
+            .all(cx, conn)
+            .await,
+        "project composed JSON mutations",
+    );
+    let projected = projected[0]
+        .get_named::<serde_json::Value>("changed")
+        .unwrap();
+    assert_eq!(
+        projected["object"],
+        serde_json::json!("a JSON string"),
+        "{d}"
+    );
+    assert_eq!(projected["items"], serde_json::json!([{"leaf":7}]), "{d}");
+    expect_outcome(
+        conn.execute(cx, &format!("DROP TABLE {table}"), &[]).await,
+        "drop JSON mutation fixture",
+    );
+}
+
 async fn assert_derived_queries<C: Connection>(cx: &Cx, conn: &C, driver: &DriverUnderTest) {
     let d = driver.name();
     let winners = || {
@@ -484,6 +628,7 @@ impl Scenario for Expressions {
         }
 
         assert_json_extraction(cx, conn, driver).await;
+        assert_json_mutations(cx, conn, driver).await;
         assert_filtered_aggregates(cx, conn, driver).await;
         assert_derived_queries(cx, conn, driver).await;
 

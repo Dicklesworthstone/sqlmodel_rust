@@ -37,7 +37,8 @@ pub use cte::{Cte, CteDefinition, CteRef, TypedCte, WithQuery};
 pub use derived::{DerivedSelect, JoinedSelect, ProjectedDerivedSelect};
 pub use eager::{EagerLoader, IncludePath};
 pub use expr::{
-    BinaryOp, Dialect, Expr, UnaryOp, WindowBuilder, WindowFrame, WindowFrameBound, WindowFrameType,
+    BinaryOp, Dialect, Expr, JsonPath, UnaryOp, WindowBuilder, WindowFrame, WindowFrameBound,
+    WindowFrameType,
 };
 pub use insert_select::InsertSelect;
 pub use join::{Join, JoinType};

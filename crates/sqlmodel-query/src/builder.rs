@@ -4363,6 +4363,34 @@ pub(crate) fn validate_expression(
             visit(expr)?;
             visit(other)
         }
+        Expr::JsonSet {
+            expr, path, value, parse_value, ..
+        } => {
+            crate::expr::validate_json_mutation_path(path).map_err(invalid)?;
+            visit(expr)?;
+            visit(value)?;
+            if *parse_value && match assignment_literal(value) {
+                Some(Value::Float(value)) => !value.is_finite(),
+                Some(Value::Double(value)) => !value.is_finite(),
+                _ => false,
+            } {
+                return Err(invalid("parsed JSON mutation values require finite numeric literals"));
+            }
+            if expr.value_arity().is_some_and(|width| width != 1)
+                || value.value_arity().is_some_and(|width| width != 1)
+            {
+                return Err(invalid("JSON mutation requires a scalar document and replacement value"));
+            }
+            Ok(())
+        }
+        Expr::JsonRemove { expr, path } => {
+            crate::expr::validate_json_mutation_path(path).map_err(invalid)?;
+            visit(expr)?;
+            if expr.value_arity().is_some_and(|width| width != 1) {
+                return Err(invalid("JSON mutation requires a scalar document"));
+            }
+            Ok(())
+        }
         Expr::Window {
             function,
             partition_by,
@@ -7826,6 +7854,9 @@ mod tests {
             Expr::case()
                 .when(Expr::lit(true), Expr::lit(1))
                 .otherwise(Expr::col("name")),
+            Expr::col("name").json_set(&[crate::JsonPath::Key("x".into())], Expr::col("points")),
+            Expr::col("points").json_set(&[crate::JsonPath::Key("x".into())], Expr::col("name")),
+            Expr::table_column("tenant.records", "name").json_remove(&[crate::JsonPath::Key("x".into())]),
         ] {
             let builder =
                 UpdateBuilder::<TestSubtype>::empty().set_expr("tenant.people.points", expression);

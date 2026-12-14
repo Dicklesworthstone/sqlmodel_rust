@@ -344,15 +344,63 @@ pub enum Expr {
         /// The JSON expression
         expr: Box<Expr>,
     },
+
+    /// Atomically set or replace one JSON value at a mixed object/array path.
+    /// Use the constructors to choose SQL scalar or parsed JSON value semantics.
+    JsonSet {
+        /// The JSON document to modify.
+        expr: Box<Expr>,
+        /// Nonempty path of object keys and nonnegative array indexes.
+        path: Vec<JsonPath>,
+        /// The replacement SQL scalar or JSON expression.
+        value: Box<Expr>,
+        /// Whether the final path component may be created.
+        create_missing: bool,
+        /// Parse the replacement as JSON instead of converting its SQL type.
+        parse_value: bool,
+    },
+
+    /// Remove one member or array element from a JSON document.
+    JsonRemove {
+        /// The JSON document to modify.
+        expr: Box<Expr>,
+        /// Nonempty path of object keys and nonnegative array indexes.
+        path: Vec<JsonPath>,
+    },
 }
 
-/// JSON path segment for extraction operations.
+/// A JSON object key or array index.
+///
+/// Mutation paths accept nonnegative indexes through `i32::MAX`; extraction
+/// also supports negative indexes. Each mutation retains the database's native
+/// container rules. PostgreSQL interprets text-array path components according
+/// to the actual document, so `Index(0)` can address an object member named `0`.
 #[derive(Debug, Clone)]
 pub enum JsonPath {
     /// Object key access (e.g., `-> 'name'`)
     Key(String),
     /// Array index access (e.g., `-> 0`)
     Index(i64),
+}
+
+pub(crate) fn validate_json_mutation_path(path: &[JsonPath]) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err(
+            "JSON mutation requires a nonempty path; replacing or removing the document root is unsupported",
+        );
+    }
+    for part in path {
+        match part {
+            JsonPath::Key(key) if key.contains('\0') => {
+                return Err("JSON mutation object keys cannot contain NUL");
+            }
+            JsonPath::Index(index) if !(0..=i64::from(i32::MAX)).contains(index) => {
+                return Err("JSON mutation array indexes must be between zero and i32::MAX");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn embed_query(
@@ -409,6 +457,121 @@ fn bind_pg_keys(keys: &[String], params: &mut Vec<Value>, offset: usize) -> Stri
         .collect::<Vec<_>>()
         .join(", ");
     format!("ARRAY[{items}]::text[]")
+}
+
+fn bind_json_mutation_path(
+    path: &[JsonPath],
+    dialect: Dialect,
+    params: &mut Vec<Value>,
+    offset: usize,
+) -> String {
+    // Infallible build methods follow the same contract as row expressions:
+    // checked query/DML entry points report invalid public variants as errors.
+    validate_json_mutation_path(path).expect("invalid JSON mutation path");
+    if dialect == Dialect::Postgres {
+        let keys = path
+            .iter()
+            .map(|part| match part {
+                JsonPath::Key(key) => key.clone(),
+                JsonPath::Index(index) => index.to_string(),
+            })
+            .collect::<Vec<_>>();
+        bind_pg_keys(&keys, params, offset)
+    } else {
+        let mut value = String::from("$");
+        for part in path {
+            match part {
+                JsonPath::Key(key) => {
+                    value.push('.');
+                    value.push_str(&serde_json::to_string(key).expect("strings serialize to JSON"));
+                }
+                JsonPath::Index(index) => value.push_str(&format!("[{index}]")),
+            }
+        }
+        bind_json_text(value, dialect, params, offset)
+    }
+}
+
+fn json_mutation_literal(expr: &Expr) -> Option<&Value> {
+    match expr {
+        Expr::Literal(value) => Some(value),
+        Expr::Paren(expr) => json_mutation_literal(expr),
+        _ => None,
+    }
+}
+
+fn parsed_json_mutation_value(sql: &str, dialect: Dialect) -> String {
+    match dialect {
+        Dialect::Postgres => format!("COALESCE(CAST({sql} AS jsonb), 'null'::jsonb)"),
+        Dialect::Sqlite => format!("json(COALESCE({sql}, 'null'))"),
+        // JSON_EXTRACT parses JSON on both MySQL and MariaDB. MariaDB does
+        // not implement MySQL's CAST(... AS JSON).
+        Dialect::Mysql => format!("JSON_EXTRACT(COALESCE({sql}, 'null'), '$')"),
+    }
+}
+
+fn build_json_mutation_value(
+    value: &Expr,
+    parse: bool,
+    dialect: Dialect,
+    params: &mut Vec<Value>,
+    offset: usize,
+) -> String {
+    let literal = json_mutation_literal(value);
+    // SQLite and MySQL bind booleans as integers and SQLite binds JSON as
+    // text. Preserve the type that the Rust literal actually declared.
+    let json_literal = match literal {
+        Some(Value::Null) => Some("null".to_owned()),
+        Some(Value::Bool(value)) => Some(value.to_string()),
+        Some(Value::Json(value)) => Some(value.to_string()),
+        Some(Value::Array(values)) => Some(sqlmodel_core::value::array_json_text(values)),
+        Some(Value::TinyInt(value)) if parse => Some(value.to_string()),
+        Some(Value::SmallInt(value)) if parse => Some(value.to_string()),
+        Some(Value::Int(value)) if parse => Some(value.to_string()),
+        Some(Value::BigInt(value)) if parse => Some(value.to_string()),
+        Some(Value::Float(value)) if parse => Some(value.to_string()),
+        Some(Value::Double(value)) if parse => Some(value.to_string()),
+        Some(Value::Decimal(value)) if parse => Some(value.clone()),
+        _ => None,
+    };
+    if let Some(json) = json_literal {
+        let bound = bind_json_text(json, dialect, params, offset);
+        return parsed_json_mutation_value(&bound, dialect);
+    }
+    let mut sql = value.build_with_dialect(dialect, params, offset);
+    if parse {
+        return parsed_json_mutation_value(&sql, dialect);
+    }
+    match dialect {
+        Dialect::Postgres => {
+            // A prepared statement is parsed before its parameter values are
+            // available. Give polymorphic to_jsonb a concrete literal type.
+            let ty = match literal {
+                Some(Value::TinyInt(_) | Value::SmallInt(_)) => Some("smallint"),
+                Some(Value::Int(_)) => Some("integer"),
+                Some(Value::BigInt(_)) => Some("bigint"),
+                Some(Value::Float(_)) => Some("real"),
+                Some(Value::Double(_)) => Some("double precision"),
+                Some(Value::Decimal(_)) => Some("numeric"),
+                Some(Value::Text(_)) => Some("text"),
+                Some(Value::Bytes(_)) => Some("bytea"),
+                Some(Value::Date(_)) => Some("date"),
+                Some(Value::Time(_)) => Some("time"),
+                Some(Value::Timestamp(_)) => Some("timestamp"),
+                Some(Value::TimestampTz(_)) => Some("timestamptz"),
+                Some(Value::Uuid(_)) => Some("uuid"),
+                _ => None,
+            };
+            if let Some(ty) = ty {
+                sql = format!("CAST({sql} AS {ty})");
+            }
+            format!("COALESCE(to_jsonb({sql}), 'null'::jsonb)")
+        }
+        Dialect::Sqlite => sql,
+        // In particular, a nullable SQL expression becomes a JSON null value
+        // before JSON_SET/JSON_REPLACE sees it, also on MariaDB.
+        Dialect::Mysql => format!("JSON_EXTRACT(JSON_ARRAY({sql}), '$[0]')"),
+    }
 }
 
 fn json_extract_sql(expr: &str, path: &str, dialect: Dialect, text: bool) -> String {
@@ -2101,6 +2264,120 @@ impl Expr {
         }
     }
 
+    /// Set a JSON member or array element from an SQL scalar expression.
+    ///
+    /// SQL text is inserted as a JSON string, even if it looks like JSON.
+    /// Rust `bool`, `Value::Json`, and `Value::Array` literals retain their
+    /// JSON types. For a column or expression containing serialized JSON,
+    /// use [`Self::json_set_json`] to preserve its structure. Dynamic SQL
+    /// booleans retain the database's SQL type: SQLite and MySQL can represent
+    /// them as integer zero/one. Use a JSON-valued expression when that
+    /// distinction matters. Other SQL scalar types use native JSON conversion.
+    /// Cast computed values explicitly when their SQL type matters, especially
+    /// CASE/COALESCE parameters in an independently prepared PostgreSQL query.
+    ///
+    /// A SQL NULL replacement becomes JSON null; a SQL NULL document remains
+    /// SQL NULL. Paths must be nonempty, keys cannot contain NUL, and indexes
+    /// must be between zero and `i32::MAX`. Checked query/DML builders reject
+    /// invalid paths before executing SQL or collecting bindings.
+    ///
+    /// These operations retain native path semantics. SQLite may create
+    /// missing intermediate containers. PostgreSQL requires earlier path
+    /// components to exist; MySQL/MariaDB retain their own missing-parent
+    /// behavior. PostgreSQL/MySQL can append out-of-range array indexes;
+    /// SQLite only appends at the next index. MySQL may also wrap a scalar as
+    /// an array. Use existing containers and in-range indexes for portable
+    /// behavior, and see [`JsonPath`] for PostgreSQL container interpretation.
+    ///
+    /// The database evaluates the expression within the UPDATE, so concurrent
+    /// writers do not replace a document using an obsolete client-side copy.
+    ///
+    /// ```ignore
+    /// let visits = [JsonPath::Key("visits".into())];
+    /// let increment = Expr::col("data")
+    ///     .json_get_text("visits")
+    ///     .cast("bigint")
+    ///     .add(1_i64);
+    /// UpdateBuilder::<Profile>::empty()
+    ///     .set_expr("data", Expr::col("data").json_set(&visits, increment))
+    ///     .filter(Expr::col("id").eq(42_i64))
+    ///     .execute(&cx, &conn).await;
+    /// ```
+    pub fn json_set(self, path: &[JsonPath], value: impl Into<Expr>) -> Self {
+        self.json_mutation(path, value.into(), true, false)
+    }
+
+    /// Set a JSON member or array element from a JSON-valued expression.
+    ///
+    /// The value must produce JSON or text containing a complete JSON value;
+    /// objects, arrays, booleans, numbers, quoted strings, and JSON null are
+    /// preserved. SQL NULL writes JSON null. Invalid JSON follows the engine's
+    /// error behavior. Unlike [`Self::json_set`], text is parsed as JSON.
+    /// Typed numeric and `Value::Array` literals are encoded as JSON before
+    /// binding; nonfinite numeric literals are rejected by checked builders.
+    ///
+    /// Uses `jsonb_set` on PostgreSQL, `json_set` on SQLite, and `JSON_SET`
+    /// on MySQL/MariaDB. See [`Self::json_set`] for supported paths and native
+    /// differences in missing-parent and array-index behavior.
+    ///
+    /// ```ignore
+    /// let path = [
+    ///     JsonPath::Key("items".into()),
+    ///     JsonPath::Index(0),
+    ///     JsonPath::Key("options".into()),
+    /// ];
+    /// let changed = Expr::col("data")
+    ///     .json_set_json(&path, Expr::col("incoming_options"));
+    /// ```
+    pub fn json_set_json(self, path: &[JsonPath], value: impl Into<Expr>) -> Self {
+        self.json_mutation(path, value.into(), true, true)
+    }
+
+    /// Replace an existing JSON member or array element from an SQL scalar.
+    ///
+    /// A missing path leaves the document unchanged. Value conversion, SQL
+    /// NULL handling, and supported paths follow [`Self::json_set`].
+    pub fn json_replace(self, path: &[JsonPath], value: impl Into<Expr>) -> Self {
+        self.json_mutation(path, value.into(), false, false)
+    }
+
+    /// Replace an existing JSON member or array element from a JSON value.
+    ///
+    /// A missing path leaves the document unchanged. JSON parsing, SQL NULL
+    /// handling, and supported paths follow [`Self::json_set_json`].
+    pub fn json_replace_json(self, path: &[JsonPath], value: impl Into<Expr>) -> Self {
+        self.json_mutation(path, value.into(), false, true)
+    }
+
+    /// Remove a JSON object member or array element, leaving a missing path
+    /// unchanged. Removing an array element closes the gap between indexes.
+    ///
+    /// SQL NULL documents remain SQL NULL. Supported paths and native
+    /// container semantics follow [`Self::json_set`]. Removing the document
+    /// root is deliberately excluded because engines disagree on its meaning.
+    pub fn json_remove(self, path: &[JsonPath]) -> Self {
+        Expr::JsonRemove {
+            expr: Box::new(self),
+            path: path.to_vec(),
+        }
+    }
+
+    fn json_mutation(
+        self,
+        path: &[JsonPath],
+        value: Expr,
+        create_missing: bool,
+        parse_value: bool,
+    ) -> Self {
+        Expr::JsonSet {
+            expr: Box::new(self),
+            path: path.to_vec(),
+            value: Box::new(value),
+            create_missing,
+            parse_value,
+        }
+    }
+
     // ==================== SQL Generation ====================
 
     pub(crate) fn tuple_fields(&self) -> Option<&[Self]> {
@@ -2234,6 +2511,7 @@ impl Expr {
             | Expr::JsonHasKey { .. }
             | Expr::JsonHasAnyKey { .. }
             | Expr::JsonHasAllKeys { .. }
+            | Expr::JsonRemove { .. }
                 if dialect == Dialect::Postgres =>
             {
                 60
@@ -2323,6 +2601,7 @@ impl Expr {
             | Self::JsonHasAllKeys { expr, .. }
             | Self::JsonArrayLength { expr }
             | Self::JsonTypeof { expr }
+            | Self::JsonRemove { expr, .. }
             | Self::InQuery { expr, .. }
             | Self::InModelSelect { expr, .. }
             | Self::InSet { expr, .. } => expr.has_scoped_measure(),
@@ -2345,6 +2624,9 @@ impl Expr {
             } => expr.has_scoped_measure() || low.has_scoped_measure() || high.has_scoped_measure(),
             Self::JsonContains { expr, other } | Self::JsonContainedBy { expr, other } => {
                 expr.has_scoped_measure() || other.has_scoped_measure()
+            }
+            Self::JsonSet { expr, value, .. } => {
+                expr.has_scoped_measure() || value.has_scoped_measure()
             }
             Self::Column { .. }
             | Self::TableColumn { .. }
@@ -2910,6 +3192,44 @@ impl Expr {
                     let path = json_object_path(path.iter().map(String::as_str));
                     let path = bind_json_text(path, dialect, params, offset);
                     json_extract_sql(&expr_sql, &path, dialect, text)
+                }
+            }
+
+            Expr::JsonSet {
+                expr,
+                path,
+                value,
+                create_missing,
+                parse_value,
+            } => {
+                validate_json_mutation_path(path).expect("invalid JSON mutation path");
+                let document = expr.build_with_dialect(dialect, params, offset);
+                let path = bind_json_mutation_path(path, dialect, params, offset);
+                let value =
+                    build_json_mutation_value(value, *parse_value, dialect, params, offset);
+                match dialect {
+                    Dialect::Postgres => format!(
+                        "jsonb_set(CAST({document} AS jsonb), {path}, {value}, {create_missing})"
+                    ),
+                    Dialect::Sqlite => {
+                        let function = if *create_missing { "json_set" } else { "json_replace" };
+                        format!("{function}({document}, {path}, {value})")
+                    }
+                    Dialect::Mysql => {
+                        let function = if *create_missing { "JSON_SET" } else { "JSON_REPLACE" };
+                        format!("{function}({document}, {path}, {value})")
+                    }
+                }
+            }
+
+            Expr::JsonRemove { expr, path } => {
+                validate_json_mutation_path(path).expect("invalid JSON mutation path");
+                let document = expr.build_with_dialect(dialect, params, offset);
+                let path = bind_json_mutation_path(path, dialect, params, offset);
+                match dialect {
+                    Dialect::Postgres => format!("CAST({document} AS jsonb) #- {path}"),
+                    Dialect::Sqlite => format!("json_remove({document}, {path})"),
+                    Dialect::Mysql => format!("JSON_REMOVE({document}, {path})"),
                 }
             }
 
@@ -5487,6 +5807,215 @@ mod tests {
         let sql = expr.build_with_dialect(Dialect::Postgres, &mut params, 0);
         assert_eq!(sql, "\"data\" ->> $1::text = $2");
         assert_eq!(params, [Value::from("status"), Value::from("active")]);
+    }
+
+    #[test]
+    fn json_mutations_keep_mixed_paths_and_nested_bindings_in_sql_order() {
+        let path = [
+            JsonPath::Key("items".into()),
+            JsonPath::Index(2),
+            JsonPath::Key("x.y".into()),
+        ];
+        let changed = Expr::lit("{}")
+            .json_set(&path, "[1,true]")
+            .json_remove(&[JsonPath::Key("obsolete".into())]);
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let mut params = vec![Value::from("outer")];
+            let sql = changed
+                .try_build_with_dialect(dialect, &mut params, 3)
+                .unwrap();
+            match dialect {
+                Dialect::Postgres => {
+                    assert_eq!(
+                        sql,
+                        "CAST(jsonb_set(CAST($5 AS jsonb), ARRAY[$6, $7, $8]::text[], COALESCE(to_jsonb(CAST($9 AS text)), 'null'::jsonb), true) AS jsonb) #- ARRAY[$10]::text[]"
+                    );
+                    assert_eq!(
+                        params,
+                        ["outer", "{}", "items", "2", "x.y", "[1,true]", "obsolete"]
+                            .map(Value::from)
+                    );
+                }
+                Dialect::Sqlite => {
+                    assert_eq!(sql, "json_remove(json_set(?5, ?6, ?7), ?8)");
+                    assert_eq!(
+                        params,
+                        [
+                            "outer",
+                            "{}",
+                            "$.\"items\"[2].\"x.y\"",
+                            "[1,true]",
+                            "$.\"obsolete\""
+                        ]
+                        .map(Value::from)
+                    );
+                }
+                Dialect::Mysql => {
+                    assert_eq!(
+                        sql,
+                        "JSON_REMOVE(JSON_SET(?, ?, JSON_EXTRACT(JSON_ARRAY(?), '$[0]')), ?)"
+                    );
+                    assert_eq!(
+                        params,
+                        [
+                            "outer",
+                            "{}",
+                            "$.\"items\"[2].\"x.y\"",
+                            "[1,true]",
+                            "$.\"obsolete\""
+                        ]
+                        .map(Value::from)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn json_mutations_distinguish_json_values_from_sql_text_and_preserve_typed_literals() {
+        let path = [JsonPath::Key("value".into())];
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let mut scalar_params = Vec::new();
+            let scalar = Expr::col("data")
+                .json_replace(&path, "[1,true]")
+                .try_build_with_dialect(dialect, &mut scalar_params, 0)
+                .unwrap();
+            let mut json_params = Vec::new();
+            let parsed = Expr::col("data")
+                .json_replace_json(&path, "[1,true]")
+                .try_build_with_dialect(dialect, &mut json_params, 0)
+                .unwrap();
+            assert_ne!(scalar, parsed);
+            assert_eq!(scalar_params, json_params);
+            match dialect {
+                Dialect::Postgres => {
+                    assert!(scalar.contains("to_jsonb(CAST($2 AS text))"));
+                    assert!(parsed.contains("CAST($2 AS jsonb)"));
+                    assert!(parsed.ends_with(", false)"));
+                }
+                Dialect::Sqlite => assert_eq!(
+                    parsed,
+                    "json_replace(\"data\", ?1, json(COALESCE(?2, 'null')))"
+                ),
+                Dialect::Mysql => {
+                    assert_eq!(
+                        parsed,
+                        "JSON_REPLACE(`data`, ?, JSON_EXTRACT(COALESCE(?, 'null'), '$'))"
+                    );
+                    assert!(!parsed.contains("AS JSON"));
+                }
+            }
+            for (value, expected) in [
+                (Value::Bool(true), "true"),
+                (Value::Null, "null"),
+                (
+                    Value::Json(serde_json::json!({"x": [false, null]})),
+                    "{\"x\":[false,null]}",
+                ),
+                (
+                    Value::Array(vec![Value::Bool(false), Value::Null]),
+                    "[false,null]",
+                ),
+            ] {
+                let value = Expr::lit(value).paren();
+                for expression in [
+                    Expr::col("data").json_set(&path, value.clone()),
+                    Expr::col("data").json_set_json(&path, value.clone()),
+                ] {
+                    let mut params = Vec::new();
+                    expression
+                        .try_build_with_dialect(dialect, &mut params, 0)
+                        .unwrap();
+                    assert_eq!(params.last(), Some(&Value::from(expected)));
+                }
+            }
+            for (value, expected) in [
+                (Value::BigInt(7), "7"),
+                (Value::Double(1.5), "1.5"),
+                (
+                    Value::Decimal("12345678901234567890.5".into()),
+                    "12345678901234567890.5",
+                ),
+            ] {
+                let mut params = Vec::new();
+                Expr::col("data")
+                    .json_set_json(&path, value)
+                    .try_build_with_dialect(dialect, &mut params, 0)
+                    .unwrap();
+                assert_eq!(params.last(), Some(&Value::from(expected)));
+            }
+        }
+    }
+
+    #[test]
+    fn json_mutation_preflight_rejects_nested_invalid_paths_and_row_operands_without_binding() {
+        let valid = [JsonPath::Key("x".into())];
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for path in [
+                vec![],
+                vec![JsonPath::Index(-1)],
+                vec![JsonPath::Index(i64::MAX)],
+                vec![JsonPath::Key("nul\0key".into())],
+            ] {
+                let invalid = Expr::JsonRemove {
+                    expr: Box::new(Expr::lit("{}")),
+                    path,
+                };
+                for expression in [invalid.clone(), Expr::lit("{}").json_set(&valid, invalid)] {
+                    let mut params = vec![Value::from("existing")];
+                    assert!(
+                        expression
+                            .try_build_with_dialect(dialect, &mut params, 9)
+                            .is_err()
+                    );
+                    assert_eq!(params, [Value::from("existing")]);
+                }
+            }
+            for expression in [
+                Expr::tuple([Expr::col("a"), Expr::col("b")]).json_remove(&valid),
+                Expr::lit("{}").json_set(&valid, Expr::tuple([Expr::col("a"), Expr::col("b")])),
+                Expr::lit("{}").json_set_json(&valid, Expr::lit(Value::Default)),
+                Expr::lit("{}").json_set_json(&valid, f64::INFINITY),
+                Expr::lit("{}").json_set_json(&valid, f32::NAN),
+            ] {
+                let mut params = Vec::new();
+                assert!(
+                    expression
+                        .try_build_with_dialect(dialect, &mut params, 0)
+                        .is_err()
+                );
+                assert!(params.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn json_mutations_preserve_operator_grouping_and_scoped_measure_detection() {
+        let path = [JsonPath::Key("old".into())];
+        let expr = Expr::col("data").json_remove(&path).json_get("current");
+        let mut params = Vec::new();
+        assert_eq!(
+            expr.build_with_dialect(Dialect::Postgres, &mut params, 0),
+            "CAST(\"data\" AS jsonb) #- ARRAY[$1]::text[] -> $2::text"
+        );
+        assert!(
+            Expr::lit("{}")
+                .json_set(&path, Expr::CountStar)
+                .validate_locking_projection()
+                .is_err()
+        );
+        assert!(
+            Expr::CountStar
+                .json_remove(&path)
+                .validate_locking_projection()
+                .is_err()
+        );
+        assert!(
+            Expr::lit("{}")
+                .json_set(&path, 1_i64)
+                .validate_locking_projection()
+                .is_ok()
+        );
     }
 
     // ==================== Array Operations ====================

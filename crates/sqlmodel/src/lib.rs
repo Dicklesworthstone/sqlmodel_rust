@@ -187,7 +187,7 @@ pub mod guide;
 pub use sqlmodel_query::{
     Aggregate, BinaryOp, CompoundSelect, Cte, CteDefinition, CteRef, DeleteBuilder, DerivedSelect,
     EagerLoader, Expr, IncludePath, InsertBuilder, InsertManyBuilder, InsertSelect, Join, JoinType,
-    JoinedSelect, KeysetPage, Limit, Offset, OnConflict, OrderBy, OrderDirection,
+    JoinedSelect, JsonPath, KeysetPage, Limit, Offset, OnConflict, OrderBy, OrderDirection,
     PolymorphicConcrete, PolymorphicConcrete2, PolymorphicConcrete3, PolymorphicConcreteSelect,
     PolymorphicConcreteSelect2, PolymorphicConcreteSelect3, PolymorphicJoined, PolymorphicJoined2,
     PolymorphicJoined3, PolymorphicJoined4, PolymorphicJoined5, PolymorphicJoined6,
@@ -716,6 +716,7 @@ pub mod prelude {
         Join,
         JoinType,
         JoinedSelect,
+        JsonPath,
         KeysetPage,
         Lazy,
         Migration,

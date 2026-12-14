@@ -203,6 +203,81 @@ fn update_returning_composes_with_caller_owned_commit_and_rollback() {
 }
 
 #[test]
+fn json_mutation_updates_and_upserts_preserve_documents_and_statement_atomicity() {
+    #[derive(sqlmodel::Model, Debug, Clone)]
+    #[sqlmodel(table = "json_documents")]
+    struct Document {
+        #[sqlmodel(primary_key)]
+        id: i64,
+        payload: String,
+        incoming: Option<String>,
+    }
+
+    let cx = Cx::for_testing();
+    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+        let conn = SqliteConnection::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE json_documents(id INTEGER PRIMARY KEY, payload TEXT NOT NULL, incoming TEXT)").unwrap();
+        let initial = serde_json::json!({"count":0,"keep":"safe","items":[{"label":"old"}],"obsolete":true});
+        for id in [1, 2] {
+            ok(insert!(&Document { id, payload: initial.to_string(), incoming: Some(r#"{"theme":"dark"}"#.into()) })
+                .execute(&cx, &conn).await);
+        }
+        let count = [JsonPath::Key("count".into())];
+        let increment = || Expr::col("payload").json_get_text("count").cast("bigint").add(1_i64);
+        let changed = Expr::col("payload")
+            .json_set(&count, increment())
+            .json_replace(&[JsonPath::Key("items".into()), JsonPath::Index(0), JsonPath::Key("label".into())], "written")
+            .json_set_json(&[JsonPath::Key("settings".into())], Expr::col("incoming"))
+            .json_remove(&[JsonPath::Key("obsolete".into())]);
+        let rows = ok(UpdateBuilder::<Document>::empty().set_expr("payload", changed)
+            .filter(Expr::col("id").eq(1_i64)).execute_returning(&cx, &conn).await);
+        assert_eq!(rows.len(), 1);
+        let returned = Document::from_row(&rows[0]).unwrap();
+        let mut expected = serde_json::json!({"count":1,"keep":"safe","items":[{"label":"written"}],"settings":{"theme":"dark"}});
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&returned.payload).unwrap(), expected);
+        ok(UpdateBuilder::<Document>::empty().set_expr("payload", Expr::col("payload").json_set(&count, increment()))
+            .filter(Expr::col("id").eq(1_i64)).execute(&cx, &conn).await);
+
+        // The conflict expression reads the stored document and incoming
+        // counter on the server; unrelated stored members remain intact.
+        let incoming = Document { id: 1, payload: r#"{"count":5}"#.into(), incoming: None };
+        let stored = Expr::qualified("insert_target", "payload");
+        let sum = stored.clone().json_get_text("count").cast("bigint")
+            .add(Expr::qualified("excluded", "payload").json_get_text("count").cast("bigint"));
+        let returned = ok(insert!(&incoming).on_conflict_do_update_exprs([
+            ("payload", stored.json_set(&count, sum)),
+        ]).execute_returning(&cx, &conn).await).unwrap();
+        expected["count"] = serde_json::json!(7);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&Document::from_row(&returned).unwrap().payload).unwrap(), expected);
+
+        ok(conn.execute(&cx, "UPDATE json_documents SET incoming = ?1 WHERE id = ?2", &[Value::from("not JSON"), Value::from(2_i64)]).await);
+        let before = ok(select!(Document).order_by(Expr::col("id").asc()).all(&cx, &conn).await)
+            .into_iter().map(|document| document.payload).collect::<Vec<_>>();
+        let failed = UpdateBuilder::<Document>::empty().set_expr("payload", Expr::col("payload")
+            .json_set_json(&[JsonPath::Key("settings".into())], Expr::col("incoming")))
+            .execute(&cx, &conn).await;
+        assert!(matches!(failed, Outcome::Err(_)), "{failed:?}");
+        let after = ok(select!(Document).order_by(Expr::col("id").asc()).all(&cx, &conn).await)
+            .into_iter().map(|document| document.payload).collect::<Vec<_>>();
+        assert_eq!(after, before, "malformed JSON in one row must roll back the whole UPDATE");
+
+        let tx = ok(conn.begin(&cx).await);
+        ok(tx.execute(&cx, "INSERT INTO json_documents VALUES (?1, ?2, NULL)", &[Value::from(3_i64), Value::from("{}")]).await);
+        ok(UpdateBuilder::<Document>::empty().set_expr("payload", Expr::col("payload").json_set(&count, increment()))
+            .filter(Expr::col("id").eq(1_i64)).execute_returning_in_transaction(&cx, &tx, Dialect::Sqlite).await);
+        let invalid = UpdateBuilder::<Document>::empty().set_expr("payload", Expr::col("payload")
+            .json_set(&count, Expr::lit("{}").json_remove(&[])))
+            .execute_in_transaction(&cx, &tx, Dialect::Sqlite).await;
+        assert!(matches!(invalid, Outcome::Err(_)), "{invalid:?}");
+        assert!(ok(tx.query_one(&cx, "SELECT id FROM json_documents WHERE id = ?1", &[Value::from(3_i64)]).await).is_some());
+        ok(tx.rollback(&cx).await);
+        let after = ok(select!(Document).order_by(Expr::col("id").asc()).all(&cx, &conn).await)
+            .into_iter().map(|document| document.payload).collect::<Vec<_>>();
+        assert_eq!(after, before, "JSON updates and preflight failures preserve caller-owned rollback");
+    });
+}
+
+#[test]
 fn concurrent_expression_updates_preserve_every_increment_and_rollback() {
     let conn = Arc::new(SqliteConnection::open_memory().unwrap());
     let cx = Cx::for_testing();
