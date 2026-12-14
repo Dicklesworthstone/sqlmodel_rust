@@ -3570,6 +3570,10 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
 
+    let ran = run_owned_on_every_driver(&cx, &TrackedMemberships);
+    assert!(ran.contains(&"frankensqlite"), "{ran:?}");
+    assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+
     let ran = run_owned_on_every_driver(&cx, &CollectionUnitOfWork);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
@@ -3625,6 +3629,154 @@ fn session_unit_of_work_and_relationships_work_on_every_available_driver() {
     let ran = run_owned_on_every_driver(&cx, &SessionSavepoints);
     assert!(ran.contains(&"frankensqlite"), "{ran:?}");
     assert!(ran.contains(&"c-sqlite(memory)"), "{ran:?}");
+}
+
+struct TrackedMemberships;
+
+impl OwnedScenario for TrackedMemberships {
+    async fn run<C: Connection + 'static>(&self, cx: &Cx, conn: C, driver: &DriverUnderTest) {
+        let dialect = driver.dialect();
+        let d = driver.name();
+        for table in [
+            AuthorTag::TABLE_NAME,
+            Book::TABLE_NAME,
+            Tag::TABLE_NAME,
+            Author::TABLE_NAME,
+        ] {
+            expect_outcome(
+                conn.execute(
+                    cx,
+                    &format!("DROP TABLE IF EXISTS {}", dialect.quote_table(table)),
+                    &[],
+                )
+                .await,
+                &format!("{d}: reset tracked membership table"),
+            );
+        }
+        for sql in SchemaBuilder::new()
+            .dialect(dialect)
+            .create_table::<Author>()
+            .create_table::<Tag>()
+            .create_table::<AuthorTag>()
+            .build()
+        {
+            expect_outcome(
+                conn.execute(cx, &sql, &[]).await,
+                &format!("{d}: create tracked membership table"),
+            );
+        }
+        let mut session = Session::new(conn);
+        let author = session.add(&Author::new(1, "tracked", None));
+        let first = session.add(&Tag::new(1, "old"));
+        let second = session.add(&Tag::new(2, "new"));
+        session
+            .link_tracked::<Author, Tag>(&author, "tags", &first)
+            .unwrap();
+        expect_outcome(
+            session.commit(cx).await,
+            &format!("{d}: initial membership"),
+        );
+
+        session
+            .unlink_tracked::<Author, Tag>(&author, "tags", &first)
+            .unwrap();
+        session
+            .link_tracked::<Author, Tag>(&author, "tags", &second)
+            .unwrap();
+        expect_outcome(
+            session.savepoint(cx, "membership_batch").await,
+            &format!("{d}: save pending membership intent"),
+        );
+        expect_outcome(session.flush(cx).await, &format!("{d}: replace membership"));
+        assert_eq!(tracked_membership_ids(cx, session.connection()).await, [2]);
+        expect_outcome(
+            session.rollback_to(cx, "membership_batch").await,
+            &format!("{d}: restore membership intent"),
+        );
+        assert_eq!(tracked_membership_ids(cx, session.connection()).await, [1]);
+        expect_outcome(session.flush(cx).await, &format!("{d}: replay membership"));
+        assert_eq!(tracked_membership_ids(cx, session.connection()).await, [2]);
+        expect_outcome(
+            session.release(cx, "membership_batch").await,
+            &format!("{d}: release membership savepoint"),
+        );
+        expect_outcome(session.commit(cx).await, &format!("{d}: commit membership"));
+
+        // A later transaction can undo its own changes without undoing the
+        // durable association or either endpoint.
+        session
+            .link_tracked::<Author, Tag>(&author, "tags", &first)
+            .unwrap();
+        session
+            .unlink_tracked::<Author, Tag>(&author, "tags", &second)
+            .unwrap();
+        expect_outcome(session.flush(cx).await, &format!("{d}: provisional change"));
+        assert_eq!(tracked_membership_ids(cx, session.connection()).await, [1]);
+        expect_outcome(session.rollback(cx).await, &format!("{d}: rollback change"));
+        assert_eq!(tracked_membership_ids(cx, session.connection()).await, [2]);
+
+        // Repeated removal of an absent membership is a no-op. The final
+        // request for an existing membership determines its persisted state.
+        for _ in 0..2 {
+            session
+                .unlink_tracked::<Author, Tag>(&author, "tags", &first)
+                .unwrap();
+        }
+        session
+            .unlink_tracked::<Author, Tag>(&author, "tags", &second)
+            .unwrap();
+        session
+            .link_tracked::<Author, Tag>(&author, "tags", &second)
+            .unwrap();
+        expect_outcome(
+            session.commit(cx).await,
+            &format!("{d}: retain final intent"),
+        );
+        assert_eq!(tracked_membership_ids(cx, session.connection()).await, [2]);
+        for (table, expected) in [(Author::TABLE_NAME, 1_i64), (Tag::TABLE_NAME, 2_i64)] {
+            let row = expect_outcome(
+                session
+                    .connection()
+                    .query_one(
+                        cx,
+                        &format!("SELECT COUNT(*) FROM {}", dialect.quote_table(table)),
+                        &[],
+                    )
+                    .await,
+                &format!("{d}: endpoint retention"),
+            )
+            .unwrap();
+            assert_eq!(row.get_as::<i64>(0).unwrap(), expected);
+        }
+        for table in [AuthorTag::TABLE_NAME, Tag::TABLE_NAME, Author::TABLE_NAME] {
+            expect_outcome(
+                session
+                    .connection()
+                    .execute(
+                        cx,
+                        &format!("DROP TABLE {}", dialect.quote_table(table)),
+                        &[],
+                    )
+                    .await,
+                &format!("{d}: drop tracked membership table"),
+            );
+        }
+    }
+}
+
+async fn tracked_membership_ids<C: Connection>(cx: &Cx, conn: &C) -> Vec<i64> {
+    expect_outcome(
+        conn.query(
+            cx,
+            "SELECT tag_id FROM e2e_session_author_tags WHERE author_id=1 ORDER BY tag_id",
+            &[],
+        )
+        .await,
+        "stored tracked memberships",
+    )
+    .iter()
+    .map(|row| row.get_as(0).expect("tag id"))
+    .collect()
 }
 
 struct GeneratedRelationshipGraphs;

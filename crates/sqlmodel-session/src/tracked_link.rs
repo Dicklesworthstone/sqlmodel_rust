@@ -1,10 +1,11 @@
-//! Session-owned many-to-many inserts may depend on two generated identities.
+//! Session-owned many-to-many changes may depend on two generated identities.
 
 use super::{
     ObjectKey, ObjectState, Session, TrackedObject, arm_flush_write, enforce_budget,
     relationship_key_columns,
 };
 use asupersync::{Cx, Outcome};
+use sqlmodel_core::relationship::LinkAction;
 use sqlmodel_core::{Connection, Dialect, Error, LinkTableInfo, Model, RelationshipKind, Value};
 use std::any::TypeId;
 
@@ -13,9 +14,17 @@ pub(super) struct PendingLink {
     owner: ObjectKey,
     target: ObjectKey,
     relationship: &'static str,
+    action: LinkAction,
     link: LinkTableInfo,
     owner_columns: Vec<&'static str>,
     target_columns: Vec<&'static str>,
+}
+
+struct LinkStatements {
+    write: String,
+    verify: String,
+    preflight: Option<String>,
+    params: Vec<Value>,
 }
 
 impl PendingLink {
@@ -28,7 +37,7 @@ impl PendingLink {
         dialect: Dialect,
         owner: &TrackedObject,
         target: &TrackedObject,
-    ) -> (String, String, Vec<Value>) {
+    ) -> LinkStatements {
         let sqlite = dialect == Dialect::Sqlite;
         let mut params = Vec::new();
         let mut filters = Vec::new();
@@ -84,22 +93,60 @@ impl PendingLink {
         );
         let filter = filters.join(" AND ");
         let membership = joins.join(" AND ");
-        let insert = format!(
-            "INSERT INTO {table} ({}) SELECT {} FROM {endpoints} LEFT JOIN {table} AS l ON {membership} WHERE {filter} AND l.{} IS NULL",
-            columns.join(", "),
-            values.join(", "),
-            columns[0],
-        );
         // Anchor each candidate link to the requested stored identities. Then
         // resolve that link without identity filters. Each ambiguous native match
         // contributes a second row. Keep all endpoint aliases in one query block
         // so a MySQL locking read uses current rows for every comparison.
         let resolution = resolved_endpoints.join(" ");
         let lock = if sqlite { "" } else { " FOR UPDATE" };
-        let verify = format!(
+        let present = format!(
             "SELECT 1 FROM {endpoints} JOIN {table} AS l ON {membership} {resolution} WHERE {filter} LIMIT 2{lock}"
         );
-        (insert, verify, params)
+        match self.action {
+            LinkAction::Link => LinkStatements {
+                write: format!(
+                    "INSERT INTO {table} ({}) SELECT {} FROM {endpoints} LEFT JOIN {table} AS l ON {membership} WHERE {filter} AND l.{} IS NULL",
+                    columns.join(", "),
+                    values.join(", "),
+                    columns[0],
+                ),
+                verify: present,
+                preflight: None,
+                params,
+            },
+            LinkAction::Unlink => {
+                let write = if dialect == Dialect::Mysql {
+                    format!(
+                        "DELETE l FROM {table} AS l CROSS JOIN {endpoints} WHERE {filter} AND {membership}"
+                    )
+                } else {
+                    format!(
+                        "DELETE FROM {table} AS l WHERE EXISTS (SELECT 1 FROM {endpoints} WHERE {filter} AND {membership})"
+                    )
+                };
+                // Both endpoints must still exist. Keep the link lookup in the
+                // outer query so MySQL uses current rows rather than a repeatable-
+                // read snapshot inside NOT EXISTS. PostgreSQL can only lock the
+                // non-nullable sides of this outer join.
+                let lock = match dialect {
+                    Dialect::Sqlite => "",
+                    Dialect::Postgres => " FOR UPDATE OF p, q",
+                    Dialect::Mysql => " FOR UPDATE",
+                };
+                LinkStatements {
+                    write,
+                    verify: format!(
+                        "SELECT 1 FROM {endpoints} LEFT JOIN {table} AS l ON {membership} WHERE {filter} AND l.{} IS NULL LIMIT 2{lock}",
+                        columns[0],
+                    ),
+                    // Refuse to remove an association that also resolves to
+                    // another physical identity under the endpoint's collation.
+                    // An absent membership is already a valid unlink target.
+                    preflight: Some(present),
+                    params,
+                }
+            }
+        }
     }
 }
 
@@ -134,6 +181,8 @@ impl<C: Connection> Session<C> {
     /// endpoints. Either endpoint may be new with a database-generated key.
     /// Flush saves both rows and inserts the association in the same transaction.
     /// Repeated requests and an existing unique membership are idempotent.
+    /// For the same tracked endpoints and relationship, the most recent
+    /// [`Self::link_tracked`] or [`Self::unlink_tracked`] request wins.
     ///
     /// Supply tokens from [`Session::add`] or [`ObjectKey::from_model`] for a
     /// loaded row. The model mapping may reorder a composite primary key.
@@ -153,6 +202,54 @@ impl<C: Connection> Session<C> {
         owner: &ObjectKey,
         relationship_name: &str,
         target: &ObjectKey,
+    ) -> Result<(), Error> {
+        self.queue_tracked_link::<Owner, Target>(owner, relationship_name, target, LinkAction::Link)
+    }
+
+    /// Queue removal of a declared many-to-many membership using tracked
+    /// endpoints. Flush removes only the association; both endpoint models
+    /// remain stored. An absent membership is a successful no-op.
+    ///
+    /// Uses the same complete primary-key mapping and endpoint restrictions as
+    /// [`Self::link_tracked`]. Native endpoint equality resolves stored link
+    /// values, including normalized spellings and reordered composite keys.
+    /// An existing association must uniquely resolve to the requested pair;
+    /// duplicate or ambiguous associations are rejected before deletion.
+    ///
+    /// The latest link/unlink request for the same endpoints and relationship
+    /// replaces earlier intent. New endpoints are still inserted by flush, even
+    /// when the last request is an unlink. Savepoints preserve the intent and
+    /// restore it after rollback. A full transaction rollback discards queued
+    /// changes, and a failed or interrupted flush requires rollback before retry.
+    /// Every requested membership is checked after all queued changes, so a
+    /// later trigger cannot silently restore an earlier removed association.
+    ///
+    /// Deleting or expunging an endpoint withdraws its queued membership
+    /// requests. Flush an unlink before deleting an endpoint when its link-table
+    /// foreign key requires removal first. Reset previously cached collections
+    /// before loading their current contents.
+    #[allow(clippy::result_large_err)]
+    pub fn unlink_tracked<Owner: Model + 'static, Target: Model + 'static>(
+        &mut self,
+        owner: &ObjectKey,
+        relationship_name: &str,
+        target: &ObjectKey,
+    ) -> Result<(), Error> {
+        self.queue_tracked_link::<Owner, Target>(
+            owner,
+            relationship_name,
+            target,
+            LinkAction::Unlink,
+        )
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn queue_tracked_link<Owner: Model + 'static, Target: Model + 'static>(
+        &mut self,
+        owner: &ObjectKey,
+        relationship_name: &str,
+        target: &ObjectKey,
+        action: LinkAction,
     ) -> Result<(), Error> {
         if let Some(error) = self.rollback_required_error() {
             return Err(error);
@@ -263,20 +360,23 @@ impl<C: Connection> Session<C> {
         };
         let owner = endpoint(owner, TypeId::of::<Owner>())?;
         let target = endpoint(target, TypeId::of::<Target>())?;
-        if !self.pending_links.iter().any(|entry| {
-            entry.owner == owner
-                && entry.target == target
-                && entry.relationship == relationship.name
-        }) {
-            self.pending_links.push(PendingLink {
-                owner,
-                target,
-                relationship: relationship.name,
-                link,
-                owner_columns,
-                target_columns,
-            });
-        }
+        // All validation precedes replacement, so a rejected request cannot
+        // withdraw earlier valid intent. Moving the surviving request to the
+        // end also preserves request order between distinct memberships.
+        self.pending_links.retain(|entry| {
+            entry.owner != owner
+                || entry.target != target
+                || entry.relationship != relationship.name
+        });
+        self.pending_links.push(PendingLink {
+            owner,
+            target,
+            relationship: relationship.name,
+            action,
+            link,
+            owner_columns,
+            target_columns,
+        });
         Ok(())
     }
 
@@ -286,7 +386,7 @@ impl<C: Connection> Session<C> {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
-            let (insert, verify, params) = {
+            let statements = {
                 let endpoint = |token| {
                     self.resolve_tracked_key(token)
                         .and_then(|key| self.identity_map.get(&key))
@@ -305,24 +405,58 @@ impl<C: Connection> Session<C> {
                 };
                 entry.statements(self.connection.dialect(), owner, target)
             };
+            if let Some(preflight) = &statements.preflight {
+                match self
+                    .connection
+                    .query(cx, preflight, &statements.params)
+                    .await
+                {
+                    Outcome::Ok(rows) if rows.len() <= 1 => {}
+                    Outcome::Ok(_) => {
+                        return Outcome::Err(Error::Custom(format!(
+                            "stored unlink for {} matched more than one association or endpoint",
+                            entry.relationship,
+                        )));
+                    }
+                    failure => return failure.map(|_| ()),
+                }
+                if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
+                    return outcome;
+                }
+            }
             if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
                 return Outcome::Err(error);
             }
-            match self.connection.execute(cx, &insert, &params).await {
-                Outcome::Ok(_) => proofs.push((verify, params, entry.relationship)),
+            match self
+                .connection
+                .execute(cx, &statements.write, &statements.params)
+                .await
+            {
+                Outcome::Ok(_) => proofs.push((
+                    statements.verify,
+                    statements.params,
+                    entry.relationship,
+                    entry.action,
+                )),
                 failure => return failure.map(|_| ()),
             }
         }
-        for (verify, params, relationship) in proofs {
+        for (verify, params, relationship, action) in proofs {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
             match self.connection.query(cx, &verify, &params).await {
                 Outcome::Ok(rows) if rows.len() == 1 => {}
                 Outcome::Ok(_) => {
-                    return Outcome::Err(Error::Custom(format!(
-                        "stored link for {relationship} did not uniquely connect its tracked endpoints"
-                    )));
+                    let message = match action {
+                        LinkAction::Link => format!(
+                            "stored link for {relationship} did not uniquely connect its tracked endpoints"
+                        ),
+                        LinkAction::Unlink => format!(
+                            "stored unlink for {relationship} did not preserve both endpoints with no matching association"
+                        ),
+                    };
+                    return Outcome::Err(Error::Custom(message));
                 }
                 failure => return failure.map(|_| ()),
             }

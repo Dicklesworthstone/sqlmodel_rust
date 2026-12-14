@@ -12058,6 +12058,8 @@ impl<C: Connection> Session<C> {
     /// A successful flush acknowledges the collection's queues. A later session
     /// rollback undoes the database changes but cannot restore caller-owned
     /// queues; reload or requeue those relationships explicitly if needed.
+    /// Use [`Self::link_tracked`] and [`Self::unlink_tracked`] with tracked
+    /// endpoints when savepoints must also restore pending relationship intent.
     ///
     /// # Example
     ///

@@ -1576,6 +1576,112 @@ fn session_batch_writes_reject_an_exactly_expired_budget_before_begin() {
 }
 
 #[test]
+fn cancellation_sweep_tracked_membership_changes_on_c_sqlite_memory() {
+    RuntimeBuilder::current_thread()
+        .build()
+        .expect("asupersync runtime")
+        .block_on(async {
+            let family = family_fixture();
+            for replay in [false, true] {
+                for keep_existing in [false, true] {
+                    sweep_session(
+                        &format!(
+                            "Session tracked memberships replay={replay} keep_existing={keep_existing}"
+                        ),
+                        &family,
+                        family_state,
+                        async |session, cx| {
+                            let owner = match session.get::<Parent>(cx, 1_i64).await {
+                                Outcome::Ok(Some(parent)) => ObjectKey::from_model(&parent),
+                                Outcome::Ok(None) => panic!("seeded parent is missing"),
+                                failure => return failure.map(|_| ()),
+                            };
+                            let old = match session.get::<Tag>(cx, 7_i64).await {
+                                Outcome::Ok(Some(tag)) => ObjectKey::from_model(&tag),
+                                Outcome::Ok(None) => panic!("seeded tag is missing"),
+                                failure => return failure.map(|_| ()),
+                            };
+                            let new = session.add(&Tag {
+                                id: 99,
+                                label: "replacement tag".into(),
+                            });
+                            // Both actions target one existing membership. The
+                            // final request wins, while a sibling INSERT must
+                            // remain in the same recoverable transaction.
+                            let intents = if keep_existing {
+                                [false, true]
+                            } else {
+                                [true, false]
+                            };
+                            for link in intents {
+                                let result = if link {
+                                    session.link_tracked::<Parent, Tag>(&owner, "tags", &old)
+                                } else {
+                                    session.unlink_tracked::<Parent, Tag>(&owner, "tags", &old)
+                                };
+                                if let Err(error) = result {
+                                    return Outcome::Err(error);
+                                }
+                            }
+                            if let Err(error) =
+                                session.link_tracked::<Parent, Tag>(&owner, "tags", &new)
+                            {
+                                return Outcome::Err(error);
+                            }
+                            if replay {
+                                match session.savepoint(cx, "memberships").await {
+                                    Outcome::Ok(()) => {}
+                                    failure => return failure,
+                                }
+                            }
+                            match session.flush(cx).await {
+                                Outcome::Ok(()) => {}
+                                failure => return failure,
+                            }
+                            if replay {
+                                match session.rollback_to(cx, "memberships").await {
+                                    Outcome::Ok(()) => {}
+                                    failure => return failure,
+                                }
+                                match session.flush(cx).await {
+                                    Outcome::Ok(()) => {}
+                                    failure => return failure,
+                                }
+                                match session.release(cx, "memberships").await {
+                                    Outcome::Ok(()) => {}
+                                    failure => return failure,
+                                }
+                            }
+                            let rows = match session
+                                .connection()
+                                .query(
+                                    cx,
+                                    "SELECT tag_id FROM e2e_cancel_parent_tags WHERE parent_id=1 ORDER BY tag_id",
+                                    &[],
+                                )
+                                .await
+                            {
+                                Outcome::Ok(rows) => rows,
+                                failure => return failure.map(|_| ()),
+                            };
+                            let actual: Vec<i64> = rows
+                                .iter()
+                                .map(|row| row.get_as(0).expect("tag id"))
+                                .collect();
+                            assert_eq!(
+                                actual,
+                                if keep_existing { vec![7, 8, 99] } else { vec![8, 99] }
+                            );
+                            Outcome::Ok(())
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+}
+
+#[test]
 fn cancellation_sweep_session_ops_on_c_sqlite_memory() {
     let rt = RuntimeBuilder::current_thread()
         .build()
