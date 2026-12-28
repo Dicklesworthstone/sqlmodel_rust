@@ -915,7 +915,7 @@ impl<C: Connection> Session<C> {
             if let Some(error) = arm_flush_write(self.in_transaction, &mut self.rollback_required) {
                 return Outcome::Err(error);
             }
-            match self.verify_tracked_link_identities(cx, &identities).await {
+            match Self::verify_tracked_link_identities(cx, &self.connection, &identities).await {
                 Outcome::Ok(()) => {}
                 failure => return failure.map(|_| Vec::new()),
             }
@@ -1048,7 +1048,7 @@ impl<C: Connection> Session<C> {
         // A later membership trigger may damage an earlier endpoint without
         // changing that endpoint's association tuple. Recheck its full identity
         // independently of the relationship filters after all sibling writes.
-        match self.verify_tracked_link_identities(cx, &identities).await {
+        match Self::verify_tracked_link_identities(cx, &self.connection, &identities).await {
             Outcome::Ok(()) => {}
             failure => return failure.map(|_| Vec::new()),
         }
@@ -1075,16 +1075,19 @@ impl<C: Connection> Session<C> {
         Outcome::Ok(captured)
     }
 
+    // Keep only the Sync connection across these reads. A shared Session
+    // would also borrow its Send-only FnMut hooks across await and prevent
+    // an autoflushing LazyLoader future from moving between threads.
     async fn verify_tracked_link_identities(
-        &self,
         cx: &Cx,
+        connection: &C,
         identities: &[EndpointIdentityProof],
     ) -> Outcome<(), Error> {
         for proof in identities {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
-            match self.connection.query(cx, &proof.sql, &proof.params).await {
+            match connection.query(cx, &proof.sql, &proof.params).await {
                 Outcome::Ok(rows) if rows.len() == 1 => {}
                 Outcome::Ok(_) => {
                     return Outcome::Err(Error::Custom(format!(
@@ -1104,13 +1107,12 @@ impl<C: Connection> Session<C> {
     }
 
     pub(super) async fn verify_tracked_unlinks(
-        &self,
         cx: &Cx,
+        connection: &C,
         proofs: &[UnlinkProof],
     ) -> Outcome<(), Error> {
         for proof in proofs {
-            match self
-                .verify_tracked_link_identities(cx, &proof.surviving_endpoints)
+            match Self::verify_tracked_link_identities(cx, connection, &proof.surviving_endpoints)
                 .await
             {
                 Outcome::Ok(()) => {}
@@ -1119,7 +1121,7 @@ impl<C: Connection> Session<C> {
             if let outcome @ (Outcome::Err(_) | Outcome::Cancelled(_)) = enforce_budget(cx) {
                 return outcome;
             }
-            match self.connection.query(cx, &proof.sql, &proof.params).await {
+            match connection.query(cx, &proof.sql, &proof.params).await {
                 Outcome::Ok(rows) if rows.is_empty() => {}
                 Outcome::Ok(_) => {
                     return Outcome::Err(Error::Custom(format!(
@@ -1135,7 +1137,7 @@ impl<C: Connection> Session<C> {
                 }
                 let mut params = proof.params.clone();
                 params.extend(current.identity_params.iter().cloned());
-                match self.connection.query(cx, &current.sql, &params).await {
+                match connection.query(cx, &current.sql, &params).await {
                     Outcome::Ok(rows) if rows.is_empty() => {}
                     Outcome::Ok(_) => {
                         return Outcome::Err(Error::Custom(format!(

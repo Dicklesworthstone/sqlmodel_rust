@@ -10471,10 +10471,7 @@ impl<C: Connection> Session<C> {
         }
         // Endpoint rows may be gone now. A later delete/insert/update trigger
         // must still not recreate a membership that this flush removed.
-        match self
-            .verify_tracked_unlinks(cx, &unlinked_before_deletes)
-            .await
-        {
+        match Self::verify_tracked_unlinks(cx, &self.connection, &unlinked_before_deletes).await {
             Outcome::Ok(()) => {}
             failure => return failure,
         }
@@ -17385,6 +17382,10 @@ mod tests {
 
     #[test]
     fn failed_autoflush_suppresses_lookup_until_recovery() {
+        fn require_send<T: Send>(future: T) -> T {
+            future
+        }
+
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
         let cx = Cx::for_testing();
         let state = Arc::new(Mutex::new(MockState::default()));
@@ -17397,8 +17398,16 @@ mod tests {
         );
         rt.block_on(async {
             session.add(&retry_team(3));
-            session.on_after_flush(|| Err(Error::Custom("reject flush".into())));
-            assert!(matches!(session.get::<Team>(&cx, 1_i64).await, Outcome::Err(Error::Custom(_))));
+            // A callback can own Send-only state while the lookup remains Send.
+            let reject = std::cell::Cell::new(true);
+            session.on_after_flush(move || {
+                if reject.replace(false) {
+                    return Err(Error::Custom("reject flush".into()));
+                }
+                Ok(())
+            });
+            let lookup = require_send(session.get::<Team>(&cx, 1_i64));
+            assert!(matches!(lookup.await, Outcome::Err(Error::Custom(message)) if message == "reject flush"));
             assert_eq!(state.lock().unwrap().query_calls, 1, "INSERT verification only");
             // The INSERT was acknowledged, so the pending queue is now empty.
             // The failed callback still prevents reads from observing that write.
